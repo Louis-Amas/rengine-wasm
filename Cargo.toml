@@ -122,6 +122,8 @@ frunk_ws = { path = "crates/frunk_ws" }
 hyperliquid = { path = "crates/hyperliquid" }
 binance-spot = { path = "crates/binance-spot" }
 binance-perp = { path = "crates/binance-perp" }
+mock-exchange = { path = "crates/mock-exchange" }
+mock-exchange-adapter = { path = "crates/mock-exchange-adapter" }
 rengine-api = { path = "crates/api" }
 rengine-config = { path = "crates/config" }
 rengine-core = { path = "crates/core" }
@@ -130,8 +132,6 @@ rengine-interfaces = { path = "crates/interfaces" }
 rengine-macros = { path = "crates/macros" }
 rengine-metrics = { path = "crates/metrics" }
 rengine-mcp = { path = "crates/mcp" }
-mock-exchange = { path = "crates/mock-exchange" }
-mock-exchange-adapter = { path = "crates/mock-exchange-adapter" }
 rengine-non-wasm-types = { path = "crates/non_wasm_types" }
 rengine-types = { path = "crates/types" }
 rengine-utils = { path = "crates/utils" }

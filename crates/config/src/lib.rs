@@ -14,12 +14,20 @@ pub struct ClickHouseConfig {
     pub db_name: String,
     pub user: String,
     pub password: String,
+    /// How often the DuckDB analytic queue is offloaded to `ClickHouse`.
     #[serde(with = "duration_serde")]
-    pub flush_interval: Duration,
+    pub offload_interval: Duration,
+    /// How many queued rows to read and ship per offload pass.
+    #[serde(default = "default_offload_batch_size")]
+    pub offload_batch_size: usize,
     #[serde(with = "duration_serde")]
     pub metrics_interval: Duration,
     #[serde(default)]
     pub save_public_trade: bool,
+}
+
+const fn default_offload_batch_size() -> usize {
+    10_000
 }
 
 #[derive(Deserialize, Debug, Serialize)]

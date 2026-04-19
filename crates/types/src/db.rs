@@ -304,7 +304,8 @@ pub struct StorageDb {
     pub value: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload")]
 pub enum Record {
     TopBook(TopBookDb),
     Balance(BalanceDb),
@@ -320,6 +321,27 @@ pub enum Record {
     Storage(StorageDb),
     PublicTrade(PublicTradeDb),
     EvmTx(EvmTxDb),
+}
+
+impl Record {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::TopBook(_) => "top_book",
+            Self::Balance(_) => "balance",
+            Self::Trade(_) => "trade",
+            Self::OpenOrder(_) => "open_order",
+            Self::Position(_) => "position",
+            Self::Exposure(_) => "exposure",
+            Self::Indicator(_) => "indicator",
+            Self::StrategyLog(_) => "strategy_log",
+            Self::TransformerLog(_) => "transformer_log",
+            Self::Latency(_) => "latency",
+            Self::Counter(_) => "counter",
+            Self::Storage(_) => "storage",
+            Self::PublicTrade(_) => "public_trade",
+            Self::EvmTx(_) => "evm_tx",
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -345,9 +345,7 @@ impl Engine {
         let evm_readers = Self::setup_evm_readers(
             multicall_repo,
             evm_logs_repo,
-            db.clickhouse
-                .as_ref()
-                .map(|clickhouse| clickhouse.clone() as Arc<dyn AnalyticRepository + 'static>),
+            db.analytic_repo(),
             tx.clone(),
             state.clone(),
             config.evm_readers,
@@ -395,7 +393,7 @@ impl Engine {
         self.state.clone()
     }
 
-    pub async fn stop(&self) {
+    pub async fn stop(&mut self) {
         self.db.stop().await;
         self.reader_exchanges.stop();
 
@@ -879,13 +877,10 @@ impl Engine {
         records.extend(request_records);
         record_latency(LatencyId::HandleRequests, instant);
 
-        if self.db.clickhouse.is_some() {
-            let clickhouse_arc = self.db.clickhouse.clone();
+        if let Some(repo) = self.db.analytic_repo() {
             tokio::spawn(async move {
-                if let Some(clickhouse) = clickhouse_arc {
-                    if let Err(err) = clickhouse.batch_insert(records).await {
-                        error!(?err, "couldn't batch insert record");
-                    }
+                if let Err(err) = repo.batch_insert(records).await {
+                    error!(?err, "couldn't batch insert record");
                 }
             });
         }
@@ -945,8 +940,8 @@ impl Engine {
                 Some(request) = self.external_requests_rx.recv() => {
                     let instant = Instant::now();
                     let records = self.handle_requests(iter::once(request)).await;
-                    if let Some(clickhouse) = &self.db.clickhouse {
-                        if let Err(err) = clickhouse.batch_insert(records).await {
+                    if let Some(repo) = self.db.analytic_repo() {
+                        if let Err(err) = repo.batch_insert(records).await {
                             error!(?err, "couldn't batch insert record");
                         }
                     }
