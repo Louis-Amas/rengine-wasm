@@ -1,3 +1,4 @@
+mod analytics;
 mod evm_logs;
 mod multicalls;
 mod strategies;
@@ -6,6 +7,9 @@ mod transformers;
 mod utils;
 
 use self::{
+    analytics::{
+        handle_delete_analytics, handle_fetch_analytics, handle_queue_size, handle_record_analytics,
+    },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
@@ -15,11 +19,12 @@ use self::{
 use anyhow::Result;
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    EvmLogsRepository, MultiCallRepository, StrategyRepository, TradesRepository,
-    TransformerRepository,
+    AnalyticRepository, EvmLogsRepository, MultiCallRepository, StrategyRepository,
+    TradesRepository, TransformerRepository,
 };
+
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MultiCallDb, StrategyDb, TradeDb, TransformerDb},
+    db::{EvmLogsDb, Exposure, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
     Account, MultiCallId, Venue,
 };
 use tokio::{
@@ -92,6 +97,21 @@ enum DuckDbMessage {
     ListEvmLogs {
         venue: Venue,
         resp: oneshot::Sender<Result<Vec<EvmLogsDb>>>,
+    },
+    RecordAnalytics {
+        records: Vec<Record>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    FetchAnalytics {
+        limit: usize,
+        resp: oneshot::Sender<Result<Option<(i64, Vec<Record>)>>>,
+    },
+    DeleteAnalytics {
+        up_to_seq: i64,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    AnalyticsQueueSize {
+        resp: oneshot::Sender<Result<u64>>,
     },
 }
 
@@ -168,6 +188,8 @@ async fn run_duckdb_actor(
         [],
     )?;
 
+    conn.execute_batch(analytics::INIT_SQL)?;
+
     let handle = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             match msg {
@@ -226,6 +248,18 @@ async fn run_duckdb_actor(
                 DuckDbMessage::ListEvmLogs { venue, resp } => {
                     handle_list_evm_logs(&conn, venue, resp);
                 }
+                DuckDbMessage::RecordAnalytics { records, resp } => {
+                    handle_record_analytics(&mut conn, records, resp);
+                }
+                DuckDbMessage::FetchAnalytics { limit, resp } => {
+                    handle_fetch_analytics(&conn, limit, resp);
+                }
+                DuckDbMessage::DeleteAnalytics { up_to_seq, resp } => {
+                    handle_delete_analytics(&conn, up_to_seq, resp);
+                }
+                DuckDbMessage::AnalyticsQueueSize { resp } => {
+                    handle_queue_size(&conn, resp);
+                }
             }
         }
     });
@@ -248,6 +282,50 @@ impl DuckDb {
 
     pub fn stop(&self) {
         self.handle.abort();
+    }
+
+    pub(crate) async fn record_analytics(&self, records: Vec<Record>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::RecordAnalytics {
+            records,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub(crate) async fn fetch_analytics_batch(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(i64, Vec<Record>)>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::FetchAnalytics {
+            limit,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub(crate) async fn delete_analytics_up_to(&self, up_to_seq: i64) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::DeleteAnalytics {
+            up_to_seq,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub async fn analytics_queue_size(&self) -> Result<u64> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(DuckDbMessage::AnalyticsQueueSize { resp: resp_tx })?;
+        resp_rx.await?
+    }
+}
+
+#[async_trait::async_trait]
+impl AnalyticRepository for DuckDb {
+    async fn batch_insert(&self, records: Vec<Record>) -> Result<()> {
+        self.record_analytics(records).await
     }
 }
 
