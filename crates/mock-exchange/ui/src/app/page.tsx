@@ -1,0 +1,118 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ConnectionBar } from "@/components/ConnectionBar";
+import { OrderBook } from "@/components/OrderBook";
+import { PlaceOrder } from "@/components/PlaceOrder";
+import { OpenOrders } from "@/components/OpenOrders";
+import { Balances } from "@/components/Balances";
+import { Positions } from "@/components/Positions";
+import { TradesTape } from "@/components/TradesTape";
+import { MarketSelector } from "@/components/MarketSelector";
+import { AdminPanel } from "@/components/AdminPanel";
+import { marketToString, type Market } from "@/lib/types";
+import { useMockWs } from "@/lib/useMockWs";
+
+// Intentionally NOT the mock's internal DEFAULT_ACCOUNT ("mock_exchange_default_account").
+// That reserved ID seeds the book on startup and has its trade/position events
+// filtered out (see crates/mock-exchange/src/exchange.rs). Using a plain
+// account name here means trades and position updates flow through to the UI.
+const DEFAULT_ACCOUNT = "demo";
+const HTTP_URL = "http://localhost:9000";
+const WS_URL =
+  typeof window !== "undefined"
+    ? (process.env.NEXT_PUBLIC_MOCK_WS_URL ?? "ws://localhost:9001")
+    : "ws://localhost:9001";
+
+export default function Page() {
+  const [market, setMarket] = useState<Market>({
+    base: "BTC",
+    quote: "USDC",
+    market_type: "perp",
+  });
+  const [account, setAccount] = useState(DEFAULT_ACCOUNT);
+  const [prefilledPrice, setPrefilledPrice] = useState<string | undefined>();
+
+  const coin = useMemo(() => marketToString(market), [market]);
+
+  const ws = useMockWs({ coin, accountId: account });
+
+  const filteredOrders = useMemo(
+    () => ws.orders.filter((o) => o.coin === coin),
+    [ws.orders, coin],
+  );
+
+  // Auto-seed balances for the initial account once per browser session, so
+  // the user lands on a page where trades/positions "just work" on a crossing
+  // order. We skip this if the account is the mock's reserved DEFAULT_ACCOUNT
+  // — the bin seeds that one itself.
+  const autoSeeded = useRef(false);
+  useEffect(() => {
+    if (autoSeeded.current) return;
+    if (account === "mock_exchange_default_account") return;
+    autoSeeded.current = true;
+
+    const seed: Array<[string, string]> = [
+      ["USDC", "1000000"],
+      ["USD", "1000000"],
+      ["BTC", "10"],
+      ["ETH", "100"],
+    ];
+    Promise.all(
+      seed.map(([currency, amount]) =>
+        fetch(`/api/proxy/balance/${encodeURIComponent(currency)}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ account, amount }),
+        }),
+      ),
+    ).catch(() => {
+      // Silent — Admin panel's seed defaults button gives a louder path.
+    });
+  }, [account]);
+
+  return (
+    <>
+      <ConnectionBar
+        status={ws.status}
+        lastEventAt={ws.lastEventAt}
+        httpUrl={HTTP_URL}
+        wsUrl={WS_URL}
+      />
+
+      <MarketSelector
+        value={market}
+        account={account}
+        onMarketChange={setMarket}
+        onAccountChange={setAccount}
+      />
+
+      <main className="mt-5 grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)_minmax(0,340px)]">
+        <div className="flex flex-col gap-5">
+          <OrderBook
+            book={ws.book}
+            onClickPrice={(p) => setPrefilledPrice(p)}
+          />
+        </div>
+
+        <div className="flex flex-col gap-5">
+          <OpenOrders orders={filteredOrders} account={account} />
+          <TradesTape trades={ws.trades} />
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+            <Balances balances={ws.balances} account={account} />
+            <Positions positions={ws.positions} />
+          </div>
+        </div>
+
+        <aside className="flex flex-col gap-5 xl:sticky xl:top-6 xl:self-start">
+          <PlaceOrder
+            market={market}
+            account={account}
+            prefilledPrice={prefilledPrice}
+          />
+          <AdminPanel account={account} market={market} />
+        </aside>
+      </main>
+    </>
+  );
+}

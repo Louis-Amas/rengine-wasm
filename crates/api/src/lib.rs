@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path, State as AxumState},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -323,11 +323,11 @@ async fn delete_orders(
     }
 }
 
-async fn index_handler() -> impl IntoResponse {
-    Html(include_str!("../static/index.html"))
-}
-
 /// Build the router so you can test it directly if needed.
+///
+/// The UI lives in a separate Bun/Next.js app under `ui/` and talks to this
+/// API through CORS. See `ui/README.md` and the repo-level `docker-compose.yml`
+/// for how to run it alongside the trader.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/strategies/execute", post(execute_strategy))
@@ -342,7 +342,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
         .route("/orders", post(post_orders).delete(delete_orders))
-        .route("/app", get(index_handler))
         .layer(CorsLayer::permissive())
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(state)

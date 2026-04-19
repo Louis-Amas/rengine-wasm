@@ -1,0 +1,57 @@
+# Lightweight compose for the mock exchange + its dashboard only.
+#
+# No trader, no ClickHouse. Brings up:
+#   - mock-exchange   :9000 (HTTP), :9001 (WS) — pre-seeded with balances and
+#                     a two-sided book on BTC/USDC-perp, ETH/USDC-perp, and
+#                     BTC/USDC-spot so the UI isn't empty on first visit.
+#   - mock-exchange-ui :3100
+#
+#   docker compose -f docker-compose.mock.yml up --build
+#
+# Open http://localhost:3100
+services:
+  mock-exchange:
+    # Intentionally uses the dedicated Dockerfile.mock — the main Dockerfile
+    # bundles DuckDB for the trader and is too heavy to build in memory-tight
+    # environments. Dockerfile.mock only compiles `mock-exchange-bin`.
+    build:
+      context: .
+      dockerfile: Dockerfile.mock
+    image: rengine-mock:latest
+    ports:
+      - "9000:9000" # HTTP
+      - "9001:9001" # WS
+    environment:
+      - RUST_LOG=info,mock_exchange=debug
+      - MOCK_HTTP_PORT=9000
+      - MOCK_WS_PORT=9001
+      - MOCK_SEED=true
+    restart: unless-stopped
+    healthcheck:
+      # Any 4xx on this random path still proves the HTTP listener is up.
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null --tries=1 --timeout=2 http://127.0.0.1:9000/ || exit 1",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  mock-exchange-ui:
+    build:
+      context: ./crates/mock-exchange/ui
+    ports:
+      - "3100:3100"
+    environment:
+      # Server-side (Node) → mock-exchange via compose DNS
+      - MOCK_HTTP_URL=http://mock-exchange:9000
+      # Client-side (browser) → the mock's WS port as exposed on the host.
+      # If you publish the stack under a different hostname, rebuild the UI
+      # with `--build-arg NEXT_PUBLIC_MOCK_WS_URL=…` since Next.js inlines
+      # NEXT_PUBLIC_* at build time.
+      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9001
+    depends_on:
+      mock-exchange:
+        condition: service_started
+    restart: unless-stopped

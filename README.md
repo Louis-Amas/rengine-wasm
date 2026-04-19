@@ -125,6 +125,61 @@ cargo component build
 wasmtime compile target/wasm32-wasip1/debug/my_strategy.wasm
 ```
 
+## Running locally
+
+### Dashboards
+
+Two React/Next.js dashboards live in the repo. Both use Bun.
+
+- [`ui/`](ui/) — **rengine trader control plane.** Live state, top-of-book,
+  positions, balances, open orders, and an order-placement form. Talks to the
+  trader's HTTP API on `:8080`.
+- [`crates/mock-exchange/ui/`](crates/mock-exchange/ui/) — **mock-exchange
+  dashboard.** Subscribes to the mock's WebSocket (`:9001`) for live L2, open
+  orders, balances, positions, and trades. Includes admin controls
+  (seed balance, funding rate, simulated latency, forced WS reconnect).
+
+### With cargo
+
+```bash
+# start the mock exchange on 9000 (HTTP) + 9001 (WS)
+cargo run -p mock-exchange-bin
+
+# or start the trader on 8080
+cargo run -p trader
+
+# in another shell — rengine UI on :3101
+cd ui && bun install && bun run dev
+
+# in another shell — mock-exchange UI on :3100
+cd crates/mock-exchange/ui && bun install && bun run dev
+```
+
+### With docker compose
+
+**Just the mock + its dashboard (no config needed, pre-seeded):**
+
+```bash
+docker compose -f docker-compose.mock.yml up --build
+# → mock HTTP  :9000
+# → mock WS    :9001
+# → UI         http://localhost:3100
+```
+
+The mock exchange boots with `MOCK_SEED=true`, so the default account is
+pre-funded with USDC/USD/BTC/ETH and there's a two-sided book on
+`BTC/USDC-perp`, `ETH/USDC-perp`, and `BTC/USDC-spot`.
+
+**Full stack (trader + mock + both UIs + ClickHouse):**
+
+```bash
+docker compose up --build
+```
+
+Brings up `trader` (`:8080`), `mock-exchange` (`:9000` / `:9001`),
+`ui` (`:3101`), `mock-exchange-ui` (`:3100`). ClickHouse's native TCP port
+moves to `:9002` inside this compose to free `:9000` for the mock.
+
 ## Multi-Tenant Platform
 
 Rengine includes components for running as a multi-user platform:
