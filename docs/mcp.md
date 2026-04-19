@@ -10,6 +10,12 @@ Add `mcp_port` to your config TOML to enable the server:
 mcp_port = 8423
 ```
 
+To enable WASM compilation tools (`build_component`, `check_component`), also set the wasm-builder service URL:
+
+```toml
+wasm_builder_url = "http://localhost:3001"
+```
+
 The server starts on `0.0.0.0:<mcp_port>` and serves the MCP endpoint at `/mcp`.
 
 ## Transport
@@ -260,6 +266,47 @@ Execute a one-off WASM strategy without persisting it. Returns the execution res
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `wasm_base64` | string | yes | Base64-encoded compiled WASM binary |
+
+### WASM Compilation
+
+> Requires `wasm_builder_url` to be set in the config. These tools are unavailable if the wasm-builder service is not configured.
+
+#### `build_component`
+
+Compile a WASM component from Rust source code. Returns base64-encoded WASM binary on success, or build logs on failure.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `component_type` | string | yes | `"strategy"`, `"transformer"`, `"multicall"`, or `"evm_logs"` |
+| `name` | string | yes | Component name (used as the crate name) |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies to include |
+
+Allowed dependencies: `borsh`, `rust_decimal`, `rust_decimal_macros`, `serde`, `serde_json`, `anyhow`, `smol_str`, `alloy`.
+
+Example:
+
+```json
+{
+  "component_type": "strategy",
+  "name": "my_strategy",
+  "files": {
+    "src/lib.rs": "use strategy_api::*;\n\n#[strategy]\nfn on_tick(ctx: &mut Ctx) {\n    // ...\n}"
+  },
+  "dependencies": ["serde_json"]
+}
+```
+
+#### `check_component`
+
+Type-check a WASM component without full compilation. Returns structured diagnostics with file, line, column, severity, and error codes. Useful for fast feedback on code correctness.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `component_type` | string | yes | `"strategy"`, `"transformer"`, `"multicall"`, or `"evm_logs"` |
+| `name` | string | yes | Component name |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies to include |
 
 ### EVM Reader Management
 
