@@ -15,8 +15,16 @@ fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Dec
 
 #[derive(Default, Debug, Clone)]
 struct State {
+    /// Session-local dedup by `trade_id` — authoritative for "have we
+    /// already counted this trade?" while the engine is up.
     seen_trade: HashSet<TradeId>,
-    latest_emitted: HashMap<BalanceKey, Timestamp>,
+    /// One-time floor seeded from `load_exposures` at startup: the highest
+    /// `emitted_at` already reflected in the persisted exposure for that key.
+    /// Live trades whose timestamp is `<= initial_cutoff` are assumed to be
+    /// replays already baked into `initial` and are skipped. **Never** updated
+    /// after the initial load — updating it per-trade silently drops live
+    /// trades that share a timestamp at ns precision.
+    initial_cutoff: HashMap<BalanceKey, Timestamp>,
     deltas: HashMap<BalanceKey, Decimal>, // cumulative trade-driven deltas
     initial: HashMap<BalanceKey, Decimal>, // initial balances snapshot
 }
@@ -61,10 +69,10 @@ impl TradesExposure {
                 .insert(quote_key.clone(), exposure.quote_exposure);
 
             self.state
-                .latest_emitted
+                .initial_cutoff
                 .insert(base_key, exposure.latest_emitted_at);
             self.state
-                .latest_emitted
+                .initial_cutoff
                 .insert(quote_key, exposure.latest_emitted_at);
         }
 
@@ -95,7 +103,6 @@ impl TradesExposure {
                 debug!(?trade, "already handled trade");
                 continue;
             }
-            self.state.seen_trade.insert(trade.trade_id);
 
             let base_key = BalanceKey {
                 account: trade.account.clone(),
@@ -106,28 +113,23 @@ impl TradesExposure {
                 symbol: trade.quote.clone(),
             };
 
-            let base_latest_emitted = self
-                .state
-                .latest_emitted
-                .entry(base_key.clone())
-                .or_default();
-
-            if *base_latest_emitted >= trade.emitted_at {
+            // Skip trades already baked into the initial exposure from
+            // `load_exposures`. Check both legs because either could have
+            // been loaded with a different cutoff (pair (eth, usdc) and
+            // (eth, btc) share the `eth` balance key).
+            let below_cutoff = [&base_key, &quote_key].iter().any(|k| {
+                self.state
+                    .initial_cutoff
+                    .get(*k)
+                    .is_some_and(|c| trade.emitted_at <= *c)
+            });
+            if below_cutoff {
+                debug!(?trade, "trade below initial cutoff");
                 continue;
             }
-            *base_latest_emitted = trade.emitted_at;
 
-            let quote_latest_emitted = self
-                .state
-                .latest_emitted
-                .entry(quote_key.clone())
-                .or_default();
-
-            if *quote_latest_emitted >= trade.emitted_at {
-                continue;
-            }
+            self.state.seen_trade.insert(trade.trade_id);
             info!(?trade, "handle trade");
-            *quote_latest_emitted = trade.emitted_at;
 
             let notional = trade.price * trade.size;
 

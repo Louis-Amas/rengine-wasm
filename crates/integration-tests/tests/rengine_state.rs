@@ -644,11 +644,6 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
         executor
             .post_orders(vec![(mock_btc_usd_spot_instrument(), order)])
             .await?;
-        // `TradesExposure::apply_trades` drops any trade whose `emitted_at` is
-        // not strictly newer than the last per-(account, symbol). Tight loops
-        // collide on nanosecond precision and silently skip rows; pacing by
-        // 2ms is well above that floor.
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     let spot_account = mock_account(MarketType::Spot);
@@ -774,8 +769,6 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
         executor
             .post_orders(vec![(mock_btc_usd_spot_instrument(), order)])
             .await?;
-        // See mixed test for why: `apply_trades` drops same-timestamp fills.
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     let spot_account = mock_account(MarketType::Spot);
