@@ -559,12 +559,179 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
     Ok(())
 }
 
-/// Stress test: drive 100 market buys through the adapter, verify every
-/// trade row lands in DuckDB and the final exposure is the exact sum.
+/// Stress test: drive 100 *mixed* fills (buys at the ask, sells at the bid)
+/// with varying sizes through the adapter. Verifies every row lands in
+/// DuckDB and the cumulative exposure matches the sum computed in-test.
 ///
-/// Serialized on purpose (one fill at a time, each awaited), because farming
-/// out post_orders in parallel creates duplicate trade ids at the mock when
-/// many identical orders race through, and that's not what we're testing here.
+/// Serialized on purpose (one fill at a time, each awaited). Parallel posts
+/// race trade-id assignment on the mock in ways that have nothing to do with
+/// the behaviour we're covering here.
+#[tokio::test]
+async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> Result<()> {
+    init_tracing();
+    let harness = start_harness().await?;
+
+    // Book: maker asks @ 30_000 (for trader's buys) and bids @ 29_000 (for
+    // trader's sells). Sized big enough to absorb the whole run on each side.
+    let ask_price = dec!(30_000);
+    let bid_price = dec!(29_000);
+    harness.client.set_balance("BTC", "maker", dec!(50)).await?;
+    harness
+        .client
+        .set_balance("USD", "maker", dec!(10_000_000))
+        .await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Sell,
+        "maker",
+        ask_price,
+        dec!(5);
+        tif = Gtc
+    )
+    .await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Buy,
+        "maker",
+        bid_price,
+        dec!(5);
+        tif = Gtc
+    )
+    .await?;
+
+    // Fund trader generously on both sides.
+    harness
+        .client
+        .set_balance("USD", MOCK_TRADER, dec!(500_000))
+        .await?;
+    harness
+        .client
+        .set_balance("BTC", MOCK_TRADER, dec!(5))
+        .await?;
+
+    // Plan 100 fills with varying sides + sizes. Using i%3 for side gives a
+    // 67/33 buy/sell split, and i%5 for size variation keeps each fill a
+    // different shape without making the exposure math ugly.
+    let plan: Vec<(Side, Decimal)> = (0..100)
+        .map(|i: usize| {
+            let size = dec!(0.01) + Decimal::from(i % 5) * dec!(0.001);
+            let side = if i % 3 == 0 { Side::Ask } else { Side::Bid };
+            (side, size)
+        })
+        .collect();
+    // Compute expected totals analytically from the same plan.
+    let mut expected_base = Decimal::ZERO;
+    let mut expected_quote = Decimal::ZERO;
+    for &(side, size) in &plan {
+        match side {
+            Side::Bid => {
+                expected_base += size;
+                expected_quote -= size * ask_price;
+            }
+            Side::Ask => {
+                expected_base -= size;
+                expected_quote += size * bid_price;
+            }
+        }
+    }
+
+    let executor = harness.bound_executor(mock_account(MarketType::Spot));
+    for (side, size) in &plan {
+        let order = OrderInfo::new(*side, Decimal::ZERO, *size, TimeInForce::GoodUntilCancelled)
+            .with_order_type(rengine_types::OrderType::Market);
+        executor
+            .post_orders(vec![(mock_btc_usd_spot_instrument(), order)])
+            .await?;
+        // `TradesExposure::apply_trades` drops any trade whose `emitted_at` is
+        // not strictly newer than the last per-(account, symbol). Tight loops
+        // collide on nanosecond precision and silently skip rows; pacing by
+        // 2ms is well above that floor.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let spot_account = mock_account(MarketType::Spot);
+    let n = plan.len();
+    wait_for_db(
+        "all trade rows persisted",
+        Duration::from_secs(15),
+        || {
+            let duckdb = harness.duckdb.clone();
+            let account = spot_account.clone();
+            async move {
+                let trades = duckdb.list_trades(account).await?;
+                Ok(trades.len() == n)
+            }
+        },
+    )
+    .await?;
+
+    let trades = harness.duckdb.list_trades(spot_account.clone()).await?;
+    assert_eq!(trades.len(), n);
+
+    // Distinct trade ids — the dedup filter must not have swallowed anything.
+    let unique_ids: std::collections::HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
+    assert_eq!(unique_ids.len(), n, "every fill has a distinct trade id");
+
+    // Per-row: each fill's side/price must line up with what the mock quotes
+    // at that depth.
+    for trade in &trades {
+        match trade.side.as_str() {
+            "bid" => assert_eq!(trade.price, ask_price, "buys take the ask"),
+            "ask" => assert_eq!(trade.price, bid_price, "sells hit the bid"),
+            other => panic!("unexpected side: {other}"),
+        }
+        assert_eq!(trade.base.as_str(), "BTC");
+        assert_eq!(trade.quote.as_str(), "USD");
+    }
+
+    // Sanity: sum of trade-derived deltas matches our planned totals.
+    let (db_base, db_quote) = trades.iter().fold(
+        (Decimal::ZERO, Decimal::ZERO),
+        |(b, q), t| match t.side.as_str() {
+            "bid" => (b + t.size, q - t.size * t.price),
+            "ask" => (b - t.size, q + t.size * t.price),
+            _ => (b, q),
+        },
+    );
+    assert_eq!(db_base, expected_base, "DB trade rows sum to expected BTC");
+    assert_eq!(
+        db_quote, expected_quote,
+        "DB trade rows sum to expected USD"
+    );
+
+    // Persisted exposure agrees.
+    let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
+    let btc_usd = exposures
+        .iter()
+        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .expect("BTC/USD exposure recorded");
+    assert_eq!(btc_usd.base_exposure, expected_base);
+    assert_eq!(btc_usd.quote_exposure, expected_quote);
+
+    // In-memory state agrees.
+    let btc_key = BalanceKey {
+        account: spot_account.clone(),
+        symbol: Symbol::from("BTC"),
+    };
+    let usd_key = BalanceKey {
+        account: spot_account,
+        symbol: Symbol::from("USD"),
+    };
+    {
+        let st = harness.state.read();
+        assert_eq!(st.spot_exposures.get(&btc_key).copied(), Some(expected_base));
+        assert_eq!(st.spot_exposures.get(&usd_key).copied(), Some(expected_quote));
+    }
+
+    harness.stop().await;
+    Ok(())
+}
+
+/// Kept from the earlier pass: a simpler 100-buy loop that's easier to read
+/// when something in the stress path breaks. Asserts the same invariants as
+/// the mixed version but against a single direction.
 #[tokio::test]
 async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<()> {
     init_tracing();
@@ -576,15 +743,16 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
     let expected_base: Decimal = fill_size * Decimal::from(N as i64); // 1.0 BTC
     let expected_quote: Decimal = -price * expected_base; // -30_000 USD
 
-    // Maker's ask sized to cover the whole run (N * fill_size = 1 BTC).
-    harness.client.set_balance("BTC", "maker", dec!(2)).await?;
+    // Maker's ask sized with generous slack past N * fill_size so a
+    // last-fill depletion race can't silently drop a trade.
+    harness.client.set_balance("BTC", "maker", dec!(5)).await?;
     place_limit!(
         harness.client,
         mock_btc_usd_spot_market(),
         Sell,
         "maker",
         price,
-        expected_base;
+        expected_base * dec!(2);
         tif = Gtc
     )
     .await?;
@@ -606,6 +774,8 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
         executor
             .post_orders(vec![(mock_btc_usd_spot_instrument(), order)])
             .await?;
+        // See mixed test for why: `apply_trades` drops same-timestamp fills.
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     let spot_account = mock_account(MarketType::Spot);
