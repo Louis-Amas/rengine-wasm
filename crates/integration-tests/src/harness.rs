@@ -10,6 +10,7 @@ use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, Subs
 use parking_lot::RwLock;
 use rengine_config::Config;
 use rengine_core::Engine;
+use rengine_db::DuckDb;
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{
     Account, Action, BookKey, ExecutionRequest, Mapping, MappingInner, OrderInfo, State,
@@ -119,6 +120,7 @@ impl PreEngineHarness {
         let (mut engine, external_requests_tx) = Engine::new(config).await?;
         let state = engine.state();
         let changes_tx = engine.changes_tx_clone();
+        let duckdb = engine.duckdb();
 
         // Seed the changes channel *before* the adapter subscribes, so the
         // first batch the engine processes has our initial_actions ahead of
@@ -171,6 +173,7 @@ impl PreEngineHarness {
             state,
             adapter,
             changes_tx,
+            duckdb,
             exchange: self.exchange,
             shutdown_tx: Some(shutdown_tx),
             crank_handle: Some(crank_handle),
@@ -189,6 +192,7 @@ pub struct EngineHarness {
     pub state: Arc<RwLock<State>>,
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
+    pub duckdb: Arc<DuckDb>,
 
     exchange: MockExchange,
     shutdown_tx: Option<oneshot::Sender<()>>,

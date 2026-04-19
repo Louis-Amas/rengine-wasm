@@ -12,11 +12,11 @@ use integration_tests::{
 };
 use mock_exchange::place_limit;
 use mock_exchange_adapter::SubscriptionSpec;
-use rengine_interfaces::ExchangeExecution;
+use rengine_interfaces::{db::TradesRepository, ExchangeExecution};
 use rengine_types::{BalanceKey, MarketType, OrderInfo, OrderReference, Side, Symbol, TimeInForce};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 async fn start_harness() -> Result<EngineHarness> {
     let pre = PreEngineHarness::boot(mock_mapping_inner()).await?;
@@ -330,6 +330,230 @@ async fn engine_state_reflects_perp_position_from_adapter() -> Result<()> {
             state.positions.get(&book_key).copied() == Some(dec!(5))
         })
         .await?;
+
+    harness.stop().await;
+    Ok(())
+}
+
+/// Poll a `TradesRepository` until `predicate` is true or we time out. DuckDB
+/// writes are spawned off the engine's crank loop, so asserts need to wait for
+/// the write to commit instead of reading synchronously.
+async fn wait_for_db<F, Fut>(label: &str, timeout: Duration, mut predicate: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate().await? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "timed out after {timeout:?} waiting for: {label}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// After a spot fill, the new `DuckDb`-backed path in the refactor must persist:
+///   - the raw trade row via `TradesRepository::list_trades`,
+///   - the derived per-(base, quote) exposure via
+///     `TradesRepository::load_exposures`.
+/// Both are populated off the engine's crank loop by
+/// `TradesExposure::apply_trades`, so the test waits for commit visibility.
+#[tokio::test]
+async fn duckdb_persists_spot_trade_and_exposure_after_fill() -> Result<()> {
+    init_tracing();
+    let harness = start_harness().await?;
+
+    // Seed maker and trigger a 0.4 BTC buy at 30_000 USD/BTC on the mock.
+    harness.client.set_balance("BTC", "maker", dec!(5)).await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Sell,
+        "maker",
+        dec!(30_000),
+        dec!(1);
+        tif = Gtc
+    )
+    .await?;
+    harness
+        .client
+        .set_balance("USD", MOCK_TRADER, dec!(60_000))
+        .await?;
+
+    let executor = harness.bound_executor(mock_account(MarketType::Spot));
+    let market_buy = OrderInfo::new(
+        Side::Bid,
+        Decimal::ZERO,
+        dec!(0.4),
+        TimeInForce::GoodUntilCancelled,
+    )
+    .with_order_type(rengine_types::OrderType::Market);
+    executor
+        .post_orders(vec![(mock_btc_usd_spot_instrument(), market_buy)])
+        .await?;
+
+    let spot_account = mock_account(MarketType::Spot);
+
+    // --- 1. `list_trades` returns the raw fill row. ---
+    let duckdb = harness.duckdb.clone();
+    wait_for_db(
+        "trade row persisted in duckdb",
+        Duration::from_secs(3),
+        || {
+            let duckdb = duckdb.clone();
+            let account = spot_account.clone();
+            async move {
+                let trades = duckdb.list_trades(account).await?;
+                Ok(trades.len() == 1)
+            }
+        },
+    )
+    .await?;
+
+    let trades = harness.duckdb.list_trades(spot_account.clone()).await?;
+    assert_eq!(trades.len(), 1, "exactly one trade row");
+    let trade = &trades[0];
+    assert_eq!(trade.base.as_str(), "BTC");
+    assert_eq!(trade.quote.as_str(), "USD");
+    assert_eq!(trade.side, "bid", "buy side = bid");
+    assert_eq!(trade.price, dec!(30_000));
+    assert_eq!(trade.size, dec!(0.4));
+
+    // --- 2. `load_exposures` returns the same numbers the engine State has. ---
+    wait_for_db(
+        "exposure row persisted in duckdb",
+        Duration::from_secs(3),
+        || {
+            let duckdb = harness.duckdb.clone();
+            let account = spot_account.clone();
+            async move {
+                let exposures = duckdb.load_exposures(account).await?;
+                Ok(!exposures.is_empty())
+            }
+        },
+    )
+    .await?;
+
+    let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
+    let eth_usdc = exposures
+        .iter()
+        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .expect("BTC/USD exposure recorded");
+    assert_eq!(eth_usdc.base_exposure, dec!(0.4), "+0.4 BTC");
+    assert_eq!(
+        eth_usdc.quote_exposure,
+        dec!(-12_000),
+        "-0.4 * 30_000 USD paid"
+    );
+
+    // Sanity check: the persisted exposure matches the in-memory state.
+    let btc_key = BalanceKey {
+        account: spot_account.clone(),
+        symbol: Symbol::from("BTC"),
+    };
+    let usd_key = BalanceKey {
+        account: spot_account,
+        symbol: Symbol::from("USD"),
+    };
+    {
+        let st = harness.state.read();
+        assert_eq!(
+            st.spot_exposures.get(&btc_key).copied(),
+            Some(eth_usdc.base_exposure)
+        );
+        assert_eq!(
+            st.spot_exposures.get(&usd_key).copied(),
+            Some(eth_usdc.quote_exposure)
+        );
+    }
+
+    harness.stop().await;
+    Ok(())
+}
+
+/// Exposures load cumulatively over several fills. Two sequential buys should
+/// combine into a single row with summed base/quote exposure.
+#[tokio::test]
+async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
+    init_tracing();
+    let harness = start_harness().await?;
+
+    harness
+        .client
+        .set_balance("BTC", "maker", dec!(10))
+        .await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Sell,
+        "maker",
+        dec!(30_000),
+        dec!(1);
+        tif = Gtc
+    )
+    .await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Sell,
+        "maker",
+        dec!(30_100),
+        dec!(1);
+        tif = Gtc
+    )
+    .await?;
+    harness
+        .client
+        .set_balance("USD", MOCK_TRADER, dec!(100_000))
+        .await?;
+
+    let executor = harness.bound_executor(mock_account(MarketType::Spot));
+    let mk_buy = |size: Decimal| {
+        OrderInfo::new(Side::Bid, Decimal::ZERO, size, TimeInForce::GoodUntilCancelled)
+            .with_order_type(rengine_types::OrderType::Market)
+    };
+
+    // First fill: 0.2 BTC @ 30_000 → +0.2 BTC, -6_000 USD.
+    executor
+        .post_orders(vec![(mock_btc_usd_spot_instrument(), mk_buy(dec!(0.2)))])
+        .await?;
+    // Second fill: 0.3 BTC @ 30_000 → +0.3 BTC, -9_000 USD (still hitting the
+    // 30_000 resting ask — its 1 BTC size accommodates both fills).
+    executor
+        .post_orders(vec![(mock_btc_usd_spot_instrument(), mk_buy(dec!(0.3)))])
+        .await?;
+
+    let spot_account = mock_account(MarketType::Spot);
+    wait_for_db(
+        "two trades persisted",
+        Duration::from_secs(3),
+        || {
+            let duckdb = harness.duckdb.clone();
+            let account = spot_account.clone();
+            async move {
+                let trades = duckdb.list_trades(account).await?;
+                Ok(trades.len() == 2)
+            }
+        },
+    )
+    .await?;
+
+    let exposures = harness.duckdb.load_exposures(spot_account).await?;
+    let combined = exposures
+        .iter()
+        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .expect("BTC/USD exposure recorded");
+    assert_eq!(combined.base_exposure, dec!(0.5), "0.2 + 0.3");
+    assert_eq!(
+        combined.quote_exposure,
+        dec!(-15_000),
+        "-6_000 + -9_000"
+    );
 
     harness.stop().await;
     Ok(())
