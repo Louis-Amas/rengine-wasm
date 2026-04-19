@@ -9,7 +9,7 @@ use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
 use evm::{executor::EvmExecutor, EvmReaderHandler};
 use futures::{future::join_all, FutureExt};
-use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic};
+use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
 use parking_lot::RwLock;
 use rengine_config::{
     Config, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig, ReaderExchangeConfig,
@@ -112,6 +112,8 @@ impl Engine {
     ) -> Result<()> {
         let registry = self.top_book_registry.clone();
 
+        let mut hl_asset_index: Option<HyperliquidAssetIndex> = None;
+
         for (account, exchange) in exchanges {
             let exposures = self
                 .spot_trades_exposures
@@ -131,10 +133,22 @@ impl Engine {
             info!("setup account {account}");
             match exchange {
                 ExchangeConfig::Hyperliquid(config) => {
+                    let asset_index = match hl_asset_index.clone() {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = HyperliquidAssetIndex::new();
+                            if let Err(err) = idx.refresh().await {
+                                warn!(?err, "hyperliquid asset index refresh failed — signed orders may fail until a retry");
+                            }
+                            hl_asset_index = Some(idx.clone());
+                            idx
+                        }
+                    };
                     let exchange = HyperLiquidPrivate::new(
                         account.clone(),
                         config.clone(),
                         self.mappings.clone(),
+                        asset_index,
                         self.changes_tx.clone(),
                     )
                     .await;

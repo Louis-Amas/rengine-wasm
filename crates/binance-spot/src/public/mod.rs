@@ -150,6 +150,40 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_binance_spot_discover_mapping_from_live_api() {
+        use rengine_types::{Instrument, Symbol};
+        let http = HttpClient::default();
+        let venue: Venue = "binance-spot".into();
+        let mapping = http
+            .discover_mapping(venue.clone())
+            .await
+            .expect("discover_mapping succeeds against live Binance");
+
+        let instruments = mapping
+            .instrument_mapping()
+            .get(&venue)
+            .expect("venue populated");
+        assert!(
+            instruments.len() > 100,
+            "Binance spot should expose hundreds of markets (got {})",
+            instruments.len()
+        );
+
+        let ethusdt = instruments
+            .get(&Instrument::from("ETHUSDT"))
+            .expect("ETHUSDT present");
+        assert_eq!(ethusdt.base.as_str(), "eth");
+        assert_eq!(ethusdt.quote.as_str(), "usdt");
+
+        let tokens = mapping.token_mapping().get(&venue).unwrap();
+        assert_eq!(
+            tokens.get(&Symbol::from("USDT")).map(|s| s.as_str()),
+            Some("usdt")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_binance_spot_fetch_market_specs() {
         let http = HttpClient::default();
         let specs = http.all_market_specs().await.unwrap();

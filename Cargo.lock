@@ -4280,6 +4280,9 @@ name = "integration-tests"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "binance-perp",
+ "binance-spot",
+ "hyperliquid",
  "mock-exchange",
  "mock-exchange-adapter",
  "parking_lot",
@@ -6074,6 +6077,7 @@ dependencies = [
  "rengine-utils",
  "serde",
  "toml",
+ "tracing",
 ]
 
 [[package]]

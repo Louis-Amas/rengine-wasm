@@ -159,6 +159,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_binance_perp_discover_mapping_from_live_api() {
+        use rengine_types::{Instrument, MarketType};
+        let http = HttpClient::default();
+        let venue: Venue = "binance-perp".into();
+        let mapping = http
+            .discover_mapping(venue.clone())
+            .await
+            .expect("discover_mapping succeeds against live Binance futures");
+
+        let instruments = mapping
+            .instrument_mapping()
+            .get(&venue)
+            .expect("venue populated");
+        assert!(
+            instruments.len() > 100,
+            "Binance perp should expose hundreds of markets (got {})",
+            instruments.len()
+        );
+
+        let key = Instrument::from("BTCUSDT");
+        let btcusdt = instruments.get(&key).expect("BTCUSDT perp present");
+        assert_eq!(btcusdt.base.as_str(), "btc");
+        assert_eq!(btcusdt.quote.as_str(), "usdt");
+        assert_eq!(btcusdt.market_type, MarketType::Perp);
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_binance_perp_fetch_funding_rates() {
         let http = HttpClient::default();
         let funding_rates = http.funding_rates().await.unwrap();

@@ -13,6 +13,9 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+binance-perp.workspace = true
+binance-spot.workspace = true
+hyperliquid.workspace = true
 mock-exchange.workspace = true
 mock-exchange-adapter.workspace = true
 parking_lot.workspace = true

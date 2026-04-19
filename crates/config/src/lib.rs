@@ -1,12 +1,17 @@
 use alloy::primitives::Address;
 use anyhow::Result;
-use binance_perp::{BinancePerpConfig, BinancePerpPublicConfig};
-use binance_spot::{BinanceSpotConfig, BinanceSpotPublicConfig};
+use binance_perp::{
+    public::http::HttpClient as BinancePerpHttpClient, BinancePerpConfig, BinancePerpPublicConfig,
+};
+use binance_spot::{
+    public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
+};
 use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig};
 use rengine_types::{Account, EvmAccount, MappingInner, Venue};
 use rengine_utils::duration_serde;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
+use tracing::{info, warn};
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct ClickHouseConfig {
@@ -123,6 +128,58 @@ impl Config {
         let toml_str = fs::read_to_string(path)?;
         let config = toml::from_str::<Self>(&toml_str)?;
         Ok(config)
+    }
+
+    /// Parse a config file and auto-populate missing per-venue mappings by
+    /// hitting each reader's public metadata endpoint. User-specified entries
+    /// always win over discovery.
+    ///
+    /// Every configured reader whose venue has no existing mapping gets its
+    /// default fetched from the exchange. Venues that already have entries
+    /// only get `token_mapping` aliases backfilled from their instrument
+    /// declarations — discovery isn't re-run in that case.
+    pub async fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let mut config = Self::config_from_file(path)?;
+        config.resolve_mappings().await;
+        Ok(config)
+    }
+
+    /// Run auto-discovery against each configured reader that doesn't
+    /// already have a mapping. Never fails the whole config load — if an
+    /// exchange is unreachable, that venue is simply left unmapped and the
+    /// failure is logged.
+    pub async fn resolve_mappings(&mut self) {
+        for (venue, reader) in &self.readers {
+            if !self.mappings.is_empty_for(venue) {
+                continue;
+            }
+            info!(%venue, "no mapping configured — discovering from exchange");
+            let discovered = match reader {
+                ReaderExchangeConfig::Hyperliquid(_) => {
+                    hyperliquid::discover_mapping(venue.clone())
+                        .await
+                        .map(|(mapping, _index)| mapping)
+                }
+                ReaderExchangeConfig::BinanceSpot(_) => {
+                    BinanceSpotHttpClient::default()
+                        .discover_mapping(venue.clone())
+                        .await
+                }
+                ReaderExchangeConfig::BinancePerp(_) => {
+                    BinancePerpHttpClient::default()
+                        .discover_mapping(venue.clone())
+                        .await
+                }
+            };
+            match discovered {
+                Ok(fragment) => self.mappings.merge(fragment),
+                Err(err) => warn!(%venue, ?err, "mapping discovery failed — continuing without defaults"),
+            }
+        }
+
+        // Fill in obvious uppercase→lowercase token aliases for any venue
+        // that was configured manually but didn't list them explicitly.
+        self.mappings.backfill_token_aliases();
     }
 }
 

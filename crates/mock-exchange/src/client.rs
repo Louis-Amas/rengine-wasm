@@ -41,6 +41,18 @@ impl ExchangeClient {
         }
     }
 
+    /// List every market the mock exchange currently knows about. The
+     /// `mock-exchange-adapter` uses this to auto-populate rengine's
+     /// instrument/token mapping — callers don't have to hand-write TOML.
+    pub async fn list_markets(&self) -> Result<Vec<Market>> {
+        let url = format!("{}/markets", self.base_url);
+        let res = self.client.get(&url).send().await?;
+        if !res.status().is_success() {
+            return Err(anyhow!("list_markets failed: {:?}", res.status()));
+        }
+        Ok(res.json().await?)
+    }
+
     pub async fn get_orderbook(&self, market: &Market) -> Result<BookData> {
         let url = format!(
             "{}/{}/{}/{}/orderbook",
