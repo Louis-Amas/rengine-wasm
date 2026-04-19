@@ -4825,6 +4825,7 @@ dependencies = [
  "rust_decimal",
  "rust_decimal_macros",
  "serde_json",
+ "strategy-api",
  "tokio",
  "tokio-tungstenite",
  "toml",

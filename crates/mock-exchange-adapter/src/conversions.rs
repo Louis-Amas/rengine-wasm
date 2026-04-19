@@ -63,10 +63,13 @@ pub fn market_type_from_mock(mt: me::MarketType) -> MarketType {
 }
 
 /// Build the mock-exchange `Market` for a given rengine `InstrumentDetails`.
+/// Symbol case is preserved so that `InstrumentDetails::key()` round-trips
+/// through `Market::to_string()` back to the rengine key — the adapter's WS
+/// pump relies on this for reverse-mapping incoming coin strings.
 pub fn mock_market_from_details(details: &InstrumentDetails) -> MockMarket {
     MockMarket {
-        base: details.base.as_str().to_uppercase(),
-        quote: details.quote.as_str().to_uppercase(),
+        base: details.base.as_str().to_string(),
+        quote: details.quote.as_str().to_string(),
         market_type: market_type_to_mock(details.market_type),
     }
 }
