@@ -53,13 +53,6 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
         spot.tokens.iter().map(|t| (t.index, t)).collect();
 
     for market in &spot.universe {
-        let name = market.name.as_str();
-        // Skip `@N`-style synthetic names — they're meaningless to users and
-        // to strategies, and any signed order can reference them through the
-        // asset index if truly needed.
-        if name.starts_with('@') {
-            continue;
-        }
         let Some(&base_idx) = market.tokens.first() else {
             continue;
         };
@@ -74,14 +67,28 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
         };
         let base = base_tok.name.to_lowercase();
         let quote = quote_tok.name.to_lowercase();
-        instruments.insert(
-            Instrument::from(name),
-            InstrumentDetails {
-                base: Symbol::from(base.as_str()),
-                quote: Symbol::from(quote.as_str()),
-                market_type: MarketType::Spot,
-            },
-        );
+
+        // Hyperliquid exposes most spot pairs under an `@N` pseudo-name —
+        // only `PURR/USDC` and a few others have human-readable tickers.
+        // Key the instrument by whichever the exchange gave us so that
+        // signed orders, WS subscriptions and `l2_snapshot` calls all line
+        // up, but also register a `base/quote` alias so configs can refer
+        // to the pair in a readable way.
+        let native = Instrument::from(market.name.as_str());
+        let details = InstrumentDetails {
+            base: Symbol::from(base.as_str()),
+            quote: Symbol::from(quote.as_str()),
+            market_type: MarketType::Spot,
+        };
+        instruments.insert(native, details.clone());
+
+        if market.name.starts_with('@') {
+            let alias = format!("{base}/{quote}");
+            instruments
+                .entry(Instrument::from(alias.as_str()))
+                .or_insert(details);
+        }
+
         tokens.insert(Symbol::from(base_tok.name.as_str()), Symbol::from(base.as_str()));
         tokens.insert(Symbol::from(quote_tok.name.as_str()), Symbol::from(quote.as_str()));
     }
@@ -89,7 +96,7 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
     let asset_index = HyperliquidAssetIndex::new();
     {
         let table = HyperliquidAssetIndex::from_metas(&perp, &spot);
-        *asset_index.inner_write().await = table;
+        *asset_index.inner_write() = table;
     }
 
     let mapping = MappingInner::from_venue_parts(venue, instruments, tokens);
