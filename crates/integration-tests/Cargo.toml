@@ -18,6 +18,7 @@ mock-exchange-adapter.workspace = true
 parking_lot.workspace = true
 rengine-config.workspace = true
 rengine-core.workspace = true
+rengine-db.workspace = true
 rengine-interfaces.workspace = true
 rengine-non-wasm-types.workspace = true
 rengine-types = { workspace = true, features = ["clickhouse"] }

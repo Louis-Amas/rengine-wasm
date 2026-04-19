@@ -314,6 +314,13 @@ impl Engine {
         self.changes_tx.clone()
     }
 
+    /// Shared handle to the engine's DuckDB actor. Integration tests read
+    /// persisted trades/exposures from here after driving fills through the
+    /// adapter, without needing to plumb `Db` out separately.
+    pub fn duckdb(&self) -> Arc<rengine_db::DuckDb> {
+        self.db.duckdb.clone()
+    }
+
     /// Register an execution exchange after construction, bypassing the
     /// `ExchangeConfig`-driven wiring in `setup_exchanges`. Intended for tests
     /// that inject a hand-built `ExchangeExecution` implementation.
