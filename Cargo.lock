@@ -4834,6 +4834,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mock-exchange-bin"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "mock-exchange",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mockall"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

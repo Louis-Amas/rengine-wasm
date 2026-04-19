@@ -1,33 +1,26 @@
-FROM rust:slim as builder
+FROM rust:slim AS builder
 
-# Install build deps
-RUN apt-get update && apt-get install -y \
-    build-essential pkg-config libssl-dev curl unzip
-
-# Copy local DuckDB binaries (from deps/duckdb)
-COPY deps/duckdb /deps/duckdb
-RUN install -D -m755 /deps/duckdb/libduckdb.so /usr/local/lib/libduckdb.so && \
-    ldconfig
-
-ENV LD_LIBRARY_PATH="/usr/local/lib"
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY . .
 
-RUN RUSTFLAGS="-L /usr/local/lib" cargo build --release -p trader
+# DuckDB is consumed through the `bundled` cargo feature — no system lib needed.
+# Build both binaries in one shot to share a target dir.
+RUN cargo build --release -p trader -p mock-exchange-bin
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y \
-    libssl3 ca-certificates unzip curl \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /usr/local/lib/libduckdb.so /usr/local/lib/libduckdb.so
-RUN ldconfig
-
-ENV LD_LIBRARY_PATH="/usr/local/lib"
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/trader /usr/local/bin/trader
+COPY --from=builder /app/target/release/mock-exchange /usr/local/bin/mock-exchange
 
-ENTRYPOINT ["/usr/local/bin/trader"]
-
+# Compose services pick the binary with `command: ["trader"]` or
+# `command: ["mock-exchange"]`.
+ENTRYPOINT ["/bin/sh", "-c", "exec \"/usr/local/bin/$0\" \"$@\""]
+CMD ["trader"]

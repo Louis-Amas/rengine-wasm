@@ -1,6 +1,12 @@
 services:
+  # Rust trader. Binds :8080 for the HTTP API that `ui` talks to.
   trader:
     image: rengine:latest
+    build:
+      context: .
+    command: ["trader"]
+    ports:
+      - "8080:8080"
     volumes:
       - ./config:/config:ro
       - ./db:/db
@@ -8,12 +14,57 @@ services:
       - RUST_LOG=info
     restart: unless-stopped
 
+  # Mock exchange — a standalone binary running the in-process matching
+  # engine's HTTP + WS API. Useful for local integration and for driving the
+  # mock-exchange UI.
+  mock-exchange:
+    image: rengine:latest
+    build:
+      context: .
+    command: ["mock-exchange"]
+    ports:
+      - "9000:9000" # HTTP
+      - "9001:9001" # WS
+    environment:
+      - RUST_LOG=info,mock_exchange=debug
+      - MOCK_HTTP_PORT=9000
+      - MOCK_WS_PORT=9001
+    restart: unless-stopped
+
+  # Next.js dashboard for the rengine trader.
+  ui:
+    build:
+      context: ./ui
+    ports:
+      - "3101:3101"
+    environment:
+      - RENGINE_API_URL=http://trader:8080
+    depends_on:
+      - trader
+    restart: unless-stopped
+
+  # Next.js dashboard for the mock exchange.
+  mock-exchange-ui:
+    build:
+      context: ./crates/mock-exchange/ui
+    ports:
+      - "3100:3100"
+    environment:
+      - MOCK_HTTP_URL=http://mock-exchange:9000
+      # NEXT_PUBLIC_ vars are baked in at build-time — leave this pointing at
+      # the host-visible address. Override `docker compose build` with
+      # `--build-arg` if you need a different one.
+      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9001
+    depends_on:
+      - mock-exchange
+    restart: unless-stopped
+
   clickhouse:
     image: clickhouse/clickhouse-server:25.8-alpine
     container_name: rengine-clickhouse
     ports:
-      - "8123:8123"   # HTTP interface
-      - "9000:9000"   # Native TCP protocol
+      - "8123:8123" # HTTP interface
+      - "9002:9000" # native TCP — bumped to avoid clashing with the mock WS
     volumes:
       - ${PWD}/deploy/docker/initdb.clickhouse:/docker-entrypoint-initdb.d
       - clickhouse_data:/var/lib/clickhouse

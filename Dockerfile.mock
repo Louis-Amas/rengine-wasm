@@ -1,0 +1,31 @@
+# Dedicated, lightweight Dockerfile for the mock exchange.
+#
+# The main `Dockerfile` builds `trader`, which pulls in bundled DuckDB (a
+# large C++ codebase). Compiling it in a memory-constrained Docker VM easily
+# OOMs (`cc1plus: Killed signal terminated`).
+#
+# The mock exchange has none of those deps — it's pure Rust. Building only
+# `mock-exchange-bin` sidesteps DuckDB entirely and keeps the image tiny and
+# the build fast.
+FROM rust:slim AS builder
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY . .
+
+# Only the binary that matters for the mock, and nothing it doesn't transitively need.
+RUN cargo build --release -p mock-exchange-bin
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libssl3 ca-certificates wget \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/mock-exchange /usr/local/bin/mock-exchange
+
+EXPOSE 9000 9001
+ENTRYPOINT ["/usr/local/bin/mock-exchange"]

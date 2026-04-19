@@ -1,0 +1,11 @@
+node_modules
+.next
+out
+.env
+.env.local
+.DS_Store
+*.log
+# Playwright
+test-results
+playwright-report
+playwright/.cache
