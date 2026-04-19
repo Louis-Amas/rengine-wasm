@@ -25,12 +25,7 @@ impl ExchangeClient {
         Self { client, base_url }
     }
 
-    pub async fn set_balance(
-        &self,
-        currency: &str,
-        account: &str,
-        amount: Decimal,
-    ) -> Result<()> {
+    pub async fn set_balance(&self, currency: &str, account: &str, amount: Decimal) -> Result<()> {
         let balance = BalanceInput {
             amount,
             account: account.to_string(),

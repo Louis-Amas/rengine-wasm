@@ -118,7 +118,12 @@ pub struct EngineOrder {
 }
 
 impl EngineOrder {
-    pub fn into_order(self, coin: String, now: DateTime<Utc>, status: OrderStatus) -> Result<Order> {
+    pub fn into_order(
+        self,
+        coin: String,
+        now: DateTime<Utc>,
+        status: OrderStatus,
+    ) -> Result<Order> {
         let OrderType::Limit { price, tif } = self.order_type else {
             bail!("can only convert limit order to order");
         };
@@ -288,7 +293,11 @@ impl Account {
     pub fn get_balances(&self) -> Vec<Balance> {
         let mut balances = Vec::new();
         for (currency, total) in &self.balances {
-            let locked = self.used_balances.get(currency).copied().unwrap_or_default();
+            let locked = self
+                .used_balances
+                .get(currency)
+                .copied()
+                .unwrap_or_default();
 
             balances.push(Balance {
                 currency: currency.clone(),
