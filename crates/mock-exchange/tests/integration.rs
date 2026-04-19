@@ -241,7 +241,10 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     expect_balance_event(
         &mut ws,
         maker,
-        &[("BTC", dec!(1.6), dec!(0.6)), ("USD", dec!(12_000), dec!(0))],
+        &[
+            ("BTC", dec!(1.6), dec!(0.6)),
+            ("USD", dec!(12_000), dec!(0)),
+        ],
     )
     .await?;
     expect_balance_event(
@@ -307,8 +310,16 @@ async fn spot_modify_order_changes_price() -> Result<()> {
         )
         .await?;
 
-    expect_open_order(&mut ws, account, oid, Side::Sell, dec!(3000), dec!(1), OrderStatus::New)
-        .await?;
+    expect_open_order(
+        &mut ws,
+        account,
+        oid,
+        Side::Sell,
+        dec!(3000),
+        dec!(1),
+        OrderStatus::New,
+    )
+    .await?;
 
     // Modify to a higher price
     client
@@ -328,10 +339,26 @@ async fn spot_modify_order_changes_price() -> Result<()> {
         .await?;
 
     // Modify emits a Cancelled event for the old + a New event for the replacement
-    expect_open_order(&mut ws, account, oid, Side::Sell, dec!(3000), dec!(1), OrderStatus::Cancelled)
-        .await?;
-    expect_open_order(&mut ws, account, oid, Side::Sell, dec!(3_100), dec!(1), OrderStatus::New)
-        .await?;
+    expect_open_order(
+        &mut ws,
+        account,
+        oid,
+        Side::Sell,
+        dec!(3000),
+        dec!(1),
+        OrderStatus::Cancelled,
+    )
+    .await?;
+    expect_open_order(
+        &mut ws,
+        account,
+        oid,
+        Side::Sell,
+        dec!(3_100),
+        dec!(1),
+        OrderStatus::New,
+    )
+    .await?;
 
     let open = client.get_open_orders(&market, account).await?;
     assert_eq!(open.len(), 1);
@@ -357,7 +384,9 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
     subscribe(&mut ws, "fundingRate", "market", &market.to_string()).await?;
 
     // Maker funds and posts both sides of the book
-    client.set_balance("USDC", maker, dec!(1_000_000_000)).await?;
+    client
+        .set_balance("USDC", maker, dec!(1_000_000_000))
+        .await?;
     client
         .place_order(
             market.clone(),

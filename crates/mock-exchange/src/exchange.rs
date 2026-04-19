@@ -67,10 +67,10 @@ impl Exchange {
         path: P,
         latency_config: Arc<RwLock<LatencyConfig>>,
     ) -> Result<(Self, EventReceiver)> {
-        let file = fs::read_to_string(&path)
-            .map_err(|err| anyhow!("couldn't read file {err:?}"))?;
-        let state: ExchangeState = serde_json::from_str(&file)
-            .map_err(|err| anyhow!("couldn't deserialize {err:?}"))?;
+        let file =
+            fs::read_to_string(&path).map_err(|err| anyhow!("couldn't read file {err:?}"))?;
+        let state: ExchangeState =
+            serde_json::from_str(&file).map_err(|err| anyhow!("couldn't deserialize {err:?}"))?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
@@ -134,11 +134,7 @@ impl Exchange {
         self.emit_balance_events();
     }
 
-    pub fn get_open_orders_in_market(
-        &self,
-        account_id: &str,
-        market: &Market,
-    ) -> Vec<EngineOrder> {
+    pub fn get_open_orders_in_market(&self, account_id: &str, market: &Market) -> Vec<EngineOrder> {
         let Some(account) = self.state.accounts.get(account_id) else {
             return Vec::new();
         };
@@ -365,7 +361,9 @@ impl Exchange {
             }
         }
 
-        let trade_msg = trade.clone().into_trade(market.to_string(), Utc::now(), is_buy);
+        let trade_msg = trade
+            .clone()
+            .into_trade(market.to_string(), Utc::now(), is_buy);
         if self.is_initialized && account_id != DEFAULT_ACCOUNT {
             self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
         }
@@ -423,12 +421,11 @@ impl Exchange {
                 position_metrics,
             ));
 
-            let trade_msg = trade.clone().into_trade(market.to_string(), Utc::now(), is_buy);
+            let trade_msg = trade
+                .clone()
+                .into_trade(market.to_string(), Utc::now(), is_buy);
             if self.is_initialized {
-                self.send_with_latency(ExchangeEvent::Trades(
-                    account_id.to_string(),
-                    trade_msg,
-                ));
+                self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
             }
         }
     }
@@ -659,7 +656,13 @@ mod tests {
         assert!(exchange.cancel_order("user1", order_id));
 
         assert_eq!(
-            exchange.state.accounts.get("user1").unwrap().open_orders.len(),
+            exchange
+                .state
+                .accounts
+                .get("user1")
+                .unwrap()
+                .open_orders
+                .len(),
             0
         );
         assert!(!exchange.state.orders_to_account.contains_key(&order_id));

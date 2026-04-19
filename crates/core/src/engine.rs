@@ -307,6 +307,23 @@ impl Engine {
         self.evm_readers.get(&venue)
     }
 
+    /// Clone of the internal `ChangesTx`. Integration tests use this to feed
+    /// actions from a test-only exchange (e.g. the mock-exchange adapter) into
+    /// the same channel the engine already listens on.
+    pub fn changes_tx_clone(&self) -> ChangesTx {
+        self.changes_tx.clone()
+    }
+
+    /// Register an execution exchange after construction, bypassing the
+    /// `ExchangeConfig`-driven wiring in `setup_exchanges`. Intended for tests
+    /// that inject a hand-built `ExchangeExecution` implementation.
+    pub fn register_execution_exchange<E>(&mut self, account: Account, exec: Arc<E>)
+    where
+        E: rengine_interfaces::ExchangeExecution + Send + Sync + 'static,
+    {
+        self.execution_exchanges.register(account, exec);
+    }
+
     pub async fn new(config: Config) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let (tx, rx) = channel(Self::BUFFER_SIZE);
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();

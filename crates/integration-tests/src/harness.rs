@@ -1,0 +1,247 @@
+//! Two-phase harness: boot the mock exchange first so tests can seed state
+//! before the engine's crank loop starts consuming events.
+
+use anyhow::{anyhow, Context, Result};
+use mock_exchange::{
+    client::ExchangeClient, types::ExchangeConfig as MockExchangeConfig, utils::get_available_port,
+    MockExchange,
+};
+use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
+use parking_lot::RwLock;
+use rengine_config::Config;
+use rengine_core::Engine;
+use rengine_non_wasm_types::ChangesTx;
+use rengine_types::{
+    Account, Action, BookKey, ExecutionRequest, Mapping, MappingInner, OrderInfo, State,
+    StrategyId, TopBookUpdate, VenueBookKey,
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc::UnboundedSender, oneshot},
+    task::JoinHandle,
+    time::sleep,
+};
+
+/// Declarative strategy load: `(strategy_id, cwasm_basename_under_strategies_wasm)`.
+pub struct StrategySpec {
+    pub id: &'static str,
+    pub wasm_name: &'static str,
+}
+
+fn strategies_wasm_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("strategies-wasm")
+}
+
+fn load_strategy_wasm(name: &str) -> Result<Vec<u8>> {
+    let path = strategies_wasm_dir().join(format!("{name}.cwasm"));
+    std::fs::read(&path).with_context(|| {
+        format!(
+            "couldn't read {}. Build WASM strategies first: \
+             `make build-strategies compile-strategies` from the workspace root.",
+            path.display()
+        )
+    })
+}
+
+/// Stage 1: exchange is up, client is ready, but the engine hasn't started yet.
+/// Use this to seed initial state (maker orders, balances, etc.) before the
+/// strategy sees its first tick — otherwise the empty book snapshot races
+/// ahead and poisons the executor's TTL cache with bad posts.
+pub struct PreEngineHarness {
+    pub client: ExchangeClient,
+    pub http_base_url: String,
+    pub ws_url: String,
+    pub mapping: Mapping,
+    exchange: MockExchange,
+    mapping_inner: MappingInner,
+}
+
+impl PreEngineHarness {
+    /// Boot with a caller-supplied mapping.
+    pub async fn boot(mapping_inner: MappingInner) -> Result<Self> {
+        let http_port = get_available_port();
+        let ws_port = get_available_port();
+        let http_base_url = format!("http://127.0.0.1:{http_port}");
+        let ws_url = format!("ws://127.0.0.1:{ws_port}");
+
+        let exchange =
+            MockExchange::new(http_port, ws_port, Some(MockExchangeConfig::default())).await?;
+        sleep(Duration::from_millis(100)).await;
+
+        let client = ExchangeClient::new(http_base_url.clone());
+        let mapping = Mapping::new(mapping_inner.clone());
+
+        Ok(Self {
+            client,
+            http_base_url,
+            ws_url,
+            mapping,
+            exchange,
+            mapping_inner,
+        })
+    }
+
+    /// Stage 2: construct the engine, wire the adapter, load strategies, start
+    /// the crank loop. Any seeding done on `self.client` between boot and this
+    /// call is already reflected in the mock's state when the adapter
+    /// subscribes, so the initial WS snapshot carries the seeded values.
+    pub async fn start_engine(
+        self,
+        subscriptions: Vec<SubscriptionSpec>,
+        strategies: &[StrategySpec],
+    ) -> Result<EngineHarness> {
+        self.start_engine_with(subscriptions, strategies, Vec::new())
+            .await
+    }
+
+    /// Same as [`start_engine`](Self::start_engine) but pushes
+    /// `initial_actions` onto the engine's changes channel before the adapter
+    /// subscribes to the mock. Useful when a strategy reads indicators /
+    /// exposures that aren't populated by any WS frame (e.g. funding rates)
+    /// and has to see them before its first book tick.
+    pub async fn start_engine_with(
+        self,
+        subscriptions: Vec<SubscriptionSpec>,
+        strategies: &[StrategySpec],
+        initial_actions: Vec<Action>,
+    ) -> Result<EngineHarness> {
+        let mut config = Config::default();
+        config.mappings = self.mapping_inner;
+
+        let (mut engine, external_requests_tx) = Engine::new(config).await?;
+        let state = engine.state();
+        let changes_tx = engine.changes_tx_clone();
+
+        // Seed the changes channel *before* the adapter subscribes, so the
+        // first batch the engine processes has our initial_actions ahead of
+        // any WS-delivered book snapshots. FIFO guarantees ordering.
+        if !initial_actions.is_empty() {
+            changes_tx
+                .send(initial_actions)
+                .await
+                .map_err(|err| anyhow!("failed to seed initial actions: {err:?}"))?;
+        }
+
+        let adapter = Arc::new(
+            MockExchangeAdapter::new(
+                self.http_base_url.clone(),
+                self.ws_url.clone(),
+                self.mapping.clone(),
+                changes_tx.clone(),
+                subscriptions.clone(),
+            )
+            .await?,
+        );
+
+        for spec in &subscriptions {
+            let bound =
+                MockExchangeBoundExecutor::new(adapter.executor.clone(), spec.account.clone());
+            engine.register_execution_exchange(spec.account.clone(), Arc::new(bound));
+        }
+
+        for spec in strategies {
+            let wasm = load_strategy_wasm(spec.wasm_name)?;
+            engine
+                .strategies_handler
+                .add(StrategyId::from(spec.id), &wasm, true)
+                .await
+                .with_context(|| format!("loading strategy {}", spec.id))?;
+        }
+
+        // Let the WS pump finish its handshake + subscriptions before the
+        // engine starts cranking, so initial snapshot frames aren't missed.
+        sleep(Duration::from_millis(200)).await;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let crank_handle = tokio::spawn(async move { engine.crank(shutdown_rx).await });
+
+        Ok(EngineHarness {
+            client: self.client,
+            http_base_url: self.http_base_url,
+            ws_url: self.ws_url,
+            mapping: self.mapping,
+            state,
+            adapter,
+            changes_tx,
+            exchange: self.exchange,
+            shutdown_tx: Some(shutdown_tx),
+            crank_handle: Some(crank_handle),
+            _external_requests_tx: external_requests_tx,
+        })
+    }
+}
+
+/// Stage 2: in-process `MockExchange` + live rengine Engine + loaded WASM
+/// strategies, wired on the engine's real changes channel.
+pub struct EngineHarness {
+    pub client: ExchangeClient,
+    pub http_base_url: String,
+    pub ws_url: String,
+    pub mapping: Mapping,
+    pub state: Arc<RwLock<State>>,
+    pub adapter: Arc<MockExchangeAdapter>,
+    pub changes_tx: ChangesTx,
+
+    exchange: MockExchange,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    crank_handle: Option<JoinHandle<Result<()>>>,
+    _external_requests_tx: UnboundedSender<ExecutionRequest>,
+}
+
+impl EngineHarness {
+    /// Build a per-account bound executor sharing the adapter's order registry.
+    /// Tests that want to drive the executor directly (ad-hoc post/cancel
+    /// calls not coming from a strategy) use this.
+    pub fn bound_executor(&self, account: Account) -> MockExchangeBoundExecutor {
+        MockExchangeBoundExecutor::new(self.adapter.executor.clone(), account)
+    }
+
+    pub fn read_top_book(&self, key: &VenueBookKey) -> Option<TopBookUpdate> {
+        self.state.read().book.get(key).cloned()
+    }
+
+    pub fn read_open_orders(&self, key: &BookKey) -> HashMap<String, OrderInfo> {
+        self.state
+            .read()
+            .open_orders
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Block until `predicate(state)` returns true, polling every 50ms. Fails
+    /// with the label if `timeout` elapses first.
+    pub async fn wait_for<F>(&self, label: &str, timeout: Duration, mut predicate: F) -> Result<()>
+    where
+        F: FnMut(&State) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate(&self.state.read()) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(anyhow!("timed out after {timeout:?} waiting for: {label}"));
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.crank_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        self.exchange.stop().await;
+    }
+}

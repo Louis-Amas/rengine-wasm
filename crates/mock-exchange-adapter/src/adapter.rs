@@ -26,7 +26,7 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkPostResult,
     BulkPostStatus, Decimal, ExecutionResult, Instrument, InstrumentDetails, Level, Mapping,
-    OpenOrder, OrderbookResults, OrderInfo, OrderReference, Symbol, Timestamp, TimestampedData,
+    OpenOrder, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp, TimestampedData,
     TopBookUpdate, Trade, Venue, VenueBookKey,
 };
 use std::{
@@ -57,10 +57,7 @@ struct OrderRegistry {
 impl OrderRegistry {
     fn insert(&self, oid: u64, cloid: Option<String>) {
         if let Some(cloid) = cloid {
-            self.cloid_to_oid
-                .lock()
-                .unwrap()
-                .insert(cloid.clone(), oid);
+            self.cloid_to_oid.lock().unwrap().insert(cloid.clone(), oid);
             self.oid_to_cloid.lock().unwrap().insert(oid, cloid);
         }
     }
@@ -120,7 +117,7 @@ impl MockExchangeAdapter {
         });
 
         let private_reader = Arc::new(MockExchangePrivateReader {
-            client: ExchangeClient::new(http_base_url.clone()),
+            client: ExchangeClient::new(http_base_url),
             mapping: mapping.clone(),
             subscriptions: subscriptions.clone(),
             changes_tx: changes_tx.clone(),
@@ -276,8 +273,7 @@ impl ExchangePrivateReader for MockExchangePrivateReader {
                 };
 
                 for order in orders {
-                    let MockOrderType::Limit { price, tif } = order.order_type
-                    else {
+                    let MockOrderType::Limit { price, tif } = order.order_type else {
                         continue;
                     };
                     let info = OrderInfo::new(
@@ -335,7 +331,7 @@ pub struct MockExchangeExecutor {
 }
 
 impl MockExchangeExecutor {
-    fn default_account(&self) -> Option<Account> {
+    const fn default_account(&self) -> Option<Account> {
         None
     }
 }
@@ -391,10 +387,8 @@ impl ExchangeExecution for MockExchangeExecutor {
                         account: account.clone(),
                         instrument: details.key(),
                     };
-                    self.registry.insert(
-                        oid,
-                        info.client_order_id.as_ref().map(|s| s.to_string()),
-                    );
+                    self.registry
+                        .insert(oid, info.client_order_id.as_ref().map(|s| s.to_string()));
                     results.push(BulkPostResult {
                         instrument,
                         order: info,
@@ -413,10 +407,7 @@ impl ExchangeExecution for MockExchangeExecutor {
             }
         }
 
-        send_execution_result(
-            &self.changes_tx,
-            OrderbookResults::BulkPost(results),
-        );
+        send_execution_result(&self.changes_tx, OrderbookResults::BulkPost(results));
         Ok(())
     }
 
@@ -470,10 +461,7 @@ impl ExchangeExecution for MockExchangeExecutor {
             }
         }
 
-        send_execution_result(
-            &self.changes_tx,
-            OrderbookResults::BulkCancel(results),
-        );
+        send_execution_result(&self.changes_tx, OrderbookResults::BulkCancel(results));
         Ok(())
     }
 
@@ -490,7 +478,7 @@ pub struct MockExchangeBoundExecutor {
 }
 
 impl MockExchangeBoundExecutor {
-    pub fn new(inner: Arc<MockExchangeExecutor>, account: Account) -> Self {
+    pub const fn new(inner: Arc<MockExchangeExecutor>, account: Account) -> Self {
         Self { inner, account }
     }
 }
@@ -527,10 +515,9 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
                         account: self.account.clone(),
                         instrument: details.key(),
                     };
-                    self.inner.registry.insert(
-                        oid,
-                        info.client_order_id.as_ref().map(|s| s.to_string()),
-                    );
+                    self.inner
+                        .registry
+                        .insert(oid, info.client_order_id.as_ref().map(|s| s.to_string()));
                     results.push(BulkPostResult {
                         instrument,
                         order: info,
@@ -548,10 +535,7 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
                 }
             }
         }
-        send_execution_result(
-            &self.inner.changes_tx,
-            OrderbookResults::BulkPost(results),
-        );
+        send_execution_result(&self.inner.changes_tx, OrderbookResults::BulkPost(results));
         Ok(())
     }
 
@@ -742,26 +726,18 @@ fn lookup_account<'a>(
 ) -> Option<&'a Account> {
     if let Some(mt) = market_type {
         if let Some(exact) = subscriptions.iter().find_map(|s| {
-            if s.account.account_id.as_str() == account_id && s.account.market_type == mt {
-                Some(&s.account)
-            } else {
-                None
-            }
+            (s.account.account_id.as_str() == account_id && s.account.market_type == mt).then_some(&s.account)
         }) {
             return Some(exact);
         }
     }
     subscriptions.iter().find_map(|s| {
-        if s.account.account_id.as_str() == account_id {
-            Some(&s.account)
-        } else {
-            None
-        }
+        (s.account.account_id.as_str() == account_id).then_some(&s.account)
     })
 }
 
-/// Every subscription whose account_id matches, regardless of market_type.
-/// Used for events (like balances) that the mock delivers per account_id only.
+/// Every subscription whose `account_id` matches, regardless of `market_type`.
+/// Used for events (like balances) that the mock delivers per `account_id` only.
 fn lookup_accounts_for_id<'a>(
     subscriptions: &'a [SubscriptionSpec],
     account_id: &str,
@@ -769,11 +745,7 @@ fn lookup_accounts_for_id<'a>(
     subscriptions
         .iter()
         .filter_map(|s| {
-            if s.account.account_id.as_str() == account_id {
-                Some(&s.account)
-            } else {
-                None
-            }
+            (s.account.account_id.as_str() == account_id).then_some(&s.account)
         })
         .collect()
 }
@@ -833,8 +805,7 @@ fn handle_order_frame(
             };
             Action::SetOpenOrder(book_key, oid, open)
         }
-        MockOrderStatus::Filled
-        | MockOrderStatus::Cancelled => {
+        MockOrderStatus::Filled | MockOrderStatus::Cancelled => {
             registry.remove(order.oid, &cloid);
             Action::RemoveOpenOrder(book_key, oid)
         }

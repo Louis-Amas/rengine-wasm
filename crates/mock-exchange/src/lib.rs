@@ -5,6 +5,8 @@ pub mod client;
 pub mod engine;
 pub mod exchange;
 pub mod http;
+#[macro_use]
+pub mod macros;
 pub mod types;
 pub mod utils;
 pub mod ws;
@@ -35,22 +37,16 @@ pub struct MockExchange {
 }
 
 impl MockExchange {
-    pub async fn new(
-        http_port: u16,
-        ws_port: u16,
-        config: Option<ExchangeConfig>,
-    ) -> Result<Self> {
+    pub async fn new(http_port: u16, ws_port: u16, config: Option<ExchangeConfig>) -> Result<Self> {
         let latency_config: Arc<RwLock<LatencyConfig>> = Default::default();
 
-        let (exchange, events_rx) = if let Some(path) = config
-            .as_ref()
-            .and_then(|c| c.persistence_path.clone())
-        {
-            Exchange::load_from_file(&path, latency_config.clone())
-                .unwrap_or_else(|_| Exchange::new(latency_config.clone()))
-        } else {
-            Exchange::new(latency_config.clone())
-        };
+        let (exchange, events_rx) =
+            if let Some(path) = config.as_ref().and_then(|c| c.persistence_path.clone()) {
+                Exchange::load_from_file(&path, latency_config.clone())
+                    .unwrap_or_else(|_| Exchange::new(latency_config.clone()))
+            } else {
+                Exchange::new(latency_config.clone())
+            };
 
         let exchange = Arc::new(RwLock::new(exchange));
 
@@ -82,12 +78,7 @@ impl MockExchange {
         let (tx, rx) = unbounded_channel();
         self.reconnection_tx = Some(tx.clone());
 
-        let ws_handle = tokio::spawn(WsServer::run(
-            self.exchange.clone(),
-            receiver,
-            ws_port,
-            rx,
-        ));
+        let ws_handle = tokio::spawn(WsServer::run(self.exchange.clone(), receiver, ws_port, rx));
         self.handles.push(ws_handle);
 
         let http_handle = tokio::spawn(HttpServer::run(

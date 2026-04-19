@@ -131,6 +131,7 @@ rengine-macros = { path = "crates/macros" }
 rengine-metrics = { path = "crates/metrics" }
 rengine-mcp = { path = "crates/mcp" }
 mock-exchange = { path = "crates/mock-exchange" }
+mock-exchange-adapter = { path = "crates/mock-exchange-adapter" }
 rengine-non-wasm-types = { path = "crates/non_wasm_types" }
 rengine-types = { path = "crates/types" }
 rengine-utils = { path = "crates/utils" }

@@ -47,11 +47,7 @@ impl MatchingEngine {
             .sequence_number
     }
 
-    pub fn get_order_from_id_and_market(
-        &self,
-        market: &Market,
-        id: u64,
-    ) -> Option<EngineOrder> {
+    pub fn get_order_from_id_and_market(&self, market: &Market, id: u64) -> Option<EngineOrder> {
         let market = self.markets.get(market)?;
         market.order_map.get(&id).cloned()
     }
@@ -294,10 +290,7 @@ impl MarketBook {
         result
     }
 
-    pub fn process_order(
-        &mut self,
-        mut incoming: EngineOrder,
-    ) -> Result<Vec<EngineTrade>> {
+    pub fn process_order(&mut self, mut incoming: EngineOrder) -> Result<Vec<EngineTrade>> {
         let mut trades = Vec::new();
         let incoming_side = incoming.side;
 

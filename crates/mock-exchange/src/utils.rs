@@ -73,7 +73,7 @@ pub fn get_available_port() -> u16 {
 }
 
 pub mod serde_atomic_u64 {
-    use super::{AtomicU64, Arc, Deserialize, Deserializer, Ordering, Serializer};
+    use super::{Arc, AtomicU64, Deserialize, Deserializer, Ordering, Serializer};
 
     pub fn serialize<S>(val: &Arc<AtomicU64>, serializer: S) -> Result<S::Ok, S::Error>
     where

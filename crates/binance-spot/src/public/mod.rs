@@ -180,7 +180,7 @@ mod tests {
         println!("Registered key: {:?}", key);
 
         // Wait for update
-        let _ = tokio::time::timeout(Duration::from_secs(10), receiver.changed())
+        tokio::time::timeout(Duration::from_secs(10), receiver.changed())
             .await
             .expect("timeout waiting for update")
             .expect("receiver closed");

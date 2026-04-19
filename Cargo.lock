@@ -4276,6 +4276,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "integration-tests"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "mock-exchange",
+ "mock-exchange-adapter",
+ "parking_lot",
+ "rengine-config",
+ "rengine-core",
+ "rengine-interfaces",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "tokio",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "io-extras"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4818,19 +4838,14 @@ dependencies = [
  "chrono",
  "futures-util",
  "mock-exchange",
- "parking_lot",
  "rengine-interfaces",
  "rengine-non-wasm-types",
  "rengine-types",
  "rust_decimal",
- "rust_decimal_macros",
  "serde_json",
- "strategy-api",
  "tokio",
  "tokio-tungstenite",
- "toml",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

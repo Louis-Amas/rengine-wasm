@@ -9,21 +9,21 @@ use rengine_types::{
     InstrumentDetails, Mapping, MarketType, OrderInfo, OrderType, Side, TimeInForce, Venue,
 };
 
-pub fn side_to_mock(side: Side) -> MockSide {
+pub const fn side_to_mock(side: Side) -> MockSide {
     match side {
         Side::Bid => MockSide::Buy,
         Side::Ask => MockSide::Sell,
     }
 }
 
-pub fn side_from_mock(side: MockSide) -> Side {
+pub const fn side_from_mock(side: MockSide) -> Side {
     match side {
         MockSide::Buy => Side::Bid,
         MockSide::Sell => Side::Ask,
     }
 }
 
-pub fn tif_to_mock(tif: &TimeInForce) -> MockTif {
+pub const fn tif_to_mock(tif: &TimeInForce) -> MockTif {
     match tif {
         TimeInForce::PostOnly => MockTif::PostOnly,
         // Everything else collapses to GTC — the mock doesn't model IOC / ReduceOnly.
@@ -31,14 +31,14 @@ pub fn tif_to_mock(tif: &TimeInForce) -> MockTif {
     }
 }
 
-pub fn tif_from_mock(tif: MockTif) -> TimeInForce {
+pub const fn tif_from_mock(tif: MockTif) -> TimeInForce {
     match tif {
         MockTif::Gtc => TimeInForce::GoodUntilCancelled,
         MockTif::PostOnly => TimeInForce::PostOnly,
     }
 }
 
-pub fn order_type_to_mock(info: &OrderInfo) -> MockOrderType {
+pub const fn order_type_to_mock(info: &OrderInfo) -> MockOrderType {
     match info.order_type {
         OrderType::Market => MockOrderType::Market,
         _ => MockOrderType::Limit {
@@ -48,14 +48,14 @@ pub fn order_type_to_mock(info: &OrderInfo) -> MockOrderType {
     }
 }
 
-pub fn market_type_to_mock(mt: MarketType) -> me::MarketType {
+pub const fn market_type_to_mock(mt: MarketType) -> me::MarketType {
     match mt {
         MarketType::Spot => me::MarketType::Spot,
         MarketType::Perp => me::MarketType::Perp,
     }
 }
 
-pub fn market_type_from_mock(mt: me::MarketType) -> MarketType {
+pub const fn market_type_from_mock(mt: me::MarketType) -> MarketType {
     match mt {
         me::MarketType::Spot => MarketType::Spot,
         me::MarketType::Perp => MarketType::Perp,

@@ -55,7 +55,7 @@ impl ExecutionExchanges {
         }
     }
 
-    /// Register one exchange implementation under its venue key
+    /// Register one exchange implementation under its account key.
     pub(crate) fn register<E>(&mut self, account: Account, exec: Arc<E>)
     where
         E: ExchangeExecution + Send + Sync + 'static,
