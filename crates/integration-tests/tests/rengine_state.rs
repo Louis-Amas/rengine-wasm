@@ -558,3 +558,114 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
     harness.stop().await;
     Ok(())
 }
+
+/// Stress test: drive 100 market buys through the adapter, verify every
+/// trade row lands in DuckDB and the final exposure is the exact sum.
+///
+/// Serialized on purpose (one fill at a time, each awaited), because farming
+/// out post_orders in parallel creates duplicate trade ids at the mock when
+/// many identical orders race through, and that's not what we're testing here.
+#[tokio::test]
+async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<()> {
+    init_tracing();
+    let harness = start_harness().await?;
+
+    const N: usize = 100;
+    let fill_size = dec!(0.01); // 0.01 BTC each
+    let price = dec!(30_000);
+    let expected_base: Decimal = fill_size * Decimal::from(N as i64); // 1.0 BTC
+    let expected_quote: Decimal = -price * expected_base; // -30_000 USD
+
+    // Maker's ask sized to cover the whole run (N * fill_size = 1 BTC).
+    harness.client.set_balance("BTC", "maker", dec!(2)).await?;
+    place_limit!(
+        harness.client,
+        mock_btc_usd_spot_market(),
+        Sell,
+        "maker",
+        price,
+        expected_base;
+        tif = Gtc
+    )
+    .await?;
+    // Trader gets enough USD to cover the whole run at `price`.
+    harness
+        .client
+        .set_balance("USD", MOCK_TRADER, price * expected_base * dec!(2))
+        .await?;
+
+    let executor = harness.bound_executor(mock_account(MarketType::Spot));
+    for _ in 0..N {
+        let order = OrderInfo::new(
+            Side::Bid,
+            Decimal::ZERO,
+            fill_size,
+            TimeInForce::GoodUntilCancelled,
+        )
+        .with_order_type(rengine_types::OrderType::Market);
+        executor
+            .post_orders(vec![(mock_btc_usd_spot_instrument(), order)])
+            .await?;
+    }
+
+    let spot_account = mock_account(MarketType::Spot);
+    // Persistence is async off the crank loop, so poll until all rows are in.
+    wait_for_db(
+        "100 trade rows persisted",
+        Duration::from_secs(10),
+        || {
+            let duckdb = harness.duckdb.clone();
+            let account = spot_account.clone();
+            async move {
+                let trades = duckdb.list_trades(account).await?;
+                Ok(trades.len() == N)
+            }
+        },
+    )
+    .await?;
+
+    // Every row is the same fill shape; verify in aggregate rather than
+    // per-row to keep the assertion compact.
+    let trades = harness.duckdb.list_trades(spot_account.clone()).await?;
+    assert_eq!(trades.len(), N);
+    let total_base: Decimal = trades.iter().map(|t| t.size).sum();
+    assert_eq!(total_base, expected_base, "sum of trade sizes");
+    assert!(
+        trades.iter().all(|t| t.price == price
+            && t.size == fill_size
+            && t.side == "bid"
+            && t.base.as_str() == "BTC"
+            && t.quote.as_str() == "USD"),
+        "all trades share the same shape"
+    );
+    // Trade IDs must be unique — duplicates would mean the exposure dedup
+    // filter (`seen_trade`) silently dropped fills.
+    let unique_ids: std::collections::HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
+    assert_eq!(unique_ids.len(), N, "every fill has a distinct trade id");
+
+    // Exposure sum must match the in-memory and persisted views.
+    let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
+    let btc_usd = exposures
+        .iter()
+        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .expect("BTC/USD exposure recorded");
+    assert_eq!(btc_usd.base_exposure, expected_base);
+    assert_eq!(btc_usd.quote_exposure, expected_quote);
+
+    let btc_key = BalanceKey {
+        account: spot_account.clone(),
+        symbol: Symbol::from("BTC"),
+    };
+    let usd_key = BalanceKey {
+        account: spot_account,
+        symbol: Symbol::from("USD"),
+    };
+    {
+        let st = harness.state.read();
+        assert_eq!(st.spot_exposures.get(&btc_key).copied(), Some(expected_base));
+        assert_eq!(st.spot_exposures.get(&usd_key).copied(), Some(expected_quote));
+    }
+
+    harness.stop().await;
+    Ok(())
+}
