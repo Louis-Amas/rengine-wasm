@@ -1,0 +1,127 @@
+//! In-process mock exchange supporting spot and perp markets, with HTTP and
+//! WebSocket APIs suitable for integration tests.
+
+pub mod client;
+pub mod engine;
+pub mod exchange;
+pub mod http;
+pub mod types;
+pub mod utils;
+pub mod ws;
+
+use crate::exchange::Exchange;
+use anyhow::Result;
+use http::HttpServer;
+use std::sync::Arc;
+use tokio::{
+    sync::{
+        mpsc::{unbounded_channel, UnboundedSender},
+        RwLock,
+    },
+    task::JoinHandle,
+};
+use tracing::{error, info, warn};
+use types::{EventReceiver, ExchangeConfig, LatencyConfig};
+use ws::WsServer;
+
+pub const DEFAULT_ACCOUNT: &str = "mock_exchange_default_account";
+
+pub struct MockExchange {
+    pub exchange: Arc<RwLock<Exchange>>,
+    handles: Vec<JoinHandle<Result<()>>>,
+    persistence_path: Option<String>,
+    reconnection_tx: Option<UnboundedSender<()>>,
+    latency_config: Arc<RwLock<LatencyConfig>>,
+}
+
+impl MockExchange {
+    pub async fn new(
+        http_port: u16,
+        ws_port: u16,
+        config: Option<ExchangeConfig>,
+    ) -> Result<Self> {
+        let latency_config: Arc<RwLock<LatencyConfig>> = Default::default();
+
+        let (exchange, events_rx) = if let Some(path) = config
+            .as_ref()
+            .and_then(|c| c.persistence_path.clone())
+        {
+            Exchange::load_from_file(&path, latency_config.clone())
+                .unwrap_or_else(|_| Exchange::new(latency_config.clone()))
+        } else {
+            Exchange::new(latency_config.clone())
+        };
+
+        let exchange = Arc::new(RwLock::new(exchange));
+
+        let persistence_path = config.and_then(|c| c.persistence_path);
+
+        let mut mock = Self {
+            exchange,
+            handles: Vec::new(),
+            persistence_path,
+            reconnection_tx: None,
+            latency_config: latency_config.clone(),
+        };
+
+        mock.start(events_rx, http_port, ws_port, latency_config)
+            .await;
+
+        info!("MockExchange started on http: {http_port} and ws: {ws_port}");
+
+        Ok(mock)
+    }
+
+    async fn start(
+        &mut self,
+        receiver: EventReceiver,
+        http_port: u16,
+        ws_port: u16,
+        latency_config: Arc<RwLock<LatencyConfig>>,
+    ) {
+        let (tx, rx) = unbounded_channel();
+        self.reconnection_tx = Some(tx.clone());
+
+        let ws_handle = tokio::spawn(WsServer::run(
+            self.exchange.clone(),
+            receiver,
+            ws_port,
+            rx,
+        ));
+        self.handles.push(ws_handle);
+
+        let http_handle = tokio::spawn(HttpServer::run(
+            self.exchange.clone(),
+            http_port,
+            tx,
+            latency_config,
+        ));
+        self.handles.push(http_handle);
+    }
+
+    pub async fn stop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+
+        self.handles.clear();
+        if let Some(path) = &self.persistence_path {
+            if let Err(err) = self.exchange.write().await.save_to_file(path) {
+                error!("couldn't save to file {err:?}");
+            }
+        }
+    }
+
+    pub fn trigger_ws_disconnection(&self) {
+        if let Some(tx) = &self.reconnection_tx {
+            if let Err(err) = tx.send(()) {
+                warn!("couldn't trigger disconnection {err:?}");
+            }
+        }
+    }
+
+    pub async fn update_latency(&self, latency_config: LatencyConfig) {
+        let mut config = self.latency_config.write().await;
+        *config = latency_config;
+    }
+}

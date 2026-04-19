@@ -1,0 +1,672 @@
+use crate::{
+    exchange::Exchange,
+    types::{
+        Balance, BookData, EngineOrder, EventReceiver, ExchangeEvent, FundingData, Market, Order,
+        PositionMetrics, Trade,
+    },
+};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    select,
+    sync::{mpsc::UnboundedReceiver, RwLock},
+    time::{interval, Instant},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+use tracing::{debug, error, info, warn};
+
+const DEFAULT_PING_DURATION: Duration = Duration::from_secs(5);
+const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderBookSnapshot {
+    pub coin: String,
+    pub bids: Vec<EngineOrder>,
+    pub asks: Vec<EngineOrder>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Method {
+    Subscribe,
+    Ping,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum SubscriptionType {
+    L2Book {
+        coin: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OpenOrders {
+        account_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Trades {
+        account_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Balances {
+        account_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Positions {
+        account_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FundingRate {
+        market: Market,
+    },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct Subscription {
+    method: Method,
+    subscription: Option<SubscriptionType>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AccountMessage<T> {
+    pub account: String,
+    pub message: T,
+}
+
+type WsWriter = SplitSink<WebSocketStream<TcpStream>, Message>;
+
+pub struct WsServerState {
+    current_id: usize,
+    exchange: Arc<RwLock<Exchange>>,
+    writers: HashMap<usize, WsWriter>,
+    last_seen: HashMap<usize, Instant>,
+    book_subscriptions: HashMap<String, HashSet<usize>>,
+    open_orders_subscriptions: HashMap<String, HashSet<usize>>,
+    trades_subscriptions: HashMap<String, HashSet<usize>>,
+    balances_subscriptions: HashMap<String, HashSet<usize>>,
+    positions_subscriptions: HashMap<String, HashSet<usize>>,
+    funding_subscriptions: HashMap<Market, HashSet<usize>>,
+}
+
+impl WsServerState {
+    fn new(exchange: Arc<RwLock<Exchange>>) -> Self {
+        Self {
+            current_id: Default::default(),
+            exchange,
+            writers: Default::default(),
+            last_seen: Default::default(),
+            book_subscriptions: Default::default(),
+            open_orders_subscriptions: Default::default(),
+            trades_subscriptions: Default::default(),
+            balances_subscriptions: Default::default(),
+            positions_subscriptions: Default::default(),
+            funding_subscriptions: Default::default(),
+        }
+    }
+}
+
+type SharedState = Arc<RwLock<WsServerState>>;
+
+pub struct WsServer;
+
+impl WsServer {
+    pub async fn run(
+        exchange: Arc<RwLock<Exchange>>,
+        receiver: EventReceiver,
+        port: u16,
+        reconnection_rx: UnboundedReceiver<()>,
+    ) -> Result<()> {
+        let state = Arc::new(RwLock::new(WsServerState::new(exchange)));
+        Self::run_with_state(state, receiver, port, reconnection_rx).await
+    }
+
+    pub async fn run_with_state(
+        state: SharedState,
+        mut receiver: EventReceiver,
+        port: u16,
+        mut reconnection_rx: UnboundedReceiver<()>,
+    ) -> Result<()> {
+        let server = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+
+        loop {
+            select! {
+                _ = reconnection_rx.recv() => {
+                    info!("trigger reconnection");
+                    Self::handle_reconnection_request(&state).await;
+                }
+                Ok((stream, _)) = server.accept() => {
+                    tokio::spawn(Self::handle_connection(state.clone(), stream));
+                }
+
+                Some(event) = receiver.recv() => {
+                    debug!("forward event {event:?}");
+                    match event {
+                        ExchangeEvent::OpenOrders(account_id, order) => {
+                            Self::handle_open_orders_event(&state, account_id, order).await?;
+                        }
+                        ExchangeEvent::Trades(account_id, trade) => {
+                            Self::handle_trade_event(&state, account_id, trade).await?;
+                        }
+                        ExchangeEvent::Book(book) => {
+                            Self::handle_book_event(&state, book).await?;
+                        }
+                        ExchangeEvent::Balances(account_id, balances) => {
+                            Self::handle_balance_event(&state, account_id, balances).await?;
+                        }
+                        ExchangeEvent::Positions(account_id, position) => {
+                            Self::handle_position_event(&state, account_id, position).await?;
+                        }
+                        ExchangeEvent::FundingRate(market, funding) => {
+                            Self::handle_funding_event(&state, market, funding).await?;
+                        }
+                    }
+                }
+
+                else => {
+                    info!("All sources closed, exiting WsServer");
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_client_message(
+        id: usize,
+        msg: Message,
+        state: &SharedState,
+        book_subscriptions: &mut HashSet<String>,
+        open_orders_subscriptions: &mut HashSet<String>,
+        trades_subscriptions: &mut HashSet<String>,
+        balances_subscriptions: &mut HashSet<String>,
+        positions_subscriptions: &mut HashSet<String>,
+        funding_subscriptions: &mut HashSet<Market>,
+    ) -> Result<()> {
+        let mut state = state.write().await;
+        state.last_seen.insert(id, Instant::now());
+
+        match msg {
+            Message::Text(text) => {
+                debug!("received a message from client (id: {id}) msg {text}");
+
+                let subscription = match serde_json::from_str::<Subscription>(&text) {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        error!("decoding subscription message {text} {err}");
+                        return Ok(());
+                    }
+                };
+
+                match subscription.method {
+                    Method::Ping => {}
+                    Method::Subscribe => {
+                        let Some(subscription) = subscription.subscription else {
+                            return Ok(());
+                        };
+
+                        info!("received a new subscription (id: {id}) {subscription:?}");
+
+                        match subscription {
+                            SubscriptionType::L2Book { coin } => {
+                                state
+                                    .book_subscriptions
+                                    .entry(coin.clone())
+                                    .or_default()
+                                    .insert(id);
+
+                                let market: Market = coin.parse()?;
+
+                                let book = state
+                                    .exchange
+                                    .write()
+                                    .await
+                                    .state
+                                    .engine
+                                    .get_book_data(&market, Utc::now(), 10)
+                                    .unwrap_or_else(|| BookData::new(coin.clone()));
+
+                                let writer = state
+                                    .writers
+                                    .get_mut(&id)
+                                    .ok_or_else(|| anyhow!("couldn't find id"))?;
+
+                                let json = serde_json::to_string(&book)?;
+                                debug!("send book to subscriber {book:?}");
+
+                                writer.send(Message::Text(json)).await?;
+                                book_subscriptions.insert(coin);
+                            }
+                            SubscriptionType::OpenOrders { account_id } => {
+                                state
+                                    .open_orders_subscriptions
+                                    .entry(account_id.clone())
+                                    .or_default()
+                                    .insert(id);
+
+                                let exchange = state.exchange.read().await;
+
+                                let ids = exchange
+                                    .state
+                                    .accounts
+                                    .get(&account_id)
+                                    .map(|account| account.open_orders.clone())
+                                    .unwrap_or_default();
+
+                                let orders = exchange.state.engine.collect_open_orders_clone(&ids);
+
+                                drop(exchange);
+
+                                let writer = state
+                                    .writers
+                                    .get_mut(&id)
+                                    .ok_or_else(|| anyhow!("couldn't find id"))?;
+
+                                for order in orders {
+                                    let message = AccountMessage {
+                                        account: account_id.clone(),
+                                        message: order,
+                                    };
+
+                                    let json = serde_json::to_string(&message)?;
+                                    writer.send(Message::Text(json)).await?;
+                                }
+
+                                open_orders_subscriptions.insert(account_id);
+                            }
+                            SubscriptionType::Trades { account_id } => {
+                                state
+                                    .trades_subscriptions
+                                    .entry(account_id.clone())
+                                    .or_default()
+                                    .insert(id);
+                                trades_subscriptions.insert(account_id);
+                            }
+                            SubscriptionType::Balances { account_id } => {
+                                state
+                                    .balances_subscriptions
+                                    .entry(account_id.clone())
+                                    .or_default()
+                                    .insert(id);
+
+                                let balances = state
+                                    .exchange
+                                    .read()
+                                    .await
+                                    .state
+                                    .accounts
+                                    .get(&account_id)
+                                    .map(|account| account.get_balances())
+                                    .unwrap_or_default();
+
+                                let writer = state
+                                    .writers
+                                    .get_mut(&id)
+                                    .ok_or_else(|| anyhow!("couldn't find id"))?;
+
+                                let message = AccountMessage {
+                                    account: account_id.clone(),
+                                    message: balances,
+                                };
+
+                                let json = serde_json::to_string(&message)?;
+                                writer.send(Message::Text(json)).await?;
+                                balances_subscriptions.insert(account_id);
+                            }
+                            SubscriptionType::Positions { account_id } => {
+                                state
+                                    .positions_subscriptions
+                                    .entry(account_id.clone())
+                                    .or_default()
+                                    .insert(id);
+                                positions_subscriptions.insert(account_id);
+                            }
+                            SubscriptionType::FundingRate { market } => {
+                                state
+                                    .funding_subscriptions
+                                    .entry(market.clone())
+                                    .or_default()
+                                    .insert(id);
+                                funding_subscriptions.insert(market);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => return Err(anyhow::anyhow!("Connection closed")),
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn handle_connection(state: SharedState, stream: TcpStream) -> Result<()> {
+        let ws = accept_async(stream).await?;
+        let (writer, mut reader) = ws.split();
+
+        let id = {
+            let mut state = state.write().await;
+
+            if state.current_id == 0 {
+                state.exchange.write().await.is_initialized = true;
+            }
+
+            state.current_id += 1;
+            let id = state.current_id;
+            state.writers.insert(id, writer);
+            state.last_seen.insert(id, Instant::now());
+            id
+        };
+        info!("received a new websocket client (id: {id})");
+
+        let mut book_subscriptions = HashSet::new();
+        let mut open_orders_subscriptions = HashSet::new();
+        let mut trades_subscriptions = HashSet::new();
+        let mut balances_subscriptions = HashSet::new();
+        let mut positions_subscriptions = HashSet::new();
+        let mut funding_subscriptions = HashSet::new();
+
+        let mut interval = interval(DEFAULT_PING_DURATION);
+        interval.tick().await;
+
+        loop {
+            tokio::select! {
+                Some(msg) = reader.next() => {
+                    match msg {
+                        Ok(msg) => {
+                            if let Err(e) = Self::handle_client_message(
+                                id,
+                                msg,
+                                &state,
+                                &mut book_subscriptions,
+                                &mut open_orders_subscriptions,
+                                &mut trades_subscriptions,
+                                &mut balances_subscriptions,
+                                &mut positions_subscriptions,
+                                &mut funding_subscriptions
+                            ).await {
+                                error!("Error handling client message: {e:?}");
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error!("WebSocket error: {e:?}");
+                            break;
+                        }
+                    }
+                }
+
+                _ = interval.tick() => {
+                    let mut state = state.write().await;
+                    let last_seen = state.last_seen.get(&id).copied();
+
+                    let Some(writer) = state.writers.get_mut(&id) else {
+                        break;
+                    };
+                    if let Err(err) = writer.send(Message::Ping(Default::default())).await {
+                        error!("couldn't ping {id} {err:?}");
+                        break;
+                    }
+
+                    match last_seen {
+                        Some(seen_at) if seen_at.elapsed() > DEFAULT_TIMEOUT_DURATION => {
+                            info!("Client {id} timed out due to inactivity");
+                            break;
+                        }
+                        None => {
+                            warn!("No last_seen entry for client {id}");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut state = state.write().await;
+        state.writers.remove(&id);
+        state.last_seen.remove(&id);
+
+        for coin in book_subscriptions {
+            if let Some(set) = state.book_subscriptions.get_mut(&coin) {
+                set.remove(&id);
+            }
+        }
+
+        for account_id in open_orders_subscriptions {
+            if let Some(set) = state.open_orders_subscriptions.get_mut(&account_id) {
+                set.remove(&id);
+            }
+        }
+
+        for account_id in trades_subscriptions {
+            if let Some(set) = state.trades_subscriptions.get_mut(&account_id) {
+                set.remove(&id);
+            }
+        }
+
+        for account_id in balances_subscriptions {
+            if let Some(set) = state.balances_subscriptions.get_mut(&account_id) {
+                set.remove(&id);
+            }
+        }
+
+        for account_id in positions_subscriptions {
+            if let Some(set) = state.positions_subscriptions.get_mut(&account_id) {
+                set.remove(&id);
+            }
+        }
+        for market in funding_subscriptions {
+            if let Some(set) = state.funding_subscriptions.get_mut(&market) {
+                set.remove(&id);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_book_event(state: &SharedState, book: BookData) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.book_subscriptions.get(&book.coin) {
+            let json = serde_json::to_string(&book)?;
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_balance_event(
+        state: &SharedState,
+        account_id: String,
+        balances: Vec<Balance>,
+    ) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.balances_subscriptions.get(&account_id) {
+            let message = AccountMessage {
+                account: account_id.clone(),
+                message: balances,
+            };
+
+            let json = serde_json::to_string(&message)?;
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_open_orders_event(
+        state: &SharedState,
+        account_id: String,
+        order: Order,
+    ) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.open_orders_subscriptions.get(&account_id) {
+            let message = AccountMessage {
+                account: account_id.clone(),
+                message: order,
+            };
+
+            let json = serde_json::to_string(&message)?;
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_trade_event(
+        state: &SharedState,
+        account_id: String,
+        trade: Trade,
+    ) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.trades_subscriptions.get(&account_id) {
+            let message = AccountMessage {
+                account: account_id.clone(),
+                message: trade,
+            };
+
+            let json = serde_json::to_string(&message)?;
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_position_event(
+        state: &SharedState,
+        account_id: String,
+        position: PositionMetrics,
+    ) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.positions_subscriptions.get(&account_id) {
+            let message = AccountMessage {
+                account: account_id.clone(),
+                message: position,
+            };
+
+            let json = serde_json::to_string(&message)?;
+
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_funding_event(
+        state: &SharedState,
+        market: Market,
+        funding: Decimal,
+    ) -> Result<()> {
+        let mut state_guard = state.write().await;
+
+        if let Some(subscribers) = state_guard.funding_subscriptions.get(&market) {
+            let funding_data = FundingData { market, funding };
+            let json = serde_json::to_string(&funding_data)?;
+            let subscribers: Vec<usize> = subscribers.iter().copied().collect();
+
+            for id in subscribers {
+                if let Some(writer) = state_guard.writers.get_mut(&id) {
+                    let _ = writer.send(Message::Text(json.clone())).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_reconnection_request(state: &SharedState) {
+        let mut state_guard = state.write().await;
+
+        for writer in state_guard.writers.values_mut() {
+            if let Err(err) = writer.close().await {
+                warn!("cannot close writer {err:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_deserialize_l2book_subscription() {
+        let json = r#"{
+            "method": "subscribe",
+            "subscription": {
+                "type": "l2Book",
+                "coin": "BTC/USD-spot"
+            }
+        }"#;
+
+        let parsed: Subscription = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.method, Method::Subscribe);
+        assert_eq!(
+            parsed.subscription,
+            Some(SubscriptionType::L2Book {
+                coin: "BTC/USD-spot".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_serialize_deserialize_open_order_subscription() {
+        let json = r#"{
+            "method": "subscribe",
+            "subscription": {
+                "type": "openOrders",
+                "accountId": "user123"
+            }
+        }"#;
+
+        let parsed: Subscription = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.subscription,
+            Some(SubscriptionType::OpenOrders {
+                account_id: "user123".to_string()
+            })
+        );
+    }
+}

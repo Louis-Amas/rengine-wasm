@@ -1,0 +1,774 @@
+use crate::{
+    engine::MatchingEngine,
+    types::{
+        Account, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
+        LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType, PlaceOrder,
+        Position, Side, TimeInForce,
+    },
+    DEFAULT_ACCOUNT,
+};
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File},
+    io::BufWriter,
+    path::Path,
+    sync::Arc,
+};
+use tokio::sync::{mpsc, RwLock};
+use tracing::{error, info, warn};
+
+const BOOK_LEVEL_DEPTH: usize = 10;
+const DEFAULT_PERP_COLLATERAL: &str = "USDC";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ExchangeState {
+    pub accounts: HashMap<String, Account>,
+    pub orders_to_account: HashMap<u64, String>,
+    pub engine: MatchingEngine,
+    pub updated_account: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct Exchange {
+    pub state: ExchangeState,
+    pub events_tx: EventSender,
+    pub latency_events_tx: EventSender,
+    pub is_initialized: bool,
+    pub latency_config: Arc<RwLock<LatencyConfig>>,
+}
+
+impl Exchange {
+    pub fn new(latency_config: Arc<RwLock<LatencyConfig>>) -> (Self, EventReceiver) {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
+
+        tokio::spawn(Self::send_with_latency_task(
+            latency_config.clone(),
+            events_tx.clone(),
+            latency_events_rx,
+        ));
+
+        let exchange = Self {
+            state: Default::default(),
+            events_tx,
+            latency_events_tx,
+            is_initialized: false,
+            latency_config,
+        };
+
+        (exchange, events_rx)
+    }
+
+    pub fn load_from_file<P: AsRef<Path>>(
+        path: P,
+        latency_config: Arc<RwLock<LatencyConfig>>,
+    ) -> Result<(Self, EventReceiver)> {
+        let file = fs::read_to_string(&path)
+            .map_err(|err| anyhow!("couldn't read file {err:?}"))?;
+        let state: ExchangeState = serde_json::from_str(&file)
+            .map_err(|err| anyhow!("couldn't deserialize {err:?}"))?;
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
+
+        tokio::spawn(Self::send_with_latency_task(
+            latency_config.clone(),
+            events_tx.clone(),
+            latency_events_rx,
+        ));
+
+        info!("loaded exchange state from file");
+
+        Ok((
+            Self {
+                state,
+                events_tx,
+                latency_events_tx,
+                is_initialized: false,
+                latency_config,
+            },
+            events_rx,
+        ))
+    }
+
+    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let file = File::create(&path).map_err(|err| anyhow!("save to file failed {err:?}"))?;
+        let writer = BufWriter::new(file);
+
+        serde_json::to_writer_pretty(writer, &self.state)
+            .map_err(|err| anyhow!("couldn't serialize exchange {err:?}"))?;
+
+        Ok(())
+    }
+
+    async fn send_with_latency_task(
+        latency_config: Arc<RwLock<LatencyConfig>>,
+        events_tx: EventSender,
+        mut rx: mpsc::UnboundedReceiver<ExchangeEvent>,
+    ) {
+        while let Some(event) = rx.recv().await {
+            latency_config.read().await.wait_ws_latency().await;
+
+            if let Err(err) = events_tx.send(event) {
+                error!("couldn't send event {err:?}");
+            }
+        }
+    }
+
+    pub fn send_with_latency(&self, event: ExchangeEvent) {
+        if let Err(err) = self.latency_events_tx.send(event) {
+            warn!("couldn't send latency event {err}");
+        }
+    }
+
+    pub fn set_balance(&mut self, account_id: String, token: String, amount: Decimal) {
+        info!("[{account_id}][{token}] set balance to {amount}");
+        let account = self.state.accounts.entry(account_id.clone()).or_default();
+        *account.balances.entry(token).or_insert(Decimal::ZERO) = amount;
+        self.state.updated_account.insert(account_id);
+
+        self.emit_balance_events();
+    }
+
+    pub fn get_open_orders_in_market(
+        &self,
+        account_id: &str,
+        market: &Market,
+    ) -> Vec<EngineOrder> {
+        let Some(account) = self.state.accounts.get(account_id) else {
+            return Vec::new();
+        };
+        self.state
+            .engine
+            .collect_open_orders_clone_for_market(market, &account.open_orders)
+    }
+
+    fn emit_balance_events(&mut self) {
+        for account_id in &self.state.updated_account {
+            if let Some(account) = self.state.accounts.get(account_id) {
+                let balances = account.get_balances();
+
+                if !balances.is_empty() && self.is_initialized && account_id != DEFAULT_ACCOUNT {
+                    let event = ExchangeEvent::Balances(account_id.clone(), balances);
+                    self.send_with_latency(event);
+                }
+            }
+        }
+        self.state.updated_account.clear();
+    }
+
+    fn has_enough_balance(&mut self, market: &Market, order: &PlaceOrder) -> bool {
+        let account = self
+            .state
+            .accounts
+            .entry(order.account.clone())
+            .or_default();
+
+        if market.market_type == MarketType::Perp {
+            let balance = account
+                .balances
+                .get(&market.quote)
+                .copied()
+                .unwrap_or_default();
+
+            if balance > Decimal::ZERO {
+                return true;
+            }
+        }
+
+        match (order.side, &order.order_type) {
+            (Side::Buy, OrderType::Limit { price, .. }) => {
+                let cost = price * order.quantity;
+                account
+                    .balances
+                    .get(&market.quote)
+                    .copied()
+                    .unwrap_or_default()
+                    >= cost
+            }
+            (Side::Sell, _) => {
+                account
+                    .balances
+                    .get(&market.base)
+                    .copied()
+                    .unwrap_or_default()
+                    >= order.quantity
+            }
+            (Side::Buy, OrderType::Market) => {
+                account
+                    .balances
+                    .get(&market.quote)
+                    .copied()
+                    .unwrap_or_default()
+                    > Decimal::ZERO
+            }
+        }
+    }
+
+    pub fn internal_execute_order(
+        &mut self,
+        market: &Market,
+        order: PlaceOrder,
+        order_id: Option<u64>,
+    ) -> Result<u64> {
+        info!("execute_order {market} {order:?}");
+        let account_id = order.account.clone();
+        if !self.has_enough_balance(market, &order) {
+            bail!("[{market}][{order:?}] Insufficient balance for order");
+        }
+
+        let before_sequence_number = self.state.engine.sequence_number(market);
+
+        let (order, trades) = self.state.engine.submit_order(
+            market,
+            order.side,
+            order.order_type,
+            order.quantity,
+            order.cloid,
+            order_id,
+        )?;
+        let id = order.id;
+        self.state
+            .orders_to_account
+            .insert(order.id, account_id.clone());
+
+        self.apply_trades(&account_id, order, &trades, market)?;
+
+        let after_sequence_number = self.state.engine.sequence_number(market);
+
+        if before_sequence_number != after_sequence_number {
+            let time = Utc::now();
+            let book = self
+                .state
+                .engine
+                .get_book_data(market, time, BOOK_LEVEL_DEPTH)
+                .ok_or_else(|| anyhow!("couldn't find book"))?;
+
+            if self.is_initialized {
+                self.send_with_latency(ExchangeEvent::Book(book));
+            }
+        }
+
+        self.emit_balance_events();
+
+        Ok(id)
+    }
+
+    pub fn execute_order(&mut self, market: &Market, order: PlaceOrder) -> Result<u64> {
+        self.internal_execute_order(market, order, None)
+    }
+
+    pub fn modify_order(&mut self, modify: ModifyOrder) -> Result<()> {
+        let market = self
+            .state
+            .engine
+            .get_market_from_order_id(modify.order_id)
+            .ok_or_else(|| anyhow!("unknown order id"))?;
+        if !self.cancel_order(&modify.order.account, modify.order_id) {
+            bail!("couldn't cancel order {modify:?}");
+        }
+
+        self.internal_execute_order(&market, modify.order, Some(modify.order_id))?;
+
+        Ok(())
+    }
+
+    fn apply_trades(
+        &mut self,
+        account_id: &str,
+        order: EngineOrder,
+        trades: &[EngineTrade],
+        market: &Market,
+    ) -> Result<()> {
+        for trade in trades {
+            let buyer_id = self
+                .state
+                .orders_to_account
+                .get(&trade.buy_id)
+                .ok_or_else(|| anyhow!("missing buyer account"))?
+                .clone();
+            let seller_id = self
+                .state
+                .orders_to_account
+                .get(&trade.sell_id)
+                .ok_or_else(|| anyhow!("missing seller account"))?
+                .clone();
+
+            if market.market_type == MarketType::Spot {
+                self.apply_spot_trade_to_account(&buyer_id, trade, market, true);
+                self.apply_spot_trade_to_account(&seller_id, trade, market, false);
+            } else {
+                self.apply_perp_trade_to_account(&buyer_id, trade, market, true);
+                self.apply_perp_trade_to_account(&seller_id, trade, market, false);
+            }
+        }
+        self.update_open_orders(account_id, order, market, trades);
+        Ok(())
+    }
+
+    fn apply_spot_trade_to_account(
+        &mut self,
+        account_id: &str,
+        trade: &EngineTrade,
+        market: &Market,
+        is_buy: bool,
+    ) {
+        self.state.updated_account.insert(account_id.to_string());
+        let account = self.state.accounts.get_mut(account_id).unwrap();
+
+        let quote_size = trade.price * trade.quantity;
+
+        let (add_token, add_amount, sub_token, sub_amount) = if is_buy {
+            (&market.base, trade.quantity, &market.quote, quote_size)
+        } else {
+            (&market.quote, quote_size, &market.base, trade.quantity)
+        };
+
+        *account.balances.entry(add_token.clone()).or_default() += add_amount;
+        *account.balances.entry(sub_token.clone()).or_default() -= sub_amount;
+
+        if let Some(used) = account.used_balances.get_mut(sub_token) {
+            *used = (*used - sub_amount).max(Decimal::ZERO);
+        }
+
+        account.trades.push(trade.clone());
+
+        let (finished, cloid) = if is_buy {
+            (trade.buy_is_finished, trade.buy_cloid.clone())
+        } else {
+            (trade.sell_is_finished, trade.sell_cloid.clone())
+        };
+        let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
+
+        if finished {
+            account.open_orders.remove(&order_id);
+            let open_order = Order {
+                cloid,
+                oid: order_id,
+                size: Decimal::ZERO,
+                original_size: trade.quantity,
+                tif: TimeInForce::PostOnly,
+                coin: market.to_string(),
+                side: if is_buy { Side::Buy } else { Side::Sell },
+                price: trade.price,
+                timestamp: Utc::now(),
+                status: OrderStatus::Filled,
+            };
+
+            if account_id != DEFAULT_ACCOUNT {
+                let event = ExchangeEvent::OpenOrders(account_id.to_string(), open_order);
+                self.send_with_latency(event);
+            }
+        }
+
+        let trade_msg = trade.clone().into_trade(market.to_string(), Utc::now(), is_buy);
+        if self.is_initialized && account_id != DEFAULT_ACCOUNT {
+            self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
+        }
+    }
+
+    fn apply_perp_trade_to_account(
+        &mut self,
+        account_id: &str,
+        trade: &EngineTrade,
+        market: &Market,
+        is_buy: bool,
+    ) {
+        let account = self.state.accounts.get_mut(account_id).unwrap();
+        let pos = account
+            .positions
+            .entry(market.clone())
+            .or_insert_with(|| Position::new(market.clone()));
+
+        let delta = if is_buy {
+            trade.quantity
+        } else {
+            -trade.quantity
+        };
+        let old_size = pos.size;
+        let new_size = old_size + delta;
+
+        let same_direction = (old_size.is_sign_positive() && new_size.is_sign_positive())
+            || (old_size.is_sign_negative() && new_size.is_sign_negative());
+
+        if new_size.is_zero() {
+            pos.entry_price = Decimal::ZERO;
+        } else if same_direction {
+            let abs_old = old_size.abs();
+            let abs_new = new_size.abs();
+            pos.entry_price = (pos.entry_price * abs_old + trade.price * delta.abs()) / abs_new;
+        } else {
+            pos.entry_price = trade.price;
+        }
+
+        pos.size = new_size;
+
+        let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
+
+        let wallet_balance = account
+            .balances
+            .get(DEFAULT_PERP_COLLATERAL)
+            .copied()
+            .unwrap_or_default();
+
+        if account_id != DEFAULT_ACCOUNT {
+            let position_metrics = pos.metrics(mark_price, wallet_balance);
+
+            self.send_with_latency(ExchangeEvent::Positions(
+                account_id.to_string(),
+                position_metrics,
+            ));
+
+            let trade_msg = trade.clone().into_trade(market.to_string(), Utc::now(), is_buy);
+            if self.is_initialized {
+                self.send_with_latency(ExchangeEvent::Trades(
+                    account_id.to_string(),
+                    trade_msg,
+                ));
+            }
+        }
+    }
+
+    fn update_open_orders(
+        &mut self,
+        account_id: &str,
+        order: EngineOrder,
+        market: &Market,
+        trades: &[EngineTrade],
+    ) {
+        let filled_quantity: Decimal = trades.iter().map(|t| t.quantity).sum();
+        let remaining_quantity = order.size - filled_quantity;
+
+        if remaining_quantity <= Decimal::ZERO {
+            return;
+        }
+
+        let user = self.state.accounts.get_mut(account_id).unwrap();
+        match (order.side, &order.order_type) {
+            (Side::Buy, OrderType::Limit { price, .. }) => {
+                let reserve = price * remaining_quantity;
+
+                if market.market_type == MarketType::Spot {
+                    *user.used_balances.entry(market.quote.clone()).or_default() += reserve;
+                }
+                user.open_orders.insert(order.id);
+
+                if let Ok(open_order) =
+                    order.into_order(market.to_string(), Utc::now(), OrderStatus::New)
+                {
+                    if market.market_type == MarketType::Spot {
+                        self.state.updated_account.insert(account_id.to_string());
+                    }
+                    if self.is_initialized && account_id != DEFAULT_ACCOUNT {
+                        self.send_with_latency(ExchangeEvent::OpenOrders(
+                            account_id.to_string(),
+                            open_order,
+                        ));
+                    }
+                }
+            }
+            (Side::Sell, OrderType::Limit { .. }) => {
+                if market.market_type == MarketType::Spot {
+                    self.state.updated_account.insert(account_id.to_string());
+                    *user.used_balances.entry(market.base.clone()).or_default() +=
+                        remaining_quantity;
+                }
+                user.open_orders.insert(order.id);
+                if let Ok(open_order) =
+                    order.into_order(market.to_string(), Utc::now(), OrderStatus::New)
+                {
+                    if self.is_initialized && account_id != DEFAULT_ACCOUNT {
+                        self.send_with_latency(ExchangeEvent::OpenOrders(
+                            account_id.to_string(),
+                            open_order,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel_order(&mut self, account_id: &str, order_id: u64) -> bool {
+        let Some(market) = self.state.engine.get_market_from_order_id(order_id) else {
+            return false;
+        };
+
+        let Some(account) = self.state.accounts.get_mut(account_id) else {
+            return false;
+        };
+
+        if !account.open_orders.contains(&order_id) {
+            return false;
+        }
+
+        let Some(order) = self
+            .state
+            .engine
+            .get_order_from_id_and_market(&market, order_id)
+        else {
+            return false;
+        };
+
+        if self.state.engine.cancel_order(&market, order_id) {
+            let mut balance_changed = false;
+            match order.side {
+                Side::Sell => {
+                    if market.market_type == MarketType::Spot {
+                        let entry = account
+                            .used_balances
+                            .entry(market.base.clone())
+                            .or_default();
+                        *entry -= order.size;
+                        balance_changed = true;
+                    }
+                }
+                Side::Buy => {
+                    if market.market_type == MarketType::Spot {
+                        if let OrderType::Limit { price, .. } = order.order_type {
+                            let entry = account
+                                .used_balances
+                                .entry(market.quote.clone())
+                                .or_default();
+                            *entry -= price * order.size;
+                            balance_changed = true;
+                        }
+                    }
+                }
+            }
+
+            self.state.orders_to_account.remove(&order_id);
+            account.open_orders.remove(&order_id);
+
+            let Ok(open_order) =
+                order.into_order(market.to_string(), Utc::now(), OrderStatus::Cancelled)
+            else {
+                return false;
+            };
+
+            if account_id != DEFAULT_ACCOUNT {
+                let event = ExchangeEvent::OpenOrders(account_id.to_string(), open_order);
+                self.send_with_latency(event);
+            }
+
+            if balance_changed {
+                self.state.updated_account.insert(account_id.to_string());
+                self.emit_balance_events();
+            }
+
+            let time = Utc::now();
+            if let Some(book) = self
+                .state
+                .engine
+                .get_book_data(&market, time, BOOK_LEVEL_DEPTH)
+            {
+                self.send_with_latency(ExchangeEvent::Book(book));
+            }
+
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all_orders(&mut self, account: &str, market: Option<Market>) -> bool {
+        let Some(acc) = self.state.accounts.get_mut(account) else {
+            return false;
+        };
+
+        let open_orders: Vec<u64> = acc.open_orders.iter().copied().collect();
+
+        let mut canceled_something = false;
+        for order_id in open_orders {
+            match &market {
+                Some(market_name) => {
+                    if self
+                        .state
+                        .engine
+                        .get_order_from_id_and_market(market_name, order_id)
+                        .is_some()
+                        && self.cancel_order(account, order_id)
+                    {
+                        canceled_something = true;
+                    }
+                }
+                None => {
+                    if self.cancel_order(account, order_id) {
+                        canceled_something = true;
+                    }
+                }
+            };
+        }
+
+        canceled_something
+    }
+
+    pub fn set_funding(&self, market: Market, funding: Decimal) -> Result<()> {
+        if market.market_type != MarketType::Perp {
+            bail!("to set funding market should be perp {market:?}");
+        }
+
+        self.send_with_latency(ExchangeEvent::FundingRate(market, funding));
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        types::{OrderType, Side, TimeInForce},
+        DEFAULT_ACCOUNT,
+    };
+    use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn test_cancel_order_removes_open_order() {
+        let (mut exchange, _rx) = Exchange::new(Default::default());
+        let market: Market = "BTC/USD-spot".parse().unwrap();
+        exchange.is_initialized = true;
+
+        exchange.set_balance("user1".into(), "BTC".into(), dec!(1));
+
+        let place_order = PlaceOrder {
+            account: "user1".to_string(),
+            side: Side::Sell,
+            order_type: OrderType::Limit {
+                price: dec!(25000),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(1),
+            cloid: None,
+        };
+        exchange.execute_order(&market, place_order).unwrap();
+
+        let order_id = *exchange
+            .state
+            .accounts
+            .get("user1")
+            .unwrap()
+            .open_orders
+            .iter()
+            .next()
+            .unwrap();
+        assert!(exchange.cancel_order("user1", order_id));
+
+        assert_eq!(
+            exchange.state.accounts.get("user1").unwrap().open_orders.len(),
+            0
+        );
+        assert!(!exchange.state.orders_to_account.contains_key(&order_id));
+    }
+
+    #[tokio::test]
+    async fn test_market_order_executes() {
+        let (mut exchange, _rx) = Exchange::new(Default::default());
+        exchange.is_initialized = true;
+        exchange.set_balance("user1".to_string(), "USD".to_string(), dec!(50000));
+        exchange.set_balance("user2".to_string(), "BTC".to_string(), dec!(1));
+
+        let market: Market = "BTC/USD-spot".parse().unwrap();
+        exchange
+            .execute_order(
+                &market,
+                PlaceOrder {
+                    account: "user2".to_string(),
+                    side: Side::Sell,
+                    order_type: OrderType::Limit {
+                        price: dec!(25000),
+                        tif: TimeInForce::Gtc,
+                    },
+                    quantity: dec!(1),
+                    cloid: None,
+                },
+            )
+            .unwrap();
+        exchange
+            .execute_order(
+                &market,
+                PlaceOrder {
+                    account: "user1".to_string(),
+                    side: Side::Buy,
+                    order_type: OrderType::Market,
+                    quantity: dec!(1),
+                    cloid: None,
+                },
+            )
+            .unwrap();
+
+        let buyer = exchange.state.accounts.get("user1").unwrap();
+        let seller = exchange.state.accounts.get("user2").unwrap();
+
+        assert_eq!(buyer.balances.get("BTC").unwrap(), &dec!(1));
+        assert_eq!(buyer.balances.get("USD").unwrap(), &dec!(25000));
+        assert_eq!(seller.balances.get("BTC").unwrap(), &dec!(0));
+        assert_eq!(seller.balances.get("USD").unwrap(), &dec!(25000));
+    }
+
+    #[tokio::test]
+    async fn test_perp_position_long() {
+        let (mut exchange, _rx) = Exchange::new(Default::default());
+        let market: Market = "ETH/USDC-perp".parse().unwrap();
+
+        exchange.set_balance(
+            DEFAULT_ACCOUNT.to_string(),
+            "USDC".into(),
+            Decimal::MAX / Decimal::TWO,
+        );
+        exchange
+            .execute_order(
+                &market,
+                PlaceOrder {
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    side: Side::Sell,
+                    order_type: OrderType::Limit {
+                        price: dec!(3001),
+                        tif: TimeInForce::PostOnly,
+                    },
+                    quantity: dec!(1000),
+                    cloid: None,
+                },
+            )
+            .unwrap();
+        exchange
+            .execute_order(
+                &market,
+                PlaceOrder {
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    side: Side::Buy,
+                    order_type: OrderType::Limit {
+                        price: dec!(2999),
+                        tif: TimeInForce::PostOnly,
+                    },
+                    quantity: dec!(1000),
+                    cloid: None,
+                },
+            )
+            .unwrap();
+
+        exchange.set_balance("user1".to_string(), "USDC".into(), dec!(30000));
+        exchange
+            .execute_order(
+                &market,
+                PlaceOrder {
+                    account: "user1".to_string(),
+                    side: Side::Buy,
+                    order_type: OrderType::Market,
+                    quantity: dec!(100),
+                    cloid: None,
+                },
+            )
+            .unwrap();
+
+        let account = exchange.state.accounts.get("user1").unwrap();
+        let position = account.positions.get(&market).unwrap();
+
+        assert_eq!(position.size, dec!(100));
+        assert_eq!(position.entry_price, dec!(3001));
+    }
+}

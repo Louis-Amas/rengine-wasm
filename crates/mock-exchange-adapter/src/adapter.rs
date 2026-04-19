@@ -1,0 +1,986 @@
+//! Rengine-side adapter over a running `mock-exchange`.
+//!
+//! The adapter takes rengine's `Account` + `Mapping` + `ChangesTx`, converts
+//! rengine domain calls into mock-exchange HTTP requests, and streams mock-exchange
+//! WebSocket events back out as rengine `Action`s on the shared changes channel.
+
+use crate::conversions::{
+    market_type_from_mock, mock_market_from_details, order_type_to_mock, resolve_mock_market,
+    side_from_mock, side_to_mock, tif_from_mock,
+};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use mock_exchange::{
+    client::ExchangeClient,
+    types::{
+        Balance as MockBalance, BookData as MockBookData, MarketType as MockMarketType,
+        Order as MockWireOrder, OrderStatus as MockOrderStatus, OrderType as MockOrderType,
+        PlaceOrder, PositionMetrics as MockPositionMetrics, Trade as MockTrade,
+    },
+    ws::AccountMessage,
+};
+use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, PublicExchangeReader};
+use rengine_non_wasm_types::{send_changes, ChangesTx};
+use rengine_types::{
+    Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkPostResult,
+    BulkPostStatus, Decimal, ExecutionResult, Instrument, InstrumentDetails, Level, Mapping,
+    OpenOrder, OrderbookResults, OrderInfo, OrderReference, Symbol, Timestamp, TimestampedData,
+    TopBookUpdate, Trade, Venue, VenueBookKey,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{net::TcpStream, task::JoinHandle, time::sleep};
+
+const HANDSHAKE_SETTLE: Duration = Duration::from_millis(50);
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tracing::{debug, error, info, warn};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Index mapping mock-exchange order ids (u64) to rengine client ids, so
+/// cancel-by-cloid works and the WS pump can dedupe on finish events.
+#[derive(Default)]
+struct OrderRegistry {
+    cloid_to_oid: Mutex<HashMap<String, u64>>,
+    oid_to_cloid: Mutex<HashMap<u64, String>>,
+    next_trade_id: AtomicU64,
+}
+
+impl OrderRegistry {
+    fn insert(&self, oid: u64, cloid: Option<String>) {
+        if let Some(cloid) = cloid {
+            self.cloid_to_oid
+                .lock()
+                .unwrap()
+                .insert(cloid.clone(), oid);
+            self.oid_to_cloid.lock().unwrap().insert(oid, cloid);
+        }
+    }
+
+    fn remove(&self, oid: u64, cloid: &Option<String>) {
+        self.oid_to_cloid.lock().unwrap().remove(&oid);
+        if let Some(cloid) = cloid {
+            self.cloid_to_oid.lock().unwrap().remove(cloid);
+        }
+    }
+
+    fn oid_for_cloid(&self, cloid: &str) -> Option<u64> {
+        self.cloid_to_oid.lock().unwrap().get(cloid).copied()
+    }
+
+    fn next_trade_id(&self) -> i64 {
+        self.next_trade_id.fetch_add(1, Ordering::SeqCst) as i64
+    }
+}
+
+/// Declares which (account, instrument) pairs should be tracked on the WS stream.
+#[derive(Debug, Clone)]
+pub struct SubscriptionSpec {
+    pub account: Account,
+    pub instruments: Vec<Instrument>,
+}
+
+pub struct MockExchangeAdapter {
+    pub executor: Arc<MockExchangeExecutor>,
+    pub private_reader: Arc<MockExchangePrivateReader>,
+    pub public_reader: Arc<MockExchangePublicReader>,
+    /// Background WS pump task.
+    pub ws_handle: JoinHandle<()>,
+}
+
+impl MockExchangeAdapter {
+    /// Build the adapter and spawn the background WS listener.
+    ///
+    /// `subscriptions` declares which (account, instrument) pairs should be
+    /// forwarded into `changes_tx` as rengine `Action`s. Typically one account
+    /// with all instruments the strategy cares about.
+    pub async fn new(
+        http_base_url: String,
+        ws_url: String,
+        mapping: Mapping,
+        changes_tx: ChangesTx,
+        subscriptions: Vec<SubscriptionSpec>,
+    ) -> Result<Self> {
+        let client = ExchangeClient::new(http_base_url.clone());
+        let registry = Arc::new(OrderRegistry::default());
+
+        let executor = Arc::new(MockExchangeExecutor {
+            client: ExchangeClient::new(http_base_url.clone()),
+            mapping: mapping.clone(),
+            registry: registry.clone(),
+            changes_tx: changes_tx.clone(),
+        });
+
+        let private_reader = Arc::new(MockExchangePrivateReader {
+            client: ExchangeClient::new(http_base_url.clone()),
+            mapping: mapping.clone(),
+            subscriptions: subscriptions.clone(),
+            changes_tx: changes_tx.clone(),
+        });
+
+        let public_reader = Arc::new(MockExchangePublicReader {
+            client,
+            mapping: mapping.clone(),
+            subscriptions: subscriptions.clone(),
+            changes_tx: changes_tx.clone(),
+        });
+
+        let ws_handle = tokio::spawn(run_ws_pump(
+            ws_url,
+            mapping,
+            subscriptions,
+            registry,
+            changes_tx,
+        ));
+
+        Ok(Self {
+            executor,
+            private_reader,
+            public_reader,
+            ws_handle,
+        })
+    }
+
+    pub fn shutdown(self) {
+        self.ws_handle.abort();
+    }
+}
+
+//
+// ---------- Public reader ----------
+//
+
+pub struct MockExchangePublicReader {
+    client: ExchangeClient,
+    mapping: Mapping,
+    subscriptions: Vec<SubscriptionSpec>,
+    changes_tx: ChangesTx,
+}
+
+impl MockExchangePublicReader {
+    fn venues(&self) -> Vec<Venue> {
+        self.subscriptions
+            .iter()
+            .map(|s| s.account.venue.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl PublicExchangeReader for MockExchangePublicReader {
+    async fn fetch_book(&self) -> Result<()> {
+        let mut actions = Vec::new();
+        let venues = self.venues();
+        for (venue, spec) in venues.iter().zip(self.subscriptions.iter()) {
+            for instrument in &spec.instruments {
+                let Ok((details, market)) = resolve_mock_market(&self.mapping, venue, instrument)
+                else {
+                    continue;
+                };
+                let Ok(book) = self.client.get_orderbook(&market).await else {
+                    continue;
+                };
+                let top = top_book_from_mock(&book);
+                let key = VenueBookKey {
+                    venue: venue.clone(),
+                    instrument: details.key(),
+                };
+                actions.push(Action::SetTopBook(key, top));
+            }
+        }
+        if !actions.is_empty() {
+            send_changes(&self.changes_tx, actions);
+        }
+        Ok(())
+    }
+
+    async fn fetch_funding(&self) -> Result<()> {
+        // Mock exchange has no funding endpoint to read — pushed funding rates
+        // come via the WS stream, not HTTP pull.
+        Ok(())
+    }
+
+    async fn fetch_market_specs(&self) -> Result<()> {
+        // Mock exchange doesn't publish specs; strategies that need them should
+        // seed them directly into state.
+        Ok(())
+    }
+}
+
+fn top_book_from_mock(book: &MockBookData) -> TopBookUpdate {
+    let top_bid = book.levels[0].first().cloned().map_or(
+        Level {
+            price: Decimal::ZERO,
+            size: Decimal::ZERO,
+        },
+        |l| Level {
+            price: l.price,
+            size: l.size,
+        },
+    );
+    let top_ask = book.levels[1].first().cloned().map_or(
+        Level {
+            price: Decimal::ZERO,
+            size: Decimal::ZERO,
+        },
+        |l| Level {
+            price: l.price,
+            size: l.size,
+        },
+    );
+    TopBookUpdate { top_bid, top_ask }
+}
+
+//
+// ---------- Private reader ----------
+//
+
+pub struct MockExchangePrivateReader {
+    client: ExchangeClient,
+    mapping: Mapping,
+    subscriptions: Vec<SubscriptionSpec>,
+    changes_tx: ChangesTx,
+}
+
+#[async_trait]
+impl ExchangePrivateReader for MockExchangePrivateReader {
+    async fn fetch_open_orders(&self) -> Result<()> {
+        let mut actions = Vec::new();
+        for spec in &self.subscriptions {
+            for instrument in &spec.instruments {
+                let Ok((details, market)) =
+                    resolve_mock_market(&self.mapping, &spec.account.venue, instrument)
+                else {
+                    continue;
+                };
+                let account_id = spec.account.account_id.as_str();
+                let orders = match self.client.get_open_orders(&market, account_id).await {
+                    Ok(orders) => orders,
+                    Err(err) => {
+                        warn!(?err, "fetch_open_orders failed");
+                        continue;
+                    }
+                };
+
+                let book_key = BookKey {
+                    account: spec.account.clone(),
+                    instrument: details.key(),
+                };
+
+                for order in orders {
+                    let MockOrderType::Limit { price, tif } = order.order_type
+                    else {
+                        continue;
+                    };
+                    let info = OrderInfo::new(
+                        side_from_mock(order.side),
+                        price,
+                        order.size,
+                        tif_from_mock(tif),
+                    );
+                    let open = OpenOrder {
+                        info,
+                        original_size: order.original_size,
+                        is_snapshot: true,
+                    };
+                    actions.push(Action::SetOpenOrder(
+                        book_key.clone(),
+                        order.id.to_string(),
+                        open,
+                    ));
+                }
+            }
+        }
+        if !actions.is_empty() {
+            send_changes(&self.changes_tx, actions);
+        }
+        Ok(())
+    }
+
+    async fn fetch_balances(&self) -> Result<Vec<(BalanceKey, Decimal)>> {
+        // The mock HTTP surface doesn't expose a "get all balances for account"
+        // endpoint — balances are pushed on the WS stream. Return empty so the
+        // standard `sync_state` flow is a no-op for balances.
+        Ok(Vec::new())
+    }
+
+    async fn fetch_trades(&self) -> Result<Vec<(BookKey, Trade)>> {
+        // Same rationale — trades are delivered on the WS stream in real time.
+        Ok(Vec::new())
+    }
+
+    async fn fetch_positions(&self) -> Result<()> {
+        // Perp positions are only reported on the WS stream; no HTTP endpoint.
+        Ok(())
+    }
+}
+
+//
+// ---------- Executor ----------
+//
+
+pub struct MockExchangeExecutor {
+    client: ExchangeClient,
+    mapping: Mapping,
+    registry: Arc<OrderRegistry>,
+    changes_tx: ChangesTx,
+}
+
+impl MockExchangeExecutor {
+    fn default_account(&self) -> Option<Account> {
+        None
+    }
+}
+
+#[async_trait]
+impl ExchangeExecution for MockExchangeExecutor {
+    async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
+        let mut results = Vec::with_capacity(orders.len());
+
+        for (instrument, info) in orders {
+            // We need an account to place an order. For this adapter, the
+            // caller is expected to have configured a default execution account
+            // via `account_id`-scoped client — we pick the one from the first
+            // subscription spec out of band. Real integrations typically hold a
+            // per-account executor instance.
+            let account = match self.default_account() {
+                Some(a) => a,
+                None => {
+                    error!("mock-exchange executor has no bound account");
+                    results.push(BulkPostResult {
+                        instrument,
+                        order: info,
+                        status: BulkPostStatus::Error("no bound account".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let (details, market) =
+                match resolve_mock_market(&self.mapping, &account.venue, &instrument) {
+                    Ok(x) => x,
+                    Err(err) => {
+                        results.push(BulkPostResult {
+                            instrument,
+                            order: info,
+                            status: BulkPostStatus::Error(err.to_string()),
+                        });
+                        continue;
+                    }
+                };
+
+            let place = PlaceOrder {
+                account: account.account_id.to_string(),
+                side: side_to_mock(info.side),
+                order_type: order_type_to_mock(&info),
+                quantity: info.size,
+                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
+            };
+
+            match self.client.place_order(market, place).await {
+                Ok(oid) => {
+                    let _book_key = BookKey {
+                        account: account.clone(),
+                        instrument: details.key(),
+                    };
+                    self.registry.insert(
+                        oid,
+                        info.client_order_id.as_ref().map(|s| s.to_string()),
+                    );
+                    results.push(BulkPostResult {
+                        instrument,
+                        order: info,
+                        status: BulkPostStatus::Resting {
+                            order_id: oid.to_string(),
+                        },
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkPostResult {
+                        instrument,
+                        order: info,
+                        status: BulkPostStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        send_execution_result(
+            &self.changes_tx,
+            OrderbookResults::BulkPost(results),
+        );
+        Ok(())
+    }
+
+    async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
+        let mut results = Vec::with_capacity(cancels.len());
+
+        for (instrument, reference) in cancels {
+            let account = match self.default_account() {
+                Some(a) => a,
+                None => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Error("no bound account".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let oid = match resolve_oid(&self.registry, &reference) {
+                Some(o) => o,
+                None => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Error("unknown order ref".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            match self
+                .client
+                .cancel_order(account.account_id.as_str(), oid)
+                .await
+            {
+                Ok(()) => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Success,
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        send_execution_result(
+            &self.changes_tx,
+            OrderbookResults::BulkCancel(results),
+        );
+        Ok(())
+    }
+
+    fn max_response_duration(&self) -> Duration {
+        Duration::from_millis(200)
+    }
+}
+
+/// Executor specialised to a single rengine account. This is the type strategies
+/// should register with `ExecutionExchanges::register(account, executor)`.
+pub struct MockExchangeBoundExecutor {
+    inner: Arc<MockExchangeExecutor>,
+    account: Account,
+}
+
+impl MockExchangeBoundExecutor {
+    pub fn new(inner: Arc<MockExchangeExecutor>, account: Account) -> Self {
+        Self { inner, account }
+    }
+}
+
+#[async_trait]
+impl ExchangeExecution for MockExchangeBoundExecutor {
+    async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
+        let mut results = Vec::with_capacity(orders.len());
+        for (instrument, info) in orders {
+            let (details, market) =
+                match resolve_mock_market(&self.inner.mapping, &self.account.venue, &instrument) {
+                    Ok(x) => x,
+                    Err(err) => {
+                        results.push(BulkPostResult {
+                            instrument,
+                            order: info,
+                            status: BulkPostStatus::Error(err.to_string()),
+                        });
+                        continue;
+                    }
+                };
+
+            let place = PlaceOrder {
+                account: self.account.account_id.to_string(),
+                side: side_to_mock(info.side),
+                order_type: order_type_to_mock(&info),
+                quantity: info.size,
+                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
+            };
+
+            match self.inner.client.place_order(market, place).await {
+                Ok(oid) => {
+                    let _book_key = BookKey {
+                        account: self.account.clone(),
+                        instrument: details.key(),
+                    };
+                    self.inner.registry.insert(
+                        oid,
+                        info.client_order_id.as_ref().map(|s| s.to_string()),
+                    );
+                    results.push(BulkPostResult {
+                        instrument,
+                        order: info,
+                        status: BulkPostStatus::Resting {
+                            order_id: oid.to_string(),
+                        },
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkPostResult {
+                        instrument,
+                        order: info,
+                        status: BulkPostStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+        send_execution_result(
+            &self.inner.changes_tx,
+            OrderbookResults::BulkPost(results),
+        );
+        Ok(())
+    }
+
+    async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
+        let mut results = Vec::with_capacity(cancels.len());
+        for (instrument, reference) in cancels {
+            let oid = match resolve_oid(&self.inner.registry, &reference) {
+                Some(o) => o,
+                None => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Error("unknown order ref".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            match self
+                .inner
+                .client
+                .cancel_order(self.account.account_id.as_str(), oid)
+                .await
+            {
+                Ok(()) => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Success,
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+        send_execution_result(
+            &self.inner.changes_tx,
+            OrderbookResults::BulkCancel(results),
+        );
+        Ok(())
+    }
+
+    fn max_response_duration(&self) -> Duration {
+        Duration::from_millis(200)
+    }
+}
+
+fn resolve_oid(registry: &OrderRegistry, reference: &OrderReference) -> Option<u64> {
+    match reference {
+        OrderReference::ExternalOrderId(s) => s.as_str().parse::<u64>().ok(),
+        OrderReference::ClientOrderId(cloid) => registry.oid_for_cloid(cloid.as_str()),
+    }
+}
+
+fn send_execution_result(changes_tx: &ChangesTx, result: OrderbookResults) {
+    let now = Timestamp::now();
+    let action = Action::HandleExecutionResult(ExecutionResult::Orderbook(TimestampedData {
+        data: result,
+        emited_at: now,
+        received_at: now,
+    }));
+    send_changes(changes_tx, vec![action]);
+}
+
+//
+// ---------- WS pump ----------
+//
+
+async fn run_ws_pump(
+    ws_url: String,
+    mapping: Mapping,
+    subscriptions: Vec<SubscriptionSpec>,
+    registry: Arc<OrderRegistry>,
+    changes_tx: ChangesTx,
+) {
+    let (mut ws, _) = match connect_async(&ws_url).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            error!(?err, "mock-exchange WS connect failed");
+            return;
+        }
+    };
+
+    // Give the server a beat to finish handshake before firing subscriptions.
+    sleep(HANDSHAKE_SETTLE).await;
+
+    if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions).await {
+        error!(?err, "mock-exchange WS subscribe failed");
+        return;
+    }
+
+    while let Some(msg) = ws.next().await {
+        let text = match msg {
+            Ok(Message::Text(t)) => t,
+            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+            Ok(Message::Close(_)) => break,
+            Err(err) => {
+                error!(?err, "mock-exchange WS error");
+                break;
+            }
+            _ => continue,
+        };
+        if let Err(err) = dispatch_frame(&mapping, &subscriptions, &registry, &changes_tx, &text) {
+            debug!(?err, "dispatch failed (likely an unknown frame): {text}");
+        }
+    }
+
+    info!("mock-exchange WS pump stopped");
+}
+
+async fn subscribe_all(
+    ws: &mut Ws,
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+) -> Result<()> {
+    for spec in subscriptions {
+        let account_id = spec.account.account_id.as_str();
+        send_sub(ws, "openOrders", "accountId", account_id).await?;
+        send_sub(ws, "trades", "accountId", account_id).await?;
+        send_sub(ws, "balances", "accountId", account_id).await?;
+        send_sub(ws, "positions", "accountId", account_id).await?;
+
+        for instrument in &spec.instruments {
+            let details = mapping.map_instrument(&spec.account.venue, instrument)?;
+            let market = mock_market_from_details(&details);
+            send_sub(ws, "l2Book", "coin", &market.to_string()).await?;
+            if details.market_type == rengine_types::MarketType::Perp {
+                send_sub(ws, "fundingRate", "market", &market.to_string()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn send_sub(ws: &mut Ws, sub_type: &str, key: &str, value: &str) -> Result<()> {
+    let msg = serde_json::json!({
+        "method": "subscribe",
+        "subscription": { "type": sub_type, key: value }
+    })
+    .to_string();
+    ws.send(Message::Text(msg)).await?;
+    Ok(())
+}
+
+fn dispatch_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    registry: &OrderRegistry,
+    changes_tx: &ChangesTx,
+    text: &str,
+) -> Result<()> {
+    // Try parsing as each known shape, from most specific to least.
+    if let Ok(msg) = serde_json::from_str::<AccountMessage<MockWireOrder>>(text) {
+        handle_order_frame(mapping, subscriptions, registry, changes_tx, msg)?;
+        return Ok(());
+    }
+    if let Ok(msg) = serde_json::from_str::<AccountMessage<MockTrade>>(text) {
+        handle_trade_frame(mapping, subscriptions, registry, changes_tx, msg)?;
+        return Ok(());
+    }
+    if let Ok(msg) = serde_json::from_str::<AccountMessage<Vec<MockBalance>>>(text) {
+        handle_balance_frame(subscriptions, changes_tx, msg)?;
+        return Ok(());
+    }
+    if let Ok(msg) = serde_json::from_str::<AccountMessage<MockPositionMetrics>>(text) {
+        handle_position_frame(mapping, subscriptions, changes_tx, msg)?;
+        return Ok(());
+    }
+    if let Ok(book) = serde_json::from_str::<MockBookData>(text) {
+        handle_book_frame(mapping, subscriptions, changes_tx, book)?;
+        return Ok(());
+    }
+    Err(anyhow!("unknown frame shape"))
+}
+
+/// Find the rengine `Account` that best matches an incoming WS frame.
+/// `market_type` disambiguates between Spot/Perp accounts that share an
+/// `account_id` string on the mock side.
+fn lookup_account<'a>(
+    subscriptions: &'a [SubscriptionSpec],
+    account_id: &str,
+    market_type: Option<rengine_types::MarketType>,
+) -> Option<&'a Account> {
+    if let Some(mt) = market_type {
+        if let Some(exact) = subscriptions.iter().find_map(|s| {
+            if s.account.account_id.as_str() == account_id && s.account.market_type == mt {
+                Some(&s.account)
+            } else {
+                None
+            }
+        }) {
+            return Some(exact);
+        }
+    }
+    subscriptions.iter().find_map(|s| {
+        if s.account.account_id.as_str() == account_id {
+            Some(&s.account)
+        } else {
+            None
+        }
+    })
+}
+
+/// Every subscription whose account_id matches, regardless of market_type.
+/// Used for events (like balances) that the mock delivers per account_id only.
+fn lookup_accounts_for_id<'a>(
+    subscriptions: &'a [SubscriptionSpec],
+    account_id: &str,
+) -> Vec<&'a Account> {
+    subscriptions
+        .iter()
+        .filter_map(|s| {
+            if s.account.account_id.as_str() == account_id {
+                Some(&s.account)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn instrument_from_coin(
+    mapping: &Mapping,
+    venue: &Venue,
+    coin: &str,
+) -> Option<(InstrumentDetails, Instrument)> {
+    // The mock's `coin` string is exactly the shape produced by
+    // `InstrumentDetails::key()` — "base/quote-market_type" — so we reverse-map
+    // back to the venue's native instrument key.
+    let key: Instrument = coin.into();
+    let instrument = mapping.reverse_map_instrument(venue, &key).ok()?;
+    let details = mapping.map_instrument(venue, &instrument).ok()?;
+    Some((details, instrument))
+}
+
+fn handle_order_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    registry: &OrderRegistry,
+    changes_tx: &ChangesTx,
+    msg: AccountMessage<MockWireOrder>,
+) -> Result<()> {
+    let order = msg.message;
+    // Parse the coin string to recover the market_type so we route to the right account.
+    let market_type = order
+        .coin
+        .rsplit_once('-')
+        .and_then(|(_, suffix)| suffix.parse::<MockMarketType>().ok())
+        .map(market_type_from_mock);
+    let account = lookup_account(subscriptions, &msg.account, market_type)
+        .ok_or_else(|| anyhow!("unknown account in order frame: {}", msg.account))?;
+    let (details, _instrument) = instrument_from_coin(mapping, &account.venue, &order.coin)
+        .ok_or_else(|| anyhow!("couldn't map coin {}", order.coin))?;
+
+    let book_key = BookKey {
+        account: account.clone(),
+        instrument: details.key(),
+    };
+    let oid = order.oid.to_string();
+    let cloid = order.cloid.clone();
+
+    let action = match order.status {
+        MockOrderStatus::New | MockOrderStatus::Updated => {
+            let info = OrderInfo::new(
+                side_from_mock(order.side),
+                order.price,
+                order.size,
+                tif_from_mock(order.tif),
+            );
+            let open = OpenOrder {
+                info,
+                original_size: order.original_size,
+                is_snapshot: false,
+            };
+            Action::SetOpenOrder(book_key, oid, open)
+        }
+        MockOrderStatus::Filled
+        | MockOrderStatus::Cancelled => {
+            registry.remove(order.oid, &cloid);
+            Action::RemoveOpenOrder(book_key, oid)
+        }
+    };
+
+    send_changes(changes_tx, vec![action]);
+    Ok(())
+}
+
+fn handle_trade_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    registry: &OrderRegistry,
+    changes_tx: &ChangesTx,
+    msg: AccountMessage<MockTrade>,
+) -> Result<()> {
+    let trade = msg.message;
+    let market_type = trade
+        .coin
+        .rsplit_once('-')
+        .and_then(|(_, suffix)| suffix.parse::<MockMarketType>().ok())
+        .map(market_type_from_mock);
+    let account = lookup_account(subscriptions, &msg.account, market_type)
+        .ok_or_else(|| anyhow!("unknown account in trade frame: {}", msg.account))?;
+    let (details, _) = instrument_from_coin(mapping, &account.venue, &trade.coin)
+        .ok_or_else(|| anyhow!("couldn't map coin {}", trade.coin))?;
+
+    let book_key = BookKey {
+        account: account.clone(),
+        instrument: details.key(),
+    };
+
+    let t = Trade {
+        emitted_at: Timestamp::from(trade.time),
+        received_at: Timestamp::from(Utc::now()),
+        order_id: trade.oid as i64,
+        trade_id: registry.next_trade_id(),
+        account: account.clone(),
+        base: details.base.clone(),
+        quote: details.quote.clone(),
+        side: side_from_mock(trade.side),
+        market_type: details.market_type,
+        price: trade.price,
+        size: trade.size,
+        fee: trade.fee,
+        fee_symbol: Symbol::from(trade.fee_token.as_str()),
+    };
+
+    send_changes(changes_tx, vec![Action::RecordTrades(vec![(book_key, t)])]);
+    Ok(())
+}
+
+fn handle_balance_frame(
+    subscriptions: &[SubscriptionSpec],
+    changes_tx: &ChangesTx,
+    msg: AccountMessage<Vec<MockBalance>>,
+) -> Result<()> {
+    // Balances in the mock are keyed only by account_id, not market type —
+    // fan out to every rengine account registered under that account_id.
+    let accounts = lookup_accounts_for_id(subscriptions, &msg.account);
+    if accounts.is_empty() {
+        return Err(anyhow!("unknown account in balance frame: {}", msg.account));
+    }
+
+    let mut actions = Vec::with_capacity(msg.message.len() * accounts.len());
+    for b in &msg.message {
+        let available = b.total - b.locked;
+        for account in &accounts {
+            actions.push(Action::SetBalance(
+                BalanceKey {
+                    account: (*account).clone(),
+                    symbol: Symbol::from(b.currency.as_str()),
+                },
+                available,
+            ));
+        }
+    }
+
+    if !actions.is_empty() {
+        send_changes(changes_tx, actions);
+    }
+    Ok(())
+}
+
+fn handle_position_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    changes_tx: &ChangesTx,
+    msg: AccountMessage<MockPositionMetrics>,
+) -> Result<()> {
+    let position = msg.message;
+    let market_type = market_type_from_mock(position.market.market_type);
+    let account = lookup_account(subscriptions, &msg.account, Some(market_type))
+        .ok_or_else(|| anyhow!("unknown account in position frame: {}", msg.account))?;
+
+    let base = position.market.base.clone();
+    let quote = position.market.quote.clone();
+    let details = InstrumentDetails {
+        base: Symbol::from(base.as_str()),
+        quote: Symbol::from(quote.as_str()),
+        market_type,
+    };
+
+    // Reverse-map must succeed for the book_key to line up with the rest of
+    // rengine state — skip if the strategy hasn't mapped this instrument.
+    if mapping
+        .reverse_map_instrument(&account.venue, &details.key())
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let book_key = BookKey {
+        account: account.clone(),
+        instrument: details.key(),
+    };
+    send_changes(
+        changes_tx,
+        vec![Action::SetPerpPosition(book_key, position.size)],
+    );
+    Ok(())
+}
+
+fn handle_book_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    changes_tx: &ChangesTx,
+    book: MockBookData,
+) -> Result<()> {
+    // Book frames don't carry an account — fan out against every subscription
+    // whose venue has this coin mapped.
+    let top = top_book_from_mock(&book);
+    let mut actions = Vec::new();
+    for spec in subscriptions {
+        if let Some((details, _instrument)) =
+            instrument_from_coin(mapping, &spec.account.venue, &book.coin)
+        {
+            let key = VenueBookKey {
+                venue: spec.account.venue.clone(),
+                instrument: details.key(),
+            };
+            actions.push(Action::SetTopBook(key, top.clone()));
+        }
+    }
+    if !actions.is_empty() {
+        send_changes(changes_tx, actions);
+    }
+    Ok(())
+}

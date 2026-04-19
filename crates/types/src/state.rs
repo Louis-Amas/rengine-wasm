@@ -27,7 +27,7 @@ pub struct State {
     pub storage: HashMap<StorageKey, Vec<u8>>,
 }
 
-#[derive(Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     SetBalance(BalanceKey, Decimal),
