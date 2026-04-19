@@ -31,18 +31,19 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
     let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
     let mut tokens: HashMap<Symbol, Symbol> = HashMap::new();
 
+    // Hyperliquid perps are USDC-margined but `meta.universe` only carries
+    // the base name. Pick `usdc` so the rengine-standard key
+    // `InstrumentDetails::key()` comes out as `eth/usdc-perp`, matching
+    // what strategies and balance endpoints already use.
     for entry in &perp.universe {
         let name = entry.name.as_str();
         let base = name.to_lowercase();
-        // Perp quote on Hyperliquid is always USDC-margined but the public
-        // naming is `USD` — that's what `funding_rate` and other endpoints
-        // use, so keep it for round-trip consistency.
-        let quote = "usd".to_string();
+        let quote = "usdc";
         instruments.insert(
             Instrument::from(name),
             InstrumentDetails {
                 base: Symbol::from(base.as_str()),
-                quote: Symbol::from(quote.as_str()),
+                quote: Symbol::from(quote),
                 market_type: MarketType::Perp,
             },
         );
@@ -124,7 +125,7 @@ mod tests {
             .get(&Instrument::from("BTC"))
             .expect("BTC perp discovered");
         assert_eq!(btc.base.as_str(), "btc");
-        assert_eq!(btc.quote.as_str(), "usd");
+        assert_eq!(btc.quote.as_str(), "usdc");
         assert_eq!(btc.market_type, MarketType::Perp);
 
         let purr = instruments
