@@ -5,6 +5,7 @@ pub mod client;
 pub mod engine;
 pub mod exchange;
 pub mod http;
+pub mod live_replay;
 #[macro_use]
 pub mod macros;
 pub mod types;
@@ -14,6 +15,7 @@ pub mod ws;
 use crate::exchange::Exchange;
 use anyhow::Result;
 use http::HttpServer;
+use live_replay::{spawn_live_replay, LiveBookFeed};
 use std::sync::Arc;
 use tokio::{
     sync::{
@@ -38,6 +40,21 @@ pub struct MockExchange {
 
 impl MockExchange {
     pub async fn new(http_port: u16, ws_port: u16, config: Option<ExchangeConfig>) -> Result<Self> {
+        Self::new_with_live_feeds(http_port, ws_port, config, Vec::new()).await
+    }
+
+    /// Same as [`MockExchange::new`] but additionally attaches a set of live
+    /// replay feeds. Each feed is consumed by its own background task that
+    /// mirrors the source exchange's book into this mock for the configured
+    /// market. Feeds outlive the `MockExchange` only until [`stop`](Self::stop)
+    /// is called, which aborts every replay task alongside the HTTP/WS
+    /// servers.
+    pub async fn new_with_live_feeds(
+        http_port: u16,
+        ws_port: u16,
+        config: Option<ExchangeConfig>,
+        live_feeds: Vec<LiveBookFeed>,
+    ) -> Result<Self> {
         let latency_config: Arc<RwLock<LatencyConfig>> = Default::default();
 
         let (exchange, events_rx) =
@@ -53,7 +70,7 @@ impl MockExchange {
         let persistence_path = config.and_then(|c| c.persistence_path);
 
         let mut mock = Self {
-            exchange,
+            exchange: exchange.clone(),
             handles: Vec::new(),
             persistence_path,
             reconnection_tx: None,
@@ -62,6 +79,11 @@ impl MockExchange {
 
         mock.start(events_rx, http_port, ws_port, latency_config)
             .await;
+
+        for feed in live_feeds {
+            let handle = spawn_live_replay(exchange.clone(), feed);
+            mock.handles.push(handle);
+        }
 
         info!("MockExchange started on http: {http_port} and ws: {ws_port}");
 

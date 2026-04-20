@@ -1,0 +1,229 @@
+//! Apply a live (or pre-recorded) top-of-book feed to the in-process exchange.
+//!
+//! The primitives here let a driver subscribe to a real exchange, forward
+//! snapshot + diff events through an [`mpsc`] channel, and have the mock
+//! exchange mirror the book as if the `DEFAULT_ACCOUNT` were posting all the
+//! resting liquidity.  The design mirrors the approach used by the npz replay
+//! in `anera/venue`: an initial snapshot seeds the book, then every diff is
+//! applied via [`Exchange::replay_depth`] which clears enough liquidity on
+//! both sides to keep the book consistent before posting the new level.
+//!
+//! This module is source-agnostic — a feeder that pulls events off a Binance,
+//! Hyperliquid, or any other WebSocket (or reads them from disk) can convert
+//! its updates into [`LiveBookEvent`] and everything else falls into place.
+use crate::{
+    exchange::Exchange,
+    types::{BookLevel, Market, Side},
+    DEFAULT_ACCOUNT,
+};
+use rust_decimal::Decimal;
+use std::sync::Arc;
+use tokio::{
+    sync::{mpsc, RwLock},
+    task::JoinHandle,
+};
+use tracing::{error, info, warn};
+
+/// How many levels of book depth a subscription keeps populated. Real feeds
+/// often publish dozens of levels but the mock only needs the top of book
+/// for meaningful routing; everything below that is wasted work.
+pub const DEFAULT_MAX_DEPTH: usize = 20;
+
+/// One event flowing from a live feeder into the mock exchange.
+#[derive(Debug, Clone)]
+pub enum LiveBookEvent {
+    /// Full replacement of the visible book — the exchange clears existing
+    /// resting liquidity from `DEFAULT_ACCOUNT` for the market and repopulates
+    /// it from the levels supplied. `bids` must be sorted best-first (highest
+    /// price first) and `asks` worst-last (lowest price first) so that the
+    /// top of book aligns with slot 0 of each vector.
+    Snapshot {
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    },
+    /// Price-level delta. `size == 0` means "remove the level at `price`".
+    Depth {
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+    },
+    /// Perp funding rate update. Silently ignored for spot markets.
+    FundingRate { rate: Decimal },
+}
+
+/// A single market's live feed: the market it describes, the maximum depth
+/// the mock will honour, and the receiver the driver pushes events to.
+pub struct LiveBookFeed {
+    pub market: Market,
+    pub max_depth: usize,
+    pub rx: mpsc::UnboundedReceiver<LiveBookEvent>,
+}
+
+impl LiveBookFeed {
+    pub fn new(market: Market, rx: mpsc::UnboundedReceiver<LiveBookEvent>) -> Self {
+        Self {
+            market,
+            max_depth: DEFAULT_MAX_DEPTH,
+            rx,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+}
+
+/// Spawn a task that owns the receiver and applies every event to `exchange`
+/// until the sender is dropped. The handle resolves when the feed ends.
+pub fn spawn_live_replay(
+    exchange: Arc<RwLock<Exchange>>,
+    feed: LiveBookFeed,
+) -> JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(run_live_replay(exchange, feed))
+}
+
+/// Drive the replay loop inline. Exposed separately from [`spawn_live_replay`]
+/// for callers that want to own the task themselves (e.g. integration tests).
+pub async fn run_live_replay(
+    exchange: Arc<RwLock<Exchange>>,
+    feed: LiveBookFeed,
+) -> anyhow::Result<()> {
+    let LiveBookFeed {
+        market,
+        max_depth,
+        mut rx,
+    } = feed;
+
+    info!(%market, max_depth, "starting live replay");
+
+    while let Some(event) = rx.recv().await {
+        let mut exchange = exchange.write().await;
+        match event {
+            LiveBookEvent::Snapshot { bids, asks } => {
+                let bids = bids.into_iter().take(max_depth).collect::<Vec<_>>();
+                let asks = asks.into_iter().take(max_depth).collect::<Vec<_>>();
+                if let Err(err) = exchange.resync_live_market(&market, &bids, &asks) {
+                    error!(%market, ?err, "failed to apply live snapshot");
+                }
+            }
+            LiveBookEvent::Depth { side, price, size } => {
+                if price.is_zero() && size.is_zero() {
+                    continue;
+                }
+                if let Err(err) = exchange.replay_depth(&market, side, price, size) {
+                    warn!(%market, ?err, "failed to replay depth update");
+                }
+            }
+            LiveBookEvent::FundingRate { rate } => {
+                if let Err(err) = exchange.set_funding(market.clone(), rate) {
+                    warn!(%market, ?err, "failed to apply funding update");
+                }
+            }
+        }
+    }
+
+    info!(%market, "live replay feed closed");
+    Ok(())
+}
+
+/// Default account under which all replayed resting liquidity is posted.
+/// The mock exchange gives this account effectively-infinite balances so the
+/// book can be populated without per-fill accounting.
+pub const REPLAY_ACCOUNT: &str = DEFAULT_ACCOUNT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn level(price: Decimal, size: Decimal) -> BookLevel {
+        BookLevel { price, size }
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_depth_events_update_the_book() {
+        let (exchange, _rx) = Exchange::new(Default::default());
+        let exchange = Arc::new(RwLock::new(exchange));
+
+        let market: Market = "ETH/USDC-perp".parse().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<LiveBookEvent>();
+        let feed = LiveBookFeed::new(market.clone(), rx).with_max_depth(3);
+
+        let replay = spawn_live_replay(exchange.clone(), feed);
+
+        tx.send(LiveBookEvent::Snapshot {
+            bids: vec![
+                level(dec!(2999), dec!(1)),
+                level(dec!(2998), dec!(2)),
+                level(dec!(2997), dec!(3)),
+            ],
+            asks: vec![
+                level(dec!(3001), dec!(1)),
+                level(dec!(3002), dec!(2)),
+                level(dec!(3003), dec!(3)),
+            ],
+        })
+        .unwrap();
+
+        tx.send(LiveBookEvent::Depth {
+            side: Side::Buy,
+            price: dec!(2999),
+            size: dec!(5),
+        })
+        .unwrap();
+
+        drop(tx);
+        replay.await.unwrap().unwrap();
+
+        let exchange = exchange.read().await;
+        let book = exchange
+            .state
+            .engine
+            .get_book_data(&market, chrono::Utc::now(), 5)
+            .expect("market populated");
+
+        assert_eq!(book.levels[0][0].price, dec!(2999));
+        assert_eq!(book.levels[0][0].size, dec!(5));
+        assert_eq!(book.levels[1][0].price, dec!(3001));
+    }
+
+    #[tokio::test]
+    async fn snapshot_wipes_stale_replay_levels() {
+        let (exchange, _rx) = Exchange::new(Default::default());
+        let exchange = Arc::new(RwLock::new(exchange));
+
+        let market: Market = "BTC/USDC-perp".parse().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<LiveBookEvent>();
+        let feed = LiveBookFeed::new(market.clone(), rx);
+        let replay = spawn_live_replay(exchange.clone(), feed);
+
+        tx.send(LiveBookEvent::Snapshot {
+            bids: vec![level(dec!(100), dec!(1))],
+            asks: vec![level(dec!(110), dec!(1))],
+        })
+        .unwrap();
+
+        tx.send(LiveBookEvent::Snapshot {
+            bids: vec![level(dec!(200), dec!(1))],
+            asks: vec![level(dec!(210), dec!(1))],
+        })
+        .unwrap();
+
+        drop(tx);
+        replay.await.unwrap().unwrap();
+
+        let exchange = exchange.read().await;
+        let book = exchange
+            .state
+            .engine
+            .get_book_data(&market, chrono::Utc::now(), 5)
+            .unwrap();
+
+        assert_eq!(book.levels[0].len(), 1);
+        assert_eq!(book.levels[0][0].price, dec!(200));
+        assert_eq!(book.levels[1].len(), 1);
+        assert_eq!(book.levels[1][0].price, dec!(210));
+    }
+}
