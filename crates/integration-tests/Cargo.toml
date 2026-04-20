@@ -15,6 +15,7 @@ workspace = true
 anyhow.workspace = true
 binance-perp.workspace = true
 binance-spot.workspace = true
+chrono.workspace = true
 hyperliquid.workspace = true
 mock-exchange.workspace = true
 mock-exchange-adapter.workspace = true

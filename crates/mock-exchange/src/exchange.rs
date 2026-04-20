@@ -1,7 +1,7 @@
 use crate::{
     engine::MatchingEngine,
     types::{
-        Account, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
+        Account, BookLevel, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
         LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType, PlaceOrder,
         Position, Side, TimeInForce,
     },
@@ -610,6 +610,158 @@ impl Exchange {
         }
 
         self.send_with_latency(ExchangeEvent::FundingRate(market, funding));
+
+        Ok(())
+    }
+
+    /// Ensure `DEFAULT_ACCOUNT` has effectively-unbounded reserves of both
+    /// sides of `market` so it can post resting liquidity on behalf of a
+    /// replay feed without ever tripping the balance checks.
+    fn top_up_replay_balances(&mut self, market: &Market) {
+        let half = Decimal::MAX / Decimal::TWO;
+        self.set_balance(DEFAULT_ACCOUNT.to_string(), market.base.clone(), half);
+        self.set_balance(DEFAULT_ACCOUNT.to_string(), market.quote.clone(), half);
+    }
+
+    /// Cancel every resting order owned by `DEFAULT_ACCOUNT` in `market` —
+    /// the replay-account sweep that precedes a snapshot refresh.
+    fn clear_replay_orders(&mut self, market: &Market) {
+        let open: Vec<u64> = self
+            .state
+            .accounts
+            .get(DEFAULT_ACCOUNT)
+            .map(|account| {
+                self.state
+                    .engine
+                    .collect_open_orders_clone_for_market(market, &account.open_orders)
+                    .into_iter()
+                    .map(|order| order.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for order_id in open {
+            self.cancel_order(DEFAULT_ACCOUNT, order_id);
+        }
+    }
+
+    /// Resync a market's book to match a snapshot of bids and asks, posted
+    /// by `DEFAULT_ACCOUNT`. Any existing replay-account liquidity in the
+    /// market is cancelled first so repeated snapshots don't stack.
+    pub fn resync_live_market(
+        &mut self,
+        market: &Market,
+        bids: &[BookLevel],
+        asks: &[BookLevel],
+    ) -> Result<()> {
+        self.top_up_replay_balances(market);
+        self.clear_replay_orders(market);
+
+        for bid in bids {
+            if bid.price.is_zero() || bid.size.is_zero() {
+                continue;
+            }
+            let order = PlaceOrder {
+                account: DEFAULT_ACCOUNT.to_string(),
+                side: Side::Buy,
+                order_type: OrderType::Limit {
+                    price: bid.price,
+                    tif: TimeInForce::Gtc,
+                },
+                quantity: bid.size,
+                cloid: None,
+            };
+            self.execute_order(market, order)?;
+        }
+
+        for ask in asks {
+            if ask.price.is_zero() || ask.size.is_zero() {
+                continue;
+            }
+            let order = PlaceOrder {
+                account: DEFAULT_ACCOUNT.to_string(),
+                side: Side::Sell,
+                order_type: OrderType::Limit {
+                    price: ask.price,
+                    tif: TimeInForce::Gtc,
+                },
+                quantity: ask.size,
+                cloid: None,
+            };
+            self.execute_order(market, order)?;
+        }
+
+        Ok(())
+    }
+
+    /// Apply a single live depth delta: replace the level at `(side, price)`
+    /// with `size` units. The implementation mirrors the approach used by the
+    /// npz replay in `anera/venue`: it first sweeps any liquidity that would
+    /// cross the new level on the opposite side, then wipes same-side
+    /// liquidity at-or-inside-of the target price, and finally posts the new
+    /// resting order. `size == 0` is a pure removal and skips the final post.
+    pub fn replay_depth(
+        &mut self,
+        market: &Market,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+    ) -> Result<()> {
+        let reversed_side = side.reverse();
+
+        let same_book_liquidity = self
+            .state
+            .engine
+            .available_liquidity_until_price(market, side, price);
+        let other_book_liquidity = self
+            .state
+            .engine
+            .available_liquidity_until_price(market, reversed_side, price);
+
+        self.top_up_replay_balances(market);
+
+        let mut orders: Vec<PlaceOrder> = Vec::new();
+
+        if let Some(other_book_qty) = other_book_liquidity {
+            if other_book_qty > Decimal::ZERO {
+                orders.push(PlaceOrder {
+                    side,
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    order_type: OrderType::Market,
+                    quantity: other_book_qty,
+                    cloid: None,
+                });
+            }
+        }
+
+        if let Some(same_book_qty) = same_book_liquidity {
+            if same_book_qty > Decimal::ZERO {
+                orders.push(PlaceOrder {
+                    side: reversed_side,
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    order_type: OrderType::Market,
+                    quantity: same_book_qty,
+                    cloid: None,
+                });
+            }
+        }
+
+        if !price.is_zero() && !size.is_zero() {
+            orders.push(PlaceOrder {
+                side,
+                account: DEFAULT_ACCOUNT.to_string(),
+                order_type: OrderType::Limit {
+                    price,
+                    tif: TimeInForce::Gtc,
+                },
+                quantity: size,
+                cloid: None,
+            });
+        }
+
+        for order in orders {
+            self.execute_order(market, order)?;
+        }
 
         Ok(())
     }

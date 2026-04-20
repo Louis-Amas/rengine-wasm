@@ -1,4 +1,5 @@
 use crate::{
+    public::BookDepthUpdate,
     types::{HyperliquidTrades, L2Book},
     ws::{ExtraData, Message},
 };
@@ -10,13 +11,14 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{error, warn};
 
 pub(crate) struct HyperLiquidPublicStreamer {
     venue: Venue,
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
+    depth_tx: Option<UnboundedSender<BookDepthUpdate>>,
 }
 
 impl HyperLiquidPublicStreamer {
@@ -29,7 +31,16 @@ impl HyperLiquidPublicStreamer {
             venue,
             changes_tx,
             registry,
+            depth_tx: None,
         }
+    }
+
+    pub(crate) fn with_depth_channel(
+        mut self,
+        depth_tx: UnboundedSender<BookDepthUpdate>,
+    ) -> Self {
+        self.depth_tx = Some(depth_tx);
+        self
     }
 
     fn handle_book_message(&self, l2: L2Book) -> Result<()> {
@@ -50,15 +61,43 @@ impl HyperLiquidPublicStreamer {
                 size: a.sz,
             })
             .ok_or_else(|| anyhow::anyhow!("empty asks"))?;
-        let upd = TopBookUpdate { top_bid, top_ask };
+        let upd = TopBookUpdate {
+            top_bid: top_bid.clone(),
+            top_ask: top_ask.clone(),
+        };
         let key = VenueBookKey {
             venue: self.venue.clone(),
-            instrument: l2.data.coin,
+            instrument: l2.data.coin.clone(),
         };
 
         let sender = self.registry.get_sender(key.clone());
         if let Err(e) = sender.send(upd) {
             warn!("Failed to send TopBookUpdate for {:?}: {:?}", key, e);
+        }
+
+        if let Some(depth_tx) = &self.depth_tx {
+            let bids_out = bids
+                .into_iter()
+                .map(|b| Level {
+                    price: b.px,
+                    size: b.sz,
+                })
+                .collect();
+            let asks_out = asks
+                .into_iter()
+                .map(|a| Level {
+                    price: a.px,
+                    size: a.sz,
+                })
+                .collect();
+            let update = BookDepthUpdate {
+                key: key.clone(),
+                bids: bids_out,
+                asks: asks_out,
+            };
+            if depth_tx.send(update).is_err() {
+                warn!("depth channel closed for {:?}", key);
+            }
         }
         Ok(())
     }

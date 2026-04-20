@@ -8,13 +8,24 @@ use crate::{
 };
 use anyhow::Result;
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
-use rengine_types::{Mapping, Venue};
+use rengine_types::{Level, Mapping, Venue, VenueBookKey};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
 };
 use tracing::info;
+
+/// Full-depth order book frame emitted by the public WS streamer when a
+/// depth channel has been attached (see
+/// [`HyperLiquidPublic::new_with_depth`]). Bids are best-first, asks are
+/// best-first — both vectors start at the top of book.
+#[derive(Clone, Debug)]
+pub struct BookDepthUpdate {
+    pub key: VenueBookKey,
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+}
 
 pub struct HyperLiquidPublic {
     pub http: HyperLiquidPublicReader,
@@ -28,6 +39,31 @@ impl HyperLiquidPublic {
         changes_tx: ChangesTx,
         mapping: Mapping,
         registry: Arc<TopBookRegistry>,
+    ) -> Self {
+        Self::build(venue, config, changes_tx, mapping, registry, None)
+    }
+
+    /// Same as [`HyperLiquidPublic::new`] but additionally forwards the full
+    /// L2 book for every subscribed market through `depth_tx`. Callers that
+    /// only need top-of-book should keep using [`new`](Self::new).
+    pub fn new_with_depth(
+        venue: Venue,
+        config: HyperLiquidPublicConfig,
+        changes_tx: ChangesTx,
+        mapping: Mapping,
+        registry: Arc<TopBookRegistry>,
+        depth_tx: mpsc::UnboundedSender<BookDepthUpdate>,
+    ) -> Self {
+        Self::build(venue, config, changes_tx, mapping, registry, Some(depth_tx))
+    }
+
+    fn build(
+        venue: Venue,
+        config: HyperLiquidPublicConfig,
+        changes_tx: ChangesTx,
+        mapping: Mapping,
+        registry: Arc<TopBookRegistry>,
+        depth_tx: Option<mpsc::UnboundedSender<BookDepthUpdate>>,
     ) -> Self {
         let (_, outcoming_message_rx) =
             mpsc::unbounded_channel::<(WsHyperliquidMessage, Option<ExtraData>)>();
@@ -62,8 +98,11 @@ impl HyperLiquidPublic {
         );
         let ws_run_handle = tokio::spawn(ws_client.run());
 
-        let streamer_reader =
+        let mut streamer_reader =
             HyperLiquidPublicStreamer::new(venue.clone(), changes_tx.clone(), registry);
+        if let Some(depth_tx) = depth_tx {
+            streamer_reader = streamer_reader.with_depth_channel(depth_tx);
+        }
 
         let handle_connection_handle =
             tokio::spawn(streamer_reader.handle_connection(incoming_msgs_rx));

@@ -4282,6 +4282,7 @@ dependencies = [
  "anyhow",
  "binance-perp",
  "binance-spot",
+ "chrono",
  "hyperliquid",
  "mock-exchange",
  "mock-exchange-adapter",
@@ -4818,6 +4819,7 @@ name = "mock-exchange"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "futures-util",
@@ -4842,6 +4844,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "hyperliquid",
  "mock-exchange",
  "rengine-interfaces",
  "rengine-non-wasm-types",
