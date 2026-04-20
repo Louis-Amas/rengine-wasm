@@ -4,6 +4,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceContractSymbol {
+    pub symbol: String,
     pub base_asset: String,
     pub quote_asset: String,
     pub filters: Vec<SymbolFilter>,

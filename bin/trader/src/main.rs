@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
 
     let config_path =
         env::var("RENGINE_CONFIG").unwrap_or_else(|_| "config/config.toml".to_string());
-    let config = Config::config_from_file(&config_path)?;
+    let config = Config::load(&config_path).await?;
     let http_addr = format!("0.0.0.0:{}", config.http_api_port);
 
     let mcp_port = config.mcp_port;

@@ -1,12 +1,17 @@
 use alloy::primitives::Address;
 use anyhow::Result;
-use binance_perp::{BinancePerpConfig, BinancePerpPublicConfig};
-use binance_spot::{BinanceSpotConfig, BinanceSpotPublicConfig};
+use binance_perp::{
+    public::http::HttpClient as BinancePerpHttpClient, BinancePerpConfig, BinancePerpPublicConfig,
+};
+use binance_spot::{
+    public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
+};
 use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig};
 use rengine_types::{Account, EvmAccount, MappingInner, Venue};
 use rengine_utils::duration_serde;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
+use tracing::{info, warn};
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct ClickHouseConfig {
@@ -124,6 +129,143 @@ impl Config {
         let config = toml::from_str::<Self>(&toml_str)?;
         Ok(config)
     }
+
+    /// Parse a config file and auto-populate missing per-venue mappings by
+    /// hitting each reader's public metadata endpoint. User-specified entries
+    /// always win over discovery.
+    ///
+    /// Every configured reader whose venue has no existing mapping gets its
+    /// default fetched from the exchange. Venues that already have entries
+    /// only get `token_mapping` aliases backfilled from their instrument
+    /// declarations — discovery isn't re-run in that case.
+    pub async fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let mut config = Self::config_from_file(path)?;
+        config.resolve_mappings().await;
+        Ok(config)
+    }
+
+    /// Run auto-discovery against each configured reader that doesn't
+    /// already have a mapping. Never fails the whole config load — if an
+    /// exchange is unreachable, that venue is simply left unmapped and the
+    /// failure is logged.
+    pub async fn resolve_mappings(&mut self) {
+        for (venue, reader) in &self.readers {
+            if !self.mappings.is_empty_for(venue) {
+                continue;
+            }
+            info!(%venue, "no mapping configured — discovering from exchange");
+            let discovered = match reader {
+                ReaderExchangeConfig::Hyperliquid(_) => {
+                    hyperliquid::discover_mapping(venue.clone())
+                        .await
+                        .map(|(mapping, _index)| mapping)
+                }
+                ReaderExchangeConfig::BinanceSpot(_) => {
+                    BinanceSpotHttpClient::default()
+                        .discover_mapping(venue.clone())
+                        .await
+                }
+                ReaderExchangeConfig::BinancePerp(_) => {
+                    BinancePerpHttpClient::default()
+                        .discover_mapping(venue.clone())
+                        .await
+                }
+            };
+            match discovered {
+                Ok(fragment) => self.mappings.merge(fragment),
+                Err(err) => warn!(%venue, ?err, "mapping discovery failed — continuing without defaults"),
+            }
+        }
+
+        // Fill in obvious uppercase→lowercase token aliases for any venue
+        // that was configured manually but didn't list them explicitly.
+        self.mappings.backfill_token_aliases();
+
+        // Translate any human-friendly market `symbol` values in reader
+        // configs (e.g. `"eth/usdc"` or `"eth"`) into the exchange-native
+        // form (e.g. `"@151"`) so downstream code doesn't have to.
+        self.resolve_reader_markets();
+    }
+
+    /// Rewrite reader-config market symbols that aren't native exchange
+    /// keys but do match a discovered instrument by `base/quote` or by
+    /// `base` alone (when unambiguous). Unresolved entries are left as-is
+    /// — the exchange-specific reader will fail fast, which is the right
+    /// behaviour for typos.
+    fn resolve_reader_markets(&mut self) {
+        for (venue, reader) in self.readers.iter_mut() {
+            let Some(instruments) = self.mappings.instrument_mapping().get(venue) else {
+                continue;
+            };
+            // Only Hyperliquid has a user-provided market list; Binance
+            // readers subscribe to whatever's in the mapping directly.
+            if let ReaderExchangeConfig::Hyperliquid(cfg) = reader {
+                for market in cfg.markets.iter_mut() {
+                    // 1) Already native.
+                    let native_key = rengine_types::Instrument::from(market.symbol.as_str());
+                    if instruments.contains_key(&native_key) {
+                        continue;
+                    }
+
+                    // 2) `base/quote` form (case-insensitive).
+                    let needle = market.symbol.to_lowercase();
+                    let by_pair = instruments.iter().find(|(_, d)| {
+                        d.market_type == market.market_type
+                            && format!("{}/{}", d.base, d.quote) == needle
+                    });
+                    if let Some((native, _)) = by_pair {
+                        info!(
+                            %venue,
+                            from = %market.symbol,
+                            to = %native,
+                            "resolved friendly base/quote to native key"
+                        );
+                        market.symbol = native.as_str().into();
+                        continue;
+                    }
+
+                    // 3) `base` alone — only if unambiguous for this
+                    //    market_type. Two pairs with the same base
+                    //    (e.g. UETH/USDC vs UETH/USDH) require an
+                    //    explicit `base/quote`.
+                    let candidates: Vec<_> = instruments
+                        .iter()
+                        .filter(|(_, d)| {
+                            d.market_type == market.market_type
+                                && d.base.as_str() == needle
+                        })
+                        .collect();
+                    match candidates.as_slice() {
+                        [(native, _)] => {
+                            info!(
+                                %venue,
+                                from = %market.symbol,
+                                to = %native,
+                                "resolved friendly base to native key"
+                            );
+                            market.symbol = native.as_str().into();
+                        }
+                        [] => {
+                            warn!(
+                                %venue,
+                                symbol = %market.symbol,
+                                market_type = ?market.market_type,
+                                "market symbol doesn't match any discovered instrument — leaving as-is"
+                            );
+                        }
+                        multi => {
+                            warn!(
+                                %venue,
+                                symbol = %market.symbol,
+                                count = multi.len(),
+                                "market symbol matches several pairs; disambiguate with `base/quote`"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -131,9 +273,76 @@ mod test {
     use super::{Config, ExchangeConfig};
     use crate::ReaderExchangeConfig;
     use alloy::primitives::address;
-    use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, MarketConfig};
-    use rengine_types::{Account, MarketType};
-    use std::time::Duration;
+    use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
+    use rengine_types::{
+        Account, Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue,
+    };
+    use std::{collections::HashMap, time::Duration};
+
+    #[tokio::test]
+    async fn friendly_market_symbols_rewritten_to_native() {
+        // Pre-seed a mapping so `resolve_mappings` skips the network.
+        let venue: Venue = "hyperliquid".into();
+        let mut instruments = HashMap::new();
+        instruments.insert(
+            Instrument::from("@151"),
+            InstrumentDetails {
+                base: Symbol::from("ueth"),
+                quote: Symbol::from("usdc"),
+                market_type: MarketType::Spot,
+            },
+        );
+        instruments.insert(
+            Instrument::from("ETH"),
+            InstrumentDetails {
+                base: Symbol::from("eth"),
+                quote: Symbol::from("usdc"),
+                market_type: MarketType::Perp,
+            },
+        );
+        let mappings = MappingInner::from_venue_parts(venue.clone(), instruments, HashMap::new());
+
+        let mut config = Config {
+            mappings,
+            ..Default::default()
+        };
+        config.readers.insert(
+            venue.clone(),
+            ReaderExchangeConfig::Hyperliquid(HyperLiquidPublicConfig {
+                markets: vec![
+                    MarketConfig {
+                        symbol: "ueth/usdc".into(),
+                        market_type: MarketType::Spot,
+                    },
+                    MarketConfig {
+                        symbol: "eth".into(),
+                        market_type: MarketType::Perp,
+                    },
+                    MarketConfig {
+                        // Already native — should stay.
+                        symbol: "@151".into(),
+                        market_type: MarketType::Spot,
+                    },
+                ],
+                public_exchange_polling_config: Default::default(),
+            }),
+        );
+
+        // Using resolve_mappings directly would try to hit the network for
+        // an empty venue; but our mapping isn't empty so the discovery path
+        // is skipped and only the rewrite + token backfill runs.
+        config.resolve_mappings().await;
+
+        let ReaderExchangeConfig::Hyperliquid(resolved) = &config.readers[&venue] else {
+            panic!("wrong variant");
+        };
+        let symbols: Vec<_> = resolved
+            .markets
+            .iter()
+            .map(|m| m.symbol.as_str().to_string())
+            .collect();
+        assert_eq!(symbols, vec!["@151", "ETH", "@151"]);
+    }
 
     #[test]
     fn test_read_config_from_toml() {

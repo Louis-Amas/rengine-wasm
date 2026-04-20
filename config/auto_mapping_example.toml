@@ -1,0 +1,31 @@
+# Example config using exchange mapping auto-discovery.
+#
+# Users no longer have to hand-write `[instrument_mapping.<venue>]` and
+# `[token_mapping.<venue>]` for CEX readers — rengine hits each reader's
+# public metadata endpoint at startup and populates defaults:
+#   - binance-spot: /api/v3/exchangeInfo
+#   - binance-perp: /fapi/v1/exchangeInfo
+#   - hyperliquid:  /info  (meta + spotMeta)
+#
+# Anything you *do* declare in this file still wins over discovery, so
+# targeted overrides (e.g. pinning an odd-named pair) remain possible.
+
+[db]
+duckDbPath = ":memory:"
+
+[readers.binance-spot]
+type = "binance_spot"
+
+[readers.binance-perp]
+type = "binance_perp"
+
+[readers.hyperliquid]
+type = "hyperliquid"
+
+# Optional manual overrides — discovery would fill these in automatically,
+# but leaving an example here shows the pattern still works:
+#
+# [instrument_mapping.binance-spot.ETHUSDT]
+# base = "eth"
+# quote = "usdt"
+# marketType = "spot"

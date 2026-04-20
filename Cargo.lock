@@ -4280,6 +4280,9 @@ name = "integration-tests"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "binance-perp",
+ "binance-spot",
+ "hyperliquid",
  "mock-exchange",
  "mock-exchange-adapter",
  "parking_lot",
@@ -4293,6 +4296,7 @@ dependencies = [
  "rust_decimal_macros",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -4847,19 +4851,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
-]
-
-[[package]]
-name = "mock-exchange-bin"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "mock-exchange",
- "rust_decimal",
- "rust_decimal_macros",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -6086,7 +6077,9 @@ dependencies = [
  "rengine-types",
  "rengine-utils",
  "serde",
+ "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -6224,6 +6217,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "hex",
+ "humantime",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

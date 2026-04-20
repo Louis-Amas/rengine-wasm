@@ -42,6 +42,20 @@ pub struct OrderResponse {
     pub id: u64,
 }
 
+async fn list_markets(
+    Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
+) -> Json<Vec<Market>> {
+    let exchange = exchange.read().await;
+    let markets: Vec<Market> = exchange
+        .state
+        .engine
+        .markets
+        .keys()
+        .cloned()
+        .collect();
+    Json(markets)
+}
+
 async fn get_orderbook(
     Path((market_type, base, quote)): Path<(String, String, String)>,
     Query(params): Query<GetBookParams>,
@@ -186,6 +200,7 @@ impl HttpServer {
         latency_config: Arc<RwLock<LatencyConfig>>,
     ) -> Result<()> {
         let app = Router::new()
+            .route("/markets", get(list_markets))
             .route(
                 "/{market_type}/{base}/{quote}/orderbook",
                 get(get_orderbook),

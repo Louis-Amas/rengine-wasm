@@ -6,7 +6,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{Action, Mapping, MarketSpec, MarketType, Symbol, Venue, VenueBookKey};
+use rengine_types::{
+    Action, Instrument, InstrumentDetails, Mapping, MappingInner, MarketSpec, MarketType, Symbol,
+    Venue, VenueBookKey,
+};
 use rengine_utils::http::RequestExt;
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -95,6 +98,43 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
+    /// Discover the default instrument + token mapping for Binance Perp.
+    ///
+    /// Every TRADING perpetual from `/fapi/v1/exchangeInfo` becomes an
+    /// [`InstrumentDetails`] keyed by its native symbol (e.g. `ETHUSDT`)
+    /// with lowercased base/quote + uppercase→lowercase token aliases.
+    pub async fn discover_mapping(&self, venue: Venue) -> Result<MappingInner> {
+        let info = self.exchange_info().await?;
+        let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
+        let mut tokens: HashMap<Symbol, Symbol> = HashMap::new();
+
+        for sym in info.symbols {
+            if sym.contract_type != ContractType::Perpetual || sym.status != ContractStatus::Trading
+            {
+                continue;
+            }
+
+            let base = sym.base_asset.to_lowercase();
+            let quote = sym.quote_asset.to_lowercase();
+            let details = InstrumentDetails {
+                base: Symbol::from(base.as_str()),
+                quote: Symbol::from(quote.as_str()),
+                market_type: MarketType::Perp,
+            };
+            instruments.insert(Instrument::from(sym.symbol.as_str()), details);
+            tokens.insert(
+                Symbol::from(sym.base_asset.as_str()),
+                Symbol::from(base.as_str()),
+            );
+            tokens.insert(
+                Symbol::from(sym.quote_asset.as_str()),
+                Symbol::from(quote.as_str()),
+            );
+        }
+
+        Ok(MappingInner::from_venue_parts(venue, instruments, tokens))
+    }
+
     pub async fn all_market_specs(&self) -> Result<Vec<(Symbol, MarketSpec)>> {
         let info = self.exchange_info().await?;
         let mut specs = Vec::new();
@@ -125,7 +165,7 @@ impl HttpClient {
                 let size_decimals: u32 = qty_step_size.normalize().scale();
 
                 let spec = MarketSpec {
-                    symbol: sym.base_asset.clone().into(), // Using coin name as symbol for perps, similar to Hyperliquid
+                    symbol: Symbol::from(sym.symbol.as_str()),
                     size_decimals,
                     min_size: qty_step_size,
                     size_increment: qty_step_size,
@@ -134,10 +174,10 @@ impl HttpClient {
                     price_increment: price_tick_size,
                     contract_size: Decimal::ONE,
                     market_type: MarketType::Perp,
-                    max_leverage: None, // Binance API doesn't return max leverage in exchangeInfo easily without auth?
+                    max_leverage: None,
                     min_notional: Some(min_notional),
                 };
-                specs.push((sym.base_asset.into(), spec));
+                specs.push((Symbol::from(sym.symbol.as_str()), spec));
             }
         }
 
@@ -167,7 +207,6 @@ impl PublicExchangeReader for BinancePerpPublicReader {
             Ok(specs) => {
                 let mut actions = Vec::new();
                 for (symbol, mut spec) in specs {
-                    let symbol = format!("{}USDT", symbol).into();
                     if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
                         let mapped_symbol = details.key();
                         let key = VenueBookKey {

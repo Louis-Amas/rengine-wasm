@@ -6,12 +6,45 @@ use crate::{
 use anyhow::{anyhow, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
+
+mod option_duration_serde {
+    //! Serde adapter for `Option<Duration>` round-tripping via humantime
+    //! strings (`"2s"`, `"5m"`), so polling-interval TOML stays readable.
+    //! Inlined here because `rengine-types` can't depend on `rengine-utils`
+    //! (cycle via `rengine-metrics`).
+    use super::{DeError, Deserialize, Deserializer, Duration, Serializer};
+
+    pub(super) fn serialize<S>(
+        duration: &Option<Duration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match duration {
+            Some(d) => {
+                let s = humantime::format_duration(*d).to_string();
+                serializer.serialize_some(&s)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s: Option<String> = Option::deserialize(deserializer)?;
+        s.map(|s| humantime::parse_duration(&s).map_err(DeError::custom))
+            .transpose()
+    }
+}
 
 /// Market specification containing contract size, precision, and trading limits.
 /// This information is fetched from exchange APIs and can be used by strategies
@@ -104,9 +137,11 @@ impl InstrumentDetails {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MappingInner {
+    #[serde(default)]
     instrument_mapping: HashMap<Venue, HashMap<Instrument, InstrumentDetails>>,
+    #[serde(default)]
     token_mapping: HashMap<Venue, HashMap<Symbol, Symbol>>,
 
     #[serde(skip)] // not in config files; derived at runtime
@@ -129,43 +164,90 @@ impl MappingInner {
 
         rev
     }
-}
 
-impl Default for MappingInner {
-    fn default() -> Self {
-        // create the details for ETH/USDC spot
-        let details_spot = InstrumentDetails {
-            base: Symbol::from("eth"),
-            quote: Symbol::from("usdc"),
-            market_type: MarketType::Spot,
-        };
-        let inst = details_spot.key();
+    /// True if neither the instrument nor the token map has any entry for
+    /// `venue`. Used by the config loader to decide whether to discover
+    /// defaults from the exchange.
+    pub fn is_empty_for(&self, venue: &Venue) -> bool {
+        let has_inst = self
+            .instrument_mapping
+            .get(venue)
+            .is_some_and(|m| !m.is_empty());
+        let has_tok = self
+            .token_mapping
+            .get(venue)
+            .is_some_and(|m| !m.is_empty());
+        !has_inst && !has_tok
+    }
 
-        let mut inner_map = HashMap::new();
-        inner_map.insert(inst, details_spot);
+    /// Merge `other` into `self`. Entries already present in `self` win —
+    /// this lets user-provided overrides sit on top of exchange-discovered
+    /// defaults.
+    pub fn merge(&mut self, other: Self) {
+        for (venue, instruments) in other.instrument_mapping {
+            let entry = self.instrument_mapping.entry(venue).or_default();
+            for (key, details) in instruments {
+                entry.entry(key).or_insert(details);
+            }
+        }
+        for (venue, tokens) in other.token_mapping {
+            let entry = self.token_mapping.entry(venue).or_default();
+            for (key, value) in tokens {
+                entry.entry(key).or_insert(value);
+            }
+        }
+        self.reverse_instrument_mapping =
+            Self::build_reverse_mapping(&self.instrument_mapping);
+    }
 
-        let details_perp = InstrumentDetails {
-            base: Symbol::from("eth"),
-            quote: Symbol::from("usdc"),
-            market_type: MarketType::Perp,
-        };
-        let inst = details_perp.key();
-        inner_map.insert(inst, details_perp);
+    /// For every `(base, quote)` pair referenced by an instrument on `venue`,
+    /// add identity and uppercase→lower-form token aliases that aren't
+    /// already present. This covers the common exchange pattern where
+    /// balances come back as `USDC` while the rest of rengine carries
+    /// `usdc`.
+    pub fn backfill_token_aliases(&mut self) {
+        let instruments = self.instrument_mapping.clone();
+        for (venue, mapping) in instruments {
+            let slot = self.token_mapping.entry(venue).or_default();
+            for details in mapping.values() {
+                for symbol in [&details.base, &details.quote] {
+                    slot.entry(symbol.clone()).or_insert_with(|| symbol.clone());
+                    let upper = Symbol::from(symbol.to_uppercase().as_str());
+                    if &upper != symbol {
+                        slot.entry(upper).or_insert_with(|| symbol.clone());
+                    }
+                }
+            }
+        }
+    }
 
-        let mut mapping = HashMap::new();
-        mapping.insert("test".into(), inner_map);
+    pub const fn instrument_mapping(
+        &self,
+    ) -> &HashMap<Venue, HashMap<Instrument, InstrumentDetails>> {
+        &self.instrument_mapping
+    }
 
+    pub const fn token_mapping(&self) -> &HashMap<Venue, HashMap<Symbol, Symbol>> {
+        &self.token_mapping
+    }
+
+    /// Build an instrument+token fragment for a single venue. The main
+    /// use case is an exchange's discovery code assembling the mapping it
+    /// wants to publish before it's merged into the config.
+    pub fn from_venue_parts(
+        venue: Venue,
+        instruments: HashMap<Instrument, InstrumentDetails>,
+        tokens: HashMap<Symbol, Symbol>,
+    ) -> Self {
+        let mut instrument_mapping = HashMap::new();
+        instrument_mapping.insert(venue.clone(), instruments);
         let mut token_mapping = HashMap::new();
-        let mut inner_map_token = HashMap::new();
-        token_mapping.insert("ETH".into(), "eth".into());
-
-        inner_map_token.insert("test".into(), token_mapping);
-
+        token_mapping.insert(venue, tokens);
+        let reverse_instrument_mapping = Self::build_reverse_mapping(&instrument_mapping);
         Self {
-            token_mapping: inner_map_token,
-
-            reverse_instrument_mapping: Self::build_reverse_mapping(&mapping),
-            instrument_mapping: mapping,
+            instrument_mapping,
+            token_mapping,
+            reverse_instrument_mapping,
         }
     }
 }
@@ -226,15 +308,21 @@ impl Mapping {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateExchangePollingConfig {
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_open_orders_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_positions_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_balances_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_trades_interval: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicExchangePollingConfig {
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_book_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_funding_interval: Option<Duration>,
 }
 
