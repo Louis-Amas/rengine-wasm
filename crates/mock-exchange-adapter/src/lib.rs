@@ -8,11 +8,13 @@
 
 pub mod adapter;
 pub mod conversions;
+pub mod live_source;
 
 pub use adapter::{
     MockExchangeAdapter, MockExchangeBoundExecutor, MockExchangeExecutor,
     MockExchangePrivateReader, MockExchangePublicReader, SubscriptionSpec,
 };
+pub use live_source::HyperliquidLiveSource;
 
 use anyhow::Result;
 use mock_exchange::client::ExchangeClient;

@@ -8,14 +8,16 @@
 //! applied via [`Exchange::replay_depth`] which clears enough liquidity on
 //! both sides to keep the book consistent before posting the new level.
 //!
-//! This module is source-agnostic — a feeder that pulls events off a Binance,
-//! Hyperliquid, or any other WebSocket (or reads them from disk) can convert
-//! its updates into [`LiveBookEvent`] and everything else falls into place.
+//! Feeders implement the [`LiveBookSource`] trait — one concrete impl per
+//! external venue — so a Binance, Hyperliquid, or npz-replay driver all
+//! plug into the mock exchange the same way.
 use crate::{
     exchange::Exchange,
     types::{BookLevel, Market, Side},
     DEFAULT_ACCOUNT,
 };
+use anyhow::Result;
+use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::sync::Arc;
 use tokio::{
@@ -132,6 +134,34 @@ pub async fn run_live_replay(
 /// The mock exchange gives this account effectively-infinite balances so the
 /// book can be populated without per-fill accounting.
 pub const REPLAY_ACCOUNT: &str = DEFAULT_ACCOUNT;
+
+/// A driver for one or more live markets — an external exchange connector,
+/// an npz replayer, or any other source that can be coaxed into producing
+/// [`LiveBookEvent`]s per market.
+///
+/// `connect` must return one [`LiveBookFeed`] per market it intends to
+/// maintain. Any background tasks the source spawns (WebSocket loops,
+/// reconnect handlers, etc.) should be kept alive via [`LiveSourceHandles`]
+/// so the mock exchange can tear them down alongside the replay tasks.
+#[async_trait]
+pub trait LiveBookSource: Send {
+    /// Connect to the upstream venue and return the per-market feeds plus
+    /// the handles that keep the connection alive.
+    async fn connect(self: Box<Self>) -> Result<LiveSourceConnection>;
+}
+
+/// Everything a source needs to hand back so the mock exchange can drive
+/// the feeds and later tear everything down.
+pub struct LiveSourceConnection {
+    pub feeds: Vec<LiveBookFeed>,
+    pub handles: Vec<JoinHandle<Result<()>>>,
+}
+
+impl LiveSourceConnection {
+    pub fn new(feeds: Vec<LiveBookFeed>, handles: Vec<JoinHandle<Result<()>>>) -> Self {
+        Self { feeds, handles }
+    }
+}
 
 #[cfg(test)]
 mod tests {
