@@ -69,26 +69,19 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
         let base = base_tok.name.to_lowercase();
         let quote = quote_tok.name.to_lowercase();
 
-        // Hyperliquid exposes most spot pairs under an `@N` pseudo-name —
-        // only `PURR/USDC` and a few others have human-readable tickers.
-        // Key the instrument by whichever the exchange gave us so that
-        // signed orders, WS subscriptions and `l2_snapshot` calls all line
-        // up, but also register a `base/quote` alias so configs can refer
-        // to the pair in a readable way.
+        // Key the instrument by exactly what Hyperliquid returns. Using
+        // two keys for the same pair (e.g. `@151` + `ueth/usdc`) would
+        // double-subscribe in the public reader *and* make reverse-lookup
+        // from `InstrumentDetails::key()` nondeterministic — the user's
+        // config can still override the native key if they want a
+        // prettier in-engine form.
         let native = Instrument::from(market.name.as_str());
         let details = InstrumentDetails {
             base: Symbol::from(base.as_str()),
             quote: Symbol::from(quote.as_str()),
             market_type: MarketType::Spot,
         };
-        instruments.insert(native, details.clone());
-
-        if market.name.starts_with('@') {
-            let alias = format!("{base}/{quote}");
-            instruments
-                .entry(Instrument::from(alias.as_str()))
-                .or_insert(details);
-        }
+        instruments.insert(native, details);
 
         tokens.insert(Symbol::from(base_tok.name.as_str()), Symbol::from(base.as_str()));
         tokens.insert(Symbol::from(quote_tok.name.as_str()), Symbol::from(quote.as_str()));

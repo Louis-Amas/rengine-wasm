@@ -4296,6 +4296,7 @@ dependencies = [
  "rust_decimal_macros",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -6215,6 +6216,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "hex",
+ "humantime",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

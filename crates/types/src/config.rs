@@ -6,12 +6,45 @@ use crate::{
 use anyhow::{anyhow, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
+
+mod option_duration_serde {
+    //! Serde adapter for `Option<Duration>` round-tripping via humantime
+    //! strings (`"2s"`, `"5m"`), so polling-interval TOML stays readable.
+    //! Inlined here because `rengine-types` can't depend on `rengine-utils`
+    //! (cycle via `rengine-metrics`).
+    use super::{DeError, Deserialize, Deserializer, Duration, Serializer};
+
+    pub(super) fn serialize<S>(
+        duration: &Option<Duration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match duration {
+            Some(d) => {
+                let s = humantime::format_duration(*d).to_string();
+                serializer.serialize_some(&s)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s: Option<String> = Option::deserialize(deserializer)?;
+        s.map(|s| humantime::parse_duration(&s).map_err(DeError::custom))
+            .transpose()
+    }
+}
 
 /// Market specification containing contract size, precision, and trading limits.
 /// This information is fetched from exchange APIs and can be used by strategies
@@ -275,15 +308,21 @@ impl Mapping {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateExchangePollingConfig {
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_open_orders_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_positions_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_balances_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_trades_interval: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicExchangePollingConfig {
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_book_interval: Option<Duration>,
+    #[serde(default, with = "option_duration_serde")]
     pub fetch_funding_interval: Option<Duration>,
 }
 

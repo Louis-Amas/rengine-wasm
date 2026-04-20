@@ -57,6 +57,19 @@ async fn dump_hyperliquid_discovery() -> Result<()> {
         );
     }
 
+    println!("\n--- Spot pairs containing 'eth' ---");
+    for (native, details) in spot.iter() {
+        if details.base.as_str().contains("eth") || details.quote.as_str().contains("eth") {
+            println!(
+                "  {:<20} -> base={:<10} quote={:<8} id={:?}",
+                native.as_str(),
+                details.base.as_str(),
+                details.quote.as_str(),
+                index.resolve(native).ok()
+            );
+        }
+    }
+
     println!("\n--- Token alias examples ---");
     for upper in ["BTC", "ETH", "USDC", "PURR", "SOL"] {
         if let Some(v) = tokens.get(&Symbol::from(upper)) {
