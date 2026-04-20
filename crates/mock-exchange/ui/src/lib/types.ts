@@ -99,3 +99,8 @@ export interface AccountMessage<T> {
   account: string;
   message: T;
 }
+
+export interface AccountSummary {
+  account_id: string;
+  balances: Balance[];
+}

@@ -187,7 +187,6 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
             },
         )
         .await?;
-    assert_eq!(maker_oid, 0);
 
     expect_open_order(
         &mut ws,
@@ -209,7 +208,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     assert_eq!(open[0].id, maker_oid);
 
     // Taker market-buys 0.4 BTC
-    client
+    let taker_oid = client
         .place_order(
             market.clone(),
             PlaceOrder {
@@ -222,11 +221,12 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
         )
         .await?;
 
-    // Taker's market order finishes immediately (finished-event first), then trade events, then book
+    // Per trade, events are emitted buyer-first then seller-first: the taker's
+    // Filled + Trade, then the maker's Updated + Trade (partial fill: 1 -> 0.6).
     expect_open_order(
         &mut ws,
         taker,
-        1,
+        taker_oid,
         Side::Buy,
         dec!(30_000),
         dec!(0),
@@ -234,6 +234,16 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     )
     .await?;
     expect_trade(&mut ws, taker, Side::Buy, dec!(30_000), dec!(0.4)).await?;
+    expect_open_order(
+        &mut ws,
+        maker,
+        maker_oid,
+        Side::Sell,
+        dec!(30_000),
+        dec!(0.6),
+        OrderStatus::Updated,
+    )
+    .await?;
     expect_trade(&mut ws, maker, Side::Sell, dec!(30_000), dec!(0.4)).await?;
     expect_book(&mut ws, &market.to_string(), 2).await?;
 

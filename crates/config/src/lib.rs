@@ -6,12 +6,42 @@ use binance_perp::{
 use binance_spot::{
     public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
 };
-use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig};
-use rengine_types::{Account, EvmAccount, MappingInner, Venue};
+use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
+use rengine_types::{
+    db::MarketSelectionDb, Account, EvmAccount, Instrument, MappingInner, MarketType, Venue,
+};
 use rengine_utils::duration_serde;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 use tracing::{info, warn};
+
+/// Reader config for an in-process `mock-exchange`.
+///
+/// The adapter builds a single `MockExchangeAdapter` that owns the WS pump
+/// plus public/private/executor halves. Accounts that trade on this mock are
+/// declared separately under `[exchanges.<venue>|<market_type>|<id>]` with
+/// `type = "mock"`, matching the layout used by hyperliquid and binance.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct MockExchangePublicConfig {
+    /// Base URL of the mock-exchange HTTP API (e.g. `http://mock-exchange:9000`).
+    pub http_url: String,
+    /// URL of the mock-exchange WS stream (e.g. `ws://mock-exchange:9001`).
+    pub ws_url: String,
+    /// Instruments to subscribe to. Each entry is a rengine canonical key
+    /// (`base/quote-market_type`, e.g. `BTC/USDC-spot`). Empty means "no
+    /// subscriptions".
+    #[serde(default)]
+    pub markets: Vec<Instrument>,
+    #[serde(default)]
+    pub public_exchange_polling_config: rengine_types::PublicExchangePollingConfig,
+}
+
+/// Execution-side config for a mock-exchange account. No credentials are
+/// needed — the mock accepts any `account_id` the engine sends. This struct
+/// exists so the serde tag-based parser in [`ExchangeConfig`] recognises
+/// `type = "mock"` accounts.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct MockExchangePrivateConfig {}
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct ClickHouseConfig {
@@ -64,15 +94,40 @@ pub enum ExchangeConfig {
     Hyperliquid(HyperLiquidPrivateConfig),
     BinancePerp(BinancePerpConfig),
     BinanceSpot(BinanceSpotConfig),
+    Mock(MockExchangePrivateConfig),
 }
 
-#[derive(Deserialize, Debug, Serialize)]
+#[derive(Clone, Deserialize, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ReaderExchangeConfig {
     Hyperliquid(HyperLiquidPublicConfig),
     BinanceSpot(BinanceSpotPublicConfig),
     BinancePerp(BinancePerpPublicConfig),
+    Mock(MockExchangePublicConfig),
+}
+
+/// Lightweight kind marker for the UI/API so callers can render venue tabs
+/// without serializing the whole reader config (which may contain
+/// credentials for the private side, though not for readers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    Hyperliquid,
+    BinanceSpot,
+    BinancePerp,
+    Mock,
+}
+
+impl From<&ReaderExchangeConfig> for ReaderKind {
+    fn from(value: &ReaderExchangeConfig) -> Self {
+        match value {
+            ReaderExchangeConfig::Hyperliquid(_) => Self::Hyperliquid,
+            ReaderExchangeConfig::BinanceSpot(_) => Self::BinanceSpot,
+            ReaderExchangeConfig::BinancePerp(_) => Self::BinancePerp,
+            ReaderExchangeConfig::Mock(_) => Self::Mock,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,6 +225,12 @@ impl Config {
                         .discover_mapping(venue.clone())
                         .await
                 }
+                ReaderExchangeConfig::Mock(cfg) => {
+                    // Mock exchange publishes its markets over HTTP. If it
+                    // isn't up yet we just log and skip; the adapter's WS
+                    // pump will retry on its own schedule.
+                    mock_exchange_adapter::discover_mapping(&cfg.http_url, venue.clone()).await
+                }
             };
             match discovered {
                 Ok(fragment) => self.mappings.merge(fragment),
@@ -185,6 +246,67 @@ impl Config {
         // configs (e.g. `"eth/usdc"` or `"eth"`) into the exchange-native
         // form (e.g. `"@151"`) so downstream code doesn't have to.
         self.resolve_reader_markets();
+    }
+
+    /// Overlay persisted market-selection rows onto the in-memory reader
+    /// configs. Per-venue semantics:
+    ///   * Hyperliquid — replaces `markets` wholesale with the DB rows.
+    ///   * Binance spot/perp — sets `markets = Some(<filtered>)` so the WS
+    ///     reader subscribes to that exact subset. Filters by `market_type`
+    ///     so a spot row can't accidentally land in the perp reader.
+    ///
+    /// Venues present in `selection` but absent from `self.readers` are
+    /// logged and skipped. Venues present in `self.readers` without any
+    /// DB row keep whatever the TOML (or defaults) specified.
+    pub fn apply_market_selection(&mut self, selection: &[MarketSelectionDb]) {
+        let mut by_venue: HashMap<Venue, Vec<&MarketSelectionDb>> = HashMap::new();
+        for row in selection {
+            by_venue.entry(row.venue.clone()).or_default().push(row);
+        }
+
+        for (venue, rows) in by_venue {
+            let Some(reader) = self.readers.get_mut(&venue) else {
+                warn!(%venue, count = rows.len(), "market_selection row targets unknown venue — ignored");
+                continue;
+            };
+            match reader {
+                ReaderExchangeConfig::Hyperliquid(cfg) => {
+                    cfg.markets = rows
+                        .iter()
+                        .map(|r| MarketConfig {
+                            symbol: r.instrument.clone(),
+                            market_type: r.market_type,
+                        })
+                        .collect();
+                    info!(%venue, count = cfg.markets.len(), "applied hyperliquid market selection");
+                }
+                ReaderExchangeConfig::BinanceSpot(cfg) => {
+                    let instruments: Vec<_> = rows
+                        .iter()
+                        .filter(|r| r.market_type == MarketType::Spot)
+                        .map(|r| r.instrument.clone())
+                        .collect();
+                    info!(%venue, count = instruments.len(), "applied binance-spot market selection");
+                    cfg.markets = Some(instruments);
+                }
+                ReaderExchangeConfig::BinancePerp(cfg) => {
+                    let instruments: Vec<_> = rows
+                        .iter()
+                        .filter(|r| r.market_type == MarketType::Perp)
+                        .map(|r| r.instrument.clone())
+                        .collect();
+                    info!(%venue, count = instruments.len(), "applied binance-perp market selection");
+                    cfg.markets = Some(instruments);
+                }
+                ReaderExchangeConfig::Mock(cfg) => {
+                    // Mock instrument keys already encode market_type
+                    // (`btc/usdc-spot`) so no extra filter is needed. We
+                    // trust the DB row's `instrument` field verbatim.
+                    cfg.markets = rows.iter().map(|r| r.instrument.clone()).collect();
+                    info!(%venue, count = cfg.markets.len(), "applied mock market selection");
+                }
+            }
+        }
     }
 
     /// Rewrite reader-config market symbols that aren't native exchange
@@ -273,11 +395,155 @@ mod test {
     use super::{Config, ExchangeConfig};
     use crate::ReaderExchangeConfig;
     use alloy::primitives::address;
+    use binance_perp::BinancePerpPublicConfig;
+    use binance_spot::BinanceSpotPublicConfig;
     use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
     use rengine_types::{
-        Account, Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue,
+        db::MarketSelectionDb, Account, Instrument, InstrumentDetails, MappingInner, MarketType,
+        Symbol, Venue,
     };
     use std::{collections::HashMap, time::Duration};
+
+    #[test]
+    fn parse_mock_toml_fixture() {
+        let toml_str = r#"
+[exchanges."mock-exchange|spot|demo"]
+type = "mock"
+
+[exchanges."mock-exchange|perp|demo"]
+type = "mock"
+
+[readers."mock-exchange"]
+type = "mock"
+http_url = "http://mock-exchange:9000"
+ws_url = "ws://mock-exchange:9001"
+markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
+"#;
+
+        let config: Config = toml::from_str(toml_str).expect("parses");
+
+        let venue: Venue = "mock-exchange".into();
+        match &config.readers[&venue] {
+            ReaderExchangeConfig::Mock(cfg) => {
+                assert_eq!(cfg.http_url, "http://mock-exchange:9000");
+                assert_eq!(cfg.ws_url, "ws://mock-exchange:9001");
+                assert_eq!(cfg.markets.len(), 3);
+            }
+            _ => panic!("wrong reader variant"),
+        }
+
+        let spot_acct = Account {
+            venue: venue.clone(),
+            market_type: MarketType::Spot,
+            account_id: "demo".into(),
+        };
+        let perp_acct = Account {
+            venue,
+            market_type: MarketType::Perp,
+            account_id: "demo".into(),
+        };
+        assert!(matches!(
+            config.exchanges.get(&spot_acct),
+            Some(ExchangeConfig::Mock(_))
+        ));
+        assert!(matches!(
+            config.exchanges.get(&perp_acct),
+            Some(ExchangeConfig::Mock(_))
+        ));
+    }
+
+    #[test]
+    fn apply_market_selection_patches_reader_configs() {
+        let mut config = Config::default();
+        let hl: Venue = "hyperliquid".into();
+        let bs: Venue = "binance-spot".into();
+        let bp: Venue = "binance-perp".into();
+
+        config.readers.insert(
+            hl.clone(),
+            ReaderExchangeConfig::Hyperliquid(HyperLiquidPublicConfig::default()),
+        );
+        config.readers.insert(
+            bs.clone(),
+            ReaderExchangeConfig::BinanceSpot(BinanceSpotPublicConfig::default()),
+        );
+        config.readers.insert(
+            bp.clone(),
+            ReaderExchangeConfig::BinancePerp(BinancePerpPublicConfig::default()),
+        );
+
+        let selection = vec![
+            MarketSelectionDb {
+                venue: hl.clone(),
+                instrument: "@151".into(),
+                market_type: MarketType::Spot,
+            },
+            MarketSelectionDb {
+                venue: hl.clone(),
+                instrument: "ETH".into(),
+                market_type: MarketType::Perp,
+            },
+            MarketSelectionDb {
+                venue: bs.clone(),
+                instrument: "BTCUSDT".into(),
+                market_type: MarketType::Spot,
+            },
+            // A perp row on binance-spot should be filtered out — venue reader
+            // only subscribes to spot streams.
+            MarketSelectionDb {
+                venue: bs.clone(),
+                instrument: "NOT_A_SPOT".into(),
+                market_type: MarketType::Perp,
+            },
+            MarketSelectionDb {
+                venue: bp.clone(),
+                instrument: "ETHUSDT".into(),
+                market_type: MarketType::Perp,
+            },
+            // A row targeting an unknown venue must be silently skipped.
+            MarketSelectionDb {
+                venue: "unknown-venue".into(),
+                instrument: "FOO".into(),
+                market_type: MarketType::Spot,
+            },
+        ];
+
+        config.apply_market_selection(&selection);
+
+        match &config.readers[&hl] {
+            ReaderExchangeConfig::Hyperliquid(cfg) => {
+                let got: Vec<_> = cfg
+                    .markets
+                    .iter()
+                    .map(|m| (m.symbol.as_str().to_string(), m.market_type))
+                    .collect();
+                assert!(got.contains(&("@151".to_string(), MarketType::Spot)));
+                assert!(got.contains(&("ETH".to_string(), MarketType::Perp)));
+                assert_eq!(got.len(), 2);
+            }
+            _ => panic!("wrong variant for hyperliquid"),
+        }
+
+        match &config.readers[&bs] {
+            ReaderExchangeConfig::BinanceSpot(cfg) => {
+                let markets = cfg.markets.as_ref().unwrap();
+                let instruments: Vec<_> =
+                    markets.iter().map(|i| i.as_str().to_string()).collect();
+                assert_eq!(instruments, vec!["BTCUSDT"]);
+            }
+            _ => panic!("wrong variant for binance-spot"),
+        }
+
+        match &config.readers[&bp] {
+            ReaderExchangeConfig::BinancePerp(cfg) => {
+                let markets = cfg.markets.as_ref().unwrap();
+                let instruments: Vec<_> =
+                    markets.iter().map(|i| i.as_str().to_string()).collect();
+                assert_eq!(instruments, vec!["ETHUSDT"]);
+            }
+            _ => panic!("wrong variant for binance-perp"),
+        }
+    }
 
     #[tokio::test]
     async fn friendly_market_symbols_rewritten_to_native() {

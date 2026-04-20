@@ -6,16 +6,16 @@ import type { Market } from "@/lib/types";
 interface Props {
   account: string;
   market: Market;
+  onBalanceChanged?: () => void;
 }
 
 const DEFAULT_SEED: Array<{ currency: string; amount: string }> = [
   { currency: "USDC", amount: "1000000" },
-  { currency: "USD", amount: "1000000" },
   { currency: "BTC", amount: "50" },
   { currency: "ETH", amount: "500" },
 ];
 
-export function AdminPanel({ account, market }: Props) {
+export function AdminPanel({ account, market, onBalanceChanged }: Props) {
   const [currency, setCurrency] = useState("USDC");
   const [amount, setAmount] = useState("100000");
   const [fundingRate, setFundingRate] = useState("0.0001");
@@ -35,6 +35,7 @@ export function AdminPanel({ account, market }: Props) {
     setToast(null);
     const r = await putBalance(currency, amount);
     setToast(r.ok ? `balance updated: ${currency} = ${amount}` : `error ${r.status}`);
+    if (r.ok) onBalanceChanged?.();
   };
 
   const seedDefaults = async () => {
@@ -48,6 +49,7 @@ export function AdminPanel({ account, market }: Props) {
         ? `seeded ${DEFAULT_SEED.length} balances on ${account}`
         : `seeded with ${failed} failures — check logs`,
     );
+    if (failed === 0) onBalanceChanged?.();
   };
 
   const setFunding = async () => {
@@ -119,7 +121,7 @@ export function AdminPanel({ account, market }: Props) {
             onClick={seedDefaults}
             className="btn-ghost mt-2 w-full"
           >
-            seed defaults (USDC / USD / BTC / ETH)
+            seed defaults (USDC / BTC / ETH)
           </button>
         </Section>
 

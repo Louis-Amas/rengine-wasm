@@ -16,6 +16,9 @@ workspace = true
 
 [dependencies]
 mock-exchange.workspace = true
+mock-exchange-adapter.workspace = true
+rengine-non-wasm-types.workspace = true
+rengine-types.workspace = true
 
 anyhow.workspace = true
 rust_decimal.workspace = true

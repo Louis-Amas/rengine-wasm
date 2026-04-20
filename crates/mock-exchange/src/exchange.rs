@@ -53,7 +53,10 @@ impl Exchange {
         ));
 
         let exchange = Self {
-            state: Default::default(),
+            state: ExchangeState {
+                engine: MatchingEngine::new_seeded(),
+                ..Default::default()
+            },
             events_tx,
             latency_events_tx,
             is_initialized: false,
@@ -164,20 +167,11 @@ impl Exchange {
             .entry(order.account.clone())
             .or_default();
 
-        if market.market_type == MarketType::Perp {
-            let balance = account
-                .balances
-                .get(&market.quote)
-                .copied()
-                .unwrap_or_default();
-
-            if balance > Decimal::ZERO {
-                return true;
-            }
-        }
-
-        match (order.side, &order.order_type) {
-            (Side::Buy, OrderType::Limit { price, .. }) => {
+        // Perps collateralize in quote on both sides (shorts don't hold base).
+        // Spot sells require base; spot/perp buys require quote to cover notional.
+        match (market.market_type, order.side, &order.order_type) {
+            (_, Side::Buy, OrderType::Limit { price, .. })
+            | (MarketType::Perp, Side::Sell, OrderType::Limit { price, .. }) => {
                 let cost = price * order.quantity;
                 account
                     .balances
@@ -186,21 +180,22 @@ impl Exchange {
                     .unwrap_or_default()
                     >= cost
             }
-            (Side::Sell, _) => {
-                account
-                    .balances
-                    .get(&market.base)
-                    .copied()
-                    .unwrap_or_default()
-                    >= order.quantity
-            }
-            (Side::Buy, OrderType::Market) => {
+            (_, Side::Buy, OrderType::Market)
+            | (MarketType::Perp, Side::Sell, OrderType::Market) => {
                 account
                     .balances
                     .get(&market.quote)
                     .copied()
                     .unwrap_or_default()
                     > Decimal::ZERO
+            }
+            (MarketType::Spot, Side::Sell, _) => {
+                account
+                    .balances
+                    .get(&market.base)
+                    .copied()
+                    .unwrap_or_default()
+                    >= order.quantity
             }
         }
     }
@@ -294,12 +289,15 @@ impl Exchange {
                 .ok_or_else(|| anyhow!("missing seller account"))?
                 .clone();
 
+            let buyer_is_taker = trade.buy_id == order.id;
+            let seller_is_taker = trade.sell_id == order.id;
+
             if market.market_type == MarketType::Spot {
-                self.apply_spot_trade_to_account(&buyer_id, trade, market, true);
-                self.apply_spot_trade_to_account(&seller_id, trade, market, false);
+                self.apply_spot_trade_to_account(&buyer_id, trade, market, true, buyer_is_taker);
+                self.apply_spot_trade_to_account(&seller_id, trade, market, false, seller_is_taker);
             } else {
-                self.apply_perp_trade_to_account(&buyer_id, trade, market, true);
-                self.apply_perp_trade_to_account(&seller_id, trade, market, false);
+                self.apply_perp_trade_to_account(&buyer_id, trade, market, true, buyer_is_taker);
+                self.apply_perp_trade_to_account(&seller_id, trade, market, false, seller_is_taker);
             }
         }
         self.update_open_orders(account_id, order, market, trades);
@@ -312,8 +310,16 @@ impl Exchange {
         trade: &EngineTrade,
         market: &Market,
         is_buy: bool,
+        is_taker: bool,
     ) {
         self.state.updated_account.insert(account_id.to_string());
+
+        let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
+        // After `process_order` reconciliation, the order is in `order_map` iff it still
+        // has remaining size. `None` means it was fully filled.
+        let resting_order = self.state.engine.get_order_from_id_and_market(market, order_id);
+        let is_finished = resting_order.is_none();
+
         let account = self.state.accounts.get_mut(account_id).unwrap();
 
         let quote_size = trade.price * trade.quantity;
@@ -333,31 +339,32 @@ impl Exchange {
 
         account.trades.push(trade.clone());
 
-        let (finished, cloid) = if is_buy {
-            (trade.buy_is_finished, trade.buy_cloid.clone())
+        let cloid = if is_buy {
+            trade.buy_cloid.clone()
         } else {
-            (trade.sell_is_finished, trade.sell_cloid.clone())
+            trade.sell_cloid.clone()
         };
-        let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
 
-        if finished {
+        if is_finished {
             account.open_orders.remove(&order_id);
-            let open_order = Order {
-                cloid,
-                oid: order_id,
-                size: Decimal::ZERO,
-                original_size: trade.quantity,
-                tif: TimeInForce::PostOnly,
-                coin: market.to_string(),
-                side: if is_buy { Side::Buy } else { Side::Sell },
-                price: trade.price,
-                timestamp: Utc::now(),
-                status: OrderStatus::Filled,
-            };
+        }
 
+        let open_order_event = build_open_order_event(
+            order_id,
+            cloid,
+            is_buy,
+            is_taker,
+            trade,
+            market,
+            resting_order.as_ref(),
+        );
+
+        if let Some(open_order) = open_order_event {
             if account_id != DEFAULT_ACCOUNT {
-                let event = ExchangeEvent::OpenOrders(account_id.to_string(), open_order);
-                self.send_with_latency(event);
+                self.send_with_latency(ExchangeEvent::OpenOrders(
+                    account_id.to_string(),
+                    open_order,
+                ));
             }
         }
 
@@ -375,7 +382,13 @@ impl Exchange {
         trade: &EngineTrade,
         market: &Market,
         is_buy: bool,
+        is_taker: bool,
     ) {
+        let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
+        let resting_order = self.state.engine.get_order_from_id_and_market(market, order_id);
+        let is_finished = resting_order.is_none();
+        let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
+
         let account = self.state.accounts.get_mut(account_id).unwrap();
         let pos = account
             .positions
@@ -405,21 +418,44 @@ impl Exchange {
 
         pos.size = new_size;
 
-        let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
-
         let wallet_balance = account
             .balances
             .get(DEFAULT_PERP_COLLATERAL)
             .copied()
             .unwrap_or_default();
+        let position_metrics = pos.metrics(mark_price, wallet_balance);
+
+        if is_finished {
+            account.open_orders.remove(&order_id);
+        }
+
+        let cloid = if is_buy {
+            trade.buy_cloid.clone()
+        } else {
+            trade.sell_cloid.clone()
+        };
+        let open_order_event = build_open_order_event(
+            order_id,
+            cloid,
+            is_buy,
+            is_taker,
+            trade,
+            market,
+            resting_order.as_ref(),
+        );
 
         if account_id != DEFAULT_ACCOUNT {
-            let position_metrics = pos.metrics(mark_price, wallet_balance);
-
             self.send_with_latency(ExchangeEvent::Positions(
                 account_id.to_string(),
                 position_metrics,
             ));
+
+            if let Some(open_order) = open_order_event {
+                self.send_with_latency(ExchangeEvent::OpenOrders(
+                    account_id.to_string(),
+                    open_order,
+                ));
+            }
 
             let trade_msg = trade
                 .clone()
@@ -433,7 +469,7 @@ impl Exchange {
     fn update_open_orders(
         &mut self,
         account_id: &str,
-        order: EngineOrder,
+        mut order: EngineOrder,
         market: &Market,
         trades: &[EngineTrade],
     ) {
@@ -443,6 +479,10 @@ impl Exchange {
         if remaining_quantity <= Decimal::ZERO {
             return;
         }
+
+        // The taker's order now rests on the book at `remaining_quantity`; downstream
+        // consumers need that size, not the pre-trade original.
+        order.size = remaining_quantity;
 
         let user = self.state.accounts.get_mut(account_id).unwrap();
         match (order.side, &order.order_type) {
@@ -764,6 +804,57 @@ impl Exchange {
         }
 
         Ok(())
+    }
+}
+
+/// Build the `OpenOrders` event for an account whose order participated in `trade`.
+///
+/// Returns:
+/// - `Filled` with size 0 when the order is fully consumed (no longer in the book).
+/// - `Updated` with the remaining size when a **maker** order still has size left.
+/// - `None` for a taker with remaining size: `update_open_orders` emits the
+///   post-trade `New` event for that case.
+fn build_open_order_event(
+    order_id: u64,
+    cloid: Option<String>,
+    is_buy: bool,
+    is_taker: bool,
+    trade: &EngineTrade,
+    market: &Market,
+    resting_order: Option<&EngineOrder>,
+) -> Option<Order> {
+    let side = if is_buy { Side::Buy } else { Side::Sell };
+    match resting_order {
+        None => Some(Order {
+            cloid,
+            oid: order_id,
+            size: Decimal::ZERO,
+            original_size: trade.quantity,
+            tif: TimeInForce::PostOnly,
+            coin: market.to_string(),
+            side,
+            price: trade.price,
+            timestamp: Utc::now(),
+            status: OrderStatus::Filled,
+        }),
+        Some(eo) if !is_taker => {
+            let OrderType::Limit { price, tif } = eo.order_type else {
+                return None;
+            };
+            Some(Order {
+                cloid,
+                oid: order_id,
+                size: eo.size,
+                original_size: eo.original_size,
+                tif,
+                coin: market.to_string(),
+                side,
+                price,
+                timestamp: Utc::now(),
+                status: OrderStatus::Updated,
+            })
+        }
+        Some(_) => None,
     }
 }
 

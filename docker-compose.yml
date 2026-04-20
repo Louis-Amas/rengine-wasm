@@ -4,7 +4,7 @@ services:
     image: rengine:latest
     build:
       context: .
-    command: ["trader"]
+    command: ["/usr/local/bin/trader"]
     ports:
       - "8080:8080"
     volumes:
@@ -12,6 +12,9 @@ services:
       - ./db:/db
     environment:
       - RUST_LOG=info
+      # Defaults to config/config.toml — override on the command line with
+      # e.g. `RENGINE_CONFIG=/config/minimal.toml docker compose up`.
+      - RENGINE_CONFIG=${RENGINE_CONFIG:-/config/config.toml}
     restart: unless-stopped
 
   # Mock exchange — a standalone binary running the in-process matching
@@ -21,7 +24,7 @@ services:
     image: rengine:latest
     build:
       context: .
-    command: ["mock-exchange"]
+    command: ["/usr/local/bin/mock-exchange"]
     ports:
       - "9000:9000" # HTTP
       - "9001:9001" # WS
@@ -59,6 +62,21 @@ services:
       - mock-exchange
     restart: unless-stopped
 
+  wasm-builder:
+    build:
+      context: .
+      dockerfile: services/wasm-builder/Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      - WASM_BUILDER_DEPS_DIR=/deps
+      - WASM_BUILDER_TARGET_DIR=/cache/target
+      - WASM_BUILDER_ADDR=0.0.0.0:3001
+      - RUST_LOG=wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
   clickhouse:
     image: clickhouse/clickhouse-server:25.8-alpine
     container_name: rengine-clickhouse
@@ -79,3 +97,4 @@ services:
 
 volumes:
   clickhouse_data:
+  wasm-cache:

@@ -15,6 +15,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::debug;
 
@@ -28,6 +29,22 @@ pub struct MatchingEngine {
 }
 
 impl MatchingEngine {
+    /// Fresh engine whose id counters are seeded from wall-clock millis so
+    /// order/trade ids stay monotonic across mock restarts. Without this,
+    /// every restart reissues `trade_id = 1..` and trips the trader
+    /// DuckDB `trade_id UNIQUE` constraint on replay.
+    pub fn new_seeded() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            next_order_id: seed,
+            next_trade_id: Arc::new(AtomicU64::new(seed)),
+            ..Default::default()
+        }
+    }
+
     pub fn print_book(&self, market: &Market, n: usize) {
         match self.markets.get(market) {
             Some(book) => {

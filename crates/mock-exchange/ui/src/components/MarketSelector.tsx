@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import type { Market, MarketType } from "@/lib/types";
+import type { AccountSummary, Market, MarketType } from "@/lib/types";
 
 interface Props {
   value: Market;
   account: string;
+  accounts: AccountSummary[];
   onMarketChange: (m: Market) => void;
   onAccountChange: (account: string) => void;
 }
@@ -13,17 +14,34 @@ interface Props {
 export function MarketSelector({
   value,
   account,
+  accounts,
   onMarketChange,
   onAccountChange,
 }: Props) {
   const [base, setBase] = useState(value.base);
   const [quote, setQuote] = useState(value.quote);
   const [type, setType] = useState<MarketType>(value.market_type);
+  const [newAccount, setNewAccount] = useState("");
 
   const apply = (e: React.FormEvent) => {
     e.preventDefault();
     onMarketChange({ base, quote, market_type: type });
   };
+
+  const createAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newAccount.trim();
+    if (!trimmed) return;
+    onAccountChange(trimmed);
+    setNewAccount("");
+  };
+
+  const knownIds = accounts.map((a) => a.account_id);
+  const selectedIsKnown = knownIds.includes(account);
+  // Preserve the current account in the dropdown even before the accounts
+  // list picks it up (right after switching, or for a freshly-created account
+  // that hasn't been funded yet).
+  const options = selectedIsKnown ? knownIds : [account, ...knownIds];
 
   return (
     <form onSubmit={apply} className="card">
@@ -69,13 +87,48 @@ export function MarketSelector({
 
         <div className="col-span-4">
           <Field label="Account">
-            <input
+            <select
               aria-label="Account"
               className="field metric"
               value={account}
               onChange={(e) => onAccountChange(e.target.value)}
-            />
+              disabled={options.length === 0}
+            >
+              {options.length === 0 && (
+                <option value="">— no funded accounts yet —</option>
+              )}
+              {options.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-[11px] text-ink-muted">
+              only accounts with a non-zero balance are listed. create a new
+              one below — it will appear here once you fund it.
+            </p>
           </Field>
+        </div>
+
+        <div className="col-span-4 grid grid-cols-[1fr_auto] gap-2">
+          <input
+            aria-label="New account"
+            className="field metric"
+            placeholder="new account id (e.g. alice)"
+            value={newAccount}
+            onChange={(e) => setNewAccount(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") createAccount(e);
+            }}
+          />
+          <button
+            type="button"
+            onClick={createAccount}
+            className="btn-ghost"
+            disabled={!newAccount.trim()}
+          >
+            switch
+          </button>
         </div>
       </div>
     </form>

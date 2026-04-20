@@ -1,6 +1,6 @@
 use crate::{
     exchange::Exchange,
-    types::{BookData, EngineOrder, LatencyConfig, Market, OrderAction},
+    types::{Balance, BookData, EngineOrder, LatencyConfig, Market, OrderAction},
 };
 use anyhow::Result;
 use axum::{
@@ -40,6 +40,43 @@ pub struct FundingInput {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct OrderResponse {
     pub id: u64,
+}
+
+#[derive(Serialize)]
+struct AccountSummary {
+    account_id: String,
+    balances: Vec<Balance>,
+}
+
+/// Every account with at least one non-zero total balance. Zero-total accounts
+/// are suppressed so clients (e.g. the mock UI dropdown) don't surface stale
+/// funding shells.
+async fn list_accounts(
+    Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
+) -> Json<Vec<AccountSummary>> {
+    let exchange = exchange.read().await;
+    let mut out: Vec<AccountSummary> = exchange
+        .state
+        .accounts
+        .iter()
+        .filter_map(|(account_id, account)| {
+            let balances: Vec<Balance> = account
+                .get_balances()
+                .into_iter()
+                .filter(|b| !b.total.is_zero())
+                .collect();
+            if balances.is_empty() {
+                None
+            } else {
+                Some(AccountSummary {
+                    account_id: account_id.clone(),
+                    balances,
+                })
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+    Json(out)
 }
 
 async fn list_markets(
@@ -201,6 +238,7 @@ impl HttpServer {
     ) -> Result<()> {
         let app = Router::new()
             .route("/markets", get(list_markets))
+            .route("/accounts", get(list_accounts))
             .route(
                 "/{market_type}/{base}/{quote}/orderbook",
                 get(get_orderbook),

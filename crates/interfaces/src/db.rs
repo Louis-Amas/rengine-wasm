@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
+    db::{EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
     Account, MultiCallId, Venue,
 };
 
@@ -48,4 +48,15 @@ pub trait EvmLogsRepository: Send + Sync {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()>;
     async fn remove_evm_logs(&self, venue: Venue, name: String) -> Result<()>;
     async fn list_evm_logs(&self, venue: Venue) -> Result<Vec<EvmLogsDb>>;
+}
+
+#[async_trait::async_trait]
+#[mockall::automock]
+pub trait MarketSelectionRepository: Send + Sync {
+    /// Replace the entire enabled-market set for `venue`. An empty `markets`
+    /// clears the venue (engine falls back to whatever the reader does
+    /// when no selection is configured).
+    async fn set_markets(&self, venue: Venue, markets: Vec<MarketSelectionDb>) -> Result<()>;
+    async fn list_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>>;
+    async fn list_all_markets(&self) -> Result<Vec<MarketSelectionDb>>;
 }

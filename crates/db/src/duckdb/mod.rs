@@ -1,5 +1,6 @@
 mod analytics;
 mod evm_logs;
+mod market_selection;
 mod multicalls;
 mod strategies;
 mod trades;
@@ -11,6 +12,7 @@ use self::{
         handle_delete_analytics, handle_fetch_analytics, handle_queue_size, handle_record_analytics,
     },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
+    market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
     trades::{handle_add_trades, handle_list_trades, handle_load_exposures},
@@ -19,12 +21,12 @@ use self::{
 use anyhow::Result;
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, MultiCallRepository, StrategyRepository,
-    TradesRepository, TransformerRepository,
+    AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
+    StrategyRepository, TradesRepository, TransformerRepository,
 };
 
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
+    db::{EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
     Account, MultiCallId, Venue,
 };
 use tokio::{
@@ -113,6 +115,18 @@ enum DuckDbMessage {
     AnalyticsQueueSize {
         resp: oneshot::Sender<Result<u64>>,
     },
+    SetMarketSelection {
+        venue: Venue,
+        markets: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    ListMarketSelection {
+        venue: Venue,
+        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
+    },
+    ListAllMarketSelection {
+        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
+    },
 }
 
 async fn run_duckdb_actor(
@@ -183,6 +197,18 @@ async fn run_duckdb_actor(
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
             PRIMARY KEY (venue, name)
+        );
+        "#,
+        [],
+    )?;
+
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS market_selection (
+            venue TEXT NOT NULL,
+            instrument TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            PRIMARY KEY (venue, instrument, market_type)
         );
         "#,
         [],
@@ -259,6 +285,19 @@ async fn run_duckdb_actor(
                 }
                 DuckDbMessage::AnalyticsQueueSize { resp } => {
                     handle_queue_size(&conn, resp);
+                }
+                DuckDbMessage::SetMarketSelection {
+                    venue,
+                    markets,
+                    resp,
+                } => {
+                    handle_set_markets(&mut conn, venue, markets, resp);
+                }
+                DuckDbMessage::ListMarketSelection { venue, resp } => {
+                    handle_list_markets(&conn, venue, resp);
+                }
+                DuckDbMessage::ListAllMarketSelection { resp } => {
+                    handle_list_all_markets(&conn, resp);
                 }
             }
         }
@@ -448,6 +487,35 @@ impl MultiCallRepository for DuckDb {
 }
 
 #[async_trait::async_trait]
+impl MarketSelectionRepository for DuckDb {
+    async fn set_markets(&self, venue: Venue, markets: Vec<MarketSelectionDb>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::SetMarketSelection {
+            venue,
+            markets,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn list_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::ListMarketSelection {
+            venue,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn list_all_markets(&self) -> Result<Vec<MarketSelectionDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(DuckDbMessage::ListAllMarketSelection { resp: resp_tx })?;
+        resp_rx.await?
+    }
+}
+
+#[async_trait::async_trait]
 impl EvmLogsRepository for DuckDb {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -482,9 +550,83 @@ impl EvmLogsRepository for DuckDb {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use rengine_interfaces::db::StrategyRepository;
-    use rengine_types::{db::StrategyDb, Side};
+    use rengine_interfaces::db::{MarketSelectionRepository, StrategyRepository};
+    use rengine_types::{db::StrategyDb, MarketType, Side};
     use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn market_selection_roundtrip_and_replace() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "hyperliquid".into();
+
+        // Initially empty.
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert!(rows.is_empty());
+
+        // Seed three rows.
+        let seed = vec![
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "@151".into(),
+                market_type: MarketType::Spot,
+            },
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "ETH".into(),
+                market_type: MarketType::Perp,
+            },
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "BTC".into(),
+                market_type: MarketType::Perp,
+            },
+        ];
+        db.set_markets(venue.clone(), seed.clone()).await.unwrap();
+
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert_eq!(rows.len(), 3);
+
+        let all = db.list_all_markets().await.unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Replace with a smaller set — old rows should be gone.
+        let replacement = vec![MarketSelectionDb {
+            venue: venue.clone(),
+            instrument: "@151".into(),
+            market_type: MarketType::Spot,
+        }];
+        db.set_markets(venue.clone(), replacement)
+            .await
+            .unwrap();
+
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].instrument.as_str(), "@151");
+
+        // Clearing (empty set) wipes the venue.
+        db.set_markets(venue.clone(), Vec::new()).await.unwrap();
+        assert!(db.list_markets(venue).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn market_selection_rejects_cross_venue_rows() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "hyperliquid".into();
+        let other: Venue = "binance-spot".into();
+
+        let err = db
+            .set_markets(
+                venue.clone(),
+                vec![MarketSelectionDb {
+                    venue: other,
+                    instrument: "BTCUSDT".into(),
+                    market_type: MarketType::Spot,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("doesn't match"));
+    }
 
     #[tokio::test]
     async fn test_duckdb_actor() -> Result<()> {

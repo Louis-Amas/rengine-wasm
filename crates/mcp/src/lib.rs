@@ -2,7 +2,7 @@ mod tools;
 
 use anyhow::Result;
 use parking_lot::RwLock;
-use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler};
+use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_types::{ExecutionRequest, State};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -20,6 +20,7 @@ pub struct McpState {
     pub(crate) evm_readers: EvmReaders,
     pub(crate) state: Arc<RwLock<State>>,
     pub(crate) external_requests_tx: UnboundedSender<ExecutionRequest>,
+    pub(crate) venue_configurator: VenueConfigurator,
     pub(crate) wasm_builder_url: Option<String>,
     pub(crate) http_client: reqwest::Client,
 }
@@ -31,6 +32,7 @@ impl McpState {
         evm_readers: EvmReaders,
         state: Arc<RwLock<State>>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
+        venue_configurator: VenueConfigurator,
         wasm_builder_url: Option<String>,
     ) -> Self {
         Self {
@@ -39,6 +41,7 @@ impl McpState {
             evm_readers,
             state,
             external_requests_tx,
+            venue_configurator,
             wasm_builder_url,
             http_client: reqwest::Client::new(),
         }

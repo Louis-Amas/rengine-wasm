@@ -1,14 +1,21 @@
-# Lightweight compose for the mock exchange + its dashboard only.
+# Full mock stack: mock exchange + its UI + rengine trader + rengine UI.
 #
-# No trader, no ClickHouse. Brings up:
-#   - mock-exchange   :9000 (HTTP), :9001 (WS) — pre-seeded with balances and
-#                     a two-sided book on BTC/USDC-perp, ETH/USDC-perp, and
-#                     BTC/USDC-spot so the UI isn't empty on first visit.
-#   - mock-exchange-ui :3100
+# Brings up everything wired locally against the in-process mock exchange,
+# no external venues or ClickHouse dependency:
+#   - mock-exchange       :9000 (HTTP), :9001 (WS) — pre-seeded with two-
+#                         sided books on BTC/USDC-perp, ETH/USDC-perp, and
+#                         BTC/USDC-spot, plus two pre-funded trader accounts:
+#                         `demo_spot` (USDC + BTC + ETH) and `demo_perp`
+#                         (USDC only). See `config/mock.toml`.
+#   - mock-exchange-ui    :3100 — control UI for the mock exchange.
+#   - trader              :8080 — rengine engine + HTTP/MCP API, configured
+#                         via config/mock.toml to read + trade the mock.
+#   - rengine-ui          :3101 — rengine dashboard (incl. /markets page).
 #
+# Usage:
 #   docker compose -f docker-compose.mock.yml up --build
 #
-# Open http://localhost:3100
+# Open http://localhost:3101 (rengine UI) or http://localhost:3100 (mock UI).
 services:
   mock-exchange:
     # Intentionally uses the dedicated Dockerfile.mock — the main Dockerfile
@@ -26,17 +33,17 @@ services:
       - MOCK_HTTP_PORT=9000
       - MOCK_WS_PORT=9001
       - MOCK_SEED=true
+      # Mirror live hyperliquid depth into the mock. Unset (or empty) leaves
+      # the seeded local books alone. Supported value: `hyperliquid`.
+      # - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
+      # Restrict which hyperliquid markets are mirrored. Comma-separated list
+      # of `base/quote-marketType` strings. Omit to mirror every market the
+      # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp).
+      # - MOCK_REPLICATE_MARKETS=ETH/USDC-perp
     restart: unless-stopped
-    healthcheck:
-      # Any 4xx on this random path still proves the HTTP listener is up.
-      test:
-        [
-          "CMD-SHELL",
-          "wget -q -O /dev/null --tries=1 --timeout=2 http://127.0.0.1:9000/ || exit 1",
-        ]
-      interval: 2s
-      timeout: 3s
-      retries: 10
+    # No in-container healthcheck — the distroless image has no shell or
+    # network probe. Dependents use `service_started` and the HTTP clients
+    # retry on refused-connection, which covers the boot race naturally.
 
   mock-exchange-ui:
     build:
@@ -55,3 +62,61 @@ services:
       mock-exchange:
         condition: service_started
     restart: unless-stopped
+
+  # Rengine trader wired against the mock exchange only. Reads config/mock.toml
+  # which configures a single `mock-exchange` reader and two trader accounts —
+  # `demo_spot` (spot) and `demo_perp` (perp) — both pre-seeded by the mock.
+  trader:
+    image: rengine:latest
+    build:
+      context: .
+    command: ["/usr/local/bin/trader"]
+    ports:
+      - "8080:8080" # HTTP API
+      - "8423:8423" # MCP
+    volumes:
+      - ./config:/config:ro
+      - ./db:/db
+    environment:
+      - RUST_LOG=info
+      - RENGINE_CONFIG=/config/mock.toml
+    depends_on:
+      mock-exchange:
+        condition: service_started
+      wasm-builder:
+        condition: service_started
+    restart: unless-stopped
+
+  rengine-ui:
+    build:
+      context: ./ui
+    ports:
+      - "3101:3101"
+    environment:
+      - RENGINE_API_URL=http://trader:8080
+    depends_on:
+      - trader
+    restart: unless-stopped
+
+  # WASM builder — compiles user-submitted Rust into WASM components on
+  # demand. Needed for the `build_component` / `check_component` MCP tools
+  # and any UI-driven strategy/transformer compilation. Ships with the
+  # full rust toolchain at runtime (~1.3 GB image) because it has to
+  # invoke `cargo build` against arbitrary user source.
+  wasm-builder:
+    build:
+      context: .
+      dockerfile: services/wasm-builder/Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      - WASM_BUILDER_DEPS_DIR=/deps
+      - WASM_BUILDER_TARGET_DIR=/cache/target
+      - WASM_BUILDER_ADDR=0.0.0.0:3001
+      - RUST_LOG=wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
+volumes:
+  wasm-cache:

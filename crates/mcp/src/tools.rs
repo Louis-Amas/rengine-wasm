@@ -144,6 +144,27 @@ struct CheckComponentParams {
     dependencies: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct VenueOnly {
+    /// Venue name (e.g. "hyperliquid", "binance-spot")
+    venue: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SetEnabledMarketsParamsMcp {
+    /// Venue name
+    venue: String,
+    /// JSON array of `{ "instrument": "...", "market_type": "spot"|"perp" }`.
+    /// Replaces the full enabled-market set for the venue.
+    markets_json: String,
+}
+
+#[derive(Deserialize)]
+struct MarketInputMcp {
+    instrument: String,
+    market_type: String,
+}
+
 // ---------------------------------------------------------------------------
 // Internal order deserialization
 // ---------------------------------------------------------------------------
@@ -645,5 +666,97 @@ impl McpState {
             .map_err(|e| format!("failed to parse wasm-builder response: {e}"))?;
 
         Ok(json_text(body))
+    }
+
+    // =======================================================================
+    // Venue / Market Selection Tools
+    // =======================================================================
+
+    #[tool(description = "List configured venues and their reader kind (hyperliquid, binance_spot, binance_perp).")]
+    async fn list_venues(&self) -> Result<String, String> {
+        let entries: Vec<serde_json::Value> = self
+            .venue_configurator
+            .venues()
+            .into_iter()
+            .map(|(venue, kind)| {
+                serde_json::json!({
+                    "venue": venue.to_string(),
+                    "kind": serde_json::to_value(kind).unwrap_or(serde_json::Value::Null),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(entries)))
+    }
+
+    #[tool(description = "List every instrument known for a venue (i.e. every market the venue exposes, not just the currently enabled subset).")]
+    async fn list_venue_instruments(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let entries: Vec<serde_json::Value> = self
+            .venue_configurator
+            .instruments(&venue)
+            .into_iter()
+            .map(|(instrument, details)| {
+                serde_json::json!({
+                    "instrument": instrument.to_string(),
+                    "base": details.base.to_string(),
+                    "quote": details.quote.to_string(),
+                    "market_type": details.market_type.to_string(),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(entries)))
+    }
+
+    #[tool(description = "Return the persisted enabled-market list for a venue (the subset the engine is actively subscribed to).")]
+    async fn get_enabled_markets(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let rows = self
+            .venue_configurator
+            .enabled_markets(venue)
+            .await
+            .map_err(|e| e.to_string())?;
+        let out: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "instrument": r.instrument.to_string(),
+                    "market_type": r.market_type.to_string(),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(out)))
+    }
+
+    #[tool(description = "Replace the enabled-market set for a venue. markets_json is a JSON array of objects with fields `instrument` and `market_type` (`spot`|`perp`). The engine persists to DuckDB and restarts just the venue's public reader.")]
+    async fn set_enabled_markets(
+        &self,
+        Parameters(params): Parameters<SetEnabledMarketsParamsMcp>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let raw: Vec<MarketInputMcp> = serde_json::from_str(&params.markets_json)
+            .map_err(|e| format!("invalid markets_json: {e}"))?;
+
+        let mut markets = Vec::with_capacity(raw.len());
+        for input in raw {
+            let market_type = parse_market_type(&input.market_type)?;
+            markets.push(rengine_types::db::MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: input.instrument.into(),
+                market_type,
+            });
+        }
+
+        self.venue_configurator
+            .set_enabled_markets(venue, markets)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(serde_json::json!({ "status": "ok" })))
     }
 }

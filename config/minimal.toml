@@ -1,0 +1,18 @@
+# Truly minimal config: no readers, no trading accounts.
+#
+# Boots the trader's HTTP API (:8080), MCP (:8423), and DuckDB so the
+# rengine UI has something to connect to. The engine crank loop runs but
+# has nothing to process — no venues are wired.
+#
+# The /markets UI page lists configured reader venues; with this config,
+# it's empty. Add a `[readers.<venue>]` section and restart the trader to
+# populate it.
+
+http_api_port = 8080
+mcp_port = 8423
+
+# Compile-on-demand service for user WASM components.
+wasm_builder_url = "http://wasm-builder:3001"
+
+[db]
+duckDbPath = "/db/rengine.duckdb"

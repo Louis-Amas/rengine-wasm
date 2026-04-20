@@ -13,7 +13,6 @@ FROM oven/bun:1.3 AS run
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app/.next ./.next
-COPY --from=build /app/public ./public
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/next.config.mjs ./

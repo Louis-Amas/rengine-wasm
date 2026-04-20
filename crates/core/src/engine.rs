@@ -1,7 +1,10 @@
 use crate::{
-    execution_exchanges::ExecutionExchanges, reader_exchanges::Exchanges,
-    strategies::StrategiesHandler, trades_exposures::TradesExposure,
+    execution_exchanges::ExecutionExchanges,
+    reader_exchanges::Exchanges,
+    strategies::StrategiesHandler,
+    trades_exposures::TradesExposure,
     transformers::TransformersHandler,
+    venue_config::{VenueCommand, VenueConfigurator},
 };
 use anyhow::{anyhow, Result};
 use binance_perp::{BinancePerpPrivate, BinancePerpPublic};
@@ -12,10 +15,12 @@ use futures::{future::join_all, FutureExt};
 use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
 use parking_lot::RwLock;
 use rengine_config::{
-    Config, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig, ReaderExchangeConfig,
+    Config, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig, ReaderExchangeConfig, ReaderKind,
 };
 use rengine_db::{self, Db};
-use rengine_interfaces::db::{AnalyticRepository, EvmLogsRepository, MultiCallRepository};
+use rengine_interfaces::db::{
+    AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
+};
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
 use rengine_types::{
@@ -45,6 +50,14 @@ use tokio::{
 use tokio_stream::{wrappers::WatchStream, StreamExt, StreamMap};
 use tracing::{error, info, warn};
 
+/// Best-effort extract of the `MarketType` encoded in an instrument key like
+/// `BTC/USDC-spot` or `ETH/USDC-perp`. Returns `None` if the key has no
+/// recognizable suffix.
+fn parse_market_type_from_instrument(instrument: &str) -> Option<rengine_types::MarketType> {
+    let suffix = instrument.rsplit('-').next()?;
+    suffix.parse::<rengine_types::MarketType>().ok()
+}
+
 pub type EvmReaders = Arc<HashMap<Venue, EvmReaderHandler>>;
 type ActionResult = (
     Vec<Record>,
@@ -71,6 +84,20 @@ pub struct Engine {
     top_book_registry: Arc<TopBookRegistry>,
     pub evm_readers: EvmReaders,
     pub evm_executors: HashMap<EvmAccount, Arc<EvmExecutor>>,
+    /// Current reader configuration per venue. Kept in sync with whatever
+    /// the live WS/polling tasks were spawned against so that
+    /// `set_enabled_markets` can rebuild a venue off its latest config.
+    readers_config: HashMap<Venue, ReaderExchangeConfig>,
+    /// Mock-exchange accounts declared via `[exchanges."…|…|…"]` with
+    /// `type = "mock"`, grouped by venue. The reader loop picks these up
+    /// when it builds the `MockExchangeAdapter` so public + private sides
+    /// share a single WS pump. Non-mock venues don't appear here.
+    mock_accounts: HashMap<Venue, Vec<Account>>,
+    /// Channel for out-of-band commands (market selection edits coming
+    /// from HTTP/MCP). Processed in the crank loop so we keep the engine
+    /// single-threaded for config mutations.
+    venue_cmd_tx: UnboundedSender<VenueCommand>,
+    venue_cmd_rx: UnboundedReceiver<VenueCommand>,
 }
 
 impl Engine {
@@ -110,8 +137,6 @@ impl Engine {
         exchanges: HashMap<Account, ExchangeConfig>,
         readers: HashMap<Venue, ReaderExchangeConfig>,
     ) -> Result<()> {
-        let registry = self.top_book_registry.clone();
-
         let mut hl_asset_index: Option<HyperliquidAssetIndex> = None;
 
         for (account, exchange) in exchanges {
@@ -198,73 +223,256 @@ impl Engine {
 
                     self.handles.extend(exchange.handles);
                 }
+                ExchangeConfig::Mock(_) => {
+                    // Mock accounts don't register here — we stash them and
+                    // let the reader loop build the `MockExchangeAdapter`
+                    // with the full (accounts × instruments) subscription
+                    // set. The adapter-owned executor then gets registered
+                    // per account in `spawn_mock_reader`.
+                    self.mock_accounts
+                        .entry(account.venue.clone())
+                        .or_default()
+                        .push(account);
+                }
             }
         }
 
         for (venue, exchange) in readers {
-            info!("setup venue {venue}");
-            match exchange {
-                ReaderExchangeConfig::Hyperliquid(config) => {
-                    let exchange = HyperLiquidPublic::new(
-                        venue.clone(),
-                        config.clone(),
-                        self.changes_tx.clone(),
-                        self.mappings.clone(),
-                        registry.clone(),
-                    );
+            self.spawn_public_reader(venue, exchange).await;
+        }
 
+        Ok(())
+    }
+
+    /// Spawn the WS/streamer tasks for a single public reader and register
+    /// the polling reader. All spawned handles are tracked against `venue`
+    /// so `stop_public_reader` can tear down just that venue.
+    async fn spawn_public_reader(&mut self, venue: Venue, exchange: ReaderExchangeConfig) {
+        info!("setup venue {venue}");
+        let registry = self.top_book_registry.clone();
+        match exchange.clone() {
+            ReaderExchangeConfig::Hyperliquid(config) => {
+                let exchange = HyperLiquidPublic::new(
+                    venue.clone(),
+                    config.clone(),
+                    self.changes_tx.clone(),
+                    self.mappings.clone(),
+                    registry,
+                );
+
+                for h in &exchange.handles {
                     self.reader_exchanges
-                        .register_public_exchange(
-                            venue,
-                            Arc::new(exchange.http),
-                            config.public_exchange_polling_config,
-                        )
-                        .await;
-
-                    self.handles.extend(exchange.handles);
+                        .track_public_handle(venue.clone(), h.abort_handle());
                 }
-                ReaderExchangeConfig::BinanceSpot(config) => {
-                    let exchange = BinanceSpotPublic::new(
+
+                self.reader_exchanges
+                    .register_public_exchange(
                         venue.clone(),
-                        self.changes_tx.clone(),
-                        self.mappings.clone(),
-                        registry.clone(),
+                        Arc::new(exchange.http),
+                        config.public_exchange_polling_config,
                     )
                     .await;
 
-                    self.reader_exchanges
-                        .register_public_exchange(
-                            venue,
-                            Arc::new(exchange.http),
-                            config.public_exchange_polling_config,
-                        )
-                        .await;
+                self.handles.extend(exchange.handles);
+            }
+            ReaderExchangeConfig::BinanceSpot(config) => {
+                let exchange = BinanceSpotPublic::new(
+                    venue.clone(),
+                    config.clone(),
+                    self.changes_tx.clone(),
+                    self.mappings.clone(),
+                    registry,
+                )
+                .await;
 
-                    self.handles.extend(exchange.handles);
+                for h in &exchange.handles {
+                    self.reader_exchanges
+                        .track_public_handle(venue.clone(), h.abort_handle());
                 }
-                ReaderExchangeConfig::BinancePerp(config) => {
-                    let exchange = BinancePerpPublic::new(
+
+                self.reader_exchanges
+                    .register_public_exchange(
                         venue.clone(),
-                        self.changes_tx.clone(),
-                        self.mappings.clone(),
-                        registry.clone(),
+                        Arc::new(exchange.http),
+                        config.public_exchange_polling_config,
                     )
                     .await;
 
-                    self.reader_exchanges
-                        .register_public_exchange(
-                            venue,
-                            Arc::new(exchange.http),
-                            config.public_exchange_polling_config,
-                        )
-                        .await;
+                self.handles.extend(exchange.handles);
+            }
+            ReaderExchangeConfig::BinancePerp(config) => {
+                let exchange = BinancePerpPublic::new(
+                    venue.clone(),
+                    config.clone(),
+                    self.changes_tx.clone(),
+                    self.mappings.clone(),
+                    registry,
+                )
+                .await;
 
-                    self.handles.extend(exchange.handles);
+                for h in &exchange.handles {
+                    self.reader_exchanges
+                        .track_public_handle(venue.clone(), h.abort_handle());
+                }
+
+                self.reader_exchanges
+                    .register_public_exchange(
+                        venue.clone(),
+                        Arc::new(exchange.http),
+                        config.public_exchange_polling_config,
+                    )
+                    .await;
+
+                self.handles.extend(exchange.handles);
+            }
+            ReaderExchangeConfig::Mock(config) => {
+                if let Err(err) = self.spawn_mock_reader(venue.clone(), &config).await {
+                    error!(%venue, ?err, "failed to spawn mock-exchange reader");
                 }
             }
         }
 
+        self.readers_config.insert(venue, exchange);
+    }
+
+    async fn spawn_mock_reader(
+        &mut self,
+        venue: Venue,
+        config: &rengine_config::MockExchangePublicConfig,
+    ) -> Result<()> {
+        use mock_exchange_adapter::{
+            MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec,
+        };
+
+        // Accounts registered in the exchanges loop with `type = "mock"`
+        // pool into `self.mock_accounts`. The reader + adapter get a
+        // SubscriptionSpec for each (account × instruments) pair. When
+        // there's no mock exchange account, we still want the adapter to
+        // stream book updates, so we fall back to a readonly placeholder.
+        //
+        // `clone` — not `remove` — because `set_enabled_markets` respawns
+        // the venue through this same path. Draining would leave the
+        // second spawn with no accounts and silently fall through to the
+        // readonly subscription.
+        let accounts = self.mock_accounts.get(&venue).cloned().unwrap_or_default();
+
+        let mut subs: Vec<SubscriptionSpec> = if accounts.is_empty() {
+            let market_type = config
+                .markets
+                .first()
+                .and_then(|k| parse_market_type_from_instrument(k.as_str()))
+                .unwrap_or(rengine_types::MarketType::Spot);
+            vec![SubscriptionSpec {
+                account: Account {
+                    venue: venue.clone(),
+                    market_type,
+                    account_id: "__readonly__".into(),
+                },
+                instruments: config.markets.clone(),
+            }]
+        } else {
+            accounts
+                .iter()
+                .map(|account| SubscriptionSpec {
+                    account: account.clone(),
+                    instruments: config.markets.clone(),
+                })
+                .collect()
+        };
+        subs.shrink_to_fit();
+
+        let adapter = Arc::new(
+            MockExchangeAdapter::new(
+                config.http_url.clone(),
+                config.ws_url.clone(),
+                self.mappings.clone(),
+                self.changes_tx.clone(),
+                subs,
+            )
+            .await?,
+        );
+
+        // The adapter's WS pump handle is tracked per-venue so a restart
+        // on `set_enabled_markets` tears it down cleanly.
+        self.reader_exchanges
+            .track_public_handle(venue.clone(), adapter.ws_handle.abort_handle());
+
+        self.reader_exchanges
+            .register_public_exchange(
+                venue.clone(),
+                adapter.public_reader.clone(),
+                config.public_exchange_polling_config.clone(),
+            )
+            .await;
+
+        for account in accounts {
+            let bound =
+                MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
+            self.execution_exchanges.register(account, Arc::new(bound));
+        }
+
         Ok(())
+    }
+
+    /// Apply a new persisted market selection for `venue`: write to the
+    /// DuckDB table, mutate the live reader config, and tear down + respawn
+    /// the venue's public reader. Other venues are not touched.
+    pub async fn set_enabled_markets(
+        &mut self,
+        venue: Venue,
+        markets: Vec<rengine_types::db::MarketSelectionDb>,
+    ) -> Result<()> {
+        self.db
+            .duckdb
+            .set_markets(venue.clone(), markets.clone())
+            .await?;
+
+        let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
+            return Err(anyhow!("no reader configured for venue {venue}"));
+        };
+
+        // Build a Config-shaped wrapper so we can reuse apply_market_selection.
+        let mut tmp = rengine_config::Config::default();
+        tmp.readers.insert(venue.clone(), reader.clone());
+        tmp.apply_market_selection(&markets);
+        if let Some(updated) = tmp.readers.remove(&venue) {
+            reader = updated;
+        }
+
+        self.reader_exchanges.stop_public_venue(&venue);
+        self.spawn_public_reader(venue, reader).await;
+        Ok(())
+    }
+
+    /// Read the current persisted selection for `venue` straight from the DB.
+    pub async fn enabled_markets(
+        &self,
+        venue: Venue,
+    ) -> Result<Vec<rengine_types::db::MarketSelectionDb>> {
+        self.db.duckdb.list_markets(venue).await
+    }
+
+    /// Configured reader kind by venue. Used by the API/MCP layer so the
+    /// frontend can show per-venue tabs without reaching into engine
+    /// internals.
+    pub fn readers_config_snapshot(&self) -> HashMap<Venue, ReaderKind> {
+        self.readers_config
+            .iter()
+            .map(|(v, cfg)| (v.clone(), ReaderKind::from(cfg)))
+            .collect()
+    }
+
+    /// Build the clone-able handle the HTTP/MCP layer uses to drive
+    /// venue-selection changes. Call this after `Engine::new` returns but
+    /// before `crank` starts — the resulting handle is valid for the
+    /// lifetime of the engine.
+    pub fn venue_configurator(&self) -> VenueConfigurator {
+        VenueConfigurator::new(
+            self.readers_config_snapshot(),
+            self.mappings.clone(),
+            self.db.duckdb.clone(),
+            self.venue_cmd_tx.clone(),
+        )
     }
 
     async fn setup_evm_readers(
@@ -345,7 +553,7 @@ impl Engine {
         self.execution_exchanges.register(account, exec);
     }
 
-    pub async fn new(config: Config) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
+    pub async fn new(mut config: Config) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let (tx, rx) = channel(Self::BUFFER_SIZE);
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
 
@@ -358,7 +566,20 @@ impl Engine {
             .map(|c| c.save_public_trade)
             .unwrap_or(false);
 
-        let db = Db::new(config.db).await?;
+        let db_config = std::mem::take(&mut config.db);
+        let db = Db::new(db_config).await?;
+
+        // Hydrate dynamic market selection from DuckDB before we spawn the
+        // public readers. Persisted selection takes precedence over whatever
+        // the TOML declared so UI-driven edits survive restart.
+        match db.duckdb.list_all_markets().await {
+            Ok(rows) if !rows.is_empty() => {
+                info!(rows = rows.len(), "applying persisted market selection");
+                config.apply_market_selection(&rows);
+            }
+            Ok(_) => {}
+            Err(err) => warn!(?err, "failed to load persisted market selection — continuing with TOML defaults"),
+        }
 
         let multicall_repo = db.duckdb.clone();
         let evm_logs_repo = db.duckdb.clone();
@@ -375,6 +596,7 @@ impl Engine {
 
         let mappings = Mapping::new(config.mappings);
         let (top_book_registry, register_rx) = TopBookRegistry::new();
+        let (venue_cmd_tx, venue_cmd_rx) = unbounded_channel::<VenueCommand>();
 
         let mut engine = Self {
             state: state.clone(),
@@ -396,6 +618,10 @@ impl Engine {
             top_book_streams: StreamMap::new(),
             register_rx,
             top_book_registry,
+            readers_config: Default::default(),
+            mock_accounts: Default::default(),
+            venue_cmd_tx,
+            venue_cmd_rx,
         };
 
         engine.setup_evm_executors(config.evm_executors).await?;
@@ -957,6 +1183,16 @@ impl Engine {
 
                     actions.clear();
                     record_latency(LatencyId::CrankLoop, instant);
+                }
+                Some(cmd) = self.venue_cmd_rx.recv() => {
+                    match cmd {
+                        VenueCommand::SetEnabledMarkets { venue, markets, resp } => {
+                            let result = self.set_enabled_markets(venue, markets).await;
+                            if let Err(err) = resp.send(result) {
+                                warn!(?err, "venue command response channel closed");
+                            }
+                        }
+                    }
                 }
                 Some(request) = self.external_requests_rx.recv() => {
                     let instant = Instant::now();

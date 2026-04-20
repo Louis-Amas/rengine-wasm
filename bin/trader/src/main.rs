@@ -38,12 +38,14 @@ async fn main() -> Result<()> {
     let (mut engine, external_requests_tx) = Engine::new(config).await?;
 
     let mcp_requests_tx = external_requests_tx.clone();
+    let venue_configurator = engine.venue_configurator();
     let http_api_state = AppState::new(
         engine.strategies_handler.clone(),
         engine.transformers_handler.clone(),
         engine.evm_readers.clone(),
         engine.state(),
         external_requests_tx,
+        venue_configurator.clone(),
     );
 
     let http_handle = spawn_http_api(http_api_state, http_addr.parse()?).await?;
@@ -56,6 +58,7 @@ async fn main() -> Result<()> {
             engine.evm_readers.clone(),
             engine.state(),
             mcp_requests_tx,
+            venue_configurator.clone(),
             wasm_builder_url.clone(),
         );
         let mcp_addr = format!("0.0.0.0:{mcp_port}");

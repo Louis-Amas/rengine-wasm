@@ -17,7 +17,7 @@ use futures::{FutureExt, SinkExt};
 use http::{BinancePerpPublicReader, HttpClient};
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
 use rengine_types::{Mapping, Venue};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use tokio_stream::wrappers::{IntervalStream, UnboundedReceiverStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -31,6 +31,7 @@ pub struct BinancePerpPublic {
 impl BinancePerpPublic {
     pub async fn new(
         venue: Venue,
+        config: crate::BinancePerpPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
         registry: Arc<TopBookRegistry>,
@@ -46,6 +47,7 @@ impl BinancePerpPublic {
         };
 
         let venue_clone = venue.clone();
+        let subscription_filter = config.markets;
 
         let ws_handle = tokio::spawn(async move {
             let (_request_tx, request_rx) = mpsc::unbounded_channel::<String>();
@@ -58,12 +60,21 @@ impl BinancePerpPublic {
             let on_connect: PerpConnectHandler = Box::new(move |ws, state| {
                 let mapping = mapping.clone();
                 let venue = venue_clone.clone();
+                let subscription_filter = subscription_filter.clone();
                 async move {
                     let last: &mut LastMsg = state.get_mut();
                     last.last_msg = chrono::Utc::now();
 
                     if let Some(instruments) = mapping.instruments(&venue) {
-                        for details in instruments.values() {
+                        let allow: Option<HashSet<_>> = subscription_filter
+                            .as_ref()
+                            .map(|v| v.iter().cloned().collect());
+                        for (instrument, details) in instruments {
+                            if let Some(allow) = allow.as_ref() {
+                                if !allow.contains(instrument) {
+                                    continue;
+                                }
+                            }
                             let symbol =
                                 format!("{}{}", details.base, details.quote).to_lowercase();
 
@@ -213,7 +224,14 @@ mod tests {
         let mapping = Mapping::default();
         let (registry, mut register_rx) = TopBookRegistry::new();
 
-        let exchange = BinancePerpPublic::new(venue, changes_tx, mapping, registry).await;
+        let exchange = BinancePerpPublic::new(
+            venue,
+            crate::BinancePerpPublicConfig::default(),
+            changes_tx,
+            mapping,
+            registry,
+        )
+        .await;
 
         // Wait for registration
         let (key, mut receiver) = tokio::time::timeout(Duration::from_secs(10), register_rx.recv())
@@ -259,7 +277,14 @@ marketType = "perp"
 
         let (registry, _register_rx) = TopBookRegistry::new();
 
-        let exchange = BinancePerpPublic::new(venue, changes_tx, mapping, registry).await;
+        let exchange = BinancePerpPublic::new(
+            venue,
+            crate::BinancePerpPublicConfig::default(),
+            changes_tx,
+            mapping,
+            registry,
+        )
+        .await;
 
         // Wait for trade flow action
         let action = tokio::time::timeout(Duration::from_secs(10), changes_rx.recv())

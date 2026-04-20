@@ -7,10 +7,13 @@ use axum::{
     Json, Router,
 };
 use parking_lot::RwLock;
-use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler};
-use rengine_types::{ExecutionRequest, OrderActions, State, StrategyId, TransformerId, Venue};
+use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
+use rengine_types::{
+    db::MarketSelectionDb, ExecutionRequest, Instrument, MarketType, OrderActions, State,
+    StrategyId, TransformerId, Venue,
+};
 use rengine_utils::as_base64;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, task::JoinHandle};
 use tower_http::cors::CorsLayer;
@@ -23,6 +26,7 @@ pub struct AppState {
     pub evm_readers: EvmReaders,
     pub state: Arc<RwLock<State>>,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
+    pub venue_configurator: VenueConfigurator,
 }
 
 impl AppState {
@@ -32,6 +36,7 @@ impl AppState {
         evm_readers: EvmReaders,
         state: Arc<RwLock<State>>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
+        venue_configurator: VenueConfigurator,
     ) -> Self {
         Self {
             strategies_handler,
@@ -39,6 +44,7 @@ impl AppState {
             evm_readers,
             state,
             external_requests_tx,
+            venue_configurator,
         }
     }
 }
@@ -323,6 +329,123 @@ async fn delete_orders(
     }
 }
 
+#[derive(Serialize)]
+struct VenueEntry {
+    venue: Venue,
+    kind: rengine_config::ReaderKind,
+}
+
+/// GET /venues
+async fn list_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    let venues: Vec<VenueEntry> = state
+        .venue_configurator
+        .venues()
+        .into_iter()
+        .map(|(venue, kind)| VenueEntry { venue, kind })
+        .collect();
+    (StatusCode::OK, Json(venues))
+}
+
+#[derive(Serialize)]
+struct InstrumentEntry {
+    instrument: Instrument,
+    base: rengine_types::Symbol,
+    quote: rengine_types::Symbol,
+    market_type: MarketType,
+}
+
+/// GET /venues/{venue}/instruments
+async fn list_venue_instruments(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    let entries: Vec<InstrumentEntry> = state
+        .venue_configurator
+        .instruments(&venue)
+        .into_iter()
+        .map(|(instrument, details)| InstrumentEntry {
+            instrument,
+            base: details.base,
+            quote: details.quote,
+            market_type: details.market_type,
+        })
+        .collect();
+    (StatusCode::OK, Json(entries))
+}
+
+#[derive(Serialize)]
+struct EnabledMarketEntry {
+    instrument: Instrument,
+    market_type: MarketType,
+}
+
+/// GET /venues/{venue}/enabled_markets
+async fn list_enabled_markets(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    match state.venue_configurator.enabled_markets(venue).await {
+        Ok(rows) => {
+            let out: Vec<EnabledMarketEntry> = rows
+                .into_iter()
+                .map(|r| EnabledMarketEntry {
+                    instrument: r.instrument,
+                    market_type: r.market_type,
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::to_value(out).unwrap()))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetEnabledMarketsPayload {
+    markets: Vec<EnabledMarketInput>,
+}
+
+#[derive(Deserialize)]
+struct EnabledMarketInput {
+    instrument: Instrument,
+    market_type: MarketType,
+}
+
+/// PUT /venues/{venue}/enabled_markets
+/// Body: { markets: [{ instrument, market_type }] }
+async fn set_enabled_markets(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+    Json(payload): Json<SetEnabledMarketsPayload>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    let markets: Vec<MarketSelectionDb> = payload
+        .markets
+        .into_iter()
+        .map(|m| MarketSelectionDb {
+            venue: venue.clone(),
+            instrument: m.instrument,
+            market_type: m.market_type,
+        })
+        .collect();
+    info!(%venue, count = markets.len(), "set enabled markets");
+    match state
+        .venue_configurator
+        .set_enabled_markets(venue, markets)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 /// Build the router so you can test it directly if needed.
 ///
 /// The UI lives in a separate Bun/Next.js app under `ui/` and talks to this
@@ -342,6 +465,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
         .route("/orders", post(post_orders).delete(delete_orders))
+        .route("/venues", get(list_venues))
+        .route("/venues/{venue}/instruments", get(list_venue_instruments))
+        .route(
+            "/venues/{venue}/enabled_markets",
+            get(list_enabled_markets).put(set_enabled_markets),
+        )
         .layer(CorsLayer::permissive())
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(state)

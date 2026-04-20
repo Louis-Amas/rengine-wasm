@@ -12,6 +12,7 @@ import { MarketSelector } from "@/components/MarketSelector";
 import { AdminPanel } from "@/components/AdminPanel";
 import { marketToString, type Market } from "@/lib/types";
 import { useMockWs } from "@/lib/useMockWs";
+import { useAccounts } from "@/lib/useAccounts";
 
 // Intentionally NOT the mock's internal DEFAULT_ACCOUNT ("mock_exchange_default_account").
 // That reserved ID seeds the book on startup and has its trade/position events
@@ -32,9 +33,11 @@ export default function Page() {
   });
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
   const [prefilledPrice, setPrefilledPrice] = useState<string | undefined>();
+  const [accountsRefreshKey, setAccountsRefreshKey] = useState(0);
 
   const coin = useMemo(() => marketToString(market), [market]);
 
+  const accounts = useAccounts(accountsRefreshKey);
   const ws = useMockWs({ coin, accountId: account });
 
   const filteredOrders = useMemo(
@@ -54,7 +57,6 @@ export default function Page() {
 
     const seed: Array<[string, string]> = [
       ["USDC", "1000000"],
-      ["USD", "1000000"],
       ["BTC", "10"],
       ["ETH", "100"],
     ];
@@ -66,9 +68,11 @@ export default function Page() {
           body: JSON.stringify({ account, amount }),
         }),
       ),
-    ).catch(() => {
-      // Silent — Admin panel's seed defaults button gives a louder path.
-    });
+    )
+      .then(() => setAccountsRefreshKey((k) => k + 1))
+      .catch(() => {
+        // Silent — Admin panel's seed defaults button gives a louder path.
+      });
   }, [account]);
 
   return (
@@ -83,6 +87,7 @@ export default function Page() {
       <MarketSelector
         value={market}
         account={account}
+        accounts={accounts}
         onMarketChange={setMarket}
         onAccountChange={setAccount}
       />
@@ -110,7 +115,11 @@ export default function Page() {
             account={account}
             prefilledPrice={prefilledPrice}
           />
-          <AdminPanel account={account} market={market} />
+          <AdminPanel
+            account={account}
+            market={market}
+            onBalanceChanged={() => setAccountsRefreshKey((k) => k + 1)}
+          />
         </aside>
       </main>
     </>

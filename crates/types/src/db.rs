@@ -1,5 +1,5 @@
 use crate::{
-    Account, AccountId, IndicatorKey, Instrument, OrderId, SharedStr, StorageKey,
+    Account, AccountId, IndicatorKey, Instrument, MarketType, OrderId, SharedStr, StorageKey,
     StrategyExecutionResult, StrategyId, Symbol, Timestamp, Trade, TradeId,
     TransformerExecutionResult, TransformerId, Venue,
 };
@@ -78,6 +78,13 @@ pub struct MultiCallDb {
     pub name: String,
     pub venue: String,
     pub wasm: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketSelectionDb {
+    pub venue: Venue,
+    pub instrument: Instrument,
+    pub market_type: MarketType,
 }
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
