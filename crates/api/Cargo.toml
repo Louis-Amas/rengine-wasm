@@ -15,16 +15,22 @@ rengine-config.workspace = true
 rengine-types.workspace = true
 rengine-core.workspace = true
 rengine-utils.workspace = true
+evm = { path = "../evm" }
 
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
 tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
 tracing.workspace = true
 tower-http = { version = "0.6.7", features = ["cors", "fs"] }
 parking_lot.workspace = true
+reqwest = { version = "0.12.7", features = ["json", "native-tls"] }
+futures = "0.3"
 
 [dev-dependencies]
 base64.workspace = true

@@ -117,7 +117,8 @@ impl PreEngineHarness {
         let mut config = Config::default();
         config.mappings = self.mapping_inner;
 
-        let (mut engine, external_requests_tx) = Engine::new(config).await?;
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (mut engine, external_requests_tx) = Engine::new(config, events_tx).await?;
         let state = engine.state();
         let changes_tx = engine.changes_tx_clone();
         let duckdb = engine.duckdb();
@@ -153,7 +154,7 @@ impl PreEngineHarness {
             let wasm = load_strategy_wasm(spec.wasm_name)?;
             engine
                 .strategies_handler
-                .add(StrategyId::from(spec.id), &wasm, true)
+                .add(StrategyId::from(spec.id), &wasm, true, None)
                 .await
                 .with_context(|| format!("loading strategy {}", spec.id))?;
         }

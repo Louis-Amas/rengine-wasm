@@ -65,6 +65,8 @@ type ActionResult = (
     HashMap<VenueBookKey, Vec<PublicTrade>>,
 );
 
+use crate::events::{LiveEvent, LiveEventTx};
+
 pub struct Engine {
     state: Arc<RwLock<State>>,
     pub strategies_handler: StrategiesHandler,
@@ -98,6 +100,10 @@ pub struct Engine {
     /// single-threaded for config mutations.
     venue_cmd_tx: UnboundedSender<VenueCommand>,
     venue_cmd_rx: UnboundedReceiver<VenueCommand>,
+    /// Broadcast of `LiveEvent`s to control-plane subscribers (HTTP SSE).
+    /// Sends are non-blocking and drop if no receiver is listening — the
+    /// engine treats this channel as pure fan-out telemetry.
+    events_tx: LiveEventTx,
 }
 
 impl Engine {
@@ -105,7 +111,8 @@ impl Engine {
     #[cfg(test)]
     pub async fn new_test() -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let config = Config::default();
-        Self::new(config).await
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        Self::new(config, events_tx).await
     }
     async fn setup_evm_executors(
         &mut self,
@@ -553,7 +560,10 @@ impl Engine {
         self.execution_exchanges.register(account, exec);
     }
 
-    pub async fn new(mut config: Config) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
+    pub async fn new(
+        mut config: Config,
+        events_tx: LiveEventTx,
+    ) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let (tx, rx) = channel(Self::BUFFER_SIZE);
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
 
@@ -622,6 +632,7 @@ impl Engine {
             mock_accounts: Default::default(),
             venue_cmd_tx,
             venue_cmd_rx,
+            events_tx,
         };
 
         engine.setup_evm_executors(config.evm_executors).await?;
@@ -1085,6 +1096,13 @@ impl Engine {
                 records.push(Record::TransformerLog(transformer_db));
             }
 
+            let _ = self.events_tx.send(LiveEvent::Transformer {
+                emitted_at: result.emitted_at,
+                id: result.transformer_id.clone(),
+                logs: result.execution_result.logs.clone(),
+                request_count: result.execution_result.requests.len(),
+            });
+
             for request in result.execution_result.requests {
                 match request {
                     ExecutionRequest::SetIndicator(key, value) => {
@@ -1114,6 +1132,13 @@ impl Engine {
                 let strategy_db = StrategyLogsDb::try_from(&result)?;
                 records.push(Record::StrategyLog(strategy_db));
             }
+
+            let _ = self.events_tx.send(LiveEvent::Strategy {
+                emitted_at: result.emitted_at,
+                id: result.strategy_id.clone(),
+                logs: result.execution_result.logs.clone(),
+                request_count: result.execution_result.requests.len(),
+            });
 
             all_requests.extend(result.execution_result.requests.into_iter());
         }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rengine_api::{spawn_http_api, AppState};
+use rengine_api::{events as api_events, spawn_http_api, AppState};
 use rengine_config::Config;
 use rengine_core::Engine;
 use rengine_mcp::{spawn_mcp_server, McpState};
@@ -35,7 +35,8 @@ async fn main() -> Result<()> {
 
     let mcp_port = config.mcp_port;
     let wasm_builder_url = config.wasm_builder_url.clone();
-    let (mut engine, external_requests_tx) = Engine::new(config).await?;
+    let events_tx = api_events::channel();
+    let (mut engine, external_requests_tx) = Engine::new(config, events_tx.clone()).await?;
 
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
@@ -46,6 +47,8 @@ async fn main() -> Result<()> {
         engine.state(),
         external_requests_tx,
         venue_configurator.clone(),
+        wasm_builder_url.clone(),
+        events_tx,
     );
 
     let http_handle = spawn_http_api(http_api_state, http_addr.parse()?).await?;

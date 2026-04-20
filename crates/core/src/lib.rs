@@ -1,4 +1,5 @@
 pub(crate) mod engine;
+pub mod events;
 pub(crate) mod execution_exchanges;
 pub(crate) mod reader_exchanges;
 mod strategies;
@@ -9,8 +10,9 @@ pub(crate) mod trades_exposures;
 
 pub use crate::{
     engine::{Engine, EvmReaders},
-    strategies::StrategiesHandler,
-    transformers::TransformersHandler,
+    events::{LiveEvent, LiveEventTx},
+    strategies::{StrategiesHandler, StrategyInfo},
+    transformers::{TransformerInfo, TransformersHandler},
     venue_config::{VenueCommand, VenueConfigurator},
 };
-pub use evm::EvmReaderHandler;
+pub use evm::{EvmLogInfo, EvmReaderHandler, MultiCallInfo};

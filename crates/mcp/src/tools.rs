@@ -473,7 +473,7 @@ impl McpState {
         let wasm = decode_wasm(&params.wasm_base64)?;
 
         self.strategies_handler
-            .add(params.id.into(), &wasm, true)
+            .add(params.id.into(), &wasm, true, None)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -530,7 +530,7 @@ impl McpState {
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
-            .add_multicall_reader(params.id.into(), wasm)
+            .add_multicall_reader(params.id.into(), wasm, None)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -571,7 +571,7 @@ impl McpState {
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
-            .add_log_reader(params.id.clone(), wasm)
+            .add_log_reader(params.id.clone(), wasm, None)
             .await
             .map_err(|e| e.to_string())?;
 

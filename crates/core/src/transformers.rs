@@ -7,6 +7,15 @@ use rengine_types::{
     db::TransformerDb, ExecutionRequestsWithLogs, PublicTrade, State, StateUpdateKey,
     StrategyConfiguration, TransformerExecutionResult, TransformerId, VenueBookKey,
 };
+use serde::{Deserialize, Serialize};
+
+/// Runtime view of a transformer for the control UI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransformerInfo {
+    pub id: TransformerId,
+    pub enabled: bool,
+    pub source: Option<String>,
+}
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -31,6 +40,7 @@ struct TransformerWrapper {
     last_execution: Option<Instant>,
     state: Vec<u8>,
     latency_ids: LatencyIds,
+    source: Option<String>,
 }
 
 impl TransformerWrapper {
@@ -39,6 +49,7 @@ impl TransformerWrapper {
         strategy: Strategy,
         config: StrategyConfiguration,
         enabled: bool,
+        source: Option<String>,
     ) -> Self {
         let mut interval = None;
         let mut utc_interval = None;
@@ -66,6 +77,7 @@ impl TransformerWrapper {
             last_execution: None,
             state: Vec::new(),
             latency_ids: LatencyIds::new("transformer", id),
+            source,
         }
     }
 
@@ -173,6 +185,7 @@ impl TransformersHandler {
                     transformer.transformer_name.into(),
                     &transformer.wasm,
                     transformer.enabled,
+                    transformer.source,
                 )
                 .await
             {
@@ -183,24 +196,44 @@ impl TransformersHandler {
         Ok(handler)
     }
 
-    pub async fn add(&self, id: TransformerId, wasm: &[u8], enabled: bool) -> Result<()> {
+    pub async fn add(
+        &self,
+        id: TransformerId,
+        wasm: &[u8],
+        enabled: bool,
+        source: Option<String>,
+    ) -> Result<()> {
         let mut lock = self.inner.write().await;
         let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
         let config = lock.runtime.subscriptions(&strategy)?;
-        let transformer = TransformerWrapper::new(&id, strategy, config, enabled);
+        let transformer = TransformerWrapper::new(&id, strategy, config, enabled, source.clone());
 
         lock.db
             .add_transformer(TransformerDb {
                 enabled,
                 wasm: wasm.to_vec(),
                 transformer_name: id.to_string(),
+                source,
             })
             .await?;
 
         lock.transformers.insert(id, transformer);
 
         Ok(())
+    }
+
+    /// List every registered transformer along with its last-deployed source (if any).
+    pub async fn list(&self) -> Vec<TransformerInfo> {
+        let lock = self.inner.read().await;
+        lock.transformers
+            .iter()
+            .map(|(id, w)| TransformerInfo {
+                id: id.clone(),
+                enabled: w.enabled,
+                source: w.source.clone(),
+            })
+            .collect()
     }
 
     pub async fn set_enabled(&self, id: TransformerId, enabled: bool) -> Result<()> {
