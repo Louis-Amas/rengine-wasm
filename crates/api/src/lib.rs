@@ -77,6 +77,8 @@ struct TogglePayload {
 struct WasmPayload {
     #[serde(with = "as_base64")]
     wasm: Vec<u8>,
+    #[serde(default)]
+    config_toml: String,
 }
 
 /// POST /strategies/:id
@@ -89,7 +91,10 @@ async fn add_strategy(
     let id: StrategyId = id.into();
     info!("add strategy {id}");
 
-    let result = state.strategies_handler.add(id, &payload.wasm, true, None).await;
+    let result = state
+        .strategies_handler
+        .add(id, &payload.wasm, true, None, payload.config_toml)
+        .await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -112,7 +117,7 @@ async fn add_transformer(
 
     let result = state
         .transformers_handler
-        .add(id, &payload.wasm, true, None)
+        .add(id, &payload.wasm, true, None, payload.config_toml)
         .await;
 
     match result {

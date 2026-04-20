@@ -38,6 +38,27 @@ async fn main() -> Result<()> {
     let events_tx = api_events::channel();
     let (mut engine, external_requests_tx) = Engine::new(config, events_tx.clone()).await?;
 
+    // Seed the `market_features` transformer with an empty config on every boot.
+    // If the DB already has a row with this name, `add` is idempotent (INSERT OR
+    // REPLACE) but we overwrite any operator-tuned config with an empty one —
+    // that's the chosen default. Operators who've configured it should delete
+    // this block.
+    const MARKET_FEATURES_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/market_features.cwasm");
+    if let Err(err) = engine
+        .transformers_handler
+        .add(
+            "market_features".into(),
+            MARKET_FEATURES_WASM,
+            true,
+            None,
+            String::new(),
+        )
+        .await
+    {
+        error!(?err, "failed to seed market_features transformer");
+    }
+
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
     let http_api_state = AppState::new(

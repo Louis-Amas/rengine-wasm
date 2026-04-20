@@ -12,4 +12,6 @@ borsh.workspace = true
 parking_lot.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
+serde.workspace = true
+toml.workspace = true
 wit-bindgen.workspace = true

@@ -3329,11 +3329,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4698,11 +4698,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4712,23 +4712,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
- "strategy-api",
-]
-
-[[package]]
-name = "market_features_types"
-version = "0.1.0"
-dependencies = [
- "borsh",
- "rengine-macros",
- "rengine-types",
- "rust_decimal",
- "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4904,11 +4892,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -7213,6 +7201,8 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "toml",
  "wit-bindgen 0.42.1",
 ]
 

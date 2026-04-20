@@ -11,12 +11,13 @@ pub(super) fn handle_add_transformer(
     resp: oneshot::Sender<Result<()>>,
 ) {
     let result = conn.execute(
-        "INSERT OR REPLACE INTO transformer (transformer_name, wasm, enabled, source) VALUES (?1, ?2, ?3, ?4);",
+        "INSERT OR REPLACE INTO transformer (transformer_name, wasm, enabled, source, config_toml) VALUES (?1, ?2, ?3, ?4, ?5);",
         params![
             transformer.transformer_name,
             transformer.wasm,
             transformer.enabled,
-            transformer.source
+            transformer.source,
+            transformer.config_toml,
         ],
     );
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
@@ -39,7 +40,9 @@ pub(super) fn handle_list_transformers(
     conn: &Connection,
     resp: oneshot::Sender<Result<Vec<TransformerDb>>>,
 ) {
-    let mut stmt = match conn.prepare("SELECT transformer_name, wasm, enabled, source FROM transformer;") {
+    let mut stmt = match conn.prepare(
+        "SELECT transformer_name, wasm, enabled, source, config_toml FROM transformer;",
+    ) {
         Ok(s) => s,
         Err(e) => {
             let _ = resp.send(Err(e.into()));
@@ -53,6 +56,7 @@ pub(super) fn handle_list_transformers(
             wasm: row.get(1)?,
             enabled: row.get(2)?,
             source: row.get(3)?,
+            config_toml: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         })
     });
 

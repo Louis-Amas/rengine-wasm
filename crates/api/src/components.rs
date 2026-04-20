@@ -313,7 +313,7 @@ pub(crate) async fn deploy_strategy_source(
 
     match state
         .strategies_handler
-        .add(sid, &wasm, true, Some(source))
+        .add(sid, &wasm, true, Some(source), String::new())
         .await
     {
         Ok(()) => (
@@ -353,7 +353,7 @@ pub(crate) async fn deploy_transformer_source(
 
     match state
         .transformers_handler
-        .add(tid, &wasm, true, Some(source))
+        .add(tid, &wasm, true, Some(source), String::new())
         .await
     {
         Ok(()) => (

@@ -41,6 +41,8 @@ struct StrategyWrapper {
     state: Vec<u8>,
     latency_ids: LatencyIds,
     source: Option<String>,
+    #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
+    config_toml: String,
 }
 
 impl StrategyWrapper {
@@ -50,6 +52,7 @@ impl StrategyWrapper {
         config: StrategyConfiguration,
         enabled: bool,
         source: Option<String>,
+        config_toml: String,
     ) -> Self {
         let mut interval = None;
         let mut utc_interval = None;
@@ -78,6 +81,7 @@ impl StrategyWrapper {
             state: Vec::new(),
             latency_ids: LatencyIds::new("strategy", id),
             source,
+            config_toml,
         }
     }
 
@@ -186,6 +190,7 @@ impl StrategiesHandler {
                     &strategy.wasm,
                     strategy.enabled,
                     strategy.source,
+                    strategy.config_toml,
                 )
                 .await
             {
@@ -202,12 +207,20 @@ impl StrategiesHandler {
         wasm: &[u8],
         enabled: bool,
         source: Option<String>,
+        config_toml: String,
     ) -> Result<()> {
         let mut lock = self.inner.write().await;
         let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
-        let config = lock.runtime.subscriptions(&strategy)?;
-        let strategy = StrategyWrapper::new(&id, strategy, config, enabled, source.clone());
+        let config = lock.runtime.subscriptions(&strategy, &config_toml)?;
+        let strategy = StrategyWrapper::new(
+            &id,
+            strategy,
+            config,
+            enabled,
+            source.clone(),
+            config_toml.clone(),
+        );
 
         lock.db
             .add_strategy(StrategyDb {
@@ -215,6 +228,7 @@ impl StrategiesHandler {
                 wasm: wasm.to_vec(),
                 strategy_name: id.to_string(),
                 source,
+                config_toml,
             })
             .await?;
 
@@ -347,7 +361,13 @@ mod tests {
 
         // Act 1: add
         handler
-            .add(id.clone(), TEST_STRATEGY_BYTES, enabled_initial, None)
+            .add(
+                id.clone(),
+                TEST_STRATEGY_BYTES,
+                enabled_initial,
+                None,
+                String::new(),
+            )
             .await
             .unwrap();
 

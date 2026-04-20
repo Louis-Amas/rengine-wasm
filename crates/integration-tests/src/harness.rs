@@ -154,7 +154,7 @@ impl PreEngineHarness {
             let wasm = load_strategy_wasm(spec.wasm_name)?;
             engine
                 .strategies_handler
-                .add(StrategyId::from(spec.id), &wasm, true, None)
+                .add(StrategyId::from(spec.id), &wasm, true, None, String::new())
                 .await
                 .with_context(|| format!("loading strategy {}", spec.id))?;
         }

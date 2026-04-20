@@ -141,11 +141,17 @@ async fn run_duckdb_actor(
             strategy_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
             enabled BOOLEAN NOT NULL,
-            source TEXT
+            source TEXT,
+            config_toml TEXT NOT NULL DEFAULT ''
         );
         "#,
         [],
     )?;
+    // Backfill column for pre-existing databases.
+    let _ = conn.execute(
+        "ALTER TABLE strategy ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        [],
+    );
 
     conn.execute(
         r#"
@@ -153,11 +159,16 @@ async fn run_duckdb_actor(
             transformer_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
             enabled BOOLEAN NOT NULL,
-            source TEXT
+            source TEXT,
+            config_toml TEXT NOT NULL DEFAULT ''
         );
         "#,
         [],
     )?;
+    let _ = conn.execute(
+        "ALTER TABLE transformer ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        [],
+    );
 
     conn.execute(
         r#"
@@ -641,6 +652,7 @@ mod tests {
             wasm: vec![0x00, 0x61, 0x73, 0x6d],
             enabled: true,
             source: None,
+            config_toml: String::new(),
         };
 
         db.add_strategy(strategy.clone()).await?;

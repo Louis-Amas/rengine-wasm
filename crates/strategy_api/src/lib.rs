@@ -77,10 +77,14 @@ macro_rules! trace {
 }
 
 pub trait Plugin {
+    type Config: serde::de::DeserializeOwned + Default + 'static;
     type State: borsh::BorshSerialize + borsh::BorshDeserialize + Default;
 
-    fn init() -> StrategyConfiguration;
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String>;
+    fn init(config: &Self::Config) -> StrategyConfiguration;
+    fn execute(
+        config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String>;
 }
 
 /// Marker trait for types that can be safely transmuted from/to raw bytes.
@@ -130,25 +134,56 @@ pub fn as_bytes<T: Pod>(value: &T) -> &[u8] {
 }
 
 pub trait UnsafePlugin {
+    type Config: serde::de::DeserializeOwned + Default + 'static;
     /// State must implement Pod (plain old data) for zero-copy transmutation
     type State: Pod;
 
-    fn init() -> StrategyConfiguration;
+    fn init(config: &Self::Config) -> StrategyConfiguration;
     /// Execute with a mutable reference to the state - true zero-copy
-    fn execute(state: &mut Self::State) -> Result<Vec<ExecutionRequest>, String>;
+    fn execute(
+        config: &Self::Config,
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String>;
+}
+
+/// Parse TOML config for a plugin. Empty string yields `Config::default()`.
+pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
+    config_toml: &str,
+) -> Result<C, String> {
+    if config_toml.trim().is_empty() {
+        Ok(C::default())
+    } else {
+        toml::from_str(config_toml).map_err(|err| format!("invalid config TOML: {err}"))
+    }
 }
 
 #[macro_export]
 macro_rules! impl_guest_from_unsafe_plugin {
     ($plugin_type:ty, $name:literal) => {
+        static __PLUGIN_CONFIG: std::sync::OnceLock<
+            <$plugin_type as $crate::UnsafePlugin>::Config,
+        > = std::sync::OnceLock::new();
+
         impl $crate::bindings::Guest for $plugin_type {
-            fn init() -> Vec<u8> {
-                let keys = <$plugin_type as $crate::UnsafePlugin>::init();
+            fn init(config_toml: String) -> Vec<u8> {
+                let config = match $crate::parse_config::<
+                    <$plugin_type as $crate::UnsafePlugin>::Config,
+                >(&config_toml)
+                {
+                    Ok(c) => c,
+                    Err(err) => panic!(concat!($name, ": {}"), err),
+                };
+                let _ = __PLUGIN_CONFIG.set(config);
+                let config_ref = __PLUGIN_CONFIG.get().expect("config just set");
+                let keys = <$plugin_type as $crate::UnsafePlugin>::init(config_ref);
                 borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
             }
 
             fn exec(mut state: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
                 type State = <$plugin_type as $crate::UnsafePlugin>::State;
+                let config_ref = __PLUGIN_CONFIG
+                    .get()
+                    .ok_or_else(|| format!("{}: init() must be called before exec()", $name))?;
 
                 // If state is empty, allocate and initialize with default
                 if state.is_empty() {
@@ -173,13 +208,15 @@ macro_rules! impl_guest_from_unsafe_plugin {
                 let requests = if aligned {
                     // SAFETY: State implements Pod, alignment verified, size verified
                     let state_ref: &mut State = unsafe { $crate::from_bytes_mut(&mut state) };
-                    <$plugin_type as $crate::UnsafePlugin>::execute(state_ref)?
+                    <$plugin_type as $crate::UnsafePlugin>::execute(config_ref, state_ref)?
                 } else {
                     // Fallback: reallocate with proper alignment (should be rare)
                     let mut aligned_state: State =
                         unsafe { std::ptr::read_unaligned(state.as_ptr() as *const State) };
-                    let requests =
-                        <$plugin_type as $crate::UnsafePlugin>::execute(&mut aligned_state)?;
+                    let requests = <$plugin_type as $crate::UnsafePlugin>::execute(
+                        config_ref,
+                        &mut aligned_state,
+                    )?;
                     // Copy back
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -203,13 +240,29 @@ macro_rules! impl_guest_from_unsafe_plugin {
 #[macro_export]
 macro_rules! impl_guest_from_plugin {
     ($plugin_type:ty, $name:literal) => {
+        static __PLUGIN_CONFIG: std::sync::OnceLock<
+            <$plugin_type as $crate::Plugin>::Config,
+        > = std::sync::OnceLock::new();
+
         impl $crate::bindings::Guest for $plugin_type {
-            fn init() -> Vec<u8> {
-                let keys = <$plugin_type as $crate::Plugin>::init();
+            fn init(config_toml: String) -> Vec<u8> {
+                let config = match $crate::parse_config::<
+                    <$plugin_type as $crate::Plugin>::Config,
+                >(&config_toml)
+                {
+                    Ok(c) => c,
+                    Err(err) => panic!(concat!($name, ": {}"), err),
+                };
+                let _ = __PLUGIN_CONFIG.set(config);
+                let config_ref = __PLUGIN_CONFIG.get().expect("config just set");
+                let keys = <$plugin_type as $crate::Plugin>::init(config_ref);
                 borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
             }
 
             fn exec(state: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
+                let config_ref = __PLUGIN_CONFIG
+                    .get()
+                    .ok_or_else(|| format!("{}: init() must be called before exec()", $name))?;
                 let state = if state.is_empty() {
                     <$plugin_type as $crate::Plugin>::State::default()
                 } else {
@@ -222,7 +275,8 @@ macro_rules! impl_guest_from_plugin {
                     result
                 };
 
-                let (new_state, requests) = <$plugin_type as $crate::Plugin>::execute(state)?;
+                let (new_state, requests) =
+                    <$plugin_type as $crate::Plugin>::execute(config_ref, state)?;
 
                 let start = std::time::Instant::now();
                 let serialized_state = borsh::to_vec(&new_state).map_err(|err| err.to_string())?;

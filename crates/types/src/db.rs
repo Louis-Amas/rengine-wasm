@@ -70,6 +70,9 @@ pub struct StrategyDb {
     pub wasm: Vec<u8>,
     pub enabled: bool,
     pub source: ComponentSource,
+    /// TOML blob interpreted by the strategy at init time. Empty string =
+    /// the plugin's `Config::default()`.
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +81,9 @@ pub struct TransformerDb {
     pub wasm: Vec<u8>,
     pub enabled: bool,
     pub source: ComponentSource,
+    /// TOML blob interpreted by the transformer at init time. Empty string =
+    /// the plugin's `Config::default()`.
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug)]

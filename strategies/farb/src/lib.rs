@@ -20,9 +20,10 @@ struct Farb;
 pub struct State;
 
 impl Plugin for Farb {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut set = HashSet::new();
         set.insert(StateUpdateKey::SetTopBook(VenueBookKey {
             venue: "hyperliquid".into(),
@@ -40,7 +41,10 @@ impl Plugin for Farb {
         }
     }
 
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         let pair = "eth/usdc";
         let venue = "hyperliquid";
         let spot_book_key = format!("{venue}|{pair}-spot");

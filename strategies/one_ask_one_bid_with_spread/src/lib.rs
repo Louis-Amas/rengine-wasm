@@ -18,9 +18,10 @@ struct OneAskOneBidWithSpread;
 pub struct State;
 
 impl Plugin for OneAskOneBidWithSpread {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut set = HashSet::new();
         set.insert(StateUpdateKey::SetTopBook(VenueBookKey {
             venue: "hyperliquid".into(),
@@ -33,7 +34,10 @@ impl Plugin for OneAskOneBidWithSpread {
         }
     }
 
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         let venue_book_key = "hyperliquid|eth/usdc-spot";
 
         let book = get_book(venue_book_key)?;

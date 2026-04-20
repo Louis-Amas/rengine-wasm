@@ -8,16 +8,20 @@ struct MyPlugin;
 pub struct State;
 
 impl Plugin for MyPlugin {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         StrategyConfiguration {
             triggers_keys: <_>::default(),
             cooldown: None,
         }
     }
 
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         Ok((state, vec![ExecutionRequest::Nothing]))
     }
 }

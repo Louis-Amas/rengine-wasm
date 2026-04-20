@@ -14,9 +14,10 @@ struct MyPlugin;
 pub struct State;
 
 impl Plugin for MyPlugin {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut set = HashSet::new();
         set.insert(StateUpdateKey::UtcTimer {
             interval: Duration::from_secs(10),
@@ -27,7 +28,10 @@ impl Plugin for MyPlugin {
         }
     }
 
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         let venue: Venue = "anvil".into();
         let account = EvmAccount {
             venue,

@@ -473,7 +473,7 @@ impl McpState {
         let wasm = decode_wasm(&params.wasm_base64)?;
 
         self.strategies_handler
-            .add(params.id.into(), &wasm, true, None)
+            .add(params.id.into(), &wasm, true, None, String::new())
             .await
             .map_err(|e| e.to_string())?;
 
