@@ -29,7 +29,9 @@ const HL_SPOT_ETH_RENGINE_KEY: &str = "ueth/usdc-spot";
 
 /// Full TOML the user would drop on disk to get rengine streaming
 /// Hyperliquid's wrapped-ETH spot book. No `[instrument_mapping]` or
-/// `[token_mapping]` block — discovery at startup fills those in.
+/// `[token_mapping]` block — discovery at startup fills those in, and
+/// the friendly `symbol = "ueth/usdc"` is resolved to Hyperliquid's
+/// native `@151` by `Config::resolve_reader_markets`.
 const CONFIG_TOML: &str = r#"
 [db]
 duckDbPath = ":memory:"
@@ -41,7 +43,7 @@ type = "hyperliquid"
 fetch_book_interval = "2s"
 
 [[readers.hyperliquid.markets]]
-symbol = "@151"
+symbol = "ueth/usdc"
 market_type = "spot"
 "#;
 

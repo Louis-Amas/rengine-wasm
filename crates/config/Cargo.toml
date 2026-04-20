@@ -25,3 +25,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 alloy.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
