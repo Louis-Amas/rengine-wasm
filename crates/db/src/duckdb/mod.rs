@@ -126,7 +126,8 @@ async fn run_duckdb_actor(
         CREATE TABLE IF NOT EXISTS strategy (
             strategy_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
-            enabled BOOLEAN NOT NULL
+            enabled BOOLEAN NOT NULL,
+            source TEXT
         );
         "#,
         [],
@@ -137,7 +138,8 @@ async fn run_duckdb_actor(
         CREATE TABLE IF NOT EXISTS transformer (
             transformer_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
-            enabled BOOLEAN NOT NULL
+            enabled BOOLEAN NOT NULL,
+            source TEXT
         );
         "#,
         [],
@@ -149,6 +151,7 @@ async fn run_duckdb_actor(
             venue TEXT NOT NULL,
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
+            source TEXT,
             PRIMARY KEY (venue, name)
         );
         "#,
@@ -182,6 +185,7 @@ async fn run_duckdb_actor(
             venue TEXT NOT NULL,
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
+            source TEXT,
             PRIMARY KEY (venue, name)
         );
         "#,
@@ -494,6 +498,7 @@ mod tests {
             strategy_name: "test_strategy".to_string(),
             wasm: vec![0x00, 0x61, 0x73, 0x6d],
             enabled: true,
+            source: None,
         };
 
         db.add_strategy(strategy.clone()).await?;

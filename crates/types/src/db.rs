@@ -59,11 +59,17 @@ pub mod decimal_as_i128 {
     }
 }
 
+/// JSON-encoded source payload `{"files": {...}, "dependencies": [...]}` that
+/// originated a compiled WASM component. Persisted alongside the `.cwasm` so
+/// the UI can reopen, edit, and rebuild a component without re-uploading.
+pub type ComponentSource = Option<String>;
+
 #[derive(Clone, Debug)]
 pub struct StrategyDb {
     pub strategy_name: String,
     pub wasm: Vec<u8>,
     pub enabled: bool,
+    pub source: ComponentSource,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +77,7 @@ pub struct TransformerDb {
     pub transformer_name: String,
     pub wasm: Vec<u8>,
     pub enabled: bool,
+    pub source: ComponentSource,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +85,7 @@ pub struct MultiCallDb {
     pub name: String,
     pub venue: String,
     pub wasm: Vec<u8>,
+    pub source: ComponentSource,
 }
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,6 +294,7 @@ pub struct EvmLogsDb {
     pub name: String,
     pub venue: String,
     pub wasm: Vec<u8>,
+    pub source: ComponentSource,
 }
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]

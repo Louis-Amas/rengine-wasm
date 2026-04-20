@@ -12,6 +12,25 @@ services:
       - ./db:/db
     environment:
       - RUST_LOG=info
+    depends_on:
+      - wasm-builder
+    restart: unless-stopped
+
+  # wasm-builder — compiles user-supplied Rust crates into .cwasm on demand.
+  # The UI hits `/components/*/source` on the trader, which proxies here.
+  wasm-builder:
+    build:
+      context: .
+      dockerfile: services/wasm-builder/Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      - RUST_LOG=info
+      - WASM_BUILDER_ADDR=0.0.0.0:3001
+      - WASM_BUILDER_DEPS_DIR=/deps
+      - WASM_BUILDER_TARGET_DIR=/cache/target
+    volumes:
+      - wasm_builder_cache:/cache
     restart: unless-stopped
 
   # Mock exchange — a standalone binary running the in-process matching
@@ -79,3 +98,4 @@ services:
 
 volumes:
   clickhouse_data:
+  wasm_builder_cache:

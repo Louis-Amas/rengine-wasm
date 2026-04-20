@@ -16,6 +16,9 @@ use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, task::JoinHandle};
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
+mod components;
+pub mod events;
+
 #[derive(Clone)]
 pub struct AppState {
     pub strategies_handler: StrategiesHandler,
@@ -23,15 +26,28 @@ pub struct AppState {
     pub evm_readers: EvmReaders,
     pub state: Arc<RwLock<State>>,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
+    /// URL of the `wasm-builder` sidecar. When `None`, the `/components`
+    /// source-driven routes return 503; the raw `.cwasm` POST routes keep
+    /// working unchanged.
+    pub wasm_builder_url: Option<String>,
+    /// Shared HTTP client used to reach the builder — keeping one client
+    /// lets reqwest pool connections across requests.
+    pub http_client: reqwest::Client,
+    /// Broadcast of live engine events (strategy/transformer logs) for the
+    /// UI debug tab; subscribe with `http_client.subscribe()` equivalent via
+    /// [`events::subscribe`].
+    pub events_tx: tokio::sync::broadcast::Sender<events::LiveEvent>,
 }
 
 impl AppState {
-    pub const fn new(
+    pub fn new(
         strategies_handler: StrategiesHandler,
         transformers_handler: TransformersHandler,
         evm_readers: EvmReaders,
         state: Arc<RwLock<State>>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
+        wasm_builder_url: Option<String>,
+        events_tx: tokio::sync::broadcast::Sender<events::LiveEvent>,
     ) -> Self {
         Self {
             strategies_handler,
@@ -39,6 +55,9 @@ impl AppState {
             evm_readers,
             state,
             external_requests_tx,
+            wasm_builder_url,
+            http_client: reqwest::Client::new(),
+            events_tx,
         }
     }
 }
@@ -64,7 +83,7 @@ async fn add_strategy(
     let id: StrategyId = id.into();
     info!("add strategy {id}");
 
-    let result = state.strategies_handler.add(id, &payload.wasm, true).await;
+    let result = state.strategies_handler.add(id, &payload.wasm, true, None).await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -87,7 +106,7 @@ async fn add_transformer(
 
     let result = state
         .transformers_handler
-        .add(id, &payload.wasm, true)
+        .add(id, &payload.wasm, true, None)
         .await;
 
     match result {
@@ -116,7 +135,9 @@ async fn add_multicall(
         );
     };
 
-    let result = reader.add_multicall_reader(id.into(), payload.wasm).await;
+    let result = reader
+        .add_multicall_reader(id.into(), payload.wasm, None)
+        .await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -250,7 +271,7 @@ async fn add_evm_logs(
         );
     };
 
-    let result = reader.add_log_reader(id, payload.wasm).await;
+    let result = reader.add_log_reader(id, payload.wasm, None).await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -342,6 +363,43 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
         .route("/orders", post(post_orders).delete(delete_orders))
+        // Source-driven component management for the UI. The `/source`
+        // endpoints build the provided Rust sources via the wasm-builder
+        // sidecar, persist both the .cwasm and the source JSON, and deploy.
+        .route("/components/strategies", get(components::list_strategies))
+        .route(
+            "/components/strategies/{id}/source",
+            post(components::deploy_strategy_source),
+        )
+        .route(
+            "/components/transformers",
+            get(components::list_transformers),
+        )
+        .route(
+            "/components/transformers/{id}/source",
+            post(components::deploy_transformer_source),
+        )
+        .route("/components/evm/venues", get(components::list_evm_venues))
+        .route(
+            "/components/evm/{venue}/multicalls",
+            get(components::list_multicalls),
+        )
+        .route(
+            "/components/evm/{venue}/multicalls/{id}/source",
+            post(components::deploy_multicall_source),
+        )
+        .route(
+            "/components/evm/{venue}/logs",
+            get(components::list_evm_logs),
+        )
+        .route(
+            "/components/evm/{venue}/logs/{id}/source",
+            post(components::deploy_evm_logs_source),
+        )
+        .route("/components/build", post(components::proxy_build))
+        .route("/components/check", post(components::proxy_check))
+        .route("/components/test", post(components::test_component))
+        .route("/events/stream", get(events::stream))
         .layer(CorsLayer::permissive())
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(state)

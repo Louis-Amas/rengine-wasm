@@ -12,8 +12,8 @@ pub(super) fn handle_add_multicall(
     resp: oneshot::Sender<Result<()>>,
 ) {
     let result = conn.execute(
-        "INSERT OR REPLACE INTO multicall (venue, name, wasm) VALUES (?1, ?2, ?3);",
-        params![multicall.venue, multicall.name, multicall.wasm],
+        "INSERT OR REPLACE INTO multicall (venue, name, wasm, source) VALUES (?1, ?2, ?3, ?4);",
+        params![multicall.venue, multicall.name, multicall.wasm, multicall.source],
     );
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
@@ -36,7 +36,7 @@ pub(super) fn handle_list_multicalls(
     venue: Venue,
     resp: oneshot::Sender<Result<Vec<MultiCallDb>>>,
 ) {
-    let mut stmt = match conn.prepare("SELECT venue, name, wasm FROM multicall WHERE venue = ?1;") {
+    let mut stmt = match conn.prepare("SELECT venue, name, wasm, source FROM multicall WHERE venue = ?1;") {
         Ok(s) => s,
         Err(e) => {
             let _ = resp.send(Err(e.into()));
@@ -49,6 +49,7 @@ pub(super) fn handle_list_multicalls(
             venue: row.get(0)?,
             name: row.get(1)?,
             wasm: row.get(2)?,
+            source: row.get(3)?,
         })
     });
 

@@ -75,7 +75,8 @@ async fn live_hyperliquid_spot_eth_book_updates() -> Result<()> {
     assert_eq!(details.quote.as_str(), "usdc");
 
     // Boot the engine with the resolved config and crank it.
-    let (mut engine, _external_requests_tx) = Engine::new(config).await?;
+    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let (mut engine, _external_requests_tx) = Engine::new(config, events_tx).await?;
     let state = engine.state();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();

@@ -87,6 +87,22 @@ pub struct EvmReaderHandler {
     pub pending_tx_tx: Sender<PendingTx>,
 }
 
+/// Control-plane descriptor for a persisted EVM multicall reader.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MultiCallInfo {
+    pub venue: String,
+    pub id: String,
+    pub source: Option<String>,
+}
+
+/// Control-plane descriptor for a persisted EVM log reader.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EvmLogInfo {
+    pub venue: String,
+    pub id: String,
+    pub source: Option<String>,
+}
+
 // --- tiny plan entry to remember which results belong to which reader ---
 #[derive(Debug, Clone)]
 struct PlanEntry {
@@ -173,7 +189,7 @@ impl EvmReaderHandler {
             .await?;
 
         for call in multicalls {
-            self.add_multicall_reader(call.name.into(), call.wasm)
+            self.add_multicall_reader(call.name.into(), call.wasm, call.source)
                 .await?;
         }
 
@@ -184,13 +200,18 @@ impl EvmReaderHandler {
         let logs = self.evm_logs_repo.list_evm_logs(self.venue.clone()).await?;
 
         for log in logs {
-            self.add_log_reader(log.name, log.wasm).await?;
+            self.add_log_reader(log.name, log.wasm, log.source).await?;
         }
 
         Ok(())
     }
 
-    pub async fn add_multicall_reader(&self, id: MultiCallId, wasm: Vec<u8>) -> Result<()> {
+    pub async fn add_multicall_reader(
+        &self,
+        id: MultiCallId,
+        wasm: Vec<u8>,
+        source: Option<String>,
+    ) -> Result<()> {
         info!("adding multicall reader with id {id}");
         let mut guard = self.reader.wasm_runtime.write().await;
         let multicall = guard.instantiate_multicall_reader(&wasm)?;
@@ -231,13 +252,19 @@ impl EvmReaderHandler {
                 venue: self.venue.to_string(),
                 name: id.to_string(),
                 wasm,
+                source,
             })
             .await?;
 
         Ok(())
     }
 
-    pub async fn add_log_reader(&self, id: String, wasm: Vec<u8>) -> Result<()> {
+    pub async fn add_log_reader(
+        &self,
+        id: String,
+        wasm: Vec<u8>,
+        source: Option<String>,
+    ) -> Result<()> {
         info!("adding log reader with id {id}");
 
         let state = {
@@ -284,10 +311,40 @@ impl EvmReaderHandler {
                 venue: self.venue.to_string(),
                 name: id,
                 wasm,
+                source,
             })
             .await?;
 
         Ok(())
+    }
+
+    /// Persisted multicall readers for this venue, surfaced for the control UI.
+    pub async fn list_multicalls(&self) -> Result<Vec<MultiCallInfo>> {
+        let rows = self
+            .multicall_repo
+            .list_multicall(self.venue.clone())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|m| MultiCallInfo {
+                venue: m.venue,
+                id: m.name,
+                source: m.source,
+            })
+            .collect())
+    }
+
+    /// Persisted EVM log readers for this venue, surfaced for the control UI.
+    pub async fn list_evm_logs(&self) -> Result<Vec<EvmLogInfo>> {
+        let rows = self.evm_logs_repo.list_evm_logs(self.venue.clone()).await?;
+        Ok(rows
+            .into_iter()
+            .map(|m| EvmLogInfo {
+                venue: m.venue,
+                id: m.name,
+                source: m.source,
+            })
+            .collect())
     }
 
     pub async fn remove_multicall_reader(&self, id: MultiCallId) -> Result<()> {
@@ -746,12 +803,12 @@ mod tests {
         assert!(agg.calls.is_empty(), "no multicall readers registered yet");
 
         handler
-            .add_multicall_reader("test-reader".into(), TEST_WASM_READER_BYTES.to_vec())
+            .add_multicall_reader("test-reader".into(), TEST_WASM_READER_BYTES.to_vec(), None)
             .await
             .unwrap();
 
         handler
-            .add_multicall_reader("test-reader2".into(), TEST_WASM_READER_BYTES.to_vec())
+            .add_multicall_reader("test-reader2".into(), TEST_WASM_READER_BYTES.to_vec(), None)
             .await
             .unwrap();
 
