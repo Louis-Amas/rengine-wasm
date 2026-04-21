@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path, State as AxumState},
+    extract::{DefaultBodyLimit, Path, Query, State as AxumState},
     http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post, put},
@@ -330,6 +330,213 @@ async fn get_state(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     Json(state)
 }
 
+// ---------------------------------------------------------------------------
+// Granular state filters — mirror the equivalent MCP getters so agents and
+// the UI can pull the same slices without downloading the full state blob.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FilterByVenueSymbol {
+    venue: Option<String>,
+    symbol: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilterByVenueInstrument {
+    venue: Option<String>,
+    instrument: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilterByPrefix {
+    prefix: Option<String>,
+}
+
+/// GET /state/balances?venue=&symbol=
+async fn get_state_balances(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueSymbol>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .balances
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .symbol
+                    .as_ref()
+                    .is_none_or(|s| key.symbol.as_str() == s)
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/positions?venue=&instrument=
+async fn get_state_positions(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .positions
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/book?venue=&instrument=
+async fn get_state_book(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let entries: Vec<serde_json::Value> = state
+        .book
+        .iter()
+        .filter(|(key, _)| {
+            params.venue.as_ref().is_none_or(|v| key.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(key, book)| {
+            serde_json::json!({
+                "key": key.to_string(),
+                "top_bid": { "price": book.top_bid.price.to_string(), "size": book.top_bid.size.to_string() },
+                "top_ask": { "price": book.top_ask.price.to_string(), "size": book.top_ask.size.to_string() },
+                "mid": book.mid().to_string(),
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!(entries)))
+}
+
+/// GET `/state/open_orders?venue=&instrument=`
+async fn get_state_open_orders(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .open_orders
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(k, orders)| {
+            let orders_json = serde_json::to_value(orders).unwrap_or_default();
+            (k.to_string(), orders_json)
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/indicators?prefix=
+async fn get_state_indicators(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByPrefix>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .indicators
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .prefix
+                .as_ref()
+                .is_none_or(|p| key.as_str().starts_with(p.as_str()))
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET `/state/market_specs/{venue}/{instrument}`
+///
+/// Hash-lookup for a single market. Use this instead of `/state/market_specs`
+/// when you know both the venue and instrument — skips scanning the whole
+/// `HashMap`. Returns `null` if the market isn't known.
+async fn get_state_market_spec_one(
+    AxumState(state): AxumState<AppState>,
+    Path((venue, instrument)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let key = rengine_types::VenueBookKey {
+        venue: venue.into(),
+        instrument: instrument.into(),
+    };
+    let state = state.state.read();
+    match state.market_specs.get(&key) {
+        Some(spec) => {
+            let mut val = serde_json::to_value(spec).unwrap_or_default();
+            if let serde_json::Value::Object(ref mut m) = val {
+                m.insert(
+                    "key".to_string(),
+                    serde_json::Value::String(key.to_string()),
+                );
+            }
+            (StatusCode::OK, Json(val))
+        }
+        None => (StatusCode::OK, Json(serde_json::Value::Null)),
+    }
+}
+
+/// GET `/state/market_specs?venue=&instrument=`
+async fn get_state_market_specs(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let entries: Vec<serde_json::Value> = state
+        .market_specs
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(key, spec)| {
+            let mut val = serde_json::to_value(spec).unwrap_or_default();
+            if let serde_json::Value::Object(ref mut m) = val {
+                m.insert(
+                    "key".to_string(),
+                    serde_json::Value::String(key.to_string()),
+                );
+            }
+            val
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!(entries)))
+}
+
 /// POST /orders
 async fn post_orders(
     AxumState(state): AxumState<AppState>,
@@ -495,6 +702,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", post(add_evm_logs))
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
+        .route("/state/balances", get(get_state_balances))
+        .route("/state/positions", get(get_state_positions))
+        .route("/state/book", get(get_state_book))
+        .route("/state/open_orders", get(get_state_open_orders))
+        .route("/state/indicators", get(get_state_indicators))
+        .route("/state/market_specs", get(get_state_market_specs))
+        .route(
+            "/state/market_specs/{venue}/{instrument}",
+            get(get_state_market_spec_one),
+        )
         .route("/orders", post(post_orders).delete(delete_orders))
         .route("/venues", get(list_venues))
         .route("/venues/{venue}/instruments", get(list_venue_instruments))

@@ -1,11 +1,12 @@
 use crate::McpState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use rengine_core::{EvmLogInfo, MultiCallInfo, StrategyInfo, TransformerInfo};
 use rengine_types::{
     db::MarketSelectionDb, Account, Decimal, ExecutionRequest, ExecutionType, Instrument,
     MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, TimeInForce, Venue,
 };
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, str::FromStr};
 
 // ---------------------------------------------------------------------------
@@ -24,6 +25,76 @@ fn decode_wasm(wasm_base64: &str) -> Result<Vec<u8>, String> {
     BASE64
         .decode(wasm_base64)
         .map_err(|e| format!("invalid base64: {e}"))
+}
+
+/// Symmetric JSON shape persisted alongside every compiled component. Kept
+/// byte-identical to `SourcePayload` in `crates/api/src/components.rs` so the
+/// UI editor can round-trip whether the component was deployed via HTTP or
+/// MCP.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct SourcePayload {
+    files: HashMap<String, String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct BuilderResponse {
+    success: bool,
+    #[serde(default)]
+    wasm_base64: Option<String>,
+    #[serde(default)]
+    build_log: String,
+}
+
+/// Build a component via the wasm-builder sidecar and return the decoded
+/// wasm plus the JSON-encoded source for DB persistence. On build failure
+/// returns the build log as `Err` so the tool can report it without
+/// poisoning MCP's error channel with a stack of context.
+async fn build_and_decode(
+    state: &McpState,
+    component_type: &str,
+    name: &str,
+    payload: &SourcePayload,
+) -> Result<(Vec<u8>, String, String), String> {
+    let url = state
+        .wasm_builder_url
+        .as_deref()
+        .ok_or("wasm_builder_url is not configured")?;
+
+    let req = serde_json::json!({
+        "component_type": component_type,
+        "name": name,
+        "files": payload.files,
+        "dependencies": payload.dependencies,
+    });
+
+    let raw: serde_json::Value = state
+        .http_client
+        .post(format!("{url}/build"))
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| format!("request to wasm-builder failed: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse wasm-builder response: {e}"))?;
+
+    let parsed: BuilderResponse =
+        serde_json::from_value(raw).map_err(|e| format!("builder response: {e}"))?;
+    if !parsed.success {
+        return Err(parsed.build_log);
+    }
+    let wasm_b64 = parsed
+        .wasm_base64
+        .ok_or_else(|| "builder reported success but no wasm returned".to_string())?;
+    let wasm = BASE64
+        .decode(wasm_b64.as_bytes())
+        .map_err(|e| format!("invalid base64 from builder: {e}"))?;
+
+    let source_json = serde_json::to_string(payload)
+        .map_err(|e| format!("couldn't serialize source payload: {e}"))?;
+    Ok((wasm, source_json, parsed.build_log))
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +155,20 @@ struct AddStrategyParams {
     id: String,
     /// Base64-encoded WASM binary
     wasm_base64: String,
+    /// Optional TOML config passed to the strategy on init
+    #[serde(default)]
+    config_toml: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AddTransformerParams {
+    /// Transformer identifier
+    id: String,
+    /// Base64-encoded WASM binary
+    wasm_base64: String,
+    /// Optional TOML config passed to the transformer on init
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -95,7 +180,21 @@ struct ToggleStrategyParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ToggleTransformerParams {
+    /// Transformer identifier
+    id: String,
+    /// Whether to enable (true) or disable (false)
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ExecuteStrategyParams {
+    /// Base64-encoded WASM binary
+    wasm_base64: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExecuteTransformerParams {
     /// Base64-encoded WASM binary
     wasm_base64: String,
 }
@@ -145,6 +244,71 @@ struct CheckComponentParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TestComponentParams {
+    /// Component type: "strategy" or "transformer" (other types not testable)
+    component_type: String,
+    /// Component name
+    name: String,
+    /// Source files as a map of path to content
+    files: HashMap<String, String>,
+    /// Optional whitelisted dependencies
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeployStrategySourceParams {
+    /// Strategy identifier
+    id: String,
+    /// Source files as a map of path to content
+    files: HashMap<String, String>,
+    /// Optional whitelisted dependencies
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeployTransformerSourceParams {
+    /// Transformer identifier
+    id: String,
+    /// Source files as a map of path to content
+    files: HashMap<String, String>,
+    /// Optional whitelisted dependencies
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UpdateTransformerConfigParams {
+    /// Transformer identifier
+    id: String,
+    /// Raw TOML config to hot-swap into the running transformer
+    #[serde(default)]
+    config_toml: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeployEvmComponentSourceParams {
+    /// EVM venue / chain name
+    venue: String,
+    /// Component identifier
+    id: String,
+    /// Source files as a map of path to content
+    files: HashMap<String, String>,
+    /// Optional whitelisted dependencies
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct VenueInstrumentPair {
+    /// Venue name (e.g. "hyperliquid")
+    venue: String,
+    /// Instrument (e.g. "eth/usdc-spot")
+    instrument: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct VenueOnly {
     /// Venue name (e.g. "hyperliquid", "binance-spot")
     venue: String,
@@ -163,6 +327,13 @@ struct SetEnabledMarketsParamsMcp {
 struct MarketInputMcp {
     instrument: String,
     market_type: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RecentEventsParams {
+    /// Maximum number of events to return (most recent first). Defaults to the
+    /// full buffer if omitted.
+    limit: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +378,14 @@ impl McpState {
     // =======================================================================
     // State Reading Tools
     // =======================================================================
+
+    #[tool(description = "Get a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP GET /state.")]
+    async fn get_state(&self) -> Result<String, String> {
+        let snapshot = self.state.read().clone();
+        serde_json::to_value(snapshot)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
 
     #[tool(description = "Get account balances. Optionally filter by venue and/or symbol.")]
     async fn get_balances(
@@ -339,7 +518,32 @@ impl McpState {
     }
 
     #[tool(
-        description = "Get market specifications (size/price decimals, increments, limits). Optionally filter by venue and/or instrument."
+        description = "Get the market spec (size/price decimals, increments, limits) for a single venue+instrument pair. Hash-lookup, cheaper than scanning via `get_market_specs`. Returns null if the market isn't known."
+    )]
+    async fn get_market_spec(
+        &self,
+        Parameters(params): Parameters<VenueInstrumentPair>,
+    ) -> Result<String, String> {
+        let key = rengine_types::VenueBookKey {
+            venue: params.venue.as_str().into(),
+            instrument: params.instrument.as_str().into(),
+        };
+        let state = self.state.read();
+        let Some(spec) = state.market_specs.get(&key) else {
+            return Ok(json_text(serde_json::Value::Null));
+        };
+        let mut val = serde_json::to_value(spec).map_err(|e| format!("serialization error: {e}"))?;
+        if let serde_json::Value::Object(ref mut m) = val {
+            m.insert(
+                "key".to_string(),
+                serde_json::Value::String(key.to_string()),
+            );
+        }
+        Ok(json_text(val))
+    }
+
+    #[tool(
+        description = "Get market specifications (size/price decimals, increments, limits). Optionally filter by venue and/or instrument. Prefer `get_market_spec` if you already know the exact venue+instrument — this tool scans the full map."
     )]
     async fn get_market_specs(
         &self,
@@ -372,6 +576,22 @@ impl McpState {
             .collect();
 
         Ok(json_text(serde_json::json!(entries)))
+    }
+
+    #[tool(
+        description = "Poll the tail of the live-event stream (strategy/transformer execution logs). Equivalent of HTTP SSE /events/stream, but polling-based — agents call this repeatedly to get new frames. Returns events oldest-first from a bounded buffer."
+    )]
+    async fn get_recent_events(
+        &self,
+        Parameters(params): Parameters<RecentEventsParams>,
+    ) -> Result<String, String> {
+        let buf = self.recent_events.lock();
+        let limit = params.limit.unwrap_or(buf.len()).min(buf.len());
+        let start = buf.len() - limit;
+        let events: Vec<_> = buf.iter().skip(start).cloned().collect();
+        serde_json::to_value(events)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
     }
 
     // =======================================================================
@@ -465,7 +685,7 @@ impl McpState {
     // Strategy Management Tools
     // =======================================================================
 
-    #[tool(description = "Add a WASM strategy to the engine. It will be enabled immediately.")]
+    #[tool(description = "Add a pre-compiled WASM strategy to the engine. It will be enabled immediately. Use `deploy_strategy_source` if you want source-driven deploy that persists the Rust source alongside the binary.")]
     async fn add_strategy(
         &self,
         Parameters(params): Parameters<AddStrategyParams>,
@@ -473,7 +693,7 @@ impl McpState {
         let wasm = decode_wasm(&params.wasm_base64)?;
 
         self.strategies_handler
-            .add(params.id.into(), &wasm, true, None, String::new())
+            .add(params.id.into(), &wasm, true, None, params.config_toml)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -510,6 +730,92 @@ impl McpState {
 
         let json = serde_json::to_value(res).map_err(|e| format!("serialization error: {e}"))?;
         Ok(json_text(json))
+    }
+
+    #[tool(
+        description = "List every deployed strategy with its enabled flag and last-deployed source JSON (if any)."
+    )]
+    async fn list_strategies(&self) -> Result<String, String> {
+        let items: Vec<StrategyInfo> = self.strategies_handler.list().await;
+        serde_json::to_value(items)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
+
+    // =======================================================================
+    // Transformer Management Tools
+    // =======================================================================
+
+    #[tool(description = "Add a pre-compiled WASM transformer. It will be enabled immediately.")]
+    async fn add_transformer(
+        &self,
+        Parameters(params): Parameters<AddTransformerParams>,
+    ) -> Result<String, String> {
+        let wasm = decode_wasm(&params.wasm_base64)?;
+
+        self.transformers_handler
+            .add(params.id.into(), &wasm, true, None, params.config_toml)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(serde_json::json!({ "status": "ok" })))
+    }
+
+    #[tool(description = "Enable or disable an existing transformer.")]
+    async fn toggle_transformer(
+        &self,
+        Parameters(params): Parameters<ToggleTransformerParams>,
+    ) -> Result<String, String> {
+        self.transformers_handler
+            .set_enabled(params.id.into(), params.enabled)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(serde_json::json!({ "status": "ok" })))
+    }
+
+    #[tool(
+        description = "Execute a one-off WASM transformer without persisting it. Returns execution result with emitted requests and logs."
+    )]
+    async fn execute_transformer(
+        &self,
+        Parameters(params): Parameters<ExecuteTransformerParams>,
+    ) -> Result<String, String> {
+        let wasm = decode_wasm(&params.wasm_base64)?;
+
+        let res = self
+            .transformers_handler
+            .instantiate_and_execute(&wasm)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let json = serde_json::to_value(res).map_err(|e| format!("serialization error: {e}"))?;
+        Ok(json_text(json))
+    }
+
+    #[tool(
+        description = "List every deployed transformer with its enabled flag, last-deployed source JSON, and current TOML config."
+    )]
+    async fn list_transformers(&self) -> Result<String, String> {
+        let items: Vec<TransformerInfo> = self.transformers_handler.list().await;
+        serde_json::to_value(items)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
+
+    #[tool(
+        description = "Hot-swap the TOML config of a running transformer. Re-runs init on the existing wasm instance so trigger keys / interval / cooldown are picked up immediately. Transformer state is reset."
+    )]
+    async fn update_transformer_config(
+        &self,
+        Parameters(params): Parameters<UpdateTransformerConfigParams>,
+    ) -> Result<String, String> {
+        self.transformers_handler
+            .update_config(params.id.into(), params.config_toml)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(serde_json::json!({ "status": "ok" })))
     }
 
     // =======================================================================
@@ -598,6 +904,51 @@ impl McpState {
         Ok(json_text(serde_json::json!({ "status": "ok" })))
     }
 
+    #[tool(description = "List every venue that currently has an EVM reader handler registered.")]
+    async fn list_evm_venues(&self) -> Result<String, String> {
+        let venues: Vec<String> = self.evm_readers.keys().map(ToString::to_string).collect();
+        Ok(json_text(serde_json::json!({ "venues": venues })))
+    }
+
+    #[tool(
+        description = "List deployed multicall readers for an EVM venue (id, last-deployed source, etc)."
+    )]
+    async fn list_multicalls(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<MultiCallInfo> =
+            reader.list_multicalls().await.map_err(|e| e.to_string())?;
+        serde_json::to_value(items)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
+
+    #[tool(
+        description = "List deployed log processors for an EVM venue (id, last-deployed source, etc)."
+    )]
+    async fn list_evm_logs(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
+        serde_json::to_value(items)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
+
     // =======================================================================
     // WASM Builder Tools
     // =======================================================================
@@ -666,6 +1017,190 @@ impl McpState {
             .map_err(|e| format!("failed to parse wasm-builder response: {e}"))?;
 
         Ok(json_text(body))
+    }
+
+    #[tool(
+        description = "Build a component from source and execute it once without persisting. Returns emitted requests + logs on success, build_log on compile failure. Only supports `strategy` and `transformer` component types."
+    )]
+    async fn test_component(
+        &self,
+        Parameters(params): Parameters<TestComponentParams>,
+    ) -> Result<String, String> {
+        let src = SourcePayload {
+            files: params.files,
+            dependencies: params.dependencies,
+        };
+        let wasm = match build_and_decode(self, &params.component_type, &params.name, &src).await {
+            Ok((wasm, _, _)) => wasm,
+            Err(log) => {
+                return Ok(json_text(
+                    serde_json::json!({ "success": false, "build_log": log }),
+                ))
+            }
+        };
+
+        let result = match params.component_type.as_str() {
+            "strategy" => self.strategies_handler.instantiate_and_execute(&wasm).await,
+            "transformer" => {
+                self.transformers_handler
+                    .instantiate_and_execute(&wasm)
+                    .await
+            }
+            other => {
+                return Err(format!("test not supported for component_type {other}"));
+            }
+        };
+
+        match result {
+            Ok(r) => Ok(json_text(serde_json::json!({
+                "success": true,
+                "result": r,
+            }))),
+            Err(e) => Ok(json_text(serde_json::json!({
+                "success": false,
+                "error": e.to_string(),
+            }))),
+        }
+    }
+
+    // =======================================================================
+    // Source-driven deploy (build-then-persist) tools
+    // =======================================================================
+
+    #[tool(
+        description = "Build a strategy from Rust source and deploy it. Persists both the compiled wasm AND the source JSON (so the UI editor can reopen it). Returns build_log on failure."
+    )]
+    async fn deploy_strategy_source(
+        &self,
+        Parameters(params): Parameters<DeployStrategySourceParams>,
+    ) -> Result<String, String> {
+        let src = SourcePayload {
+            files: params.files,
+            dependencies: params.dependencies,
+        };
+        let (wasm, source, build_log) =
+            match build_and_decode(self, "strategy", &params.id, &src).await {
+                Ok(v) => v,
+                Err(log) => {
+                    return Ok(json_text(
+                        serde_json::json!({ "success": false, "build_log": log }),
+                    ))
+                }
+            };
+
+        self.strategies_handler
+            .add(params.id.into(), &wasm, true, Some(source), String::new())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(
+            serde_json::json!({ "success": true, "build_log": build_log }),
+        ))
+    }
+
+    #[tool(
+        description = "Build a transformer from Rust source and deploy it. Persists both the compiled wasm AND the source JSON (so the UI editor can reopen it). Returns build_log on failure."
+    )]
+    async fn deploy_transformer_source(
+        &self,
+        Parameters(params): Parameters<DeployTransformerSourceParams>,
+    ) -> Result<String, String> {
+        let src = SourcePayload {
+            files: params.files,
+            dependencies: params.dependencies,
+        };
+        let (wasm, source, build_log) =
+            match build_and_decode(self, "transformer", &params.id, &src).await {
+                Ok(v) => v,
+                Err(log) => {
+                    return Ok(json_text(
+                        serde_json::json!({ "success": false, "build_log": log }),
+                    ))
+                }
+            };
+
+        self.transformers_handler
+            .add(params.id.into(), &wasm, true, Some(source), String::new())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(
+            serde_json::json!({ "success": true, "build_log": build_log }),
+        ))
+    }
+
+    #[tool(
+        description = "Build a multicall reader from Rust source and deploy it to an EVM venue. Persists both the compiled wasm and the source JSON. Returns build_log on failure."
+    )]
+    async fn deploy_multicall_source(
+        &self,
+        Parameters(params): Parameters<DeployEvmComponentSourceParams>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let src = SourcePayload {
+            files: params.files,
+            dependencies: params.dependencies,
+        };
+        let (wasm, source, build_log) =
+            match build_and_decode(self, "multicall", &params.id, &src).await {
+                Ok(v) => v,
+                Err(log) => {
+                    return Ok(json_text(
+                        serde_json::json!({ "success": false, "build_log": log }),
+                    ))
+                }
+            };
+
+        reader
+            .add_multicall_reader(params.id.into(), wasm, Some(source))
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(
+            serde_json::json!({ "success": true, "build_log": build_log }),
+        ))
+    }
+
+    #[tool(
+        description = "Build a log processor from Rust source and deploy it to an EVM venue. Persists both the compiled wasm and the source JSON. Returns build_log on failure."
+    )]
+    async fn deploy_evm_logs_source(
+        &self,
+        Parameters(params): Parameters<DeployEvmComponentSourceParams>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let src = SourcePayload {
+            files: params.files,
+            dependencies: params.dependencies,
+        };
+        let (wasm, source, build_log) =
+            match build_and_decode(self, "evm_logs", &params.id, &src).await {
+                Ok(v) => v,
+                Err(log) => {
+                    return Ok(json_text(
+                        serde_json::json!({ "success": false, "build_log": log }),
+                    ))
+                }
+            };
+
+        reader
+            .add_log_reader(params.id, wasm, Some(source))
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(json_text(
+            serde_json::json!({ "success": true, "build_log": build_log }),
+        ))
     }
 
     // =======================================================================

@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
 
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
+    let mcp_events_tx = events_tx.clone();
     let http_api_state = AppState::new(
         engine.strategies_handler.clone(),
         engine.transformers_handler.clone(),
@@ -65,6 +66,7 @@ async fn main() -> Result<()> {
             mcp_requests_tx,
             venue_configurator.clone(),
             wasm_builder_url.clone(),
+            mcp_events_tx,
         );
         let mcp_addr = format!("0.0.0.0:{mcp_port}");
         Some(spawn_mcp_server(mcp_state, mcp_addr.parse()?, mcp_ct.clone()).await?)
