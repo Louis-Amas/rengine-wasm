@@ -1,6 +1,6 @@
 # Rengine MCP Server
 
-Rengine exposes an [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that lets AI assistants and other clients read engine state, place/cancel orders, manage strategies, and control EVM readers — all over HTTP.
+Rengine exposes an [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that lets AI assistants and other clients read engine state, place/cancel orders, manage strategies and transformers, control EVM readers, build components from source, and configure venues — all over HTTP.
 
 ## Configuration
 
@@ -10,13 +10,13 @@ Add `mcp_port` to your config TOML to enable the server:
 mcp_port = 8423
 ```
 
-To enable WASM compilation tools (`build_component`, `check_component`), also set the wasm-builder service URL:
+To enable WASM compilation tools (`build_component`, `check_component`, `test_component`, and the `deploy_*_source` family), also set the wasm-builder service URL:
 
 ```toml
 wasm_builder_url = "http://localhost:3001"
 ```
 
-The server starts on `0.0.0.0:<mcp_port>` and serves the MCP endpoint at `/mcp`.
+The server binds `0.0.0.0:<mcp_port>` and serves the MCP endpoint at `/mcp`.
 
 ## Transport
 
@@ -79,6 +79,10 @@ curl -s -X POST http://localhost:8423/mcp \
 ## Tools Reference
 
 ### State Reading
+
+#### `get_state`
+
+Return a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP `GET /state`. No parameters.
 
 #### `get_balances`
 
@@ -153,9 +157,18 @@ Example response:
 }
 ```
 
+#### `get_market_spec`
+
+Hash-lookup a single market spec by venue+instrument. Cheaper than `get_market_specs` when the key is known. Returns `null` if the market is not known.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | Venue name |
+| `instrument` | string | yes | Instrument (e.g. `"eth/usdc-spot"`) |
+
 #### `get_market_specs`
 
-Get market specifications (decimals, increments, leverage limits).
+Get market specifications (decimals, increments, leverage limits). Scans the full map — prefer `get_market_spec` when the exact key is known.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -182,6 +195,14 @@ Example response:
   }
 ]
 ```
+
+#### `get_recent_events`
+
+Poll the tail of the live-event stream (strategy/transformer execution logs). Polling equivalent of the HTTP `/events/stream` SSE endpoint. Returns events oldest-first from a bounded in-memory buffer (256 entries).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `limit` | integer | no | Maximum number of events to return (most recent). Defaults to the full buffer. |
 
 ### Order Management
 
@@ -243,12 +264,13 @@ Each cancellation object:
 
 #### `add_strategy`
 
-Add and enable a WASM strategy.
+Add a pre-compiled WASM strategy. Enabled immediately. Use `deploy_strategy_source` for source-driven deploy that also persists the Rust source.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | yes | Strategy identifier |
 | `wasm_base64` | string | yes | Base64-encoded compiled WASM binary |
+| `config_toml` | string | no | TOML config passed to the strategy on init |
 
 #### `toggle_strategy`
 
@@ -267,9 +289,59 @@ Execute a one-off WASM strategy without persisting it. Returns the execution res
 |-----------|------|----------|-------------|
 | `wasm_base64` | string | yes | Base64-encoded compiled WASM binary |
 
+#### `list_strategies`
+
+List every deployed strategy with its enabled flag and last-deployed source JSON (if any). No parameters.
+
+### Transformer Management
+
+Transformers are indicator-producing WASM components. Same lifecycle as strategies, with a few extras.
+
+#### `add_transformer`
+
+Add a pre-compiled WASM transformer. Enabled immediately.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Transformer identifier |
+| `wasm_base64` | string | yes | Base64-encoded compiled WASM binary |
+| `config_toml` | string | no | TOML config passed to the transformer on init |
+
+#### `toggle_transformer`
+
+Enable or disable an existing transformer.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Transformer identifier |
+| `enabled` | boolean | yes | `true` to enable, `false` to disable |
+
+#### `execute_transformer`
+
+Execute a one-off WASM transformer without persisting it.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `wasm_base64` | string | yes | Base64-encoded compiled WASM binary |
+
+#### `list_transformers`
+
+List every deployed transformer with its enabled flag, last-deployed source JSON, and current TOML config. No parameters.
+
+#### `update_transformer_config`
+
+Hot-swap the TOML config of a running transformer. Re-runs init on the existing wasm instance; transformer state is reset.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Transformer identifier |
+| `config_toml` | string | no | Raw TOML config (empty string clears it) |
+
 ### WASM Compilation
 
 > Requires `wasm_builder_url` to be set in the config. These tools are unavailable if the wasm-builder service is not configured.
+
+Allowed dependencies (shared across all build/check/test/deploy_*_source tools): `borsh`, `rust_decimal`, `rust_decimal_macros`, `serde`, `serde_json`, `anyhow`, `smol_str`, `alloy`.
 
 #### `build_component`
 
@@ -281,8 +353,6 @@ Compile a WASM component from Rust source code. Returns base64-encoded WASM bina
 | `name` | string | yes | Component name (used as the crate name) |
 | `files` | object | yes | Source files as a map of path to content |
 | `dependencies` | string[] | no | Whitelisted dependencies to include |
-
-Allowed dependencies: `borsh`, `rust_decimal`, `rust_decimal_macros`, `serde`, `serde_json`, `anyhow`, `smol_str`, `alloy`.
 
 Example:
 
@@ -308,11 +378,57 @@ Type-check a WASM component without full compilation. Returns structured diagnos
 | `files` | object | yes | Source files as a map of path to content |
 | `dependencies` | string[] | no | Whitelisted dependencies to include |
 
+#### `test_component`
+
+Build a component from source and execute it once without persisting. Returns `{success, result}` on success, `{success: false, build_log}` on compile failure, `{success: false, error}` on runtime failure. Only supports `strategy` and `transformer`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `component_type` | string | yes | `"strategy"` or `"transformer"` |
+| `name` | string | yes | Component name |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies |
+
+### Source-Driven Deploy
+
+Build-then-persist tools: compile from Rust source, deploy the wasm, and persist the source JSON alongside so the UI editor can reopen it. All return `{success: true, build_log}` on success or `{success: false, build_log}` on compile failure. Require `wasm_builder_url`.
+
+#### `deploy_strategy_source`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Strategy identifier |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies |
+
+#### `deploy_transformer_source`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Transformer identifier |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies |
+
+#### `deploy_multicall_source`
+
+Deploy to an EVM venue.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | EVM venue / chain name |
+| `id` | string | yes | Component identifier |
+| `files` | object | yes | Source files as a map of path to content |
+| `dependencies` | string[] | no | Whitelisted dependencies |
+
+#### `deploy_evm_logs_source`
+
+Same parameter shape as `deploy_multicall_source`.
+
 ### EVM Reader Management
 
 #### `add_multicall_reader`
 
-Add an EVM multicall reader to a venue.
+Add a pre-compiled EVM multicall reader to a venue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -322,8 +438,6 @@ Add an EVM multicall reader to a venue.
 
 #### `remove_multicall_reader`
 
-Remove an EVM multicall reader from a venue.
-
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `venue` | string | yes | EVM venue/chain name |
@@ -331,7 +445,7 @@ Remove an EVM multicall reader from a venue.
 
 #### `add_log_processor`
 
-Add an EVM log processor to a venue.
+Add a pre-compiled EVM log processor to a venue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -341,12 +455,61 @@ Add an EVM log processor to a venue.
 
 #### `remove_log_processor`
 
-Remove an EVM log processor from a venue.
-
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `venue` | string | yes | EVM venue/chain name |
 | `id` | string | yes | Processor identifier |
+
+#### `list_evm_venues`
+
+List every venue that currently has an EVM reader handler registered. No parameters.
+
+#### `list_multicalls`
+
+List deployed multicall readers for an EVM venue (id, last-deployed source, etc).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | EVM venue/chain name |
+
+#### `list_evm_logs`
+
+List deployed log processors for an EVM venue.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | EVM venue/chain name |
+
+### Venue / Market Selection
+
+#### `list_venues`
+
+List configured venues and their reader kind (e.g. `hyperliquid`, `binance_spot`, `binance_perp`). No parameters.
+
+#### `list_venue_instruments`
+
+List every instrument known for a venue — the full catalog, not just the currently enabled subset.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | Venue name |
+
+#### `get_enabled_markets`
+
+Return the persisted enabled-market list for a venue (the subset the engine is actively subscribed to).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | Venue name |
+
+#### `set_enabled_markets`
+
+Replace the enabled-market set for a venue. The engine persists to DuckDB and restarts just the venue's public reader.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `venue` | string | yes | Venue name |
+| `markets_json` | string | yes | JSON array of `{"instrument": "...", "market_type": "spot"\|"perp"}` |
 
 ## Using with Claude Code
 
@@ -363,4 +526,4 @@ You can connect this MCP server to Claude Code by adding it to your settings:
 }
 ```
 
-This gives Claude direct access to your engine's state, order management, and strategy deployment.
+This gives Claude direct access to your engine's state, order management, component build/deploy, and venue configuration.
