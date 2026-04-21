@@ -8,7 +8,7 @@ use mock_exchange::{
 };
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
-use rengine_config::Config;
+use rengine_config::{Config, ExchangeConfig, MockExchangePrivateConfig};
 use rengine_core::{Engine, EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_db::DuckDb;
 use rengine_non_wasm_types::ChangesTx;
@@ -133,10 +133,40 @@ impl PreEngineHarness {
         strategies: &[StrategySpec],
         initial_actions: Vec<Action>,
     ) -> Result<EngineHarness> {
-        let config = Config {
+        self.start_engine_with_db(subscriptions, strategies, initial_actions, None)
+            .await
+    }
+
+    /// Same as [`start_engine_with`](Self::start_engine_with) but lets the
+    /// caller pin a DuckDB file path. Pass `Some(path)` when the test needs
+    /// state to survive an engine restart (e.g. verifying that persisted
+    /// trades + `initial_cex_balance` overrides are picked up on the next
+    /// boot). `None` keeps the default in-memory db.
+    pub async fn start_engine_with_db(
+        self,
+        subscriptions: Vec<SubscriptionSpec>,
+        strategies: &[StrategySpec],
+        initial_actions: Vec<Action>,
+        duck_db_path: Option<String>,
+    ) -> Result<EngineHarness> {
+        let mut config = Config {
             mappings: self.mapping_inner,
             ..Config::default()
         };
+        if let Some(path) = duck_db_path {
+            config.db.duck_db_path = path;
+        }
+        // Advertise every subscribed account as a `Mock` exchange in the
+        // config so `setup_exchanges` triggers `load_account_exposure` for
+        // them at startup (that's where the `initial_cex_balance` override is
+        // applied). We do NOT add a matching `ReaderExchangeConfig::Mock`
+        // entry — the adapter + reader are wired manually below.
+        for spec in &subscriptions {
+            config
+                .exchanges
+                .entry(spec.account.clone())
+                .or_insert_with(|| ExchangeConfig::Mock(MockExchangePrivateConfig {}));
+        }
 
         let (events_tx, _) = broadcast::channel(16);
         let (mut engine, external_requests_tx) = Engine::new(config, events_tx).await?;

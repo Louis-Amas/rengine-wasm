@@ -1,10 +1,10 @@
 use anyhow::Result;
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb,
-        TransformerDb,
+        EvmLogsDb, Exposure, InitialCexBalance, MarketSelectionDb, MultiCallDb, Record, StrategyDb,
+        TradeDb, TransformerDb,
     },
-    Account, MultiCallId, Venue,
+    Account, Decimal, MultiCallId, Symbol, Venue,
 };
 
 #[async_trait::async_trait]
@@ -40,6 +40,18 @@ pub trait TradesRepository: Send + Sync {
     async fn record_trades(&self, trades: Vec<TradeDb>) -> Result<()>;
     async fn list_trades(&self, account: Account) -> Result<Vec<TradeDb>>;
     async fn load_exposures(&self, account: Account) -> Result<Vec<Exposure>>;
+
+    /// Upsert a manual (non-trade) deposit that should not count as exposure.
+    async fn upsert_initial_cex_balance(
+        &self,
+        account: Account,
+        symbol: Symbol,
+        amount: Decimal,
+    ) -> Result<()>;
+    /// Load all initial CEX balances for the given account.
+    async fn load_initial_cex_balances(&self, account: Account) -> Result<Vec<InitialCexBalance>>;
+    /// Remove an initial CEX balance entry. Returns true if a row was deleted.
+    async fn delete_initial_cex_balance(&self, account: Account, symbol: Symbol) -> Result<bool>;
 }
 
 #[async_trait::async_trait]

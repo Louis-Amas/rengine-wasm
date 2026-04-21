@@ -377,6 +377,18 @@ pub struct Exposure {
     pub latest_emitted_at: Timestamp,
 }
 
+/// Manual deposit / withdrawal that should NOT count as trade-driven exposure.
+///
+/// Loaded at engine startup and subtracted from the seed produced by
+/// `load_exposures`, so strategies see exposure relative to whatever balance
+/// was in the account before the engine took over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialCexBalance {
+    pub account: Account,
+    pub symbol: Symbol,
+    pub amount: Decimal,
+}
+
 #[derive(Debug)]
 pub struct LatencySnapshotDb {
     pub min: u64,

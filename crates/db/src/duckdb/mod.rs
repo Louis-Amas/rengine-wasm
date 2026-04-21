@@ -15,7 +15,10 @@ use self::{
     market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
-    trades::{handle_add_trades, handle_list_trades, handle_load_exposures},
+    trades::{
+        handle_add_trades, handle_delete_initial_cex_balance, handle_list_trades,
+        handle_load_exposures, handle_load_initial_cex_balances, handle_upsert_initial_cex_balance,
+    },
     transformers::{
         handle_add_transformer, handle_list_transformers, handle_toggle_transformer,
         handle_update_transformer_config,
@@ -32,11 +35,12 @@ use rengine_interfaces::db::{
 pub(super) type FetchAnalyticsResult = Result<Option<(i64, Vec<Record>)>>;
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb,
-        TransformerDb,
+        EvmLogsDb, Exposure, InitialCexBalance, MarketSelectionDb, MultiCallDb, Record, StrategyDb,
+        TradeDb, TransformerDb,
     },
-    Account, MultiCallId, Venue,
+    Account, MultiCallId, Symbol, Venue,
 };
+use rust_decimal::Decimal;
 use tokio::{
     sync::{
         mpsc::{self, unbounded_channel},
@@ -99,6 +103,21 @@ enum DuckDbMessage {
     LoadExposures {
         account: Account,
         resp: oneshot::Sender<Result<Vec<Exposure>>>,
+    },
+    UpsertInitialCexBalance {
+        account: Account,
+        symbol: Symbol,
+        amount: Decimal,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    LoadInitialCexBalances {
+        account: Account,
+        resp: oneshot::Sender<Result<Vec<InitialCexBalance>>>,
+    },
+    DeleteInitialCexBalance {
+        account: Account,
+        symbol: Symbol,
+        resp: oneshot::Sender<Result<bool>>,
     },
     AddEvmLogs {
         evm_logs: EvmLogsDb,
@@ -242,6 +261,21 @@ async fn run_duckdb_actor(
         [],
     )?;
 
+    // Manual deposits that should NOT count as trade-driven exposure.
+    // Loaded at engine startup and subtracted from the exposure seed.
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS initial_cex_balance (
+            account    TEXT           NOT NULL,
+            symbol     TEXT           NOT NULL,
+            amount     DECIMAL(28,18) NOT NULL,
+            updated_at TIMESTAMP      NOT NULL,
+            PRIMARY KEY (account, symbol)
+        );
+        "#,
+        [],
+    )?;
+
     conn.execute_batch(analytics::INIT_SQL)?;
 
     let handle = tokio::spawn(async move {
@@ -299,6 +333,24 @@ async fn run_duckdb_actor(
                 }
                 DuckDbMessage::LoadExposures { account, resp } => {
                     handle_load_exposures(&conn, account, resp);
+                }
+                DuckDbMessage::UpsertInitialCexBalance {
+                    account,
+                    symbol,
+                    amount,
+                    resp,
+                } => {
+                    handle_upsert_initial_cex_balance(&conn, account, symbol, amount, resp);
+                }
+                DuckDbMessage::LoadInitialCexBalances { account, resp } => {
+                    handle_load_initial_cex_balances(&conn, account, resp);
+                }
+                DuckDbMessage::DeleteInitialCexBalance {
+                    account,
+                    symbol,
+                    resp,
+                } => {
+                    handle_delete_initial_cex_balance(&conn, account, symbol, resp);
                 }
                 DuckDbMessage::AddEvmLogs { evm_logs, resp } => {
                     handle_add_evm_logs(&conn, evm_logs, resp);
@@ -427,6 +479,48 @@ impl TradesRepository for DuckDb {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx.send(DuckDbMessage::LoadExposures {
             account,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn upsert_initial_cex_balance(
+        &self,
+        account: Account,
+        symbol: Symbol,
+        amount: Decimal,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpsertInitialCexBalance {
+            account,
+            symbol,
+            amount,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn load_initial_cex_balances(
+        &self,
+        account: Account,
+    ) -> Result<Vec<InitialCexBalance>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::LoadInitialCexBalances {
+            account,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn delete_initial_cex_balance(
+        &self,
+        account: Account,
+        symbol: Symbol,
+    ) -> Result<bool> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::DeleteInitialCexBalance {
+            account,
+            symbol,
             resp: resp_tx,
         })?;
         resp_rx.await?
