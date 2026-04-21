@@ -2,21 +2,25 @@
 #
 # Brings up everything wired locally against the in-process mock exchange,
 # no external venues or ClickHouse dependency:
-#   - mock-exchange       :9010 (HTTP, host-side remap of container :9000),
-#                         :9001 (WS) — pre-seeded with two-
+#   - mock-exchange       :9010 (HTTP), :9011 (WS) — pre-seeded with two-
 #                         sided books on BTC/USDC-perp, ETH/USDC-perp, and
 #                         BTC/USDC-spot, plus two pre-funded trader accounts:
 #                         `demo_spot` (USDC + BTC + ETH) and `demo_perp`
 #                         (USDC only). See `config/mock.toml`.
-#   - mock-exchange-ui    :3100 — control UI for the mock exchange.
-#   - trader              :8080 — rengine engine + HTTP/MCP API, configured
-#                         via config/mock.toml to read + trade the mock.
-#   - rengine-ui          :3101 — rengine dashboard (incl. /markets page).
+#   - mock-exchange-ui    :9012 — control UI for the mock exchange.
+#   - trader              :9013 (HTTP API), :9014 (MCP) — rengine engine,
+#                         configured via config/mock.toml to read + trade
+#                         the mock.
+#   - rengine-ui          :9015 — rengine dashboard (incl. /markets page).
+#   - wasm-builder        :9016 — on-demand Rust → WASM compile service.
+#
+# Companion rust-agentic web backend runs on :9500 on the host (see
+# `AGENTIC_API_URL` below).
 #
 # Usage:
 #   docker compose -f docker-compose.mock.yml up --build
 #
-# Open http://localhost:3101 (rengine UI) or http://localhost:3100 (mock UI).
+# Open http://localhost:9015 (rengine UI) or http://localhost:9012 (mock UI).
 services:
   mock-exchange:
     # Shares the main `rengine:latest` image — the Dockerfile's single
@@ -29,8 +33,8 @@ services:
       context: .
     command: ["/usr/local/bin/mock-exchange"]
     ports:
-      - "9010:9000" # HTTP — host-side bumped to avoid clashing with engine's clickhouse native
-      - "9001:9001" # WS
+      - "9010:9000" # HTTP (container :9000, host :9010 to avoid local conflict)
+      - "9011:9001" # WS  (container :9001, host :9011)
     environment:
       - RUST_LOG=info,mock_exchange=debug
       - MOCK_HTTP_PORT=9000
@@ -52,7 +56,7 @@ services:
     build:
       context: ./crates/mock-exchange/ui
     ports:
-      - "3100:3100"
+      - "9012:3100"
     environment:
       # Server-side (Node) → mock-exchange via compose DNS
       - MOCK_HTTP_URL=http://mock-exchange:9000
@@ -60,7 +64,7 @@ services:
       # If you publish the stack under a different hostname, rebuild the UI
       # with `--build-arg NEXT_PUBLIC_MOCK_WS_URL=…` since Next.js inlines
       # NEXT_PUBLIC_* at build time.
-      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9001
+      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9011
     depends_on:
       mock-exchange:
         condition: service_started
@@ -75,8 +79,8 @@ services:
       context: .
     command: ["/usr/local/bin/trader"]
     ports:
-      - "8080:8080" # HTTP API
-      - "8423:8423" # MCP
+      - "9013:8080" # HTTP API
+      - "9014:9521" # MCP
     volumes:
       - ./config:/config:ro
       - ./db:/db
@@ -93,15 +97,20 @@ services:
   rengine-ui:
     build:
       context: ./ui
+      args:
+        # Inlined into the Next.js bundle — browser calls agentic-web on the
+        # host directly (CORS is permissive on that service). Override or
+        # unset to fall back to the `/agentic/*` rewrite path below.
+        NEXT_PUBLIC_AGENTIC_URL: http://localhost:9500/api
     ports:
-      - "3101:3101"
+      - "9015:3101"
     environment:
       - RENGINE_API_URL=http://trader:8080
-      # Target for the Next.js `/agentic/*` rewrite. Defaults to `agentic-web`
-      # running on the Docker host (Docker Desktop for Mac/Windows resolves
-      # `host.docker.internal` to the host automatically). On plain Linux the
-      # `extra_hosts` entry below maps it to the host gateway too.
-      - AGENTIC_API_URL=${AGENTIC_API_URL:-http://host.docker.internal:3001}
+      # Fallback target for the Next.js `/agentic/*` rewrite (only hit if
+      # NEXT_PUBLIC_AGENTIC_URL above is left empty at build time). Docker
+      # Desktop resolves `host.docker.internal` to the host; on plain Linux
+      # the `extra_hosts` entry below maps it to the host gateway too.
+      - AGENTIC_API_URL=http://host.docker.internal:9500
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -118,7 +127,7 @@ services:
       context: .
       dockerfile: services/wasm-builder/Dockerfile
     ports:
-      - "3001:3001"
+      - "9016:3001"
     environment:
       - WASM_BUILDER_DEPS_DIR=/deps
       - WASM_BUILDER_TARGET_DIR=/cache/target

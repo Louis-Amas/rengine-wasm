@@ -12,7 +12,7 @@
 # ports the compose file publishes.
 
 http_api_port = 8080
-mcp_port = 8423
+mcp_port = 9521
 
 # Compile-on-demand service for user WASM components. Same URL inside the
 # compose network; override or remove when running outside docker.

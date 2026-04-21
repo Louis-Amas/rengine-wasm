@@ -36,9 +36,11 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 base64 = "0.22"
 rengine-api.workspace = true
+rengine-mcp.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rust_decimal_macros.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "process"] }
+tokio-util = { workspace = true }

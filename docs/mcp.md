@@ -7,7 +7,7 @@ Rengine exposes an [MCP (Model Context Protocol)](https://modelcontextprotocol.i
 Add `mcp_port` to your config TOML to enable the server:
 
 ```toml
-mcp_port = 8423
+mcp_port = 9521
 ```
 
 To enable WASM compilation tools (`build_component`, `check_component`, `test_component`, and the `deploy_*_source` family), also set the wasm-builder service URL:
@@ -34,7 +34,7 @@ After initializing a session, include the `Mcp-Session-Id` header in all subsequ
 ### 1. Initialize a session
 
 ```bash
-curl -s -X POST http://localhost:8423/mcp \
+curl -s -X POST http://localhost:9521/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{
@@ -54,7 +54,7 @@ The response includes a `Mcp-Session-Id` header — use it for all subsequent re
 ### 2. List available tools
 
 ```bash
-curl -s -X POST http://localhost:8423/mcp \
+curl -s -X POST http://localhost:9521/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'Mcp-Session-Id: <SESSION_ID>' \
@@ -64,7 +64,7 @@ curl -s -X POST http://localhost:8423/mcp \
 ### 3. Call a tool
 
 ```bash
-curl -s -X POST http://localhost:8423/mcp \
+curl -s -X POST http://localhost:9521/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'Mcp-Session-Id: <SESSION_ID>' \
@@ -520,7 +520,7 @@ You can connect this MCP server to Claude Code by adding it to your settings:
   "mcpServers": {
     "rengine": {
       "type": "streamable-http",
-      "url": "http://localhost:8423/mcp"
+      "url": "http://localhost:9521/mcp"
     }
   }
 }

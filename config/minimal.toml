@@ -1,6 +1,6 @@
 # Truly minimal config: no readers, no trading accounts.
 #
-# Boots the trader's HTTP API (:8080), MCP (:8423), and DuckDB so the
+# Boots the trader's HTTP API (:8080), MCP (:9521), and DuckDB so the
 # rengine UI has something to connect to. The engine crank loop runs but
 # has nothing to process — no venues are wired.
 #
@@ -9,7 +9,7 @@
 # populate it.
 
 http_api_port = 8080
-mcp_port = 8423
+mcp_port = 9521
 
 # Compile-on-demand service for user WASM components.
 wasm_builder_url = "http://wasm-builder:3001"

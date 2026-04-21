@@ -9,8 +9,11 @@ use mock_exchange::{
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use rengine_config::{Config, ExchangeConfig, MockExchangePrivateConfig};
-use rengine_core::{Engine, EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
+use rengine_core::{
+    Engine, EvmReaders, LiveEvent, StrategiesHandler, TransformersHandler, VenueConfigurator,
+};
 use rengine_db::DuckDb;
+use rengine_interfaces::db::TradesRepository;
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{
     Account, Action, BookKey, ExecutionRequest, Mapping, MappingInner, OrderInfo, State,
@@ -169,10 +172,12 @@ impl PreEngineHarness {
         }
 
         let (events_tx, _) = broadcast::channel(16);
+        let events_tx_handle = events_tx.clone();
         let (mut engine, external_requests_tx) = Engine::new(config, events_tx).await?;
         let state = engine.state();
         let changes_tx = engine.changes_tx_clone();
         let duckdb = engine.duckdb();
+        let trades_repo = engine.trades_repo();
 
         // Seed the changes channel *before* the adapter subscribes, so the
         // first batch the engine processes has our initial_actions ahead of
@@ -237,6 +242,7 @@ impl PreEngineHarness {
             adapter,
             changes_tx,
             duckdb,
+            trades_repo,
             exchange: self.exchange,
             shutdown_tx: Some(shutdown_tx),
             crank_handle: Some(crank_handle),
@@ -245,6 +251,7 @@ impl PreEngineHarness {
             evm_readers,
             venue_configurator,
             external_requests_tx,
+            events_tx: events_tx_handle,
         })
     }
 }
@@ -260,11 +267,18 @@ pub struct EngineHarness {
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
     pub duckdb: Arc<DuckDb>,
+    /// Trait-object alias of `duckdb` so tests can hand it directly to
+    /// components (e.g. `McpState`) that require `Arc<dyn TradesRepository>`.
+    pub trades_repo: Arc<dyn TradesRepository>,
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     pub evm_readers: EvmReaders,
     pub venue_configurator: VenueConfigurator,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
+    /// Clone of the engine's live-event broadcast sender. Shared so tests can
+    /// wire the same channel into the MCP server (which fills its recent-events
+    /// ring from here).
+    pub events_tx: broadcast::Sender<LiveEvent>,
 
     exchange: MockExchange,
     shutdown_tx: Option<oneshot::Sender<()>>,

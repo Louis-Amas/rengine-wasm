@@ -1,5 +1,7 @@
-// Client for the rust-agentic web backend (`agentic-web`, default :3001),
-// reachable via the `/agentic/*` Next.js rewrite declared in next.config.mjs.
+// Client for the rust-agentic web backend (`agentic-web`, default :9500).
+// If `NEXT_PUBLIC_AGENTIC_URL` is set at build time, the browser calls that
+// absolute URL directly (agentic-web has permissive CORS). Otherwise it
+// falls back to the `/agentic/*` Next.js rewrite in next.config.mjs.
 //
 // Event shape mirrors `agentic_core::agent_loop::AgentEvent` — an externally-
 // tagged serde enum. Every variant arrives as either `"VariantName"` or
@@ -70,7 +72,7 @@ function normalize(raw: unknown): AgentEvent | null {
   return null;
 }
 
-const BASE = "/agentic";
+const BASE = process.env.NEXT_PUBLIC_AGENTIC_URL || "/agentic";
 
 export async function createSession(): Promise<string> {
   const r = await fetch(`${BASE}/sessions`, { method: "POST" });

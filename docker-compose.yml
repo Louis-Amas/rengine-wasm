@@ -6,7 +6,8 @@ services:
       context: .
     command: ["/usr/local/bin/trader"]
     ports:
-      - "8080:8080"
+      - "8080:8080" # HTTP API
+      - "9521:9521" # MCP
     volumes:
       - ./config:/config:ro
       - ./db:/db
@@ -44,6 +45,13 @@ services:
       - "3101:3101"
     environment:
       - RENGINE_API_URL=http://trader:8080
+      # Target for the Next.js `/agentic/*` rewrite. Defaults to `agentic-web`
+      # running on the Docker host (Docker Desktop for Mac/Windows resolves
+      # `host.docker.internal` to the host automatically). On plain Linux the
+      # `extra_hosts` entry below maps it to the host gateway too.
+      - AGENTIC_API_URL=${AGENTIC_API_URL:-http://host.docker.internal:3001}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - trader
     restart: unless-stopped

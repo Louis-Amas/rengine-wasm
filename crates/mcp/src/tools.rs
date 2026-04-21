@@ -9,6 +9,7 @@ use rengine_types::{
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, str::FromStr};
+use tracing::info;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -16,6 +17,18 @@ use std::{collections::HashMap, str::FromStr};
 
 fn json_text(json: serde_json::Value) -> String {
     serde_json::to_string_pretty(&json).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+}
+
+/// Component source payloads are persisted as serialized JSON strings. Prefer
+/// returning them to callers as structured JSON so clients don't have to
+/// double-decode, but fall back to the raw string if it was stored as
+/// non-JSON (legacy rows, hand-written entries).
+fn decode_source(raw: Option<String>) -> serde_json::Value {
+    match raw {
+        Some(src) => serde_json::from_str::<serde_json::Value>(&src)
+            .unwrap_or(serde_json::Value::String(src)),
+        None => serde_json::Value::Null,
+    }
 }
 
 fn parse_market_type(s: &str) -> Result<MarketType, String> {
@@ -328,6 +341,12 @@ struct SetEnabledMarketsParamsMcp {
 struct MarketInputMcp {
     instrument: String,
     market_type: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct IdOnlyParams {
+    /// Component identifier
+    id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -719,6 +738,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<AddStrategyParams>,
     ) -> Result<String, String> {
+        info!(
+            id = %params.id,
+            wasm_bytes = params.wasm_base64.len(),
+            config_bytes = params.config_toml.len(),
+            "mcp: add_strategy",
+        );
         let wasm = decode_wasm(&params.wasm_base64)?;
 
         self.strategies_handler
@@ -771,6 +796,37 @@ impl McpState {
             .map_err(|e| format!("serialization error: {e}"))
     }
 
+    #[tool(
+        description = "List every deployed strategy by id + enabled flag, without the source payload. Prefer this over `list_strategies` when you only need the catalog — strategy sources can be large."
+    )]
+    async fn list_strategy_names(&self) -> Result<String, String> {
+        let items: Vec<StrategyInfo> = self.strategies_handler.list().await;
+        let lightweight: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|s| serde_json::json!({ "id": s.id, "enabled": s.enabled }))
+            .collect();
+        Ok(json_text(serde_json::json!(lightweight)))
+    }
+
+    #[tool(
+        description = "Get the last-deployed source JSON for a single strategy by id. Returns `{ id, enabled, source }` where `source` is null if none was persisted. Errors if no strategy with that id is registered."
+    )]
+    async fn get_strategy_source(
+        &self,
+        Parameters(params): Parameters<IdOnlyParams>,
+    ) -> Result<String, String> {
+        let items: Vec<StrategyInfo> = self.strategies_handler.list().await;
+        let found = items
+            .into_iter()
+            .find(|s| s.id.as_str() == params.id.as_str())
+            .ok_or_else(|| format!("strategy not found: {}", params.id))?;
+        Ok(json_text(serde_json::json!({
+            "id": found.id,
+            "enabled": found.enabled,
+            "source": decode_source(found.source),
+        })))
+    }
+
     // =======================================================================
     // Transformer Management Tools
     // =======================================================================
@@ -780,6 +836,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<AddTransformerParams>,
     ) -> Result<String, String> {
+        info!(
+            id = %params.id,
+            wasm_bytes = params.wasm_base64.len(),
+            config_bytes = params.config_toml.len(),
+            "mcp: add_transformer",
+        );
         let wasm = decode_wasm(&params.wasm_base64)?;
 
         self.transformers_handler
@@ -833,6 +895,44 @@ impl McpState {
     }
 
     #[tool(
+        description = "List every deployed transformer by id, with enabled flag + TOML config, but without the source payload. Prefer this over `list_transformers` when you only need the catalog."
+    )]
+    async fn list_transformer_names(&self) -> Result<String, String> {
+        let items: Vec<TransformerInfo> = self.transformers_handler.list().await;
+        let lightweight: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "enabled": t.enabled,
+                    "config_toml": t.config_toml,
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(lightweight)))
+    }
+
+    #[tool(
+        description = "Get the last-deployed source JSON for a single transformer by id. Returns `{ id, enabled, config_toml, source }` where `source` is null if none was persisted. Errors if no transformer with that id is registered."
+    )]
+    async fn get_transformer_source(
+        &self,
+        Parameters(params): Parameters<IdOnlyParams>,
+    ) -> Result<String, String> {
+        let items: Vec<TransformerInfo> = self.transformers_handler.list().await;
+        let found = items
+            .into_iter()
+            .find(|t| t.id.as_str() == params.id.as_str())
+            .ok_or_else(|| format!("transformer not found: {}", params.id))?;
+        Ok(json_text(serde_json::json!({
+            "id": found.id,
+            "enabled": found.enabled,
+            "config_toml": found.config_toml,
+            "source": decode_source(found.source),
+        })))
+    }
+
+    #[tool(
         description = "Hot-swap the TOML config of a running transformer. Re-runs init on the existing wasm instance so trigger keys / interval / cooldown are picked up immediately. Transformer state is reset."
     )]
     async fn update_transformer_config(
@@ -856,6 +956,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<EvmWasmParams>,
     ) -> Result<String, String> {
+        info!(
+            venue = %params.venue,
+            id = %params.id,
+            wasm_bytes = params.wasm_base64.len(),
+            "mcp: add_multicall_reader",
+        );
         let venue_key: Venue = params.venue.as_str().into();
         let wasm = decode_wasm(&params.wasm_base64)?;
 
@@ -897,6 +1003,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<EvmWasmParams>,
     ) -> Result<String, String> {
+        info!(
+            venue = %params.venue,
+            id = %params.id,
+            wasm_bytes = params.wasm_base64.len(),
+            "mcp: add_log_processor",
+        );
         let venue_key: Venue = params.venue.as_str().into();
         let wasm = decode_wasm(&params.wasm_base64)?;
 
@@ -960,6 +1072,54 @@ impl McpState {
     }
 
     #[tool(
+        description = "List deployed multicall readers for an EVM venue by id only (no source payload). Prefer this over `list_multicalls` when you only need the catalog."
+    )]
+    async fn list_multicall_names(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<MultiCallInfo> =
+            reader.list_multicalls().await.map_err(|e| e.to_string())?;
+        let lightweight: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|m| serde_json::json!({ "venue": m.venue, "id": m.id }))
+            .collect();
+        Ok(json_text(serde_json::json!(lightweight)))
+    }
+
+    #[tool(
+        description = "Get the last-deployed source JSON for a single multicall reader by venue + id. Returns `{ venue, id, source }` where `source` is null if none was persisted. Errors if no such reader is registered."
+    )]
+    async fn get_multicall_source(
+        &self,
+        Parameters(params): Parameters<EvmIdParams>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<MultiCallInfo> =
+            reader.list_multicalls().await.map_err(|e| e.to_string())?;
+        let found = items
+            .into_iter()
+            .find(|m| m.id == params.id)
+            .ok_or_else(|| format!("multicall not found: {}/{}", params.venue, params.id))?;
+        Ok(json_text(serde_json::json!({
+            "venue": found.venue,
+            "id": found.id,
+            "source": decode_source(found.source),
+        })))
+    }
+
+    #[tool(
         description = "List deployed log processors for an EVM venue (id, last-deployed source, etc)."
     )]
     async fn list_evm_logs(
@@ -976,6 +1136,52 @@ impl McpState {
         serde_json::to_value(items)
             .map(json_text)
             .map_err(|e| format!("serialization error: {e}"))
+    }
+
+    #[tool(
+        description = "List deployed log processors for an EVM venue by id only (no source payload). Prefer this over `list_evm_logs` when you only need the catalog."
+    )]
+    async fn list_evm_log_names(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
+        let lightweight: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|m| serde_json::json!({ "venue": m.venue, "id": m.id }))
+            .collect();
+        Ok(json_text(serde_json::json!(lightweight)))
+    }
+
+    #[tool(
+        description = "Get the last-deployed source JSON for a single log processor by venue + id. Returns `{ venue, id, source }` where `source` is null if none was persisted. Errors if no such processor is registered."
+    )]
+    async fn get_evm_log_source(
+        &self,
+        Parameters(params): Parameters<EvmIdParams>,
+    ) -> Result<String, String> {
+        let venue_key: Venue = params.venue.as_str().into();
+        let reader = self
+            .evm_readers
+            .get(&venue_key)
+            .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
+
+        let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
+        let found = items
+            .into_iter()
+            .find(|m| m.id == params.id)
+            .ok_or_else(|| format!("evm log not found: {}/{}", params.venue, params.id))?;
+        Ok(json_text(serde_json::json!({
+            "venue": found.venue,
+            "id": found.id,
+            "source": decode_source(found.source),
+        })))
     }
 
     // =======================================================================
@@ -1103,6 +1309,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<DeployStrategySourceParams>,
     ) -> Result<String, String> {
+        info!(
+            id = %params.id,
+            files = params.files.len(),
+            deps = params.dependencies.len(),
+            "mcp: deploy_strategy_source",
+        );
         let src = SourcePayload {
             files: params.files,
             dependencies: params.dependencies,
@@ -1134,6 +1346,12 @@ impl McpState {
         &self,
         Parameters(params): Parameters<DeployTransformerSourceParams>,
     ) -> Result<String, String> {
+        info!(
+            id = %params.id,
+            files = params.files.len(),
+            deps = params.dependencies.len(),
+            "mcp: deploy_transformer_source",
+        );
         let src = SourcePayload {
             files: params.files,
             dependencies: params.dependencies,
@@ -1165,6 +1383,13 @@ impl McpState {
         &self,
         Parameters(params): Parameters<DeployEvmComponentSourceParams>,
     ) -> Result<String, String> {
+        info!(
+            venue = %params.venue,
+            id = %params.id,
+            files = params.files.len(),
+            deps = params.dependencies.len(),
+            "mcp: deploy_multicall_source",
+        );
         let venue_key: Venue = params.venue.as_str().into();
         let reader = self
             .evm_readers
@@ -1202,6 +1427,13 @@ impl McpState {
         &self,
         Parameters(params): Parameters<DeployEvmComponentSourceParams>,
     ) -> Result<String, String> {
+        info!(
+            venue = %params.venue,
+            id = %params.id,
+            files = params.files.len(),
+            deps = params.dependencies.len(),
+            "mcp: deploy_evm_logs_source",
+        );
         let venue_key: Venue = params.venue.as_str().into();
         let reader = self
             .evm_readers

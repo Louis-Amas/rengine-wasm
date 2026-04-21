@@ -9,6 +9,8 @@ import { OpenOrdersPanel } from "@/components/OpenOrdersPanel";
 import { OrderForm } from "@/components/OrderForm";
 import { RawStateDrawer } from "@/components/RawStateDrawer";
 import { AgenticChatDrawer } from "@/components/AgenticChatDrawer";
+import { TradesPanel } from "@/components/TradesPanel";
+import { ExposuresPanel } from "@/components/ExposuresPanel";
 import { useRengineState } from "@/lib/useRengineState";
 
 export default function Page() {
@@ -72,6 +74,10 @@ export default function Page() {
           <OpenOrdersPanel state={data} onCancel={cancelOrder} />
 
           <BalancesPanel state={data} />
+
+          <ExposuresPanel state={data} />
+
+          <TradesPanel state={data} />
 
           <RawStateDrawer state={data} />
         </div>

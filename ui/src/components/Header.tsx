@@ -46,18 +46,6 @@ export function Header({
 
       <div className="flex items-center gap-4 text-xs text-ink-muted">
         <Link
-          href="/trades"
-          className="rounded-md border border-edge bg-bg-elevated px-3 py-1.5 text-xs text-ink-muted hover:text-ink-high hover:border-brand-500"
-        >
-          trades
-        </Link>
-        <Link
-          href="/exposures"
-          className="rounded-md border border-edge bg-bg-elevated px-3 py-1.5 text-xs text-ink-muted hover:text-ink-high hover:border-brand-500"
-        >
-          exposures
-        </Link>
-        <Link
           href="/markets"
           className="rounded-md border border-edge bg-bg-elevated px-3 py-1.5 text-xs text-ink-muted hover:text-ink-high hover:border-brand-500"
         >
