@@ -9,7 +9,7 @@ use alloy::{
     sol,
     sol_types::{eip712_domain, Eip712Domain, SolStruct},
 };
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use const_hex::Buffer;
@@ -146,6 +146,19 @@ pub(crate) struct BulkCancelByCloid {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModifyRequest {
+    pub oid: u64,
+    pub order: OrderRequest,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BulkModifyStruct {
+    pub modifies: Vec<ModifyRequest>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Actions {
@@ -156,7 +169,8 @@ pub(crate) enum Actions {
     Cancel(BulkCancel),
     #[serde(rename = "cancelByCloid")]
     CancelByCloid(BulkCancelByCloid),
-    // BatchModify(BulkModify),
+    #[serde(rename = "batchModify")]
+    BatchModify(BulkModifyStruct),
     // ApproveAgent(ApproveAgent),
     // Withdraw3(Withdraw3),
     // SpotUser(SpotUser),
@@ -387,6 +401,40 @@ impl ExchangeExecution for HyperLiquidPerp {
         }
 
         Ok(())
+    }
+
+    async fn modify_orders(
+        &self,
+        modifies: Vec<(Symbol, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        if modifies.is_empty() {
+            return Ok(());
+        }
+
+        let modifies_cloned = modifies.clone();
+        let requests: Result<Vec<_>> = modifies
+            .into_iter()
+            .map(|(asset, order_ref, order)| {
+                let oid = match &order_ref {
+                    OrderReference::ExternalOrderId(id) => id.parse()?,
+                    OrderReference::ClientOrderId(_) => {
+                        bail!("modify requires ExternalOrderId, got ClientOrderId")
+                    }
+                };
+                let order_request = OrderRequest::from_order_info(&self.asset_index, asset, order)?;
+                Ok(ModifyRequest {
+                    oid,
+                    order: order_request,
+                })
+            })
+            .collect();
+
+        let action = Actions::BatchModify(BulkModifyStruct {
+            modifies: requests?,
+        });
+        let extra_data = ExtraData::Modify(Timestamp::now(), modifies_cloned, Instant::now());
+
+        self.send_action(action, Some(extra_data)).await
     }
 
     fn max_response_duration(&self) -> Duration {

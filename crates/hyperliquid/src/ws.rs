@@ -6,8 +6,8 @@ use alloy::primitives::Address;
 use anyhow::{anyhow, Result};
 use futures::{SinkExt, StreamExt};
 use rengine_types::{
-    BulkCancelResult, BulkCancelStatus, BulkPostResult, BulkPostStatus, Instrument, OrderInfo,
-    OrderReference, OrderbookResults, Symbol, Timestamp,
+    BulkCancelResult, BulkCancelStatus, BulkModifyResult, BulkModifyStatus, BulkPostResult,
+    BulkPostStatus, Instrument, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,24 @@ impl ExchangeDataStatuses<OrderDataStatus> {
             .collect();
         OrderbookResults::BulkPost(paired)
     }
+
+    pub(crate) fn bulk_modify_results(
+        self,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> OrderbookResults {
+        let stats = self.statuses.into_iter().map(BulkModifyStatus::from);
+        let paired: Vec<_> = modifies
+            .into_iter()
+            .zip(stats)
+            .map(|((instrument, order_id, order), status)| BulkModifyResult {
+                instrument,
+                order_id,
+                order,
+                status,
+            })
+            .collect();
+        OrderbookResults::BulkModify(paired)
+    }
 }
 
 impl ExchangeDataStatuses<CancelDataStatus> {
@@ -186,6 +204,9 @@ pub(crate) enum ActionResponse {
         data: ExchangeDataStatuses<CancelDataStatus>,
     },
     Order {
+        data: ExchangeDataStatuses<OrderDataStatus>,
+    },
+    BatchModify {
         data: ExchangeDataStatuses<OrderDataStatus>,
     },
 }
@@ -231,6 +252,11 @@ pub(crate) enum Message {
 pub(crate) enum ExtraData {
     Orders(Timestamp, Vec<(Symbol, OrderInfo)>, Instant),
     Cancel(Timestamp, Vec<(Symbol, OrderReference)>, Instant),
+    Modify(
+        Timestamp,
+        Vec<(Symbol, OrderReference, OrderInfo)>,
+        Instant,
+    ),
 }
 
 const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";

@@ -490,6 +490,15 @@ impl ExchangeExecution for MockExchangeExecutor {
         Ok(())
     }
 
+    async fn modify_orders(
+        &self,
+        _modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "modify_orders not supported on mock-exchange"
+        ))
+    }
+
     fn max_response_duration(&self) -> Duration {
         Duration::from_millis(200)
     }
@@ -606,6 +615,13 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
             OrderbookResults::BulkCancel(results),
         );
         Ok(())
+    }
+
+    async fn modify_orders(
+        &self,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        self.inner.modify_orders(modifies).await
     }
 
     fn max_response_duration(&self) -> Duration {

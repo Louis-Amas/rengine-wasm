@@ -246,6 +246,33 @@ impl ExecutionExchanges {
                     }
                 }
             }
+
+            OrderActions::BulkModify((account, modifies, _execution_type)) => {
+                let label = account.venue.as_str();
+                for (instrument, _, _) in &mut *modifies {
+                    let mapping = self
+                        .mappings
+                        .reverse_map_instrument(&account.venue, instrument)?;
+
+                    *instrument = mapping;
+                }
+
+                let exec = self
+                    .inner
+                    .get(account)
+                    .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
+
+                match exec.modify_orders(modifies.clone()).await {
+                    Ok(_) => {
+                        increment_counter(format!("{}|execution", label));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        increment_counter(format!("{}|execution", label));
+                        Err(e.into())
+                    }
+                }
+            }
         }
     }
 

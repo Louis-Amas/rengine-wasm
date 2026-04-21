@@ -209,6 +209,32 @@ impl HyperLiquidPrivateStreamer {
                                 }
                             }
                         }
+                        ActionResponse::BatchModify { data } => {
+                            let Some(extra_data) = extra_data else {
+                                warn!("missing extra data for batch modify response");
+                                continue;
+                            };
+
+                            match extra_data {
+                                ExtraData::Modify(emited_at, modifies, instant) => {
+                                    record_latency(LatencyId::HyperLiquidOrderModify, instant);
+                                    let results = data.bulk_modify_results(modifies);
+                                    Action::HandleExecutionResult(ExecutionResult::Orderbook(
+                                        TimestampedData {
+                                            data: results,
+                                            emited_at,
+                                            received_at: Timestamp::now(),
+                                        },
+                                    ))
+                                }
+                                _ => {
+                                    warn!(
+                                        "received extra data which is not modify for batch modify response"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                     };
 
                     send_changes(&self.changes_tx, vec![action]);

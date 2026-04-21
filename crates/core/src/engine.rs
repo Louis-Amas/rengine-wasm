@@ -1026,6 +1026,16 @@ impl Engine {
                                 }
                             }
                         }
+                        OrderbookResults::BulkModify(modify_results) => {
+                            for modify in modify_results {
+                                match &modify.status {
+                                    BulkPostStatus::Error(err) => {
+                                        error!(?modify, ?err, "couldn't modify");
+                                    }
+                                    _ => info!(?modify, "success modify"),
+                                }
+                            }
+                        }
                     }
                 }
                 Action::SetMarketSpec(key, spec) => {

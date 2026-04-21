@@ -272,6 +272,13 @@ impl ExchangeExecution for BinanceSpotExecutor {
         Ok(())
     }
 
+    async fn modify_orders(
+        &self,
+        _modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        Err(anyhow!("modify_orders not supported on binance-spot"))
+    }
+
     fn max_response_duration(&self) -> Duration {
         Duration::from_millis(100)
     }

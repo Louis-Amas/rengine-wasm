@@ -71,6 +71,10 @@ pub trait ExchangePrivateReader {
 pub trait ExchangeExecution {
     async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()>;
     async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()>;
+    async fn modify_orders(
+        &self,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> Result<()>;
     fn max_response_duration(&self) -> Duration;
 }
 
@@ -98,9 +102,10 @@ pub mod test_utils {
         pub fetch_book_called: AtomicBool,
         pub fetch_positions_called: AtomicBool,
 
-        /// Captured inputs to `post_orders` / `cancel_orders`.
+        /// Captured inputs to `post_orders` / `cancel_orders` / `modify_orders`.
         pub posted_orders: Mutex<Vec<(Instrument, OrderInfo)>>,
         pub cancelled_orders: Mutex<Vec<(Instrument, OrderReference)>>,
+        pub modified_orders: Mutex<Vec<(Instrument, OrderReference, OrderInfo)>>,
 
         /// What `instrument_mapping()` returns
         pub mapping: Mapping,
@@ -117,6 +122,7 @@ pub mod test_utils {
                 fetch_positions_called: AtomicBool::new(false),
                 posted_orders: Mutex::new(Vec::new()),
                 cancelled_orders: Mutex::new(Vec::new()),
+                modified_orders: Mutex::new(Vec::new()),
                 mapping,
                 max_duration,
             }
@@ -170,6 +176,15 @@ pub mod test_utils {
         async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
             let mut guard = self.cancelled_orders.lock().unwrap();
             guard.extend(cancels);
+            Ok(())
+        }
+
+        async fn modify_orders(
+            &self,
+            modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+        ) -> Result<()> {
+            let mut guard = self.modified_orders.lock().unwrap();
+            guard.extend(modifies);
             Ok(())
         }
 

@@ -140,6 +140,13 @@ pub enum ExecutionType {
 pub enum OrderActions {
     BulkPost((Account, Vec<(Instrument, OrderInfo)>, ExecutionType)),
     BulkCancel((Account, Vec<(Instrument, OrderReference)>, ExecutionType)),
+    BulkModify(
+        (
+            Account,
+            Vec<(Instrument, OrderReference, OrderInfo)>,
+            ExecutionType,
+        ),
+    ),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
@@ -175,8 +182,19 @@ pub struct BulkCancelResult {
     pub status: BulkCancelStatus,
 }
 
+pub type BulkModifyStatus = BulkPostStatus;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+pub struct BulkModifyResult {
+    pub instrument: Instrument,
+    pub order_id: OrderReference,
+    pub order: OrderInfo,
+    pub status: BulkModifyStatus,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub enum OrderbookResults {
     BulkPost(Vec<BulkPostResult>),
     BulkCancel(Vec<BulkCancelResult>),
+    BulkModify(Vec<BulkModifyResult>),
 }
