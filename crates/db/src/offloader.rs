@@ -73,7 +73,7 @@ impl Offloader {
     }
 }
 
-/// Fetch one batch from DuckDB and ship it. Returns `Ok(0)` if the queue was empty.
+/// Fetch one batch from `DuckDB` and ship it. Returns `Ok(0)` if the queue was empty.
 async fn drain(duckdb: &DuckDb, sink: &ClickHouseSink, batch_size: usize) -> Result<usize> {
     let Some((max_seq, records)) = duckdb.fetch_analytics_batch(batch_size).await? else {
         return Ok(0);
@@ -98,7 +98,7 @@ async fn drain_all(duckdb: &DuckDb, sink: &ClickHouseSink, batch_size: usize) ->
     Ok(())
 }
 
-/// Periodically read local metrics counters and drop them into the DuckDB queue so they
+/// Periodically read local metrics counters and drop them into the `DuckDB` queue so they
 /// get offloaded by the same pipeline.
 pub(crate) fn spawn_metrics_drainer(duckdb: Arc<DuckDb>, period: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {

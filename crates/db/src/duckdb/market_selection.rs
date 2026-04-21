@@ -1,5 +1,5 @@
 use anyhow::Result;
-use duckdb::{params, Connection};
+use duckdb::{params, types::Type as DuckDbType, Connection};
 use rengine_types::{db::MarketSelectionDb, MarketType, Venue};
 use std::result::Result as StdResult;
 use tokio::sync::oneshot;
@@ -95,9 +95,11 @@ fn map_row(row: &duckdb::Row<'_>) -> duckdb::Result<MarketSelectionDb> {
     let venue: String = row.get(0)?;
     let instrument: String = row.get(1)?;
     let market_type: String = row.get(2)?;
-    let market_type = market_type.parse::<MarketType>().map_err(|e: anyhow::Error| {
-        duckdb::Error::FromSqlConversionFailure(2, duckdb::types::Type::Text, e.into())
-    })?;
+    let market_type = market_type
+        .parse::<MarketType>()
+        .map_err(|e: anyhow::Error| {
+            duckdb::Error::FromSqlConversionFailure(2, DuckDbType::Text, e.into())
+        })?;
     Ok(MarketSelectionDb {
         venue: venue.into(),
         instrument: instrument.into(),

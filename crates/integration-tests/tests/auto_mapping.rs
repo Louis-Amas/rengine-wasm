@@ -10,7 +10,9 @@ use integration_tests::init_tracing;
 use mock_exchange::{
     client::ExchangeClient,
     place_limit,
-    types::{ExchangeConfig as MockExchangeConfig, Market as MockMarket, MarketType as MockMarketType},
+    types::{
+        ExchangeConfig as MockExchangeConfig, Market as MockMarket, MarketType as MockMarketType,
+    },
     utils::get_available_port,
     MockExchange,
 };
@@ -49,9 +51,25 @@ async fn mock_exchange_adapter_discovers_markets_without_toml() -> Result<()> {
     };
     client.set_balance("eth", "maker", dec!(5)).await?;
     client.set_balance("usdc", "maker", dec!(20_000)).await?;
-    client.set_balance("usd", "maker", dec!(20_000)).await?;
-    place_limit!(client, eth_usdc_spot.clone(), Sell, "maker", dec!(3000), dec!(1)).await?;
-    place_limit!(client, btc_usd_perp.clone(), Buy, "maker", dec!(50_000), dec!(1)).await?;
+    client.set_balance("usd", "maker", dec!(100_000)).await?;
+    place_limit!(
+        client,
+        eth_usdc_spot.clone(),
+        Sell,
+        "maker",
+        dec!(3000),
+        dec!(1)
+    )
+    .await?;
+    place_limit!(
+        client,
+        btc_usd_perp.clone(),
+        Buy,
+        "maker",
+        dec!(50_000),
+        dec!(1)
+    )
+    .await?;
 
     let venue: Venue = "mock".into();
     let mapping = mock_exchange_adapter::discover_mapping(&http_base_url, venue.clone()).await?;
@@ -71,9 +89,7 @@ async fn mock_exchange_adapter_discovers_markets_without_toml() -> Result<()> {
     assert_eq!(spot_details.market_type, MarketType::Spot);
 
     let perp_key = Instrument::from("btc/usd-perp");
-    let perp_details = instruments
-        .get(&perp_key)
-        .expect("btc/usd-perp instrument");
+    let perp_details = instruments.get(&perp_key).expect("btc/usd-perp instrument");
     assert_eq!(perp_details.market_type, MarketType::Perp);
 
     let tokens = mapping.token_mapping().get(&venue).unwrap();

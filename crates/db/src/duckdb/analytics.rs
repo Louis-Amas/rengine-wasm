@@ -1,3 +1,4 @@
+use super::FetchAnalyticsResult;
 use anyhow::{anyhow, Result};
 use duckdb::{params, Connection};
 use rengine_types::db::Record;
@@ -59,7 +60,7 @@ pub(super) fn handle_record_analytics(
 pub(super) fn handle_fetch_analytics(
     conn: &Connection,
     limit: usize,
-    resp: oneshot::Sender<Result<Option<(i64, Vec<Record>)>>>,
+    resp: oneshot::Sender<FetchAnalyticsResult>,
 ) {
     let mut stmt = match conn
         .prepare("SELECT seq, kind, payload FROM analytic_queue ORDER BY seq ASC LIMIT ?1;")

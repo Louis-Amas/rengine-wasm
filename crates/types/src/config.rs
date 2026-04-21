@@ -173,10 +173,7 @@ impl MappingInner {
             .instrument_mapping
             .get(venue)
             .is_some_and(|m| !m.is_empty());
-        let has_tok = self
-            .token_mapping
-            .get(venue)
-            .is_some_and(|m| !m.is_empty());
+        let has_tok = self.token_mapping.get(venue).is_some_and(|m| !m.is_empty());
         !has_inst && !has_tok
     }
 
@@ -196,8 +193,7 @@ impl MappingInner {
                 entry.entry(key).or_insert(value);
             }
         }
-        self.reverse_instrument_mapping =
-            Self::build_reverse_mapping(&self.instrument_mapping);
+        self.reverse_instrument_mapping = Self::build_reverse_mapping(&self.instrument_mapping);
     }
 
     /// For every `(base, quote)` pair referenced by an instrument on `venue`,

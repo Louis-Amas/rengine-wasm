@@ -60,7 +60,10 @@ impl Exchanges {
     /// spawned outside of `register_public_exchange`) against `venue` so
     /// `stop_public_venue` can abort it.
     pub(crate) fn track_public_handle(&mut self, venue: Venue, handle: AbortHandle) {
-        self.public_venue_handles.entry(venue).or_default().push(handle);
+        self.public_venue_handles
+            .entry(venue)
+            .or_default()
+            .push(handle);
     }
 
     pub(crate) async fn register_public_exchange<E>(
@@ -81,18 +84,13 @@ impl Exchanges {
         let bucket = self.public_venue_handles.entry(venue).or_default();
 
         if let Some(interval) = config.fetch_book_interval {
-            let h = Self::spawn_polling_task(
-                label_key.clone(),
-                "fetch_book",
-                interval,
-                {
+            let h = Self::spawn_polling_task(label_key.clone(), "fetch_book", interval, {
+                let reader = reader.clone();
+                move || {
                     let reader = reader.clone();
-                    move || {
-                        let reader = reader.clone();
-                        async move { reader.fetch_book().await }
-                    }
-                },
-            );
+                    async move { reader.fetch_book().await }
+                }
+            });
             bucket.push(h.abort_handle());
             // Keep the JoinHandle alive so the task doesn't get detached-dropped;
             // private_handles is a convenient graveyard, even though the handle
@@ -101,18 +99,13 @@ impl Exchanges {
         }
 
         if let Some(interval) = config.fetch_funding_interval {
-            let h = Self::spawn_polling_task(
-                label_key,
-                "fetch_funding",
-                interval,
-                {
-                    let reader = reader;
-                    move || {
-                        let reader = reader.clone();
-                        async move { reader.fetch_funding().await }
-                    }
-                },
-            );
+            let h = Self::spawn_polling_task(label_key, "fetch_funding", interval, {
+                let reader = reader;
+                move || {
+                    let reader = reader.clone();
+                    async move { reader.fetch_funding().await }
+                }
+            });
             bucket.push(h.abort_handle());
             self.private_handles.push(h);
         }
@@ -161,37 +154,39 @@ impl Exchanges {
         }
 
         if let Some(interval) = config.fetch_balances_interval {
-            self.private_handles.push(Self::spawn_polling_task_with_handler(
-                label_key.clone(),
-                "fetch_balances",
-                interval,
-                {
-                    let reader = reader.clone();
-                    move || {
+            self.private_handles
+                .push(Self::spawn_polling_task_with_handler(
+                    label_key.clone(),
+                    "fetch_balances",
+                    interval,
+                    {
                         let reader = reader.clone();
-                        async move { reader.fetch_balances().await }
-                    }
-                },
-                handle_balances,
-                tx.clone(),
-            ));
+                        move || {
+                            let reader = reader.clone();
+                            async move { reader.fetch_balances().await }
+                        }
+                    },
+                    handle_balances,
+                    tx.clone(),
+                ));
         }
 
         if let Some(interval) = config.fetch_trades_interval {
-            self.private_handles.push(Self::spawn_polling_task_with_handler(
-                label_key,
-                "fetch_trades",
-                interval,
-                {
-                    let reader = reader;
-                    move || {
-                        let reader = reader.clone();
-                        async move { reader.fetch_trades().await }
-                    }
-                },
-                handle_trades,
-                tx,
-            ));
+            self.private_handles
+                .push(Self::spawn_polling_task_with_handler(
+                    label_key,
+                    "fetch_trades",
+                    interval,
+                    {
+                        let reader = reader;
+                        move || {
+                            let reader = reader.clone();
+                            async move { reader.fetch_trades().await }
+                        }
+                    },
+                    handle_trades,
+                    tx,
+                ));
         }
     }
 

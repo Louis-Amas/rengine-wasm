@@ -36,13 +36,26 @@ pub(super) fn handle_toggle_transformer(
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
 
+pub(super) fn handle_update_transformer_config(
+    conn: &Connection,
+    name: String,
+    config_toml: String,
+    resp: oneshot::Sender<Result<()>>,
+) {
+    let result = conn.execute(
+        "UPDATE transformer SET config_toml = ?1 WHERE transformer_name = ?2;",
+        params![config_toml, name],
+    );
+    let _ = resp.send(result.map(|_| ()).map_err(Into::into));
+}
+
 pub(super) fn handle_list_transformers(
     conn: &Connection,
     resp: oneshot::Sender<Result<Vec<TransformerDb>>>,
 ) {
-    let mut stmt = match conn.prepare(
-        "SELECT transformer_name, wasm, enabled, source, config_toml FROM transformer;",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT transformer_name, wasm, enabled, source, config_toml FROM transformer;")
+    {
         Ok(s) => s,
         Err(e) => {
             let _ = resp.send(Err(e.into()));

@@ -79,17 +79,9 @@ async fn list_accounts(
     Json(out)
 }
 
-async fn list_markets(
-    Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
-) -> Json<Vec<Market>> {
+async fn list_markets(Extension(exchange): Extension<Arc<RwLock<Exchange>>>) -> Json<Vec<Market>> {
     let exchange = exchange.read().await;
-    let markets: Vec<Market> = exchange
-        .state
-        .engine
-        .markets
-        .keys()
-        .cloned()
-        .collect();
+    let markets: Vec<Market> = exchange.state.engine.markets.keys().cloned().collect();
     Json(markets)
 }
 

@@ -49,7 +49,7 @@ pub struct ClickHouseConfig {
     pub db_name: String,
     pub user: String,
     pub password: String,
-    /// How often the DuckDB analytic queue is offloaded to `ClickHouse`.
+    /// How often the `DuckDB` analytic queue is offloaded to `ClickHouse`.
     #[serde(with = "duration_serde")]
     pub offload_interval: Duration,
     /// How many queued rows to read and ship per offload pass.
@@ -234,7 +234,9 @@ impl Config {
             };
             match discovered {
                 Ok(fragment) => self.mappings.merge(fragment),
-                Err(err) => warn!(%venue, ?err, "mapping discovery failed — continuing without defaults"),
+                Err(err) => {
+                    warn!(%venue, ?err, "mapping discovery failed — continuing without defaults")
+                }
             }
         }
 
@@ -246,6 +248,64 @@ impl Config {
         // configs (e.g. `"eth/usdc"` or `"eth"`) into the exchange-native
         // form (e.g. `"@151"`) so downstream code doesn't have to.
         self.resolve_reader_markets();
+    }
+
+    /// Snapshot the markets currently declared in a venue's reader config.
+    /// The inverse of [`Self::apply_market_selection`]: used to seed the
+    /// persisted selection with TOML defaults on first boot so the UI
+    /// doesn't show "0 enabled" while the reader is actively streaming the
+    /// TOML list. Binance variants with `markets = None` return an empty
+    /// vec — there's no explicit list to persist.
+    pub fn reader_markets(&self, venue: &Venue) -> Vec<MarketSelectionDb> {
+        let Some(reader) = self.readers.get(venue) else {
+            return Vec::new();
+        };
+        match reader {
+            ReaderExchangeConfig::Hyperliquid(cfg) => cfg
+                .markets
+                .iter()
+                .map(|m| MarketSelectionDb {
+                    venue: venue.clone(),
+                    instrument: m.symbol.clone(),
+                    market_type: m.market_type,
+                })
+                .collect(),
+            ReaderExchangeConfig::BinanceSpot(cfg) => cfg
+                .markets
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|i| MarketSelectionDb {
+                    venue: venue.clone(),
+                    instrument: i.clone(),
+                    market_type: MarketType::Spot,
+                })
+                .collect(),
+            ReaderExchangeConfig::BinancePerp(cfg) => cfg
+                .markets
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|i| MarketSelectionDb {
+                    venue: venue.clone(),
+                    instrument: i.clone(),
+                    market_type: MarketType::Perp,
+                })
+                .collect(),
+            ReaderExchangeConfig::Mock(cfg) => cfg
+                .markets
+                .iter()
+                .filter_map(|i| {
+                    let suffix = i.as_str().rsplit('-').next()?;
+                    let market_type = suffix.parse::<MarketType>().ok()?;
+                    Some(MarketSelectionDb {
+                        venue: venue.clone(),
+                        instrument: i.clone(),
+                        market_type,
+                    })
+                })
+                .collect(),
+        }
     }
 
     /// Overlay persisted market-selection rows onto the in-memory reader
@@ -315,14 +375,14 @@ impl Config {
     /// — the exchange-specific reader will fail fast, which is the right
     /// behaviour for typos.
     fn resolve_reader_markets(&mut self) {
-        for (venue, reader) in self.readers.iter_mut() {
+        for (venue, reader) in &mut self.readers {
             let Some(instruments) = self.mappings.instrument_mapping().get(venue) else {
                 continue;
             };
             // Only Hyperliquid has a user-provided market list; Binance
             // readers subscribe to whatever's in the mapping directly.
             if let ReaderExchangeConfig::Hyperliquid(cfg) = reader {
-                for market in cfg.markets.iter_mut() {
+                for market in &mut cfg.markets {
                     // 1) Already native.
                     let native_key = rengine_types::Instrument::from(market.symbol.as_str());
                     if instruments.contains_key(&native_key) {
@@ -353,8 +413,7 @@ impl Config {
                     let candidates: Vec<_> = instruments
                         .iter()
                         .filter(|(_, d)| {
-                            d.market_type == market.market_type
-                                && d.base.as_str() == needle
+                            d.market_type == market.market_type && d.base.as_str() == needle
                         })
                         .collect();
                     match candidates.as_slice() {
@@ -397,12 +456,35 @@ mod test {
     use alloy::primitives::address;
     use binance_perp::BinancePerpPublicConfig;
     use binance_spot::BinanceSpotPublicConfig;
-    use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
+    use hyperliquid::hyperliquid::{
+        HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig,
+    };
     use rengine_types::{
         db::MarketSelectionDb, Account, Instrument, InstrumentDetails, MappingInner, MarketType,
         Symbol, Venue,
     };
-    use std::{collections::HashMap, time::Duration};
+    use std::{collections::HashMap, str::FromStr, time::Duration};
+
+    #[test]
+    fn parse_repo_mock_toml() {
+        // Regression: the on-disk `config/mock.toml` must stay in sync with
+        // the `Config` schema so `RENGINE_CONFIG=config/mock.toml` keeps
+        // working out of the box.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("config/mock.toml");
+        let config = Config::config_from_file(&path).unwrap_or_else(|err| {
+            panic!("failed to parse {}: {err}", path.display())
+        });
+        assert_eq!(config.http_api_port, 8080);
+        assert!(config.readers.contains_key(&Venue::from("mock-exchange")));
+        assert!(config
+            .exchanges
+            .contains_key(&Account::from_str("mock-exchange|spot|demo_spot").unwrap()));
+        assert!(config
+            .exchanges
+            .contains_key(&Account::from_str("mock-exchange|perp|demo_perp").unwrap()));
+    }
 
     #[test]
     fn parse_mock_toml_fixture() {
@@ -527,8 +609,7 @@ markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
         match &config.readers[&bs] {
             ReaderExchangeConfig::BinanceSpot(cfg) => {
                 let markets = cfg.markets.as_ref().unwrap();
-                let instruments: Vec<_> =
-                    markets.iter().map(|i| i.as_str().to_string()).collect();
+                let instruments: Vec<_> = markets.iter().map(|i| i.as_str().to_string()).collect();
                 assert_eq!(instruments, vec!["BTCUSDT"]);
             }
             _ => panic!("wrong variant for binance-spot"),
@@ -537,8 +618,7 @@ markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
         match &config.readers[&bp] {
             ReaderExchangeConfig::BinancePerp(cfg) => {
                 let markets = cfg.markets.as_ref().unwrap();
-                let instruments: Vec<_> =
-                    markets.iter().map(|i| i.as_str().to_string()).collect();
+                let instruments: Vec<_> = markets.iter().map(|i| i.as_str().to_string()).collect();
                 assert_eq!(instruments, vec!["ETHUSDT"]);
             }
             _ => panic!("wrong variant for binance-perp"),

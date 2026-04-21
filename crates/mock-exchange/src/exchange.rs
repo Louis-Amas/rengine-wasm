@@ -317,7 +317,10 @@ impl Exchange {
         let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
         // After `process_order` reconciliation, the order is in `order_map` iff it still
         // has remaining size. `None` means it was fully filled.
-        let resting_order = self.state.engine.get_order_from_id_and_market(market, order_id);
+        let resting_order = self
+            .state
+            .engine
+            .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
 
         let account = self.state.accounts.get_mut(account_id).unwrap();
@@ -385,7 +388,10 @@ impl Exchange {
         is_taker: bool,
     ) {
         let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
-        let resting_order = self.state.engine.get_order_from_id_and_market(market, order_id);
+        let resting_order = self
+            .state
+            .engine
+            .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
         let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
 
@@ -753,10 +759,10 @@ impl Exchange {
             .state
             .engine
             .available_liquidity_until_price(market, side, price);
-        let other_book_liquidity = self
-            .state
-            .engine
-            .available_liquidity_until_price(market, reversed_side, price);
+        let other_book_liquidity =
+            self.state
+                .engine
+                .available_liquidity_until_price(market, reversed_side, price);
 
         self.top_up_replay_balances(market);
 

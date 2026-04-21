@@ -10,7 +10,7 @@ import {
   type StrategyInfo,
   type TransformerInfo,
   apiType,
-  componentTypeLabel,
+  componentTypeLabelPlural,
 } from "@/lib/components";
 
 const fetcher = (url: string) => fetch(url).then((r) => r.json());
@@ -58,7 +58,7 @@ export default function ComponentsPage() {
                   : "rounded px-3 py-1.5 text-ink-muted hover:bg-bg-sunk hover:text-ink-high"
               }
             >
-              {componentTypeLabel(t)}s
+              {componentTypeLabelPlural(t)}
             </button>
           ),
         )}
@@ -90,7 +90,7 @@ function FlatList({ type }: { type: "strategy" | "transformer" }) {
         badges: [item.enabled ? "enabled" : "disabled"],
         hasSource: item.source !== null,
       }))}
-      emptyLabel={`no ${type}s deployed yet`}
+      emptyLabel={`no ${componentTypeLabelPlural(type).toLowerCase()} deployed yet`}
     />
   );
 }

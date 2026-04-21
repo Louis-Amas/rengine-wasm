@@ -25,8 +25,8 @@ use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
 use rengine_types::{
     db::{
-        BalanceDb, ExposureDb, IndicatorDb, PositionDb, PublicTradeDb, Record, StorageDb,
-        StrategyLogsDb, TopBookDb, TransformerLogsDb,
+        BalanceDb, ExposureDb, IndicatorDb, MarketSelectionDb, PositionDb, PublicTradeDb, Record,
+        StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionRequest, ExecutionResult, Mapping, OpenOrder, OrderbookResults, PublicTrade,
@@ -35,7 +35,7 @@ use rengine_types::{
 use rust_decimal::Decimal;
 use std::{
     collections::{HashMap, HashSet},
-    iter,
+    iter, mem,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -413,8 +413,7 @@ impl Engine {
             .await;
 
         for account in accounts {
-            let bound =
-                MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
+            let bound = MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
             self.execution_exchanges.register(account, Arc::new(bound));
         }
 
@@ -422,12 +421,12 @@ impl Engine {
     }
 
     /// Apply a new persisted market selection for `venue`: write to the
-    /// DuckDB table, mutate the live reader config, and tear down + respawn
+    /// `DuckDB` table, mutate the live reader config, and tear down + respawn
     /// the venue's public reader. Other venues are not touched.
     pub async fn set_enabled_markets(
         &mut self,
         venue: Venue,
-        markets: Vec<rengine_types::db::MarketSelectionDb>,
+        markets: Vec<MarketSelectionDb>,
     ) -> Result<()> {
         self.db
             .duckdb
@@ -452,10 +451,7 @@ impl Engine {
     }
 
     /// Read the current persisted selection for `venue` straight from the DB.
-    pub async fn enabled_markets(
-        &self,
-        venue: Venue,
-    ) -> Result<Vec<rengine_types::db::MarketSelectionDb>> {
+    pub async fn enabled_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
         self.db.duckdb.list_markets(venue).await
     }
 
@@ -543,7 +539,7 @@ impl Engine {
         self.changes_tx.clone()
     }
 
-    /// Shared handle to the engine's DuckDB actor. Integration tests read
+    /// Shared handle to the engine's `DuckDB` actor. Integration tests read
     /// persisted trades/exposures from here after driving fills through the
     /// adapter, without needing to plumb `Db` out separately.
     pub fn duckdb(&self) -> Arc<rengine_db::DuckDb> {
@@ -576,19 +572,57 @@ impl Engine {
             .map(|c| c.save_public_trade)
             .unwrap_or(false);
 
-        let db_config = std::mem::take(&mut config.db);
+        let db_config = mem::take(&mut config.db);
         let db = Db::new(db_config).await?;
 
         // Hydrate dynamic market selection from DuckDB before we spawn the
         // public readers. Persisted selection takes precedence over whatever
         // the TOML declared so UI-driven edits survive restart.
-        match db.duckdb.list_all_markets().await {
-            Ok(rows) if !rows.is_empty() => {
-                info!(rows = rows.len(), "applying persisted market selection");
-                config.apply_market_selection(&rows);
+        //
+        // On first boot the DB has no rows for a given venue while the TOML
+        // already lists markets. Without this reconciliation the UI reads
+        // "0 enabled" from the DB while the reader is actively streaming the
+        // TOML list — leading to the "markets appear subscribed even though
+        // I didn't select them" footgun. Seed each venue missing from the DB
+        // with its TOML defaults so the two views stay in sync.
+        let persisted = match db.duckdb.list_all_markets().await {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "failed to load persisted market selection — continuing with TOML defaults"
+                );
+                Vec::new()
             }
-            Ok(_) => {}
-            Err(err) => warn!(?err, "failed to load persisted market selection — continuing with TOML defaults"),
+        };
+
+        let venues_with_persisted: HashSet<Venue> =
+            persisted.iter().map(|r| r.venue.clone()).collect();
+        let reader_venues: Vec<Venue> = config.readers.keys().cloned().collect();
+        for venue in reader_venues {
+            if venues_with_persisted.contains(&venue) {
+                continue;
+            }
+            let rows = config.reader_markets(&venue);
+            if rows.is_empty() {
+                continue;
+            }
+            info!(
+                %venue,
+                count = rows.len(),
+                "seeding market selection with TOML defaults"
+            );
+            if let Err(err) = db.duckdb.set_markets(venue.clone(), rows).await {
+                warn!(%venue, ?err, "failed to seed market selection with TOML defaults");
+            }
+        }
+
+        if !persisted.is_empty() {
+            info!(
+                rows = persisted.len(),
+                "applying persisted market selection"
+            );
+            config.apply_market_selection(&persisted);
         }
 
         let multicall_repo = db.duckdb.clone();

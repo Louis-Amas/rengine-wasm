@@ -34,9 +34,9 @@ pub(super) fn handle_list_strategies(
     conn: &Connection,
     resp: oneshot::Sender<Result<Vec<StrategyDb>>>,
 ) {
-    let mut stmt = match conn.prepare(
-        "SELECT strategy_name, wasm, enabled, source, config_toml FROM strategy;",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT strategy_name, wasm, enabled, source, config_toml FROM strategy;")
+    {
         Ok(s) => s,
         Err(e) => {
             let _ = resp.send(Err(e.into()));

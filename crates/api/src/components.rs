@@ -5,6 +5,7 @@
 //! it to the `wasm-builder` service, persist the returned binary _and_ the
 //! source, and return build diagnostics to the caller.
 
+use crate::AppState;
 use axum::{
     extract::{Path, State as AxumState},
     http::StatusCode,
@@ -18,8 +19,6 @@ use rengine_types::{StrategyId, TransformerId, Venue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::info;
-
-use crate::AppState;
 
 /// JSON payload persisted in the `source` column for every component.
 ///
@@ -174,7 +173,10 @@ pub(crate) async fn list_evm_logs(
 /// List the venues that currently have an `EvmReaderHandler` registered.
 pub(crate) async fn list_evm_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let venues: Vec<String> = state.evm_readers.keys().map(ToString::to_string).collect();
-    (StatusCode::OK, Json(serde_json::json!({ "venues": venues })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "venues": venues })),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +256,12 @@ pub(crate) async fn test_component(
     };
 
     let result = match payload.component_type.as_str() {
-        "strategy" => state.strategies_handler.instantiate_and_execute(&wasm).await,
+        "strategy" => {
+            state
+                .strategies_handler
+                .instantiate_and_execute(&wasm)
+                .await
+        }
         "transformer" => {
             state
                 .transformers_handler
@@ -264,7 +271,9 @@ pub(crate) async fn test_component(
         other => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("test not supported for component_type {other}") })),
+                Json(
+                    serde_json::json!({ "error": format!("test not supported for component_type {other}") }),
+                ),
             );
         }
     };
@@ -300,16 +309,16 @@ pub(crate) async fn deploy_strategy_source(
         return not_configured();
     }
     let sid: StrategyId = id.clone().into();
-    let (wasm, source, build_log) =
-        match build_and_decode(&state, "strategy", &id, &payload).await {
-            Ok(v) => v,
-            Err(log) => {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "success": false, "build_log": log })),
-                );
-            }
-        };
+    let (wasm, source, build_log) = match build_and_decode(&state, "strategy", &id, &payload).await
+    {
+        Ok(v) => v,
+        Err(log) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "success": false, "build_log": log })),
+            );
+        }
+    };
 
     match state
         .strategies_handler
@@ -325,6 +334,36 @@ pub(crate) async fn deploy_strategy_source(
             Json(serde_json::json!({
                 "success": false,
                 "build_log": build_log,
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ConfigPayload {
+    #[serde(default)]
+    pub config_toml: String,
+}
+
+/// Hot-swap just the TOML config of a running transformer. Separate from
+/// `deploy_*_source` so operators can retune behaviour without a rebuild.
+pub(crate) async fn update_transformer_config(
+    AxumState(state): AxumState<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ConfigPayload>,
+) -> impl IntoResponse {
+    let tid: TransformerId = id.into();
+    match state
+        .transformers_handler
+        .update_config(tid, payload.config_toml)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "success": false,
                 "error": e.to_string(),
             })),
         ),
@@ -387,16 +426,16 @@ pub(crate) async fn deploy_multicall_source(
         );
     };
 
-    let (wasm, source, build_log) =
-        match build_and_decode(&state, "multicall", &id, &payload).await {
-            Ok(v) => v,
-            Err(log) => {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "success": false, "build_log": log })),
-                );
-            }
-        };
+    let (wasm, source, build_log) = match build_and_decode(&state, "multicall", &id, &payload).await
+    {
+        Ok(v) => v,
+        Err(log) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "success": false, "build_log": log })),
+            );
+        }
+    };
 
     match reader
         .add_multicall_reader(id.into(), wasm, Some(source))
@@ -433,16 +472,16 @@ pub(crate) async fn deploy_evm_logs_source(
         );
     };
 
-    let (wasm, source, build_log) =
-        match build_and_decode(&state, "evm_logs", &id, &payload).await {
-            Ok(v) => v,
-            Err(log) => {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "success": false, "build_log": log })),
-                );
-            }
-        };
+    let (wasm, source, build_log) = match build_and_decode(&state, "evm_logs", &id, &payload).await
+    {
+        Ok(v) => v,
+        Err(log) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "success": false, "build_log": log })),
+            );
+        }
+    };
 
     match reader.add_log_reader(id, wasm, Some(source)).await {
         Ok(()) => (

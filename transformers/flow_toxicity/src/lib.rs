@@ -145,7 +145,9 @@ impl Plugin for FlowToxicity {
         mut state: Self::State,
     ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         if state.markets.len() != config.markets.len() {
-            state.markets.resize_with(config.markets.len(), Default::default);
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
         }
 
         let all_trades = get_trade_flow().unwrap_or_default();

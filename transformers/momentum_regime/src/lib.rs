@@ -189,7 +189,9 @@ impl Plugin for MomentumRegime {
         mut state: Self::State,
     ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         if state.markets.len() != config.markets.len() {
-            state.markets.resize_with(config.markets.len(), Default::default);
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
         }
 
         let mut requests = Vec::new();

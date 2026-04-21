@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use rengine_types::{StrategyId, TransformerId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 /// A single frame on the live-event broadcast. One value per completed
 /// execution cycle (strategy or transformer). `logs` forwards whatever the
@@ -27,4 +28,4 @@ pub enum LiveEvent {
     },
 }
 
-pub type LiveEventTx = tokio::sync::broadcast::Sender<LiveEvent>;
+pub type LiveEventTx = broadcast::Sender<LiveEvent>;

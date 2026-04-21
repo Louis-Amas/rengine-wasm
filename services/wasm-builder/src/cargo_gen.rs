@@ -122,6 +122,12 @@ crate-type = ["cdylib"]
         deps_dir
     ));
 
+    // rengine-macros — `#[derive(ToIndicators)]` and `#[derive(FromIndicators)]`.
+    deps_section.push_str(&format!(
+        "rengine-macros = {{ path = \"{}/rengine-macros\" }}\n",
+        deps_dir
+    ));
+
     // Extra deps (e.g. evm-types)
     for extra in meta.extra_deps {
         deps_section.push_str(&format!(

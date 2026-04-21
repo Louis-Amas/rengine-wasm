@@ -4,17 +4,15 @@ mod migrate;
 mod offloader;
 
 use crate::offloader::{spawn_metrics_drainer, Offloader};
+pub use crate::{clickhouse::ClickHouseSink, duckdb::DuckDb};
 use anyhow::Result;
 use rengine_config::DbConfig;
 use rengine_interfaces::db::AnalyticRepository;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-pub use crate::clickhouse::ClickHouseSink;
-pub use crate::duckdb::DuckDb;
-
 /// Aggregates the `DuckDb` actor (primary write target) and an optional `ClickHouse`
-/// offloader that periodically drains the DuckDB analytic queue.
+/// offloader that periodically drains the `DuckDB` analytic queue.
 pub struct Db {
     pub duckdb: Arc<DuckDb>,
     clickhouse: Option<Arc<ClickHouseSink>>,
@@ -49,7 +47,7 @@ impl Db {
     }
 
     /// `ClickHouse` sink if configured, for direct access (e.g. in tests).
-    pub fn clickhouse(&self) -> Option<&Arc<ClickHouseSink>> {
+    pub const fn clickhouse(&self) -> Option<&Arc<ClickHouseSink>> {
         self.clickhouse.as_ref()
     }
 

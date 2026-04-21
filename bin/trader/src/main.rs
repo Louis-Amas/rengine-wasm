@@ -1,9 +1,9 @@
 use anyhow::Result;
 use rengine_api::{events as api_events, spawn_http_api, AppState};
 use rengine_config::Config;
-use rengine_core::Engine;
+use rengine_core::{Engine, TransformersHandler};
 use rengine_mcp::{spawn_mcp_server, McpState};
-use std::env;
+use std::{collections::HashSet, env};
 use tokio::{signal, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -38,26 +38,7 @@ async fn main() -> Result<()> {
     let events_tx = api_events::channel();
     let (mut engine, external_requests_tx) = Engine::new(config, events_tx.clone()).await?;
 
-    // Seed the `market_features` transformer with an empty config on every boot.
-    // If the DB already has a row with this name, `add` is idempotent (INSERT OR
-    // REPLACE) but we overwrite any operator-tuned config with an empty one —
-    // that's the chosen default. Operators who've configured it should delete
-    // this block.
-    const MARKET_FEATURES_WASM: &[u8] =
-        include_bytes!("../../../transformers-wasm/market_features.cwasm");
-    if let Err(err) = engine
-        .transformers_handler
-        .add(
-            "market_features".into(),
-            MARKET_FEATURES_WASM,
-            true,
-            None,
-            String::new(),
-        )
-        .await
-    {
-        error!(?err, "failed to seed market_features transformer");
-    }
+    seed_builtin_transformers(&engine.transformers_handler).await;
 
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
@@ -133,4 +114,104 @@ async fn main() -> Result<()> {
 
     info!("Application shutdown complete");
     Ok(())
+}
+
+/// Seed the built-in `market_features` / `market_features_ema` transformers
+/// on first boot. Both the compiled `.cwasm` and the on-disk Rust source are
+/// embedded at compile time so the UI editor can open the real code for
+/// inspection (instead of falling back to the generic transformer template).
+///
+/// Each row is also seeded with a commented-out TOML config the operator can
+/// uncomment to pick markets. A comment-only TOML parses to defaults (every
+/// `Config` field uses `#[serde(default)]`), so seeded transformers stay
+/// inert until edited.
+///
+/// Rows that already exist are left alone — operator-tuned `enabled` and
+/// `config_toml` state must survive process restarts.
+async fn seed_builtin_transformers(handler: &TransformersHandler) {
+    const MARKET_FEATURES_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/market_features.cwasm");
+    const MARKET_FEATURES_EMA_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/market_features_ema.cwasm");
+    const MOMENTUM_REGIME_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/momentum_regime.cwasm");
+    const MARKET_FEATURES_SRC: &str =
+        include_str!("../../../transformers/market_features/src/lib.rs");
+    const MARKET_FEATURES_EMA_SRC: &str =
+        include_str!("../../../transformers/market_features_ema/src/lib.rs");
+    const MOMENTUM_REGIME_SRC: &str =
+        include_str!("../../../transformers/momentum_regime/src/lib.rs");
+
+    const MARKET_FEATURES_CONFIG: &str = "\
+# Markets to compute microstructure features on. Uncomment and edit, then
+# restart the trader (or push a config update from the UI) to activate.
+#
+# markets = [
+#     \"hyperliquid|eth/usd-perp\",
+#     \"hyperliquid|btc/usd-perp\",
+# ]
+";
+
+    const MARKET_FEATURES_EMA_CONFIG: &str = "\
+# Must mirror the producer `market_features` market list or the indicator
+# reads fall back to zero. Uncomment and edit to activate.
+#
+# markets = [
+#     \"hyperliquid|eth/usd-perp\",
+# ]
+# interval_secs = 60
+# alpha = \"0.01\"
+";
+
+    const MOMENTUM_REGIME_CONFIG: &str = "\
+# Downstream of `market_features` — the market list must match the producer
+# or the indicator reads fall back to zero. Uncomment and edit to activate.
+#
+# markets = [
+#     \"hyperliquid|eth/usd-perp\",
+# ]
+";
+
+    let builtins = [
+        (
+            "market_features",
+            MARKET_FEATURES_WASM,
+            MARKET_FEATURES_SRC,
+            MARKET_FEATURES_CONFIG,
+        ),
+        (
+            "market_features_ema",
+            MARKET_FEATURES_EMA_WASM,
+            MARKET_FEATURES_EMA_SRC,
+            MARKET_FEATURES_EMA_CONFIG,
+        ),
+        (
+            "momentum_regime",
+            MOMENTUM_REGIME_WASM,
+            MOMENTUM_REGIME_SRC,
+            MOMENTUM_REGIME_CONFIG,
+        ),
+    ];
+
+    let existing: HashSet<_> = handler.list().await.into_iter().map(|t| t.id).collect();
+
+    for (name, wasm, src, config) in builtins {
+        let id = name.into();
+        if existing.contains(&id) {
+            continue;
+        }
+        // Shape must match `SourcePayload` in `crates/api/src/components.rs`
+        // so the UI editor's `decodeSource` sees a populated `files` map.
+        let source = serde_json::json!({
+            "files": { "src/lib.rs": src },
+            "dependencies": ["serde"],
+        })
+        .to_string();
+        if let Err(err) = handler
+            .add(id, wasm, false, Some(source), config.to_string())
+            .await
+        {
+            error!(?err, "failed to seed {name} transformer");
+        }
+    }
 }

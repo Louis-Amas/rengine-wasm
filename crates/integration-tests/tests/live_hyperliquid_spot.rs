@@ -142,7 +142,9 @@ async fn live_hyperliquid_spot_eth_book_updates() -> Result<()> {
     if let Some(second) = second {
         info!(?second, "observed a subsequent top-book update");
     } else {
-        info!("no second change within 10s — book was probably quiet, first tick is enough evidence");
+        info!(
+            "no second change within 10s — book was probably quiet, first tick is enough evidence"
+        );
     }
 
     // Clean shutdown.
@@ -171,8 +173,12 @@ async fn live_hyperliquid_discovery_matches_config_resolve() -> Result<()> {
     assert_eq!(direct_hl.len(), config_hl.len());
 
     // Spot-check @151 matches.
-    let a = direct_hl.get(&Instrument::from(HL_SPOT_ETH_NATIVE)).unwrap();
-    let b = config_hl.get(&Instrument::from(HL_SPOT_ETH_NATIVE)).unwrap();
+    let a = direct_hl
+        .get(&Instrument::from(HL_SPOT_ETH_NATIVE))
+        .unwrap();
+    let b = config_hl
+        .get(&Instrument::from(HL_SPOT_ETH_NATIVE))
+        .unwrap();
     assert_eq!(a.base, b.base);
     assert_eq!(a.quote, b.quote);
     assert_eq!(a.market_type, b.market_type);

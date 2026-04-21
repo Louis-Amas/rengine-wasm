@@ -11,14 +11,13 @@
 //! startup from the `meta` and `spotMeta` endpoints, keyed by every common
 //! spelling (uppercase, lowercase, `@N`, and `BASE/QUOTE`).
 
+use crate::http::{HttpClient, PerpMetaResponse, SpotMetaResponse, SpotToken};
 use anyhow::{anyhow, Result};
 use rengine_types::Symbol;
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock, RwLockWriteGuard},
 };
-
-use crate::http::{HttpClient, PerpMetaResponse, SpotMetaResponse};
 
 /// Base id offset used by Hyperliquid to distinguish spot from perp assets.
 pub const SPOT_ID_OFFSET: u32 = 10_000;
@@ -36,13 +35,16 @@ impl HyperliquidAssetIndex {
 
     /// Build an index from raw meta + spotMeta responses (used by tests and
     /// by [`Self::refresh_from_http`]).
-    pub(crate) fn from_metas(perp: &PerpMetaResponse, spot: &SpotMetaResponse) -> HashMap<Symbol, u32> {
+    pub(crate) fn from_metas(
+        perp: &PerpMetaResponse,
+        spot: &SpotMetaResponse,
+    ) -> HashMap<Symbol, u32> {
         let mut table: HashMap<Symbol, u32> = HashMap::new();
         for (idx, entry) in perp.universe.iter().enumerate() {
             let id = idx as u32;
             insert_aliases(&mut table, entry.name.as_str(), id);
         }
-        let tokens_by_index: HashMap<u32, &crate::http::SpotToken> =
+        let tokens_by_index: HashMap<u32, &SpotToken> =
             spot.tokens.iter().map(|t| (t.index, t)).collect();
 
         for market in &spot.universe {

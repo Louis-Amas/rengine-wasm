@@ -150,7 +150,9 @@ impl Plugin for MarketFeatures {
     ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         // Lazy-grow the state vector to match the configured market count.
         if state.markets.len() != config.markets.len() {
-            state.markets.resize_with(config.markets.len(), Default::default);
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
         }
 
         let all_trades = get_trade_flow().unwrap_or_default();

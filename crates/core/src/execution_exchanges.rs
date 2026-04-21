@@ -267,18 +267,30 @@ mod tests {
     use super::*;
     use rengine_interfaces::test_utils::MockExchange;
     use rengine_types::{
-        Instrument, Mapping, MarketType, OrderInfo, OrderReference, Side, TimeInForce, Venue,
+        Instrument, InstrumentDetails, Mapping, MappingInner, MarketType, OrderInfo,
+        OrderReference, Side, Symbol, TimeInForce, Venue,
     };
     use rust_decimal_macros::dec;
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
     use tokio::time;
+
+    fn test_mapping(venue: &Venue, instrument: &Instrument) -> Mapping {
+        let details = InstrumentDetails {
+            base: Symbol::from("eth"),
+            quote: Symbol::from("usdc"),
+            market_type: MarketType::Spot,
+        };
+        let mut instruments = HashMap::new();
+        instruments.insert(instrument.clone(), details);
+        let inner = MappingInner::from_venue_parts(venue.clone(), instruments, HashMap::new());
+        Mapping::new(inner)
+    }
 
     #[tokio::test]
     async fn test_bulk_post_filters_and_ttl() {
-        // Setup
-        let mut execs = ExecutionExchanges::new(<_>::default());
         let venue: Venue = "test".into();
         let instrument: Instrument = "eth/usdc-spot".into();
+        let mut execs = ExecutionExchanges::new(test_mapping(&venue, &instrument));
         let account = Account {
             venue,
             account_id: "test".into(),
@@ -365,9 +377,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_bulk_cancel_filters_and_ttl() {
-        let mut execs = ExecutionExchanges::new(<_>::default());
         let venue: Venue = "test".into();
         let instrument: Instrument = "eth/usdc-spot".into();
+        let mut execs = ExecutionExchanges::new(test_mapping(&venue, &instrument));
         let order_id = 42;
         let max_dur = Duration::from_millis(50);
         let instrument_mappings = Mapping::default();

@@ -1,8 +1,8 @@
 use crate::McpState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rengine_types::{
-    Account, Decimal, ExecutionRequest, ExecutionType, Instrument, MarketType, OrderActions,
-    OrderInfo, OrderReference, OrderType, Side, TimeInForce, Venue,
+    db::MarketSelectionDb, Account, Decimal, ExecutionRequest, ExecutionType, Instrument,
+    MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, TimeInForce, Venue,
 };
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::Deserialize;
@@ -672,7 +672,9 @@ impl McpState {
     // Venue / Market Selection Tools
     // =======================================================================
 
-    #[tool(description = "List configured venues and their reader kind (hyperliquid, binance_spot, binance_perp).")]
+    #[tool(
+        description = "List configured venues and their reader kind (hyperliquid, binance_spot, binance_perp)."
+    )]
     async fn list_venues(&self) -> Result<String, String> {
         let entries: Vec<serde_json::Value> = self
             .venue_configurator
@@ -688,7 +690,9 @@ impl McpState {
         Ok(json_text(serde_json::json!(entries)))
     }
 
-    #[tool(description = "List every instrument known for a venue (i.e. every market the venue exposes, not just the currently enabled subset).")]
+    #[tool(
+        description = "List every instrument known for a venue (i.e. every market the venue exposes, not just the currently enabled subset)."
+    )]
     async fn list_venue_instruments(
         &self,
         Parameters(params): Parameters<VenueOnly>,
@@ -710,7 +714,9 @@ impl McpState {
         Ok(json_text(serde_json::json!(entries)))
     }
 
-    #[tool(description = "Return the persisted enabled-market list for a venue (the subset the engine is actively subscribed to).")]
+    #[tool(
+        description = "Return the persisted enabled-market list for a venue (the subset the engine is actively subscribed to)."
+    )]
     async fn get_enabled_markets(
         &self,
         Parameters(params): Parameters<VenueOnly>,
@@ -733,7 +739,9 @@ impl McpState {
         Ok(json_text(serde_json::json!(out)))
     }
 
-    #[tool(description = "Replace the enabled-market set for a venue. markets_json is a JSON array of objects with fields `instrument` and `market_type` (`spot`|`perp`). The engine persists to DuckDB and restarts just the venue's public reader.")]
+    #[tool(
+        description = "Replace the enabled-market set for a venue. markets_json is a JSON array of objects with fields `instrument` and `market_type` (`spot`|`perp`). The engine persists to DuckDB and restarts just the venue's public reader."
+    )]
     async fn set_enabled_markets(
         &self,
         Parameters(params): Parameters<SetEnabledMarketsParamsMcp>,
@@ -745,7 +753,7 @@ impl McpState {
         let mut markets = Vec::with_capacity(raw.len());
         for input in raw {
             let market_type = parse_market_type(&input.market_type)?;
-            markets.push(rengine_types::db::MarketSelectionDb {
+            markets.push(MarketSelectionDb {
                 venue: venue.clone(),
                 instrument: input.instrument.into(),
                 market_type,

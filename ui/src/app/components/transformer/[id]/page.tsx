@@ -31,9 +31,11 @@ export default async function Page({
       type="transformer"
       id={id}
       initialSource={initialSource}
+      initialConfigToml={info?.config_toml ?? ""}
       initialEnabled={info?.enabled ?? true}
       testable={true}
       deployPath={`/api/components/transformers/${encodeURIComponent(id)}/source`}
+      configPath={`/api/components/transformers/${encodeURIComponent(id)}/config`}
     />
   );
 }

@@ -18,8 +18,6 @@
 //!
 //! Gated behind `#[ignore]` so it never runs in a plain `cargo test` without Docker.
 
-use std::time::Duration;
-
 use chrono::Utc;
 use mock_exchange::{
     client::ExchangeClient,
@@ -31,6 +29,7 @@ use rengine_db::Db;
 use rengine_types::db::{Record, TradeDb};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::time::Duration;
 
 const CH_URL: &str = "http://localhost:8123";
 const CH_USER: &str = "user";

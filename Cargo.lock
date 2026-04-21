@@ -3219,6 +3219,7 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4280,6 +4281,7 @@ name = "integration-tests"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "binance-perp",
  "binance-spot",
  "chrono",
@@ -4287,14 +4289,19 @@ dependencies = [
  "mock-exchange",
  "mock-exchange-adapter",
  "parking_lot",
+ "rengine-api",
  "rengine-config",
  "rengine-core",
  "rengine-db",
  "rengine-interfaces",
  "rengine-non-wasm-types",
  "rengine-types",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
@@ -4562,7 +4569,6 @@ version = "1.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d78bacb8933586cee3b550c39b610d314f9b7a48701ac7a914a046165a4ad8da"
 dependencies = [
- "cc",
  "flate2",
  "pkg-config",
  "reqwest",
@@ -5097,6 +5103,7 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -7955,6 +7962,7 @@ dependencies = [
  "rengine-core",
  "rengine-mcp",
  "rengine-types",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

@@ -26,8 +26,8 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkPostResult,
     BulkPostStatus, Decimal, ExecutionResult, Instrument, InstrumentDetails, Level, Mapping,
-    OpenOrder, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp, TimestampedData,
-    TopBookUpdate, Trade, Venue, VenueBookKey,
+    MarketSpec, OpenOrder, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp,
+    TimestampedData, TopBookUpdate, Trade, Venue, VenueBookKey,
 };
 use std::{
     collections::HashMap,
@@ -206,8 +206,33 @@ impl PublicExchangeReader for MockExchangePublicReader {
     }
 
     async fn fetch_market_specs(&self) -> Result<()> {
-        // Mock exchange doesn't publish specs; strategies that need them should
-        // seed them directly into state.
+        // Mock doesn't publish tick sizes over the wire. Emit a sensible
+        // default spec per subscribed instrument so `State::market_specs`
+        // isn't empty — strategies rounding through `MarketSpec` would
+        // otherwise silently skip mock markets.
+        let mut actions = Vec::new();
+        let venues = self.venues();
+        for (venue, sub) in venues.iter().zip(self.subscriptions.iter()) {
+            for instrument in &sub.instruments {
+                let Ok(details) = self.mapping.map_instrument(venue, instrument) else {
+                    continue;
+                };
+                let key = details.key();
+                let mut spec = MarketSpec::new(key.clone(), 6, 2, details.market_type);
+                spec.min_size = Decimal::new(1, 6);
+                spec.min_price = Decimal::new(1, 2);
+                actions.push(Action::SetMarketSpec(
+                    VenueBookKey {
+                        venue: venue.clone(),
+                        instrument: key,
+                    },
+                    spec,
+                ));
+            }
+        }
+        if !actions.is_empty() {
+            send_changes(&self.changes_tx, actions);
+        }
         Ok(())
     }
 }
@@ -635,7 +660,6 @@ async fn run_ws_pump(
     while let Some(msg) = ws.next().await {
         let text = match msg {
             Ok(Message::Text(t)) => t,
-            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
             Ok(Message::Close(_)) => break,
             Err(err) => {
                 error!(?err, "mock-exchange WS error");
@@ -726,14 +750,15 @@ fn lookup_account<'a>(
 ) -> Option<&'a Account> {
     if let Some(mt) = market_type {
         if let Some(exact) = subscriptions.iter().find_map(|s| {
-            (s.account.account_id.as_str() == account_id && s.account.market_type == mt).then_some(&s.account)
+            (s.account.account_id.as_str() == account_id && s.account.market_type == mt)
+                .then_some(&s.account)
         }) {
             return Some(exact);
         }
     }
-    subscriptions.iter().find_map(|s| {
-        (s.account.account_id.as_str() == account_id).then_some(&s.account)
-    })
+    subscriptions
+        .iter()
+        .find_map(|s| (s.account.account_id.as_str() == account_id).then_some(&s.account))
 }
 
 /// Every subscription whose `account_id` matches, regardless of `market_type`.
@@ -744,9 +769,7 @@ fn lookup_accounts_for_id<'a>(
 ) -> Vec<&'a Account> {
     subscriptions
         .iter()
-        .filter_map(|s| {
-            (s.account.account_id.as_str() == account_id).then_some(&s.account)
-        })
+        .filter_map(|s| (s.account.account_id.as_str() == account_id).then_some(&s.account))
         .collect()
 }
 

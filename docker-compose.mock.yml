@@ -18,13 +18,15 @@
 # Open http://localhost:3101 (rengine UI) or http://localhost:3100 (mock UI).
 services:
   mock-exchange:
-    # Intentionally uses the dedicated Dockerfile.mock — the main Dockerfile
-    # bundles DuckDB for the trader and is too heavy to build in memory-tight
-    # environments. Dockerfile.mock only compiles `mock-exchange-bin`.
+    # Shares the main `rengine:latest` image — the Dockerfile's single
+    # `cargo build --release -p trader -p mock-exchange-bin` produces both
+    # binaries, so pointing this service at the same image here means docker
+    # compose only runs the Rust build once (saving ~2 minutes and halving
+    # parallel CPU load) instead of twice.
+    image: rengine:latest
     build:
       context: .
-      dockerfile: Dockerfile.mock
-    image: rengine-mock:latest
+    command: ["/usr/local/bin/mock-exchange"]
     ports:
       - "9000:9000" # HTTP
       - "9001:9001" # WS

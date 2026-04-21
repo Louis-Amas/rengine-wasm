@@ -29,29 +29,51 @@ interface Props {
   /// backend only supports test runs for strategy/transformer.
   testable: boolean;
   deployPath: string;
+  /// Initial TOML config the plugin was last initialised with. Empty string
+  /// means the operator hasn't set one yet. Only shown for transformer for
+  /// now since that's the only hot-reload endpoint we expose.
+  initialConfigToml?: string;
+  /// POST endpoint that hot-swaps `config_toml` without rebuilding. When
+  /// absent, the `config.toml` tab and its save button are hidden.
+  configPath?: string;
 }
+
+/// Pseudo-filename under which the operator edits the plugin's TOML config
+/// in the editor. It never ships to the builder — it's routed to
+/// `configPath` instead.
+const CONFIG_TAB = "config.toml";
 
 export default function ComponentEditor({
   type,
   id,
   venue,
   initialSource,
+  initialConfigToml,
   testable,
   deployPath,
+  configPath,
 }: Props) {
   const firstFile = Object.keys(initialSource.files)[0] ?? "src/lib.rs";
   const [activeFile, setActiveFile] = useState(firstFile);
   const [files, setFiles] = useState<Record<string, string>>(
     initialSource.files,
   );
+  const [configToml, setConfigToml] = useState<string>(initialConfigToml ?? "");
   const [deps, setDeps] = useState<string>(
     initialSource.dependencies.join(", "),
   );
-  const [busy, setBusy] = useState<null | "check" | "test" | "deploy">(null);
+  const [busy, setBusy] = useState<
+    null | "check" | "test" | "deploy" | "save-config"
+  >(null);
   const [output, setOutput] = useState<string>("");
   const [tab, setTab] = useState<"output" | "live">("output");
 
-  const fileList = useMemo(() => Object.keys(files).sort(), [files]);
+  const fileList = useMemo(() => {
+    const names = Object.keys(files).sort();
+    // Always pin the config tab to the end for transformers that support
+    // hot-reload — it's not a real file and doesn't get sent to the builder.
+    return configPath ? [...names, CONFIG_TAB] : names;
+  }, [files, configPath]);
 
   const parseDeps = (): string[] =>
     deps
@@ -126,9 +148,31 @@ export default function ComponentEditor({
     setOutput([label, res.build_log, res.error].filter(Boolean).join("\n"));
   };
 
-  const onFileChange: OnChange = (value) => {
-    setFiles((prev) => ({ ...prev, [activeFile]: value ?? "" }));
+  const onSaveConfig = async () => {
+    if (!configPath) return;
+    const res = await run<{ success: boolean; error?: string }>(
+      "save-config",
+      configPath,
+      { config_toml: configToml },
+    );
+    if (!res) return;
+    const label = res.success ? "// config applied" : "// config apply failed";
+    setOutput([label, res.error].filter(Boolean).join("\n"));
   };
+
+  const onFileChange: OnChange = (value) => {
+    const next = value ?? "";
+    if (activeFile === CONFIG_TAB) {
+      setConfigToml(next);
+    } else {
+      setFiles((prev) => ({ ...prev, [activeFile]: next }));
+    }
+  };
+
+  const editorValue =
+    activeFile === CONFIG_TAB ? configToml : (files[activeFile] ?? "");
+  const editorLanguage =
+    activeFile === CONFIG_TAB || activeFile.endsWith(".toml") ? "toml" : "rust";
 
   return (
     <div className="grid h-[calc(100vh-8rem)] grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -147,32 +191,45 @@ export default function ComponentEditor({
           </div>
 
           <div className="flex gap-1">
-            <button
-              type="button"
-              className="rounded border border-edge px-2 py-1 text-[11px] text-ink-muted hover:bg-bg-sunk hover:text-ink-high disabled:opacity-50"
-              disabled={busy !== null}
-              onClick={onCheck}
-            >
-              {busy === "check" ? "checking…" : "check"}
-            </button>
-            {testable && (
+            {activeFile === CONFIG_TAB && configPath ? (
               <button
                 type="button"
-                className="rounded border border-edge px-2 py-1 text-[11px] text-ink-muted hover:bg-bg-sunk hover:text-ink-high disabled:opacity-50"
+                className="rounded bg-brand-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-brand-600 disabled:opacity-50"
                 disabled={busy !== null}
-                onClick={onTest}
+                onClick={onSaveConfig}
               >
-                {busy === "test" ? "running…" : "test"}
+                {busy === "save-config" ? "applying…" : "apply config"}
               </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="rounded border border-edge px-2 py-1 text-[11px] text-ink-muted hover:bg-bg-sunk hover:text-ink-high disabled:opacity-50"
+                  disabled={busy !== null}
+                  onClick={onCheck}
+                >
+                  {busy === "check" ? "checking…" : "check"}
+                </button>
+                {testable && (
+                  <button
+                    type="button"
+                    className="rounded border border-edge px-2 py-1 text-[11px] text-ink-muted hover:bg-bg-sunk hover:text-ink-high disabled:opacity-50"
+                    disabled={busy !== null}
+                    onClick={onTest}
+                  >
+                    {busy === "test" ? "running…" : "test"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rounded bg-brand-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-brand-600 disabled:opacity-50"
+                  disabled={busy !== null}
+                  onClick={onDeploy}
+                >
+                  {busy === "deploy" ? "deploying…" : "deploy"}
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              className="rounded bg-brand-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-brand-600 disabled:opacity-50"
-              disabled={busy !== null}
-              onClick={onDeploy}
-            >
-              {busy === "deploy" ? "deploying…" : "deploy"}
-            </button>
           </div>
         </div>
 
@@ -193,7 +250,7 @@ export default function ComponentEditor({
           ))}
           <NewFileButton
             onCreate={(name) => {
-              if (!name || files[name] !== undefined) return;
+              if (!name || name === CONFIG_TAB || files[name] !== undefined) return;
               setFiles({ ...files, [name]: "" });
               setActiveFile(name);
             }}
@@ -204,9 +261,9 @@ export default function ComponentEditor({
           <Editor
             height="100%"
             defaultLanguage="rust"
-            language={activeFile.endsWith(".toml") ? "toml" : "rust"}
+            language={editorLanguage}
             theme="vs-dark"
-            value={files[activeFile] ?? ""}
+            value={editorValue}
             onChange={onFileChange}
             options={{
               fontSize: 13,
@@ -217,15 +274,17 @@ export default function ComponentEditor({
           />
         </div>
 
-        <div className="border-t border-edge px-3 py-2 text-[11px]">
-          <label className="mr-2 text-ink-muted">deps:</label>
-          <input
-            className="w-full bg-transparent font-mono text-ink-high outline-none"
-            value={deps}
-            onChange={(e) => setDeps(e.target.value)}
-            placeholder="borsh, rust_decimal, serde, alloy"
-          />
-        </div>
+        {activeFile !== CONFIG_TAB && (
+          <div className="border-t border-edge px-3 py-2 text-[11px]">
+            <label className="mr-2 text-ink-muted">deps:</label>
+            <input
+              className="w-full bg-transparent font-mono text-ink-high outline-none"
+              value={deps}
+              onChange={(e) => setDeps(e.target.value)}
+              placeholder="borsh, rust_decimal, serde, alloy"
+            />
+          </div>
+        )}
       </section>
 
       <section className="flex min-h-0 flex-col rounded-md border border-edge bg-bg-elevated">

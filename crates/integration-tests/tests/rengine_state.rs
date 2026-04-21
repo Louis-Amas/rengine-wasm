@@ -483,10 +483,7 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
     init_tracing();
     let harness = start_harness().await?;
 
-    harness
-        .client
-        .set_balance("BTC", "maker", dec!(10))
-        .await?;
+    harness.client.set_balance("BTC", "maker", dec!(10)).await?;
     place_limit!(
         harness.client,
         mock_btc_usd_spot_market(),
@@ -514,8 +511,13 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
 
     let executor = harness.bound_executor(mock_account(MarketType::Spot));
     let mk_buy = |size: Decimal| {
-        OrderInfo::new(Side::Bid, Decimal::ZERO, size, TimeInForce::GoodUntilCancelled)
-            .with_order_type(rengine_types::OrderType::Market)
+        OrderInfo::new(
+            Side::Bid,
+            Decimal::ZERO,
+            size,
+            TimeInForce::GoodUntilCancelled,
+        )
+        .with_order_type(rengine_types::OrderType::Market)
     };
 
     // First fill: 0.2 BTC @ 30_000 → +0.2 BTC, -6_000 USD.
@@ -529,18 +531,14 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
         .await?;
 
     let spot_account = mock_account(MarketType::Spot);
-    wait_for_db(
-        "two trades persisted",
-        Duration::from_secs(3),
-        || {
-            let duckdb = harness.duckdb.clone();
-            let account = spot_account.clone();
-            async move {
-                let trades = duckdb.list_trades(account).await?;
-                Ok(trades.len() == 2)
-            }
-        },
-    )
+    wait_for_db("two trades persisted", Duration::from_secs(3), || {
+        let duckdb = harness.duckdb.clone();
+        let account = spot_account.clone();
+        async move {
+            let trades = duckdb.list_trades(account).await?;
+            Ok(trades.len() == 2)
+        }
+    })
     .await?;
 
     let exposures = harness.duckdb.load_exposures(spot_account).await?;
@@ -549,11 +547,7 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
         .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
         .expect("BTC/USD exposure recorded");
     assert_eq!(combined.base_exposure, dec!(0.5), "0.2 + 0.3");
-    assert_eq!(
-        combined.quote_exposure,
-        dec!(-15_000),
-        "-6_000 + -9_000"
-    );
+    assert_eq!(combined.quote_exposure, dec!(-15_000), "-6_000 + -9_000");
 
     harness.stop().await;
     Ok(())
@@ -648,18 +642,14 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
 
     let spot_account = mock_account(MarketType::Spot);
     let n = plan.len();
-    wait_for_db(
-        "all trade rows persisted",
-        Duration::from_secs(15),
-        || {
-            let duckdb = harness.duckdb.clone();
-            let account = spot_account.clone();
-            async move {
-                let trades = duckdb.list_trades(account).await?;
-                Ok(trades.len() == n)
-            }
-        },
-    )
+    wait_for_db("all trade rows persisted", Duration::from_secs(15), || {
+        let duckdb = harness.duckdb.clone();
+        let account = spot_account.clone();
+        async move {
+            let trades = duckdb.list_trades(account).await?;
+            Ok(trades.len() == n)
+        }
+    })
     .await?;
 
     let trades = harness.duckdb.list_trades(spot_account.clone()).await?;
@@ -682,14 +672,16 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
     }
 
     // Sanity: sum of trade-derived deltas matches our planned totals.
-    let (db_base, db_quote) = trades.iter().fold(
-        (Decimal::ZERO, Decimal::ZERO),
-        |(b, q), t| match t.side.as_str() {
-            "bid" => (b + t.size, q - t.size * t.price),
-            "ask" => (b - t.size, q + t.size * t.price),
-            _ => (b, q),
-        },
-    );
+    let (db_base, db_quote) =
+        trades
+            .iter()
+            .fold((Decimal::ZERO, Decimal::ZERO), |(b, q), t| {
+                match t.side.as_str() {
+                    "bid" => (b + t.size, q - t.size * t.price),
+                    "ask" => (b - t.size, q + t.size * t.price),
+                    _ => (b, q),
+                }
+            });
     assert_eq!(db_base, expected_base, "DB trade rows sum to expected BTC");
     assert_eq!(
         db_quote, expected_quote,
@@ -716,8 +708,14 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
     };
     {
         let st = harness.state.read();
-        assert_eq!(st.spot_exposures.get(&btc_key).copied(), Some(expected_base));
-        assert_eq!(st.spot_exposures.get(&usd_key).copied(), Some(expected_quote));
+        assert_eq!(
+            st.spot_exposures.get(&btc_key).copied(),
+            Some(expected_base)
+        );
+        assert_eq!(
+            st.spot_exposures.get(&usd_key).copied(),
+            Some(expected_quote)
+        );
     }
 
     harness.stop().await;
@@ -773,18 +771,14 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
 
     let spot_account = mock_account(MarketType::Spot);
     // Persistence is async off the crank loop, so poll until all rows are in.
-    wait_for_db(
-        "100 trade rows persisted",
-        Duration::from_secs(10),
-        || {
-            let duckdb = harness.duckdb.clone();
-            let account = spot_account.clone();
-            async move {
-                let trades = duckdb.list_trades(account).await?;
-                Ok(trades.len() == N)
-            }
-        },
-    )
+    wait_for_db("100 trade rows persisted", Duration::from_secs(10), || {
+        let duckdb = harness.duckdb.clone();
+        let account = spot_account.clone();
+        async move {
+            let trades = duckdb.list_trades(account).await?;
+            Ok(trades.len() == N)
+        }
+    })
     .await?;
 
     // Every row is the same fill shape; verify in aggregate rather than
@@ -825,8 +819,14 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
     };
     {
         let st = harness.state.read();
-        assert_eq!(st.spot_exposures.get(&btc_key).copied(), Some(expected_base));
-        assert_eq!(st.spot_exposures.get(&usd_key).copied(), Some(expected_quote));
+        assert_eq!(
+            st.spot_exposures.get(&btc_key).copied(),
+            Some(expected_base)
+        );
+        assert_eq!(
+            st.spot_exposures.get(&usd_key).copied(),
+            Some(expected_quote)
+        );
     }
 
     harness.stop().await;

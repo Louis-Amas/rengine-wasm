@@ -35,10 +35,7 @@ impl HyperLiquidPublicStreamer {
         }
     }
 
-    pub(crate) fn with_depth_channel(
-        mut self,
-        depth_tx: UnboundedSender<BookDepthUpdate>,
-    ) -> Self {
+    pub(crate) fn with_depth_channel(mut self, depth_tx: UnboundedSender<BookDepthUpdate>) -> Self {
         self.depth_tx = Some(depth_tx);
         self
     }
@@ -61,13 +58,10 @@ impl HyperLiquidPublicStreamer {
                 size: a.sz,
             })
             .ok_or_else(|| anyhow::anyhow!("empty asks"))?;
-        let upd = TopBookUpdate {
-            top_bid: top_bid.clone(),
-            top_ask: top_ask.clone(),
-        };
+        let upd = TopBookUpdate { top_bid, top_ask };
         let key = VenueBookKey {
             venue: self.venue.clone(),
-            instrument: l2.data.coin.clone(),
+            instrument: l2.data.coin,
         };
 
         let sender = self.registry.get_sender(key.clone());

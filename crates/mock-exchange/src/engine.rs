@@ -32,7 +32,7 @@ impl MatchingEngine {
     /// Fresh engine whose id counters are seeded from wall-clock millis so
     /// order/trade ids stay monotonic across mock restarts. Without this,
     /// every restart reissues `trade_id = 1..` and trips the trader
-    /// DuckDB `trade_id UNIQUE` constraint on replay.
+    /// `DuckDB` `trade_id UNIQUE` constraint on replay.
     pub fn new_seeded() -> Self {
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)

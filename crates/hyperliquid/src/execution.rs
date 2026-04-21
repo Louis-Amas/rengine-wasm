@@ -321,9 +321,7 @@ impl ExchangeExecution for HyperLiquidPerp {
         let orders_cloned = orders.clone();
         let requests: Result<Vec<_>> = orders
             .into_iter()
-            .map(|(asset, order)| {
-                OrderRequest::from_order_info(&self.asset_index, asset, order)
-            })
+            .map(|(asset, order)| OrderRequest::from_order_info(&self.asset_index, asset, order))
             .collect();
 
         let action = Actions::Order(BulkOrder {

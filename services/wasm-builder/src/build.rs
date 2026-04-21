@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+/// Format a duration for the build log — seconds with ms precision.
+fn fmt_dur(d: Duration) -> String {
+    format!("{:.3}s", d.as_secs_f64())
+}
 
 use crate::cargo_gen;
 
@@ -48,6 +54,7 @@ pub async fn run_command(child: tokio::process::Child, cancel: &CancellationToke
 ///
 /// The `cancel` token allows graceful shutdown — in-flight builds are killed.
 pub async fn execute_build(deps_dir: &str, target_dir: &str, req: &BuildRequest, cancel: &CancellationToken) -> BuildResult {
+    let total_start = Instant::now();
     let work_dir = match tempfile::tempdir() {
         Ok(d) => d,
         Err(e) => {
@@ -112,6 +119,7 @@ pub async fn execute_build(deps_dir: &str, target_dir: &str, req: &BuildRequest,
 
     // 3. Run cargo build targeting wasm32-wasip2
     info!(name = %req.name, "starting cargo build --target wasm32-wasip2");
+    let cargo_start = Instant::now();
     let child = spawn_killable(
         Command::new("cargo")
             .arg("build")
@@ -143,13 +151,25 @@ pub async fn execute_build(deps_dir: &str, target_dir: &str, req: &BuildRequest,
             };
         }
     };
+    let cargo_elapsed = cargo_start.elapsed();
 
     let stdout = String::from_utf8_lossy(&cargo_output.stdout);
     let stderr = String::from_utf8_lossy(&cargo_output.stderr);
     log.push_str(&format!("cargo build stdout:\n{stdout}\n"));
     log.push_str(&format!("cargo build stderr:\n{stderr}\n"));
+    log.push_str(&format!("cargo build took {}\n", fmt_dur(cargo_elapsed)));
+    info!(
+        name = %req.name,
+        elapsed_s = cargo_elapsed.as_secs_f64(),
+        success = cargo_output.status.success(),
+        "cargo build finished"
+    );
 
     if !cargo_output.status.success() {
+        log.push_str(&format!(
+            "total build time (failed): {}\n",
+            fmt_dur(total_start.elapsed())
+        ));
         return BuildResult {
             success: false,
             wasm_bytes: None,
@@ -185,17 +205,26 @@ pub async fn execute_build(deps_dir: &str, target_dir: &str, req: &BuildRequest,
             };
         }
         // Use debug path
-        return compile_wasm(&debug_path, &log, cancel).await;
+        return compile_wasm(&debug_path, &log, cancel, total_start).await;
     }
 
-    compile_wasm(&wasm_path, &log, cancel).await
+    compile_wasm(&wasm_path, &log, cancel, total_start).await
 }
 
 /// Run wasmtime compile on the .wasm file to produce .cwasm bytes.
-async fn compile_wasm(wasm_path: &Path, existing_log: &str, cancel: &CancellationToken) -> BuildResult {
+///
+/// `total_start` is the `Instant` marking the beginning of the whole build
+/// pipeline — used to append an end-to-end duration line to the log.
+async fn compile_wasm(
+    wasm_path: &Path,
+    existing_log: &str,
+    cancel: &CancellationToken,
+    total_start: Instant,
+) -> BuildResult {
     let mut log = existing_log.to_string();
 
     info!(wasm = %wasm_path.display(), "running wasmtime compile");
+    let compile_start = Instant::now();
 
     let cwasm_path = wasm_path.with_extension("cwasm");
 
@@ -228,11 +257,21 @@ async fn compile_wasm(wasm_path: &Path, existing_log: &str, cancel: &Cancellatio
             };
         }
     };
+    let compile_elapsed = compile_start.elapsed();
 
     let stdout = String::from_utf8_lossy(&compile_output.stdout);
     let stderr = String::from_utf8_lossy(&compile_output.stderr);
     log.push_str(&format!("wasmtime compile stdout:\n{stdout}\n"));
     log.push_str(&format!("wasmtime compile stderr:\n{stderr}\n"));
+    log.push_str(&format!(
+        "wasmtime compile took {}\n",
+        fmt_dur(compile_elapsed)
+    ));
+    info!(
+        elapsed_s = compile_elapsed.as_secs_f64(),
+        success = compile_output.status.success(),
+        "wasmtime compile finished"
+    );
 
     if !compile_output.status.success() {
         // Even if wasmtime compile fails, we can still return the .wasm bytes
@@ -240,6 +279,9 @@ async fn compile_wasm(wasm_path: &Path, existing_log: &str, cancel: &Cancellatio
         match tokio::fs::read(wasm_path).await {
             Ok(bytes) => {
                 log.push_str("wasmtime compile failed, returning raw .wasm\n");
+                let total = total_start.elapsed();
+                log.push_str(&format!("total build time: {}\n", fmt_dur(total)));
+                info!(total_s = total.as_secs_f64(), "build pipeline finished (raw .wasm)");
                 return BuildResult {
                     success: true,
                     wasm_bytes: Some(bytes),
@@ -259,7 +301,10 @@ async fn compile_wasm(wasm_path: &Path, existing_log: &str, cancel: &Cancellatio
     // Read the compiled .cwasm
     match tokio::fs::read(&cwasm_path).await {
         Ok(bytes) => {
+            let total = total_start.elapsed();
             log.push_str("build successful\n");
+            log.push_str(&format!("total build time: {}\n", fmt_dur(total)));
+            info!(total_s = total.as_secs_f64(), "build pipeline finished");
             BuildResult {
                 success: true,
                 wasm_bytes: Some(bytes),

@@ -11,9 +11,7 @@ pub(crate) mod types;
 pub(crate) mod ws;
 
 use anyhow::Result;
-use rengine_types::{
-    Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue,
-};
+use rengine_types::{Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue};
 use std::collections::HashMap;
 
 /// Fetch Hyperliquid `meta` + `spotMeta` and produce both:
@@ -83,8 +81,14 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
         };
         instruments.insert(native, details);
 
-        tokens.insert(Symbol::from(base_tok.name.as_str()), Symbol::from(base.as_str()));
-        tokens.insert(Symbol::from(quote_tok.name.as_str()), Symbol::from(quote.as_str()));
+        tokens.insert(
+            Symbol::from(base_tok.name.as_str()),
+            Symbol::from(base.as_str()),
+        );
+        tokens.insert(
+            Symbol::from(quote_tok.name.as_str()),
+            Symbol::from(quote.as_str()),
+        );
     }
 
     let asset_index = HyperliquidAssetIndex::new();

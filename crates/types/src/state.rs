@@ -104,9 +104,3 @@ impl From<&Action> for StateUpdateKey {
         }
     }
 }
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct SifResult {
-    pub condition: bool,
-    pub logs: String,
-}

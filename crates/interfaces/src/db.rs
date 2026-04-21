@@ -1,6 +1,9 @@
 use anyhow::Result;
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
+    db::{
+        EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb,
+        TransformerDb,
+    },
     Account, MultiCallId, Venue,
 };
 
@@ -17,6 +20,9 @@ pub trait StrategyRepository: Send + Sync {
 pub trait TransformerRepository: Send + Sync {
     async fn add_transformer(&self, transformer: TransformerDb) -> Result<()>;
     async fn set_transformer_enable(&self, name: &str, enabled: bool) -> Result<()>;
+    /// Partial update — only `config_toml` is rewritten so operator-tuned
+    /// state (enabled / wasm / source) stays untouched during a hot reload.
+    async fn set_transformer_config(&self, name: &str, config_toml: &str) -> Result<()>;
     async fn list_transformers(&self) -> Result<Vec<TransformerDb>>;
 }
 

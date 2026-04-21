@@ -62,7 +62,7 @@ pub struct LiveBookFeed {
 }
 
 impl LiveBookFeed {
-    pub fn new(market: Market, rx: mpsc::UnboundedReceiver<LiveBookEvent>) -> Self {
+    pub const fn new(market: Market, rx: mpsc::UnboundedReceiver<LiveBookEvent>) -> Self {
         Self {
             market,
             max_depth: DEFAULT_MAX_DEPTH,
@@ -158,7 +158,7 @@ pub struct LiveSourceConnection {
 }
 
 impl LiveSourceConnection {
-    pub fn new(feeds: Vec<LiveBookFeed>, handles: Vec<JoinHandle<Result<()>>>) -> Self {
+    pub const fn new(feeds: Vec<LiveBookFeed>, handles: Vec<JoinHandle<Result<()>>>) -> Self {
         Self { feeds, handles }
     }
 }

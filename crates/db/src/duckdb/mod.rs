@@ -16,7 +16,10 @@ use self::{
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
     trades::{handle_add_trades, handle_list_trades, handle_load_exposures},
-    transformers::{handle_add_transformer, handle_list_transformers, handle_toggle_transformer},
+    transformers::{
+        handle_add_transformer, handle_list_transformers, handle_toggle_transformer,
+        handle_update_transformer_config,
+    },
 };
 use anyhow::Result;
 use duckdb::Connection;
@@ -25,8 +28,13 @@ use rengine_interfaces::db::{
     StrategyRepository, TradesRepository, TransformerRepository,
 };
 
+/// Result of fetching analytic records: last seen seq + records, if any.
+pub(super) type FetchAnalyticsResult = Result<Option<(i64, Vec<Record>)>>;
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb},
+    db::{
+        EvmLogsDb, Exposure, MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb,
+        TransformerDb,
+    },
     Account, MultiCallId, Venue,
 };
 use tokio::{
@@ -69,6 +77,11 @@ enum DuckDbMessage {
         enabled: bool,
         resp: oneshot::Sender<Result<()>>,
     },
+    UpdateTransformerConfig {
+        name: String,
+        config_toml: String,
+        resp: oneshot::Sender<Result<()>>,
+    },
     ListStrategies {
         resp: oneshot::Sender<Result<Vec<StrategyDb>>>,
     },
@@ -106,7 +119,7 @@ enum DuckDbMessage {
     },
     FetchAnalytics {
         limit: usize,
-        resp: oneshot::Sender<Result<Option<(i64, Vec<Record>)>>>,
+        resp: oneshot::Sender<FetchAnalyticsResult>,
     },
     DeleteAnalytics {
         up_to_seq: i64,
@@ -262,6 +275,13 @@ async fn run_duckdb_actor(
                     resp,
                 } => {
                     handle_toggle_transformer(&conn, name, enabled, resp);
+                }
+                DuckDbMessage::UpdateTransformerConfig {
+                    name,
+                    config_toml,
+                    resp,
+                } => {
+                    handle_update_transformer_config(&conn, name, config_toml, resp);
                 }
 
                 DuckDbMessage::ListStrategies { resp } => {
@@ -463,6 +483,16 @@ impl TransformerRepository for DuckDb {
         resp_rx.await?
     }
 
+    async fn set_transformer_config(&self, name: &str, config_toml: &str) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpdateTransformerConfig {
+            name: name.to_string(),
+            config_toml: config_toml.to_string(),
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
     async fn list_transformers(&self) -> Result<Vec<TransformerDb>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
@@ -610,9 +640,7 @@ mod tests {
             instrument: "@151".into(),
             market_type: MarketType::Spot,
         }];
-        db.set_markets(venue.clone(), replacement)
-            .await
-            .unwrap();
+        db.set_markets(venue.clone(), replacement).await.unwrap();
 
         let rows = db.list_markets(venue.clone()).await.unwrap();
         assert_eq!(rows.len(), 1);

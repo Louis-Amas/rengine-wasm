@@ -15,7 +15,11 @@ use rengine_types::{
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
-use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, mpsc::UnboundedSender},
+    task::JoinHandle,
+};
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
@@ -40,10 +44,11 @@ pub struct AppState {
     /// Broadcast of live engine events (strategy/transformer logs) for the
     /// UI debug tab; subscribe with `http_client.subscribe()` equivalent via
     /// [`events::subscribe`].
-    pub events_tx: tokio::sync::broadcast::Sender<events::LiveEvent>,
+    pub events_tx: broadcast::Sender<events::LiveEvent>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         strategies_handler: StrategiesHandler,
         transformers_handler: TransformersHandler,
@@ -52,7 +57,7 @@ impl AppState {
         external_requests_tx: UnboundedSender<ExecutionRequest>,
         venue_configurator: VenueConfigurator,
         wasm_builder_url: Option<String>,
-        events_tx: tokio::sync::broadcast::Sender<events::LiveEvent>,
+        events_tx: broadcast::Sender<events::LiveEvent>,
     ) -> Self {
         Self {
             strategies_handler,
@@ -406,7 +411,7 @@ struct EnabledMarketEntry {
     market_type: MarketType,
 }
 
-/// GET /venues/{venue}/enabled_markets
+/// GET /`venues/{venue}/enabled_markets`
 async fn list_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -441,8 +446,8 @@ struct EnabledMarketInput {
     market_type: MarketType,
 }
 
-/// PUT /venues/{venue}/enabled_markets
-/// Body: { markets: [{ instrument, market_type }] }
+/// PUT /`venues/{venue}/enabled_markets`
+/// Body: { markets: [{ instrument, `market_type` }] }
 async fn set_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -512,6 +517,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/components/transformers/{id}/source",
             post(components::deploy_transformer_source),
+        )
+        .route(
+            "/components/transformers/{id}/config",
+            post(components::update_transformer_config),
         )
         .route("/components/evm/venues", get(components::list_evm_venues))
         .route(

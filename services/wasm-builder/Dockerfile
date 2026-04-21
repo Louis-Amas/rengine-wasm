@@ -65,6 +65,8 @@ borsh = { version = "1.5", features = ["derive"] }
 parking_lot = "0.12"
 rust_decimal = { version = "1.36", features = ["borsh", "serde-str", "maths", "c-repr"] }
 rust_decimal_macros = "1.36"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 wit-bindgen = "0.42"
 TOML
 
@@ -85,6 +87,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol_str = { version = "0.3", features = ["borsh", "serde"] }
 hex = "0.4"
+humantime = "2"
 TOML
 
 # rengine-macros Cargo.toml

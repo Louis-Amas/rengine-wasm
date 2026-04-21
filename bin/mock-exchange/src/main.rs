@@ -28,7 +28,10 @@ use rengine_types::{Instrument, Mapping, Venue};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::env;
-use tokio::{signal, sync::mpsc, sync::RwLock};
+use tokio::{
+    signal,
+    sync::{mpsc, RwLock},
+};
 use tracing::{info, warn};
 
 #[tokio::main]
@@ -52,10 +55,12 @@ async fn main() -> Result<()> {
         .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
         .unwrap_or(true);
 
-    let config = env::var("MOCK_PERSIST_PATH").ok().map(|path| ExchangeConfig {
-        persistence_path: Some(path),
-        ..Default::default()
-    });
+    let config = env::var("MOCK_PERSIST_PATH")
+        .ok()
+        .map(|path| ExchangeConfig {
+            persistence_path: Some(path),
+            ..Default::default()
+        });
 
     let replicate = env::var("MOCK_REPLICATE_LIVE_EXCHANGE")
         .ok()
@@ -75,7 +80,14 @@ async fn main() -> Result<()> {
         })
         .filter(|v| !v.is_empty());
 
-    info!(http_port, ws_port, seed, ?replicate, ?replicate_markets, "starting mock exchange");
+    info!(
+        http_port,
+        ws_port,
+        seed,
+        ?replicate,
+        ?replicate_markets,
+        "starting mock exchange"
+    );
     let sources = build_live_sources(replicate.as_deref(), replicate_markets.as_deref())?;
     let mut mock = if sources.is_empty() {
         MockExchange::new(http_port, ws_port, config).await?
@@ -178,7 +190,11 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
         ("BTC", dec!(50)),
         ("ETH", dec!(500)),
     ] {
-        ex.set_balance(DEFAULT_ACCOUNT.to_string(), (*currency).to_string(), *amount);
+        ex.set_balance(
+            DEFAULT_ACCOUNT.to_string(),
+            (*currency).to_string(),
+            *amount,
+        );
     }
 
     // Spot trader: quote + bases of the seeded spot markets.

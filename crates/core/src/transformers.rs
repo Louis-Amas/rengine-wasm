@@ -15,6 +15,10 @@ pub struct TransformerInfo {
     pub id: TransformerId,
     pub enabled: bool,
     pub source: Option<String>,
+    /// Current TOML config the plugin was initialised with. Shipped to the
+    /// UI so operators can read/edit without rebuilding the component.
+    #[serde(default)]
+    pub config_toml: String,
 }
 use std::{
     collections::{HashMap, HashSet},
@@ -246,6 +250,7 @@ impl TransformersHandler {
                 id: id.clone(),
                 enabled: w.enabled,
                 source: w.source.clone(),
+                config_toml: w.config_toml.clone(),
             })
             .collect()
     }
@@ -261,6 +266,47 @@ impl TransformersHandler {
             .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
 
         transformer.enabled = enabled;
+
+        Ok(())
+    }
+
+    /// Hot-swap the config of a running transformer. Re-runs `init` on the
+    /// existing wasm instance with the new TOML so trigger keys / interval /
+    /// cooldown are picked up immediately. Transformer state is reset — the
+    /// plugin must rebuild any internal accumulators from scratch since the
+    /// markets list (and therefore the state's shape) may have changed.
+    pub async fn update_config(&self, id: TransformerId, config_toml: String) -> Result<()> {
+        let mut lock = self.inner.write().await;
+        let TransformersHandlerInner {
+            transformers,
+            runtime,
+            db,
+        } = &mut *lock;
+
+        let transformer = transformers
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
+
+        let config = runtime.subscriptions(&transformer.strategy, &config_toml)?;
+
+        db.set_transformer_config(&id, &config_toml).await?;
+
+        transformer.keys = config.triggers_keys.clone();
+        transformer.cooldown = config.cooldown;
+        transformer.interval = None;
+        transformer.utc_interval = None;
+        for key in &config.triggers_keys {
+            match key {
+                StateUpdateKey::Timer { interval } => transformer.interval = Some(*interval),
+                StateUpdateKey::UtcTimer { interval } => transformer.utc_interval = Some(*interval),
+                _ => {}
+            }
+        }
+        transformer.next_execution = None;
+        transformer.next_utc_execution = None;
+        transformer.last_execution = None;
+        transformer.state.clear();
+        transformer.config_toml = config_toml;
 
         Ok(())
     }

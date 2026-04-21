@@ -10,18 +10,16 @@ pub mod adapter;
 pub mod conversions;
 pub mod live_source;
 
+use crate::conversions::market_type_from_mock;
 pub use adapter::{
     MockExchangeAdapter, MockExchangeBoundExecutor, MockExchangeExecutor,
     MockExchangePrivateReader, MockExchangePublicReader, SubscriptionSpec,
 };
-pub use live_source::HyperliquidLiveSource;
-
 use anyhow::Result;
+pub use live_source::HyperliquidLiveSource;
 use mock_exchange::client::ExchangeClient;
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, Symbol, Venue};
 use std::collections::HashMap;
-
-use crate::conversions::market_type_from_mock;
 
 /// Discover the default mapping by asking a running `mock-exchange` for its
 /// current markets. Each `base/quote-market_type` market becomes an

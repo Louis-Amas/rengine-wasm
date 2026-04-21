@@ -240,16 +240,14 @@ macro_rules! impl_guest_from_unsafe_plugin {
 #[macro_export]
 macro_rules! impl_guest_from_plugin {
     ($plugin_type:ty, $name:literal) => {
-        static __PLUGIN_CONFIG: std::sync::OnceLock<
-            <$plugin_type as $crate::Plugin>::Config,
-        > = std::sync::OnceLock::new();
+        static __PLUGIN_CONFIG: std::sync::OnceLock<<$plugin_type as $crate::Plugin>::Config> =
+            std::sync::OnceLock::new();
 
         impl $crate::bindings::Guest for $plugin_type {
             fn init(config_toml: String) -> Vec<u8> {
-                let config = match $crate::parse_config::<
-                    <$plugin_type as $crate::Plugin>::Config,
-                >(&config_toml)
-                {
+                let config = match $crate::parse_config::<<$plugin_type as $crate::Plugin>::Config>(
+                    &config_toml,
+                ) {
                     Ok(c) => c,
                     Err(err) => panic!(concat!($name, ": {}"), err),
                 };
@@ -295,55 +293,3 @@ macro_rules! impl_guest_from_plugin {
 }
 
 pub use crate::bindings::{export, Guest};
-
-#[cfg(test)]
-mod test {
-    use rengine_macros::{sassign, sif};
-
-    #[test]
-    #[ignore = "not used"]
-    fn test_sif_macro_false() {
-        let a = 1;
-        let b = 2;
-        let c = "bo";
-        let d = "bob";
-
-        let result = sif! {
-            a > b && c == d,
-            {
-                // test block
-            },
-            {
-                // else
-            }
-        };
-
-        assert!(!result.condition);
-
-        assert_eq!(
-            result.logs,
-            r#"[line 85] cond = false (a = 1) > (b = 2) && (c = "bo") == (d = "bob")"#
-        );
-        println!("{}", result.logs);
-    }
-
-    #[test]
-    #[ignore]
-    fn test_sassign() {
-        let b = 4;
-        let c = 8;
-
-        sassign!(let a = b + c);
-
-        assert_eq!(
-            __sassign_result.logs,
-            r#"[line 96] (a = 12) = (b = 4) + (c = 8)"#
-        );
-
-        sassign!(a = a * 2);
-        assert_eq!(
-            __sassign_result.logs,
-            r#"[line 106] (a = 24) = (a = 12) * 2"#
-        );
-    }
-}

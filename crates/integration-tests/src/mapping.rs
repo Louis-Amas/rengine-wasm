@@ -9,10 +9,7 @@
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue};
 use std::collections::HashMap;
 
-fn single_venue(
-    venue: &str,
-    entries: Vec<(&str, &str, &str, MarketType)>,
-) -> MappingInner {
+fn single_venue(venue: &str, entries: Vec<(&str, &str, &str, MarketType)>) -> MappingInner {
     let venue = Venue::from(venue);
     let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
     let mut tokens: HashMap<Symbol, Symbol> = HashMap::new();

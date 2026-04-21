@@ -58,7 +58,10 @@ impl VenueConfigurator {
     /// Every instrument the venue's mapping knows about. This is the
     /// superset the user can pick from in the UI, regardless of what's
     /// currently enabled.
-    pub fn instruments(&self, venue: &Venue) -> Vec<(rengine_types::Instrument, InstrumentDetails)> {
+    pub fn instruments(
+        &self,
+        venue: &Venue,
+    ) -> Vec<(rengine_types::Instrument, InstrumentDetails)> {
         let Some(instruments) = self.mappings.instruments(venue) else {
             return Vec::new();
         };
