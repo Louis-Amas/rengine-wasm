@@ -147,7 +147,24 @@ impl WsServer {
                 }
 
                 Some(event) = receiver.recv() => {
-                    debug!("forward event {event:?}");
+                    // Skip the per-event debug dump for the synthetic default
+                    // account — the live-replay driver posts every book diff
+                    // as that account, which floods the log at debug level.
+                    // Book events carry no account id but are overwhelmingly
+                    // produced by that same replay, so drop them here too.
+                    let from_default_account = match &event {
+                        ExchangeEvent::OpenOrders(account_id, _)
+                        | ExchangeEvent::Trades(account_id, _)
+                        | ExchangeEvent::Balances(account_id, _)
+                        | ExchangeEvent::Positions(account_id, _) => {
+                            account_id == crate::DEFAULT_ACCOUNT
+                        }
+                        ExchangeEvent::Book(_) => true,
+                        ExchangeEvent::FundingRate(..) => false,
+                    };
+                    if !from_default_account {
+                        debug!("forward event {event:?}");
+                    }
                     match event {
                         ExchangeEvent::OpenOrders(account_id, order) => {
                             Self::handle_open_orders_event(&state, account_id, order).await?;

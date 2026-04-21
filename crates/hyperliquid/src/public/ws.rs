@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 pub(crate) struct HyperLiquidPublicStreamer {
     venue: Venue,
@@ -66,7 +66,7 @@ impl HyperLiquidPublicStreamer {
 
         let sender = self.registry.get_sender(key.clone());
         if let Err(e) = sender.send(upd) {
-            warn!("Failed to send TopBookUpdate for {:?}: {:?}", key, e);
+            debug!("Failed to send TopBookUpdate for {:?}: {:?}", key, e);
         }
 
         if let Some(depth_tx) = &self.depth_tx {

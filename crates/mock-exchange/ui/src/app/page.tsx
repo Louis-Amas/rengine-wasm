@@ -19,7 +19,9 @@ import { useAccounts } from "@/lib/useAccounts";
 // filtered out (see crates/mock-exchange/src/exchange.rs). Using a plain
 // account name here means trades and position updates flow through to the UI.
 const DEFAULT_ACCOUNT = "demo";
-const HTTP_URL = "http://localhost:9000";
+// Header display only — actual HTTP requests go through the Next.js
+// `/api/proxy/*` route and are resolved server-side via MOCK_HTTP_URL.
+const HTTP_URL = process.env.NEXT_PUBLIC_MOCK_HTTP_URL ?? "http://localhost:9000";
 const WS_URL =
   typeof window !== "undefined"
     ? (process.env.NEXT_PUBLIC_MOCK_WS_URL ?? "ws://localhost:9001")

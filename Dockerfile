@@ -80,14 +80,14 @@ RUN rustup target add wasm32-wasip2
 # container's triple before `cargo build -p trader` picks them up via
 # `include_bytes!` in bin/trader/src/main.rs.
 RUN cargo build --release --target wasm32-wasip2 \
-      -p market_features -p market_features_ema
+      -p market_features -p market_features_ema -p momentum_regime
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) triple=x86_64-unknown-linux-gnu ;; \
       arm64) triple=aarch64-unknown-linux-gnu ;; \
     esac; \
-    for name in market_features market_features_ema; do \
+    for name in market_features market_features_ema momentum_regime; do \
       wasmtime compile --target "${triple}" \
         --output "transformers-wasm/${name}.cwasm" \
         "target/wasm32-wasip2/release/${name}.wasm"; \

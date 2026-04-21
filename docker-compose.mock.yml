@@ -13,6 +13,8 @@
 #                         the mock.
 #   - rengine-ui          :9015 — rengine dashboard (incl. /markets page).
 #   - wasm-builder        :9016 — on-demand Rust → WASM compile service.
+#   - clickhouse          :9017 (HTTP), :9018 (native TCP) — analytics store
+#                         the trader offloads its `DuckDB` queue into.
 #
 # Companion rust-agentic web backend runs on :9500 on the host (see
 # `AGENTIC_API_URL` below).
@@ -36,17 +38,17 @@ services:
       - "9010:9000" # HTTP (container :9000, host :9010 to avoid local conflict)
       - "9011:9001" # WS  (container :9001, host :9011)
     environment:
-      - RUST_LOG=info,mock_exchange=debug
+      - RUST_LOG=info
       - MOCK_HTTP_PORT=9000
       - MOCK_WS_PORT=9001
       - MOCK_SEED=true
       # Mirror live hyperliquid depth into the mock. Unset (or empty) leaves
       # the seeded local books alone. Supported value: `hyperliquid`.
-      # - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
+      - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
       # Restrict which hyperliquid markets are mirrored. Comma-separated list
       # of `base/quote-marketType` strings. Omit to mirror every market the
       # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp).
-      # - MOCK_REPLICATE_MARKETS=ETH/USDC-perp
+      - MOCK_REPLICATE_MARKETS=ETH/USDC-perp
     restart: unless-stopped
     # No in-container healthcheck — the distroless image has no shell or
     # network probe. Dependents use `service_started` and the HTTP clients
@@ -55,16 +57,18 @@ services:
   mock-exchange-ui:
     build:
       context: ./crates/mock-exchange/ui
+      # NEXT_PUBLIC_* are inlined into the Next.js bundle at build time, so
+      # the WS URL (and the HTTP URL shown in the header) must be passed as
+      # build args, not runtime env. Override via `--build-arg` if publishing
+      # the stack under a different host/port.
+      args:
+        NEXT_PUBLIC_MOCK_WS_URL: ws://localhost:9011
+        NEXT_PUBLIC_MOCK_HTTP_URL: http://localhost:9010
     ports:
       - "9012:3100"
     environment:
       # Server-side (Node) → mock-exchange via compose DNS
       - MOCK_HTTP_URL=http://mock-exchange:9000
-      # Client-side (browser) → the mock's WS port as exposed on the host.
-      # If you publish the stack under a different hostname, rebuild the UI
-      # with `--build-arg NEXT_PUBLIC_MOCK_WS_URL=…` since Next.js inlines
-      # NEXT_PUBLIC_* at build time.
-      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9011
     depends_on:
       mock-exchange:
         condition: service_started
@@ -91,6 +95,8 @@ services:
       mock-exchange:
         condition: service_started
       wasm-builder:
+        condition: service_started
+      clickhouse:
         condition: service_started
     restart: unless-stopped
 
@@ -137,5 +143,28 @@ services:
       - wasm-cache:/cache
     restart: unless-stopped
 
+  # Analytics store. The trader offloads its `DuckDB` queue here on the
+  # interval configured in `config/mock.toml` (`[db.clickhouse]`). Host
+  # ports are bumped out of the 8123/9000 defaults so this stack can run
+  # alongside `docker-compose.yml` without colliding.
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    ports:
+      - "9017:8123" # HTTP
+      - "9018:9000" # native TCP
+    volumes:
+      - ./deploy/docker/initdb.clickhouse:/docker-entrypoint-initdb.d
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      - CLICKHOUSE_DB=rengine
+      - CLICKHOUSE_USER=user
+      - CLICKHOUSE_PASSWORD=password
+    restart: unless-stopped
+
 volumes:
   wasm-cache:
+  clickhouse_data:

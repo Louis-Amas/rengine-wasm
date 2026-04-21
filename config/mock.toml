@@ -21,6 +21,14 @@ wasm_builder_url = "http://wasm-builder:3001"
 [db]
 duckDbPath = "/db/rengine.duckdb"
 
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+offload_interval = "5s"
+metrics_interval = "5s"
+
 # Trading accounts on the mock. Mock exchange accepts any `account_id` the
 # engine sends, so no credentials are needed. Spot and perp use distinct
 # accounts so their balance views don't mix: `demo_spot` carries quote + the

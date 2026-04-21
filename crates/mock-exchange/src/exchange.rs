@@ -129,7 +129,9 @@ impl Exchange {
     }
 
     pub fn set_balance(&mut self, account_id: String, token: String, amount: Decimal) {
-        info!("[{account_id}][{token}] set balance to {amount}");
+        if account_id != crate::DEFAULT_ACCOUNT {
+            info!("[{account_id}][{token}] set balance to {amount}");
+        }
         let account = self.state.accounts.entry(account_id.clone()).or_default();
         *account.balances.entry(token).or_insert(Decimal::ZERO) = amount;
         self.state.updated_account.insert(account_id);
@@ -206,7 +208,9 @@ impl Exchange {
         order: PlaceOrder,
         order_id: Option<u64>,
     ) -> Result<u64> {
-        info!("execute_order {market} {order:?}");
+        if order.account != crate::DEFAULT_ACCOUNT {
+            info!("execute_order {market} {order:?}");
+        }
         let account_id = order.account.clone();
         if !self.has_enough_balance(market, &order) {
             bail!("[{market}][{order:?}] Insufficient balance for order");
@@ -393,7 +397,6 @@ impl Exchange {
             .engine
             .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
-        let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
 
         let account = self.state.accounts.get_mut(account_id).unwrap();
         let pos = account
@@ -424,13 +427,6 @@ impl Exchange {
 
         pos.size = new_size;
 
-        let wallet_balance = account
-            .balances
-            .get(DEFAULT_PERP_COLLATERAL)
-            .copied()
-            .unwrap_or_default();
-        let position_metrics = pos.metrics(mark_price, wallet_balance);
-
         if is_finished {
             account.open_orders.remove(&order_id);
         }
@@ -451,6 +447,18 @@ impl Exchange {
         );
 
         if account_id != DEFAULT_ACCOUNT {
+            // `DEFAULT_ACCOUNT` holds `Decimal::MAX / 2` collateral to back the
+            // replay book; feeding that into `Position::metrics` blows up the
+            // liquidation-price division when `pos.size` is small. The metrics
+            // are only used for the Positions event, so compute them here.
+            let wallet_balance = account
+                .balances
+                .get(DEFAULT_PERP_COLLATERAL)
+                .copied()
+                .unwrap_or_default();
+            let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
+            let position_metrics = pos.metrics(mark_price, wallet_balance);
+
             self.send_with_latency(ExchangeEvent::Positions(
                 account_id.to_string(),
                 position_metrics,
