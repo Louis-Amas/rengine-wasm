@@ -42,10 +42,16 @@ async fn start_with_strategy() -> Result<(EngineHarness, u64, u64)> {
         account: hl_spot_account(),
         instruments: vec![hl_spot_instrument()],
     }];
-    let strategies = [StrategySpec {
-        id: "one_ask_one_bid_with_spread",
-        wasm_name: "one_ask_one_bid_with_spread",
-    }];
+    let strategies = [StrategySpec::new(
+        "one_ask_one_bid_with_spread",
+        "one_ask_one_bid_with_spread",
+    )
+    .with_config(concat!(
+        "account = \"hyperliquid|spot|hotwallet\"\n",
+        "instrument = \"eth/usdc-spot\"\n",
+        "usd_size = \"20\"\n",
+        "spread_in_usd = \"1000\"\n",
+    ))];
     let harness = pre.start_engine(subscriptions, &strategies).await?;
     Ok((harness, ids.0, ids.1))
 }

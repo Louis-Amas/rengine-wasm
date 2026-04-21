@@ -83,10 +83,13 @@ async fn start_with_farb(funding_rate: Decimal) -> Result<(EngineHarness, SeedId
             instruments: vec![hl_perp_instrument()],
         },
     ];
-    let strategies = [StrategySpec {
-        id: "farb",
-        wasm_name: "farb",
-    }];
+    let strategies = [StrategySpec::new("farb", "farb").with_config(concat!(
+        "spot_account = \"hyperliquid|spot|hotwallet\"\n",
+        "perp_account = \"hyperliquid|perp|hotwallet\"\n",
+        "base = \"eth\"\n",
+        "quote = \"usdc\"\n",
+        "funding_indicator = \"hyperliquid-funding-eth\"\n",
+    ))];
     let initial_actions = vec![Action::SetIndicator(
         FUNDING_INDICATOR_KEY.into(),
         funding_rate,

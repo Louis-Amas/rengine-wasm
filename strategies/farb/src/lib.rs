@@ -1,11 +1,29 @@
+//! **Funding-Rate Arbitrage** — long spot / short perp (or flat) driven by a
+//! funding-rate indicator.
+//!
+//! # Config
+//!
+//! ```toml
+//! spot_account       = "hyperliquid|spot|hotwallet"
+//! perp_account       = "hyperliquid|perp|hotwallet"
+//! base               = "eth"
+//! quote              = "usdc"
+//! funding_indicator  = "hyperliquid-funding-eth"
+//! ```
+//!
+//! The venue, account, and pair were hardcoded before; now every connection
+//! point is in `Config` so the strategy can be pointed at a mock exchange
+//! (integration tests) or any live venue without a rebuild.
+
 use anyhow::Result;
 use rengine_types::{
-    BookKey, ExecutionRequest, Order, StateUpdateKey, StrategyConfiguration, TimeInForce,
-    VenueBookKey,
+    Account, BookKey, ExecutionRequest, Instrument, Order, StateUpdateKey, StrategyConfiguration,
+    TimeInForce, VenueBookKey,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
-use std::collections::HashSet;
+use serde::Deserialize;
+use std::{collections::HashSet, str::FromStr};
 use strategy_api::{
     bindings::export,
     get_book, get_indicator, get_open_orders, get_perp_position, get_spot_exposure,
@@ -19,107 +37,182 @@ struct Farb;
 #[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub struct State;
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Config {
+    /// Canonical rengine account for spot (`venue|spot|account_id`).
+    pub spot_account: String,
+    /// Canonical rengine account for perp (`venue|perp|account_id`).
+    pub perp_account: String,
+    /// Base asset (e.g. `eth`).
+    pub base: String,
+    /// Quote asset (e.g. `usdc`).
+    pub quote: String,
+    /// Indicator key carrying the funding rate.
+    pub funding_indicator: String,
+    /// Funding-rate magnitude above which the strategy opens an arb leg.
+    #[serde(default = "default_funding_threshold")]
+    pub funding_rate_threshold: Decimal,
+    /// Target size per leg, in base units.
+    #[serde(default = "default_clip_size_base")]
+    pub clip_size_base: Decimal,
+    /// Tolerance (in quote) used to decide when exposure is already "at target".
+    #[serde(default = "default_almost_zero_quote")]
+    pub almost_zero_quote: Decimal,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            spot_account: String::new(),
+            perp_account: String::new(),
+            base: String::new(),
+            quote: String::new(),
+            funding_indicator: String::new(),
+            funding_rate_threshold: default_funding_threshold(),
+            clip_size_base: default_clip_size_base(),
+            almost_zero_quote: default_almost_zero_quote(),
+        }
+    }
+}
+
+fn default_funding_threshold() -> Decimal {
+    dec!(0.0000115) // ≈ 10% APY
+}
+
+fn default_clip_size_base() -> Decimal {
+    dec!(0.0044)
+}
+
+fn default_almost_zero_quote() -> Decimal {
+    dec!(5)
+}
+
+struct Resolved {
+    spot_account: Account,
+    perp_account: Account,
+    spot_book_key: BookKey,
+    perp_book_key: BookKey,
+    spot_venue_book_key: VenueBookKey,
+    perp_venue_book_key: VenueBookKey,
+    spot_instrument: Instrument,
+    perp_instrument: Instrument,
+}
+
+impl Resolved {
+    fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let spot_account = Account::from_str(&config.spot_account)?;
+        let perp_account = Account::from_str(&config.perp_account)?;
+        let pair = format!("{}/{}", config.base, config.quote);
+        let spot_instrument = Instrument::from(format!("{pair}-spot").as_str());
+        let perp_instrument = Instrument::from(format!("{pair}-perp").as_str());
+
+        Ok(Self {
+            spot_venue_book_key: VenueBookKey {
+                venue: spot_account.venue.clone(),
+                instrument: spot_instrument.clone(),
+            },
+            perp_venue_book_key: VenueBookKey {
+                venue: perp_account.venue.clone(),
+                instrument: perp_instrument.clone(),
+            },
+            spot_book_key: BookKey {
+                account: spot_account.clone(),
+                instrument: spot_instrument.clone(),
+            },
+            perp_book_key: BookKey {
+                account: perp_account.clone(),
+                instrument: perp_instrument.clone(),
+            },
+            spot_account,
+            perp_account,
+            spot_instrument,
+            perp_instrument,
+        })
+    }
+}
+
 impl Plugin for Farb {
-    type Config = ();
+    type Config = Config;
     type State = State;
 
-    fn init(_config: &Self::Config) -> StrategyConfiguration {
-        let mut set = HashSet::new();
-        set.insert(StateUpdateKey::SetTopBook(VenueBookKey {
-            venue: "hyperliquid".into(),
-            instrument: "eth/usdc-spot".into(),
-        }));
+    fn init(config: &Self::Config) -> StrategyConfiguration {
+        let mut triggers = HashSet::new();
 
-        set.insert(StateUpdateKey::SetTopBook(VenueBookKey {
-            venue: "hyperliquid".into(),
-            instrument: "eth/usdc-perp".into(),
-        }));
+        if let Ok(resolved) = Resolved::from_config(config) {
+            triggers.insert(StateUpdateKey::SetTopBook(resolved.spot_venue_book_key));
+            triggers.insert(StateUpdateKey::SetTopBook(resolved.perp_venue_book_key));
+        }
 
         StrategyConfiguration {
-            triggers_keys: set,
+            triggers_keys: triggers,
             cooldown: None,
         }
     }
 
     fn execute(
-        _config: &Self::Config,
+        config: &Self::Config,
         state: Self::State,
     ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
-        let pair = "eth/usdc";
-        let venue = "hyperliquid";
-        let spot_book_key = format!("{venue}|{pair}-spot");
-        let perp_book_key = format!("{venue}|{pair}-perp");
-        let account_id = "hotwallet";
+        if config.spot_account.is_empty() || config.perp_account.is_empty() {
+            return Ok((state, Vec::new()));
+        }
 
-        let spot_book = get_book(&spot_book_key)?;
-        let perp_book = get_book(&perp_book_key)?;
-        // funding rate
-        let fr_key = "hyperliquid-funding-eth";
-        let funding_rate = get_indicator(fr_key)?;
-        let funding_rate_threshold = dec!(0.0000115); // 10% APY
+        let resolved = Resolved::from_config(config).map_err(|err| err.to_string())?;
 
-        let spot_book_key_as_str = format!("{venue}|spot|hotwallet|{pair}-spot");
-        let perp_book_key_as_str = format!("{venue}|perp|hotwallet|{pair}-perp");
-        let spot_book_key: BookKey = spot_book_key_as_str
-            .parse()
-            .map_err(|e: anyhow::Error| e.to_string())?;
-        let perp_book_key: BookKey = perp_book_key_as_str
-            .parse()
-            .map_err(|e: anyhow::Error| e.to_string())?;
+        let spot_book = get_book(&resolved.spot_venue_book_key.to_string())?;
+        let perp_book = get_book(&resolved.perp_venue_book_key.to_string())?;
+
+        let funding_rate = get_indicator(&config.funding_indicator)?;
+
+        let spot_exposure_key = format!(
+            "{}|{}|{}|{}",
+            resolved.spot_account.venue,
+            resolved.spot_account.market_type,
+            resolved.spot_account.account_id,
+            config.base,
+        );
+        let perp_position_key = format!(
+            "{}|{}",
+            resolved.perp_account,
+            resolved.perp_instrument.as_str(),
+        );
+        let _ = resolved.spot_instrument;
 
         let mut spot_exposure =
-            get_spot_exposure(&format!("{venue}|spot|{account_id}|eth")).unwrap_or(Decimal::ZERO);
+            get_spot_exposure(&spot_exposure_key).unwrap_or(Decimal::ZERO);
 
-        if spot_exposure > dec!(0) && spot_exposure < (dec!(5) * dec!(1) / spot_book.top_ask.price)
+        if spot_exposure > dec!(0)
+            && spot_exposure < (dec!(5) * dec!(1) / spot_book.top_ask.price)
         {
             spot_exposure = dec!(0);
         }
 
-        if spot_exposure < dec!(0) && spot_exposure > -(dec!(5) * dec!(1) / spot_book.top_ask.price)
+        if spot_exposure < dec!(0)
+            && spot_exposure > -(dec!(5) * dec!(1) / spot_book.top_ask.price)
         {
             spot_exposure = dec!(0);
         }
 
-        // trace!("spot_exposure {spot_exposure}");
+        let perp_position = get_perp_position(&perp_position_key).unwrap_or(Decimal::ZERO);
 
-        let perp_position = get_perp_position(&format!("{venue}|perp|{account_id}|eth/usdc-perp"))
-            .unwrap_or(Decimal::ZERO);
-
-        // --- constants ---
-        let almost_zero_quote = dec!(5); // small USD error tolerance
-        let almost_zero = almost_zero_quote / perp_book.mid();
-        // let clip_size_quote = dec!(20);
-        // let clip_size_base = (Decimal::ONE / spot_book.top_bid.price * clip_size_quote)
-        //     .round_dp_with_strategy(4, RoundingStrategy::ToZero);
-        //
-        let clip_size_base = dec!(0.0044);
-
+        let almost_zero = config.almost_zero_quote / perp_book.mid();
+        let clip_size_base = config.clip_size_base;
         let max_exposure = clip_size_base;
-
-        // trace!("clip size base {clip_size_base}");
 
         let (mut spot_bids, mut spot_asks) = (vec![], vec![]);
         let (mut perp_bids, mut perp_asks) = (vec![], vec![]);
 
-        // --- funding-driven target exposure ---
-        let target_exposure = if funding_rate.abs() >= funding_rate_threshold {
+        let target_exposure = if funding_rate.abs() >= config.funding_rate_threshold {
             if funding_rate > dec!(0) {
-                // Expectation: Long base (via spot) and short perp
                 clip_size_base
             } else {
-                // Only arbitrage when funding rate is postive
-                // Expectation: Short base (via spot) and long perp
-                // -(clip_size_base)
                 Decimal::ZERO
             }
         } else if funding_rate < dec!(0) {
-            // unwind -> target exposure is flat
             Decimal::ZERO
         } else {
             return Ok((state, vec![]));
         };
-
-        // trace!("target_exposure {target_exposure}");
 
         if spot_exposure.abs() <= max_exposure || target_exposure == Decimal::ZERO {
             let exposure_diff = (target_exposure - spot_exposure)
@@ -127,18 +220,14 @@ impl Plugin for Farb {
 
             if exposure_diff <= clip_size_base {
                 if target_exposure == spot_exposure {
-                    // exposure already equals target; do nothing
+                    // at target
                 } else if exposure_diff > almost_zero {
-                    // need more base exposure (long)
-                    // buy spot (maker bid)
                     spot_bids.push(Order {
                         size: clip_size_base,
                         price: spot_book.top_bid.price,
                         tif: TimeInForce::PostOnly,
                     });
                 } else if exposure_diff < -almost_zero {
-                    // need less base exposure (short)
-                    // sell spot (maker ask)
                     spot_asks.push(Order {
                         size: clip_size_base,
                         price: spot_book.top_ask.price,
@@ -154,18 +243,14 @@ impl Plugin for Farb {
                 .round_dp_with_strategy(4, RoundingStrategy::ToZero);
 
             if target_exposure == perp_position {
-                // exposure already equals target; do nothing
+                // at target
             } else if exposure_diff > almost_zero {
-                // need more base exposure (long)
-                // buy perp (maker bid)
                 perp_bids.push(Order {
                     size: clip_size_base,
                     price: perp_book.top_bid.price,
                     tif: TimeInForce::PostOnly,
                 });
             } else if exposure_diff < -almost_zero {
-                // need less base exposure (short)
-                // sell perp (maker ask)
                 perp_asks.push(Order {
                     size: clip_size_base,
                     price: perp_book.top_ask.price,
@@ -174,13 +259,12 @@ impl Plugin for Farb {
             }
         }
 
-        // --- reconciliation ---
         let mut posts = <_>::default();
         let mut cancels = <_>::default();
 
-        let perp_open_orders = get_open_orders(&perp_book_key_as_str)?;
+        let perp_open_orders = get_open_orders(&resolved.perp_book_key.to_string())?;
         reconcile_orders(
-            &perp_book_key,
+            &resolved.perp_book_key,
             perp_asks,
             perp_bids,
             &perp_open_orders,
@@ -188,9 +272,9 @@ impl Plugin for Farb {
             &mut cancels,
         );
 
-        let spot_open_orders = get_open_orders(&spot_book_key_as_str)?;
+        let spot_open_orders = get_open_orders(&resolved.spot_book_key.to_string())?;
         reconcile_orders(
-            &spot_book_key,
+            &resolved.spot_book_key,
             spot_asks,
             spot_bids,
             &spot_open_orders,

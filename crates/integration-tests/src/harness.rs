@@ -9,7 +9,7 @@ use mock_exchange::{
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use rengine_config::Config;
-use rengine_core::Engine;
+use rengine_core::{Engine, EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_db::DuckDb;
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{
@@ -18,20 +18,39 @@ use rengine_types::{
 };
 use std::{
     collections::HashMap,
+    fs,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc::UnboundedSender, oneshot},
+    sync::{broadcast, mpsc::UnboundedSender, oneshot},
     task::JoinHandle,
-    time::sleep,
+    time::{self, sleep},
 };
 
-/// Declarative strategy load: `(strategy_id, cwasm_basename_under_strategies_wasm)`.
+/// Declarative strategy load. `config_toml` is passed verbatim to the plugin's
+/// `init()` — empty means "use `Config::default()`", which on config-driven
+/// strategies leaves the plugin inert.
 pub struct StrategySpec {
     pub id: &'static str,
     pub wasm_name: &'static str,
+    pub config_toml: String,
+}
+
+impl StrategySpec {
+    pub fn new(id: &'static str, wasm_name: &'static str) -> Self {
+        Self {
+            id,
+            wasm_name,
+            config_toml: String::new(),
+        }
+    }
+
+    pub fn with_config(mut self, config_toml: impl Into<String>) -> Self {
+        self.config_toml = config_toml.into();
+        self
+    }
 }
 
 fn strategies_wasm_dir() -> PathBuf {
@@ -43,7 +62,7 @@ fn strategies_wasm_dir() -> PathBuf {
 
 fn load_strategy_wasm(name: &str) -> Result<Vec<u8>> {
     let path = strategies_wasm_dir().join(format!("{name}.cwasm"));
-    std::fs::read(&path).with_context(|| {
+    fs::read(&path).with_context(|| {
         format!(
             "couldn't read {}. Build WASM strategies first: \
              `make build-strategies compile-strategies` from the workspace root.",
@@ -114,10 +133,12 @@ impl PreEngineHarness {
         strategies: &[StrategySpec],
         initial_actions: Vec<Action>,
     ) -> Result<EngineHarness> {
-        let mut config = Config::default();
-        config.mappings = self.mapping_inner;
+        let config = Config {
+            mappings: self.mapping_inner,
+            ..Config::default()
+        };
 
-        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
         let (mut engine, external_requests_tx) = Engine::new(config, events_tx).await?;
         let state = engine.state();
         let changes_tx = engine.changes_tx_clone();
@@ -154,7 +175,13 @@ impl PreEngineHarness {
             let wasm = load_strategy_wasm(spec.wasm_name)?;
             engine
                 .strategies_handler
-                .add(StrategyId::from(spec.id), &wasm, true, None, String::new())
+                .add(
+                    StrategyId::from(spec.id),
+                    &wasm,
+                    true,
+                    None,
+                    spec.config_toml.clone(),
+                )
                 .await
                 .with_context(|| format!("loading strategy {}", spec.id))?;
         }
@@ -162,6 +189,11 @@ impl PreEngineHarness {
         // Let the WS pump finish its handshake + subscriptions before the
         // engine starts cranking, so initial snapshot frames aren't missed.
         sleep(Duration::from_millis(200)).await;
+
+        let strategies_handler = engine.strategies_handler.clone();
+        let transformers_handler = engine.transformers_handler.clone();
+        let evm_readers = engine.evm_readers.clone();
+        let venue_configurator = engine.venue_configurator();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let crank_handle = tokio::spawn(async move { engine.crank(shutdown_rx).await });
@@ -178,7 +210,11 @@ impl PreEngineHarness {
             exchange: self.exchange,
             shutdown_tx: Some(shutdown_tx),
             crank_handle: Some(crank_handle),
-            _external_requests_tx: external_requests_tx,
+            strategies_handler,
+            transformers_handler,
+            evm_readers,
+            venue_configurator,
+            external_requests_tx,
         })
     }
 }
@@ -194,11 +230,15 @@ pub struct EngineHarness {
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
     pub duckdb: Arc<DuckDb>,
+    pub strategies_handler: StrategiesHandler,
+    pub transformers_handler: TransformersHandler,
+    pub evm_readers: EvmReaders,
+    pub venue_configurator: VenueConfigurator,
+    pub external_requests_tx: UnboundedSender<ExecutionRequest>,
 
     exchange: MockExchange,
     shutdown_tx: Option<oneshot::Sender<()>>,
     crank_handle: Option<JoinHandle<Result<()>>>,
-    _external_requests_tx: UnboundedSender<ExecutionRequest>,
 }
 
 impl EngineHarness {
@@ -245,7 +285,7 @@ impl EngineHarness {
             let _ = tx.send(());
         }
         if let Some(handle) = self.crank_handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = time::timeout(Duration::from_secs(2), handle).await;
         }
         self.exchange.stop().await;
     }
