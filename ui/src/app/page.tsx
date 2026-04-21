@@ -8,6 +8,7 @@ import { BalancesPanel } from "@/components/BalancesPanel";
 import { OpenOrdersPanel } from "@/components/OpenOrdersPanel";
 import { OrderForm } from "@/components/OrderForm";
 import { RawStateDrawer } from "@/components/RawStateDrawer";
+import { AgenticChatDrawer } from "@/components/AgenticChatDrawer";
 import { useRengineState } from "@/lib/useRengineState";
 
 export default function Page() {
@@ -84,6 +85,8 @@ export default function Page() {
           <ConnectionHint error={error} />
         </aside>
       </main>
+
+      <AgenticChatDrawer context={selection} />
     </>
   );
 }
