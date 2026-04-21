@@ -685,6 +685,13 @@ impl Engine {
         self.state.clone()
     }
 
+    /// Shared handle to the trades/exposures store, so HTTP and MCP handlers
+    /// can read historical trades, aggregated exposures, and manage
+    /// initial-balance overrides without going through the engine crank loop.
+    pub fn trades_repo(&self) -> Arc<dyn rengine_interfaces::db::TradesRepository> {
+        self.db.duckdb.clone()
+    }
+
     pub async fn stop(&mut self) {
         self.db.stop().await;
         self.reader_exchanges.stop();

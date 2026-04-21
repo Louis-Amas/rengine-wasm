@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
     let mcp_events_tx = events_tx.clone();
+    let trades_repo = engine.trades_repo();
     let http_api_state = AppState::new(
         engine.strategies_handler.clone(),
         engine.transformers_handler.clone(),
@@ -50,6 +51,7 @@ async fn main() -> Result<()> {
         engine.state(),
         external_requests_tx,
         venue_configurator.clone(),
+        trades_repo.clone(),
         wasm_builder_url.clone(),
         events_tx,
     );
@@ -65,6 +67,7 @@ async fn main() -> Result<()> {
             engine.state(),
             mcp_requests_tx,
             venue_configurator.clone(),
+            trades_repo.clone(),
             wasm_builder_url.clone(),
             mcp_events_tx,
         );

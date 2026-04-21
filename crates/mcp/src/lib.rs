@@ -5,6 +5,7 @@ use parking_lot::{Mutex, RwLock};
 use rengine_core::{
     EvmReaders, LiveEvent, StrategiesHandler, TransformersHandler, VenueConfigurator,
 };
+use rengine_interfaces::db::TradesRepository;
 use rengine_types::{ExecutionRequest, State};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -31,6 +32,9 @@ pub struct McpState {
     pub(crate) state: Arc<RwLock<State>>,
     pub(crate) external_requests_tx: UnboundedSender<ExecutionRequest>,
     pub(crate) venue_configurator: VenueConfigurator,
+    /// Mirror of `AppState::trades_repo` — MCP tool handlers share the same
+    /// DuckDB-backed trades / exposures / override store as the HTTP API.
+    pub(crate) trades_repo: Arc<dyn TradesRepository>,
     pub(crate) wasm_builder_url: Option<String>,
     pub(crate) http_client: reqwest::Client,
     /// Ring buffer of recent `LiveEvent`s, fed by a task subscribed to the
@@ -49,6 +53,7 @@ impl McpState {
         state: Arc<RwLock<State>>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
         venue_configurator: VenueConfigurator,
+        trades_repo: Arc<dyn TradesRepository>,
         wasm_builder_url: Option<String>,
         events_tx: broadcast::Sender<LiveEvent>,
     ) -> Self {
@@ -59,6 +64,7 @@ impl McpState {
             state,
             external_requests_tx,
             venue_configurator,
+            trades_repo,
             wasm_builder_url,
             http_client: reqwest::Client::new(),
             recent_events: Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_EVENTS_CAPACITY))),

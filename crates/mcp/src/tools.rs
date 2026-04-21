@@ -3,7 +3,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rengine_core::{EvmLogInfo, MultiCallInfo, StrategyInfo, TransformerInfo};
 use rengine_types::{
     db::MarketSelectionDb, Account, Decimal, ExecutionRequest, ExecutionType, Instrument,
-    MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, TimeInForce, Venue,
+    MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, Symbol, TimeInForce,
+    Venue,
 };
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
@@ -367,6 +368,34 @@ struct CancelInput {
 
 fn default_ref_type() -> String {
     "external".to_string()
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AccountOnlyParams {
+    /// Account in canonical `venue|market_type|account_id` form (e.g.
+    /// `binance|spot|hotwallet`).
+    account: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExposureOverrideUpsertParams {
+    /// Account in canonical `venue|market_type|account_id` form.
+    account: String,
+    /// Symbol to override (e.g. `BTC`, `USD`).
+    symbol: String,
+    /// Decimal string — preserves precision that JSON floats would round.
+    amount: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExposureOverrideDeleteParams {
+    account: String,
+    symbol: String,
+}
+
+fn parse_account_arg(raw: &str) -> Result<Account, String> {
+    raw.parse::<Account>()
+        .map_err(|err| format!("invalid account `{raw}`: {err}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,5 +1330,152 @@ impl McpState {
             .map_err(|e| e.to_string())?;
 
         Ok(json_text(serde_json::json!({ "status": "ok" })))
+    }
+
+    // =======================================================================
+    // Trades / exposures / initial-balance overrides (mirrors HTTP API)
+    // =======================================================================
+
+    #[tool(
+        description = "List historical trades for an account, newest first. `account` must be in `venue|market_type|account_id` form. Equivalent of HTTP GET /trades."
+    )]
+    async fn list_trades(
+        &self,
+        Parameters(params): Parameters<AccountOnlyParams>,
+    ) -> Result<String, String> {
+        let account = parse_account_arg(&params.account)?;
+        let trades = self
+            .trades_repo
+            .list_trades(account)
+            .await
+            .map_err(|e| e.to_string())?;
+        let payload: Vec<serde_json::Value> = trades
+            .into_iter()
+            .map(|t| {
+                serde_json::json!({
+                    "received_at": t.received_at.to_rfc3339(),
+                    "emitted_at": t.emitted_at.to_rfc3339(),
+                    "order_id": t.order_id,
+                    "trade_id": t.trade_id,
+                    "account": t.account,
+                    "base": t.base.to_string(),
+                    "quote": t.quote.to_string(),
+                    "side": t.side,
+                    "market_type": t.market_type,
+                    "price": t.price.to_string(),
+                    "size": t.size.to_string(),
+                    "fee": t.fee.to_string(),
+                    "fee_symbol": t.fee_symbol.to_string(),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(payload)))
+    }
+
+    #[tool(
+        description = "Aggregated trade-derived exposures per (base, quote) for an account. Same data the engine subtracts manual deposits from at startup. Equivalent of HTTP GET /exposures."
+    )]
+    async fn list_exposures(
+        &self,
+        Parameters(params): Parameters<AccountOnlyParams>,
+    ) -> Result<String, String> {
+        let account = parse_account_arg(&params.account)?;
+        let rows = self
+            .trades_repo
+            .load_exposures(account)
+            .await
+            .map_err(|e| e.to_string())?;
+        let payload: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "account": e.account.to_string(),
+                    "base": e.base.to_string(),
+                    "quote": e.quote.to_string(),
+                    "base_exposure": e.base_exposure.to_string(),
+                    "quote_exposure": e.quote_exposure.to_string(),
+                    "at": chrono::DateTime::<chrono::Utc>::from(e.at).to_rfc3339(),
+                    "latest_emitted_at": chrono::DateTime::<chrono::Utc>::from(e.latest_emitted_at).to_rfc3339(),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(payload)))
+    }
+
+    #[tool(
+        description = "List initial-balance overrides for an account — manual deposits/withdrawals that should NOT count as trade-driven exposure. Equivalent of HTTP GET /exposures/overrides."
+    )]
+    async fn list_exposure_overrides(
+        &self,
+        Parameters(params): Parameters<AccountOnlyParams>,
+    ) -> Result<String, String> {
+        let account = parse_account_arg(&params.account)?;
+        let rows = self
+            .trades_repo
+            .load_initial_cex_balances(account)
+            .await
+            .map_err(|e| e.to_string())?;
+        let payload: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "account": r.account.to_string(),
+                    "symbol": r.symbol.to_string(),
+                    "amount": r.amount.to_string(),
+                })
+            })
+            .collect();
+        Ok(json_text(serde_json::json!(payload)))
+    }
+
+    #[tool(
+        description = "Upsert an initial-balance override (manual deposit/withdrawal) that the engine subtracts from trade-derived exposure at startup. Amount is a decimal string. Takes effect on next engine boot. Equivalent of HTTP POST /exposures/overrides."
+    )]
+    async fn upsert_exposure_override(
+        &self,
+        Parameters(params): Parameters<ExposureOverrideUpsertParams>,
+    ) -> Result<String, String> {
+        let account = parse_account_arg(&params.account)?;
+        let amount: Decimal = params
+            .amount
+            .parse()
+            .map_err(|e| format!("invalid amount `{}`: {e}", params.amount))?;
+        let symbol_str = params.symbol.trim();
+        if symbol_str.is_empty() {
+            return Err("symbol cannot be empty".to_string());
+        }
+        let symbol: Symbol = symbol_str.into();
+        self.trades_repo
+            .upsert_initial_cex_balance(account, symbol, amount)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!({
+            "status": "ok",
+            "note": "override takes effect on next engine restart",
+        })))
+    }
+
+    #[tool(
+        description = "Delete an initial-balance override for an account+symbol. Takes effect on next engine boot. Equivalent of HTTP DELETE /exposures/overrides."
+    )]
+    async fn delete_exposure_override(
+        &self,
+        Parameters(params): Parameters<ExposureOverrideDeleteParams>,
+    ) -> Result<String, String> {
+        let account = parse_account_arg(&params.account)?;
+        let symbol_str = params.symbol.trim();
+        if symbol_str.is_empty() {
+            return Err("symbol cannot be empty".to_string());
+        }
+        let symbol: Symbol = symbol_str.into();
+        let deleted = self
+            .trades_repo
+            .delete_initial_cex_balance(account, symbol)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!({
+            "status": "ok",
+            "deleted": deleted,
+        })))
     }
 }

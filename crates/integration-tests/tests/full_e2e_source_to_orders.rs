@@ -364,6 +364,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         harness.state.clone(),
         harness.external_requests_tx.clone(),
         harness.venue_configurator.clone(),
+        harness.duckdb.clone(),
         Some(builder.base_url.clone()),
         events_tx,
     );

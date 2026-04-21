@@ -14,6 +14,7 @@ workspace = true
 rengine-config.workspace = true
 rengine-types.workspace = true
 rengine-core.workspace = true
+rengine-interfaces.workspace = true
 rengine-utils.workspace = true
 evm = { path = "../evm" }
 
