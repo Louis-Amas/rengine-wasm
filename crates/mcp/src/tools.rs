@@ -2,13 +2,16 @@ use crate::McpState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rengine_core::{EvmLogInfo, MultiCallInfo, StrategyInfo, TransformerInfo};
 use rengine_types::{
-    db::MarketSelectionDb, Account, Decimal, ExecutionRequest, ExecutionType, Instrument,
-    MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, Symbol, TimeInForce,
-    Venue,
+    db::MarketSelectionDb, Account, BalanceKey, Decimal, ExecutionRequest, ExecutionType,
+    Instrument, MarketType, OrderActions, OrderInfo, OrderReference, OrderType, Side, Symbol,
+    TimeInForce, Venue,
 };
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{BTreeSet, HashMap},
+    str::FromStr,
+};
 use tracing::info;
 
 // ---------------------------------------------------------------------------
@@ -33,6 +36,33 @@ fn decode_source(raw: Option<String>) -> serde_json::Value {
 
 fn parse_market_type(s: &str) -> Result<MarketType, String> {
     MarketType::from_str(s).map_err(|e| format!("invalid market_type: {e}"))
+}
+
+/// Validate that `account` is registered with the engine by checking the
+/// balances snapshot (every registered account has at least one balance
+/// entry). Returns an error listing the known accounts when not found, so
+/// the caller gets a synchronous, actionable message instead of a silent
+/// async failure downstream.
+fn ensure_account_registered(
+    balances: &HashMap<BalanceKey, Decimal>,
+    account: &Account,
+) -> Result<(), String> {
+    if balances.keys().any(|k| &k.account == account) {
+        return Ok(());
+    }
+
+    let known: BTreeSet<String> = balances.keys().map(|k| k.account.to_string()).collect();
+    let known_list = if known.is_empty() {
+        "<none>".to_string()
+    } else {
+        known.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    Err(format!(
+        "unknown account {account}: no exchange registered for this \
+         (venue, market_type, account_id) tuple. Known accounts: {known_list}. \
+         Call `get_balances` and use the third pipe-separated segment of a \
+         matching key as `account_id`.",
+    ))
 }
 
 fn decode_wasm(wasm_base64: &str) -> Result<Vec<u8>, String> {
@@ -647,7 +677,7 @@ impl McpState {
     // =======================================================================
 
     #[tool(
-        description = "Place one or more orders on an exchange. The orders_json field is a JSON array string of order objects, each with: instrument (str), side (\"Ask\"/\"Bid\"), price (decimal str), size (decimal str), time_in_force? (\"PostOnly\"/\"GoodUntilCancelled\"/\"ImmediateOrCancel\"), order_type? (\"Limit\"/\"Market\"/\"Pegged\"), client_order_id? (str)."
+        description = "Place one or more orders on an exchange. The orders_json field is a JSON array string of order objects, each with: instrument (str), side (\"Ask\"/\"Bid\"), price (decimal str — required even for Market orders; pass \"0\" since Market ignores price), size (decimal str), time_in_force? (\"PostOnly\"/\"GoodUntilCancelled\"/\"ImmediateOrCancel\" — ignored by Market), order_type? (\"Limit\" default / \"Market\" / \"Pegged\"), client_order_id? (str)."
     )]
     async fn place_orders(
         &self,
@@ -659,6 +689,8 @@ impl McpState {
             market_type: mt,
             account_id: params.account_id.into(),
         };
+
+        ensure_account_registered(&self.state.read().balances, &account)?;
 
         let orders: Vec<OrderInput> = serde_json::from_str(&params.orders_json)
             .map_err(|e| format!("invalid orders_json: {e}"))?;
@@ -703,6 +735,8 @@ impl McpState {
             market_type: mt,
             account_id: params.account_id.into(),
         };
+
+        ensure_account_registered(&self.state.read().balances, &account)?;
 
         let cancels: Vec<CancelInput> = serde_json::from_str(&params.cancellations_json)
             .map_err(|e| format!("invalid cancellations_json: {e}"))?;
