@@ -16,18 +16,20 @@ use mock_exchange::{
     client::ExchangeClient,
     types::{
         Balance as MockBalance, BookData as MockBookData, MarketType as MockMarketType,
-        Order as MockWireOrder, OrderStatus as MockOrderStatus, OrderType as MockOrderType,
-        PlaceOrder, PositionMetrics as MockPositionMetrics, Trade as MockTrade,
+        ModifyOrder, Order as MockWireOrder, OrderStatus as MockOrderStatus,
+        OrderType as MockOrderType, PlaceOrder, PositionMetrics as MockPositionMetrics,
+        Trade as MockTrade,
     },
     ws::AccountMessage,
 };
 use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, PublicExchangeReader};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkPostResult,
-    BulkPostStatus, Decimal, ExecutionResult, Instrument, InstrumentDetails, Level, Mapping,
-    MarketSpec, OpenOrder, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp,
-    TimestampedData, TopBookUpdate, Trade, Venue, VenueBookKey,
+    Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
+    BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
+    InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderInfo, OrderReference,
+    OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade, Venue,
+    VenueBookKey,
 };
 use std::{
     collections::HashMap,
@@ -492,11 +494,79 @@ impl ExchangeExecution for MockExchangeExecutor {
 
     async fn modify_orders(
         &self,
-        _modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> Result<()> {
-        Err(anyhow::anyhow!(
-            "modify_orders not supported on mock-exchange"
-        ))
+        let mut results = Vec::with_capacity(modifies.len());
+
+        for (instrument, reference, info) in modifies {
+            let account = match self.default_account() {
+                Some(a) => a,
+                None => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Error("no bound account".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let oid = match resolve_oid(&self.registry, &reference) {
+                Some(o) => o,
+                None => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Error("unknown order ref".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let place = PlaceOrder {
+                account: account.account_id.to_string(),
+                side: side_to_mock(info.side),
+                order_type: order_type_to_mock(&info),
+                quantity: info.size,
+                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
+            };
+
+            match self
+                .client
+                .modify_order(ModifyOrder {
+                    order_id: oid,
+                    order: place,
+                })
+                .await
+            {
+                // mock_exchange's modify cancels + re-places, so the new order
+                // id comes back through the WS stream as a fresh resting
+                // order. For the sync response we just report success.
+                Ok(()) => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Resting {
+                            order_id: oid.to_string(),
+                        },
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        send_execution_result(&self.changes_tx, OrderbookResults::BulkModify(results));
+        Ok(())
     }
 
     fn max_response_duration(&self) -> Duration {
@@ -621,7 +691,63 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
         &self,
         modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> Result<()> {
-        self.inner.modify_orders(modifies).await
+        let mut results = Vec::with_capacity(modifies.len());
+        for (instrument, reference, info) in modifies {
+            let oid = match resolve_oid(&self.inner.registry, &reference) {
+                Some(o) => o,
+                None => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Error("unknown order ref".to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let place = PlaceOrder {
+                account: self.account.account_id.to_string(),
+                side: side_to_mock(info.side),
+                order_type: order_type_to_mock(&info),
+                quantity: info.size,
+                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
+            };
+
+            match self
+                .inner
+                .client
+                .modify_order(ModifyOrder {
+                    order_id: oid,
+                    order: place,
+                })
+                .await
+            {
+                Ok(()) => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Resting {
+                            order_id: oid.to_string(),
+                        },
+                    });
+                }
+                Err(err) => {
+                    results.push(BulkModifyResult {
+                        instrument,
+                        order_id: reference,
+                        order: info,
+                        status: BulkModifyStatus::Error(err.to_string()),
+                    });
+                }
+            }
+        }
+        send_execution_result(
+            &self.inner.changes_tx,
+            OrderbookResults::BulkModify(results),
+        );
+        Ok(())
     }
 
     fn max_response_duration(&self) -> Duration {
