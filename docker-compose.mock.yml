@@ -2,7 +2,8 @@
 #
 # Brings up everything wired locally against the in-process mock exchange,
 # no external venues or ClickHouse dependency:
-#   - mock-exchange       :9000 (HTTP), :9001 (WS) — pre-seeded with two-
+#   - mock-exchange       :9010 (HTTP, host-side remap of container :9000),
+#                         :9001 (WS) — pre-seeded with two-
 #                         sided books on BTC/USDC-perp, ETH/USDC-perp, and
 #                         BTC/USDC-spot, plus two pre-funded trader accounts:
 #                         `demo_spot` (USDC + BTC + ETH) and `demo_perp`
@@ -28,7 +29,7 @@ services:
       context: .
     command: ["/usr/local/bin/mock-exchange"]
     ports:
-      - "9000:9000" # HTTP
+      - "9010:9000" # HTTP — host-side bumped to avoid clashing with engine's clickhouse native
       - "9001:9001" # WS
     environment:
       - RUST_LOG=info,mock_exchange=debug
