@@ -600,6 +600,10 @@ struct InstrumentEntry {
 }
 
 /// GET /venues/{venue}/instruments
+///
+/// `instrument` is the canonical `base/quote-market_type` key
+/// (e.g. `"eth/usdc-perp"`). The venue-native symbol (`"ETH"`, `"@151"`)
+/// only lives inside the mapping layer — API callers don't see it.
 async fn list_venue_instruments(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -609,8 +613,8 @@ async fn list_venue_instruments(
         .venue_configurator
         .instruments(&venue)
         .into_iter()
-        .map(|(instrument, details)| InstrumentEntry {
-            instrument,
+        .map(|(_native, details)| InstrumentEntry {
+            instrument: details.key(),
             base: details.base,
             quote: details.quote,
             market_type: details.market_type,
@@ -626,17 +630,24 @@ struct EnabledMarketEntry {
 }
 
 /// GET /`venues/{venue}/enabled_markets`
+///
+/// `instrument` is returned as the canonical `base/quote-market_type` key.
+/// DB rows carry the venue-native symbol — we translate on the way out so
+/// the UI never sees it.
 async fn list_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
 ) -> impl IntoResponse {
     let venue: Venue = venue.into();
-    match state.venue_configurator.enabled_markets(venue).await {
+    match state.venue_configurator.enabled_markets(venue.clone()).await {
         Ok(rows) => {
             let out: Vec<EnabledMarketEntry> = rows
                 .into_iter()
                 .map(|r| EnabledMarketEntry {
-                    instrument: r.instrument,
+                    instrument: state
+                        .venue_configurator
+                        .to_canonical(&venue, &r.instrument)
+                        .unwrap_or(r.instrument),
                     market_type: r.market_type,
                 })
                 .collect();
@@ -662,6 +673,10 @@ struct EnabledMarketInput {
 
 /// PUT /`venues/{venue}/enabled_markets`
 /// Body: { markets: [{ instrument, `market_type` }] }
+///
+/// `instrument` is the canonical `base/quote-market_type` key coming from
+/// the UI. We translate it to the venue-native symbol before persisting so
+/// the reader (which talks to the venue's HTTP/WS APIs) finds it unchanged.
 async fn set_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -671,10 +686,16 @@ async fn set_enabled_markets(
     let markets: Vec<MarketSelectionDb> = payload
         .markets
         .into_iter()
-        .map(|m| MarketSelectionDb {
-            venue: venue.clone(),
-            instrument: m.instrument,
-            market_type: m.market_type,
+        .map(|m| {
+            let native = state
+                .venue_configurator
+                .to_native(&venue, &m.instrument)
+                .unwrap_or_else(|| m.instrument.clone());
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: native,
+                market_type: m.market_type,
+            }
         })
         .collect();
     info!(%venue, count = markets.len(), "set enabled markets");

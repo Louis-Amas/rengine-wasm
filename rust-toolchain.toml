@@ -2,9 +2,6 @@
 channel = "1.95"
 components = [
   "cargo",
-  "clippy",
   "rust-std",
   "rustc",
-  "rustfmt",
-  "rust-analyzer",
 ]
