@@ -500,10 +500,7 @@ impl TradesRepository for DuckDb {
         resp_rx.await?
     }
 
-    async fn load_initial_cex_balances(
-        &self,
-        account: Account,
-    ) -> Result<Vec<InitialCexBalance>> {
+    async fn load_initial_cex_balances(&self, account: Account) -> Result<Vec<InitialCexBalance>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx.send(DuckDbMessage::LoadInitialCexBalances {
             account,
@@ -512,11 +509,7 @@ impl TradesRepository for DuckDb {
         resp_rx.await?
     }
 
-    async fn delete_initial_cex_balance(
-        &self,
-        account: Account,
-        symbol: Symbol,
-    ) -> Result<bool> {
+    async fn delete_initial_cex_balance(&self, account: Account, symbol: Symbol) -> Result<bool> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx.send(DuckDbMessage::DeleteInitialCexBalance {
             account,

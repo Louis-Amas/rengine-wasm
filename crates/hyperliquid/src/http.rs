@@ -535,10 +535,7 @@ impl HttpClient {
     /// `dex:coin` symbol form that Hyperliquid uses everywhere else (fills,
     /// positions) for HIP-3 assets. The meta endpoint already returns names
     /// in that qualified form, so we use `entry.name` verbatim.
-    pub(crate) async fn hip3_market_specs(
-        &self,
-        dex: &str,
-    ) -> Result<Vec<(Symbol, MarketSpec)>> {
+    pub(crate) async fn hip3_market_specs(&self, dex: &str) -> Result<Vec<(Symbol, MarketSpec)>> {
         let meta = self.perp_meta_for_dex(dex).await?;
         Ok(meta
             .universe
@@ -766,8 +763,8 @@ mod test {
         use crate::assets::{hip3_asset_id, HIP3_ID_OFFSET};
         use std::env;
 
-        let dex =
-            env::var("HYPERLIQUID_HIP3_DEX").expect("set HYPERLIQUID_HIP3_DEX to the builder dex name");
+        let dex = env::var("HYPERLIQUID_HIP3_DEX")
+            .expect("set HYPERLIQUID_HIP3_DEX to the builder dex name");
         let client = HttpClient::default();
 
         let perp_dex_index = client.hip3_perp_dex_index(&dex).await.unwrap();

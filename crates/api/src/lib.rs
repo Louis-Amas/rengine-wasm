@@ -639,7 +639,11 @@ async fn list_enabled_markets(
     Path(venue): Path<String>,
 ) -> impl IntoResponse {
     let venue: Venue = venue.into();
-    match state.venue_configurator.enabled_markets(venue.clone()).await {
+    match state
+        .venue_configurator
+        .enabled_markets(venue.clone())
+        .await
+    {
         Ok(rows) => {
             let out: Vec<EnabledMarketEntry> = rows
                 .into_iter()
@@ -729,9 +733,7 @@ fn parse_account_query(raw: &str) -> Result<Account, (StatusCode, Json<serde_jso
     raw.parse::<Account>().map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
-            Json(
-                serde_json::json!({ "error": format!("invalid account `{raw}`: {err}") }),
-            ),
+            Json(serde_json::json!({ "error": format!("invalid account `{raw}`: {err}") })),
         )
     })
 }

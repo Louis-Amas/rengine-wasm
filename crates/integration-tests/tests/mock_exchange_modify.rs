@@ -50,7 +50,10 @@ async fn modify_orders_replaces_resting_order_in_state() -> Result<()> {
             state
                 .open_orders
                 .get(&book_key)
-                .map(|m| m.values().any(|o| o.price == dec!(30_000) && o.size == dec!(1)))
+                .map(|m| {
+                    m.values()
+                        .any(|o| o.price == dec!(30_000) && o.size == dec!(1))
+                })
                 .unwrap_or(false)
         })
         .await?;

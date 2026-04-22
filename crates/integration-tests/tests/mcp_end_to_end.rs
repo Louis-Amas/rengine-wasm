@@ -31,7 +31,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::{task::JoinHandle, time::sleep, time::timeout};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
@@ -175,7 +178,10 @@ impl McpClient {
         let text = res
             .get("content")
             .and_then(|c| c.as_array())
-            .and_then(|arr| arr.iter().find(|item| item.get("type").and_then(|t| t.as_str()) == Some("text")))
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|item| item.get("type").and_then(|t| t.as_str()) == Some("text"))
+            })
             .and_then(|item| item.get("text"))
             .and_then(|t| t.as_str())
             .ok_or_else(|| anyhow!("{name} result has no text content: {res}"))?;
@@ -397,9 +403,9 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
     // wait until the engine has ingested the initial book snapshot.
     h.engine
         .wait_for("seeded book ingested", Duration::from_secs(3), |s| {
-            s.book
-                .iter()
-                .any(|(k, b)| k.instrument.as_str() == "BTC/USD-spot" && b.top_bid.price == dec!(29_999))
+            s.book.iter().any(|(k, b)| {
+                k.instrument.as_str() == "BTC/USD-spot" && b.top_bid.price == dec!(29_999)
+            })
         })
         .await?;
 
@@ -411,7 +417,9 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .client
         .call_tool_json("get_order_book", json!({ "venue": "mock" }))
         .await?;
-    let entries = book.as_array().ok_or_else(|| anyhow!("get_order_book not array"))?;
+    let entries = book
+        .as_array()
+        .ok_or_else(|| anyhow!("get_order_book not array"))?;
     assert!(
         entries.iter().any(|e| e
             .get("top_bid")
@@ -423,10 +431,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
 
     let balances = h
         .client
-        .call_tool_json(
-            "get_balances",
-            json!({ "venue": "mock", "symbol": "USD" }),
-        )
+        .call_tool_json("get_balances", json!({ "venue": "mock", "symbol": "USD" }))
         .await?;
     assert_object(&balances, "get_balances")?;
     // The trader's USD balance is snapshotted from the mock on subscribe.
@@ -442,10 +447,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await?;
     let balances = h
         .client
-        .call_tool_json(
-            "get_balances",
-            json!({ "venue": "mock", "symbol": "USD" }),
-        )
+        .call_tool_json("get_balances", json!({ "venue": "mock", "symbol": "USD" }))
         .await?;
     let balances_obj = balances.as_object().unwrap();
     assert!(
@@ -453,16 +455,10 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "get_balances USD should show 100000, got {balances_obj:?}"
     );
 
-    let positions = h
-        .client
-        .call_tool_json("get_positions", json!({}))
-        .await?;
+    let positions = h.client.call_tool_json("get_positions", json!({})).await?;
     assert_object(&positions, "get_positions")?;
 
-    let indicators = h
-        .client
-        .call_tool_json("get_indicators", json!({}))
-        .await?;
+    let indicators = h.client.call_tool_json("get_indicators", json!({})).await?;
     assert_object(&indicators, "get_indicators")?;
 
     let open_orders = h
@@ -484,7 +480,10 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
             json!({ "venue": "nope", "instrument": "nope" }),
         )
         .await?;
-    assert!(no_spec.is_null(), "get_market_spec of unknown pair should be null, got {no_spec}");
+    assert!(
+        no_spec.is_null(),
+        "get_market_spec of unknown pair should be null, got {no_spec}"
+    );
 
     // ----- venue / market-selection tools. --------------------------------
     let venues = h.client.call_tool_json("list_venues", json!({})).await?;
@@ -547,7 +546,10 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .wait_for("mcp place_orders resting", Duration::from_secs(3), |s| {
             s.open_orders
                 .get(&book_key)
-                .map(|m| m.values().any(|o| o.price == dec!(30_500) && o.size == dec!(0.1)))
+                .map(|m| {
+                    m.values()
+                        .any(|o| o.price == dec!(30_500) && o.size == dec!(0.1))
+                })
                 .unwrap_or(false)
         })
         .await?;
@@ -630,7 +632,9 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .client
         .call_tool_json("list_trades", json!({ "account": account_arg }))
         .await?;
-    let trades_arr = trades.as_array().ok_or_else(|| anyhow!("list_trades not array"))?;
+    let trades_arr = trades
+        .as_array()
+        .ok_or_else(|| anyhow!("list_trades not array"))?;
     assert!(
         !trades_arr.is_empty(),
         "expected at least one trade after market buy, got {trades_arr:?}"
@@ -651,10 +655,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await?;
     let overrides = h
         .client
-        .call_tool_json(
-            "list_exposure_overrides",
-            json!({ "account": account_arg }),
-        )
+        .call_tool_json("list_exposure_overrides", json!({ "account": account_arg }))
         .await?;
     let overrides_arr = overrides
         .as_array()
@@ -714,7 +715,9 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .client
         .call_tool_json("list_strategies", json!({}))
         .await?;
-    let strats_arr = strats.as_array().ok_or_else(|| anyhow!("list_strategies not array"))?;
+    let strats_arr = strats
+        .as_array()
+        .ok_or_else(|| anyhow!("list_strategies not array"))?;
     assert!(strats_arr
         .iter()
         .any(|s| s.get("id").and_then(|i| i.as_str()) == Some("e2e_dummy")));
@@ -730,15 +733,14 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .iter()
         .find(|s| s.get("id").and_then(|i| i.as_str()) == Some("e2e_dummy"))
         .ok_or_else(|| anyhow!("e2e_dummy missing from list_strategy_names: {names_arr:?}"))?;
-    assert!(dummy.get("source").is_none(),
-        "list_strategy_names must not leak source payload: {dummy}");
+    assert!(
+        dummy.get("source").is_none(),
+        "list_strategy_names must not leak source payload: {dummy}"
+    );
 
     let src = h
         .client
-        .call_tool_json(
-            "get_strategy_source",
-            json!({ "id": "e2e_dummy" }),
-        )
+        .call_tool_json("get_strategy_source", json!({ "id": "e2e_dummy" }))
         .await?;
     assert_eq!(src.get("id").and_then(|i| i.as_str()), Some("e2e_dummy"));
     assert!(
@@ -778,7 +780,10 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .iter()
         .find(|s| s.get("id").and_then(|i| i.as_str()) == Some("e2e_dummy"))
         .unwrap();
-    assert_eq!(flipped.get("enabled").and_then(|b| b.as_bool()), Some(false));
+    assert_eq!(
+        flipped.get("enabled").and_then(|b| b.as_bool()),
+        Some(false)
+    );
 
     // ----- Transformer listing (empty in this test) + error paths. --------
     let trans = h
@@ -788,10 +793,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
     assert_array(&trans, "list_transformer_names")?;
     let miss_trans = h
         .client
-        .call_tool_json(
-            "get_transformer_source",
-            json!({ "id": "never" }),
-        )
+        .call_tool_json("get_transformer_source", json!({ "id": "never" }))
         .await;
     assert!(miss_trans.is_err());
 
@@ -810,18 +812,12 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
     );
     let miss_mc = h
         .client
-        .call_tool_json(
-            "list_multicall_names",
-            json!({ "venue": "arbitrum" }),
-        )
+        .call_tool_json("list_multicall_names", json!({ "venue": "arbitrum" }))
         .await;
     assert!(miss_mc.is_err());
     let miss_logs = h
         .client
-        .call_tool_json(
-            "list_evm_log_names",
-            json!({ "venue": "arbitrum" }),
-        )
+        .call_tool_json("list_evm_log_names", json!({ "venue": "arbitrum" }))
         .await;
     assert!(miss_logs.is_err());
 

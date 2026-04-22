@@ -178,17 +178,14 @@ impl Plugin for Farb {
         );
         let _ = resolved.spot_instrument;
 
-        let mut spot_exposure =
-            get_spot_exposure(&spot_exposure_key).unwrap_or(Decimal::ZERO);
+        let mut spot_exposure = get_spot_exposure(&spot_exposure_key).unwrap_or(Decimal::ZERO);
 
-        if spot_exposure > dec!(0)
-            && spot_exposure < (dec!(5) * dec!(1) / spot_book.top_ask.price)
+        if spot_exposure > dec!(0) && spot_exposure < (dec!(5) * dec!(1) / spot_book.top_ask.price)
         {
             spot_exposure = dec!(0);
         }
 
-        if spot_exposure < dec!(0)
-            && spot_exposure > -(dec!(5) * dec!(1) / spot_book.top_ask.price)
+        if spot_exposure < dec!(0) && spot_exposure > -(dec!(5) * dec!(1) / spot_book.top_ask.price)
         {
             spot_exposure = dec!(0);
         }

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7-labs
 # Multi-arch, multi-stage build for `trader` and `mock-exchange`.
 #
 # Linking strategy: instead of compiling DuckDB's ~400 MB C++ tree at -O3

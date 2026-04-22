@@ -183,7 +183,9 @@ fn insert_aliases(table: &mut HashMap<Symbol, u32>, name: &str, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{HttpClient, PerpUniverseEntry, SpotMetaResponse, SpotToken, SpotUniverseEntry};
+    use crate::http::{
+        HttpClient, PerpUniverseEntry, SpotMetaResponse, SpotToken, SpotUniverseEntry,
+    };
 
     #[test]
     fn hip3_asset_id_formula_matches_docs_example() {
@@ -201,8 +203,8 @@ mod tests {
     #[ignore]
     async fn register_hip3_dex_live() {
         use std::env;
-        let dex = env::var("HYPERLIQUID_HIP3_DEX")
-            .expect("set HYPERLIQUID_HIP3_DEX for this live test");
+        let dex =
+            env::var("HYPERLIQUID_HIP3_DEX").expect("set HYPERLIQUID_HIP3_DEX for this live test");
         let client = HttpClient::default();
         let index = HyperliquidAssetIndex::new();
         index.register_hip3_dex(&client, &dex).await.unwrap();

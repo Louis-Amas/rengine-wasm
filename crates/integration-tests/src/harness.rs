@@ -42,7 +42,7 @@ pub struct StrategySpec {
 }
 
 impl StrategySpec {
-    pub fn new(id: &'static str, wasm_name: &'static str) -> Self {
+    pub const fn new(id: &'static str, wasm_name: &'static str) -> Self {
         Self {
             id,
             wasm_name,
@@ -141,7 +141,7 @@ impl PreEngineHarness {
     }
 
     /// Same as [`start_engine_with`](Self::start_engine_with) but lets the
-    /// caller pin a DuckDB file path. Pass `Some(path)` when the test needs
+    /// caller pin a `DuckDB` file path. Pass `Some(path)` when the test needs
     /// state to survive an engine restart (e.g. verifying that persisted
     /// trades + `initial_cex_balance` overrides are picked up on the next
     /// boot). `None` keeps the default in-memory db.

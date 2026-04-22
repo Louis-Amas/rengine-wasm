@@ -20,6 +20,7 @@ use rengine_config::{
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
     AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
+    TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
@@ -723,7 +724,7 @@ impl Engine {
     /// Shared handle to the trades/exposures store, so HTTP and MCP handlers
     /// can read historical trades, aggregated exposures, and manage
     /// initial-balance overrides without going through the engine crank loop.
-    pub fn trades_repo(&self) -> Arc<dyn rengine_interfaces::db::TradesRepository> {
+    pub fn trades_repo(&self) -> Arc<dyn TradesRepository> {
         self.db.duckdb.clone()
     }
 
@@ -1226,7 +1227,7 @@ impl Engine {
                 request_count: result.execution_result.requests.len(),
             });
 
-            all_requests.extend(result.execution_result.requests.into_iter());
+            all_requests.extend(result.execution_result.requests);
         }
         record_latency(LatencyId::StrategiesExecution, instant);
 

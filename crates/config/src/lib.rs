@@ -490,9 +490,8 @@ mod test {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("config/mock.toml");
-        let config = Config::config_from_file(&path).unwrap_or_else(|err| {
-            panic!("failed to parse {}: {err}", path.display())
-        });
+        let config = Config::config_from_file(&path)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
         assert_eq!(config.http_api_port, 8080);
         assert!(config.readers.contains_key(&Venue::from("mock-exchange")));
         assert!(config

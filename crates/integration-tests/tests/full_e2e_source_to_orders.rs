@@ -274,7 +274,9 @@ async fn build_via_builder(base_url: &str, name: &str, lib_rs: &str) -> Result<(
     let b64 = resp
         .wasm_base64
         .ok_or_else(|| anyhow!("builder reported success but returned no wasm"))?;
-    let bytes = BASE64.decode(b64.as_bytes()).context("decoding wasm_base64")?;
+    let bytes = BASE64
+        .decode(b64.as_bytes())
+        .context("decoding wasm_base64")?;
     Ok((bytes, resp.build_log))
 }
 
@@ -340,7 +342,9 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         dec!(3001),
     )
     .await?;
-    pre.client.set_balance("eth", HL_ACCOUNT_ID, dec!(5)).await?;
+    pre.client
+        .set_balance("eth", HL_ACCOUNT_ID, dec!(5))
+        .await?;
     pre.client
         .set_balance("usdc", HL_ACCOUNT_ID, dec!(20_000))
         .await?;
@@ -368,8 +372,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         Some(builder.base_url.clone()),
         events_tx,
     );
-    let _http_handle =
-        spawn_http_api(app_state, format!("127.0.0.1:{api_port}").parse()?).await?;
+    let _http_handle = spawn_http_api(app_state, format!("127.0.0.1:{api_port}").parse()?).await?;
 
     // --- 4. Source → builder → wasm bytes.
     let source = strategy_source()?;
@@ -380,7 +383,10 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
     assert!(!wasm.is_empty(), "builder returned empty wasm");
     // `build_log` is surfaced on failure only; stash for debugging when the
     // `--nocapture` flag is on.
-    eprintln!("wasm-builder log (trimmed): {}", build_log.lines().last().unwrap_or(""));
+    eprintln!(
+        "wasm-builder log (trimmed): {}",
+        build_log.lines().last().unwrap_or("")
+    );
 
     // --- 5. Deploy wasm + TOML config through rengine's HTTP API.
     let config_toml = concat!(

@@ -457,7 +457,9 @@ impl McpState {
     // State Reading Tools
     // =======================================================================
 
-    #[tool(description = "Get a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP GET /state.")]
+    #[tool(
+        description = "Get a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP GET /state."
+    )]
     async fn get_state(&self) -> Result<String, String> {
         let snapshot = self.state.read().clone();
         serde_json::to_value(snapshot)
@@ -610,7 +612,8 @@ impl McpState {
         let Some(spec) = state.market_specs.get(&key) else {
             return Ok(json_text(serde_json::Value::Null));
         };
-        let mut val = serde_json::to_value(spec).map_err(|e| format!("serialization error: {e}"))?;
+        let mut val =
+            serde_json::to_value(spec).map_err(|e| format!("serialization error: {e}"))?;
         if let serde_json::Value::Object(ref mut m) = val {
             m.insert(
                 "key".to_string(),
@@ -767,7 +770,9 @@ impl McpState {
     // Strategy Management Tools
     // =======================================================================
 
-    #[tool(description = "Add a pre-compiled WASM strategy to the engine. It will be enabled immediately. Use `deploy_strategy_source` if you want source-driven deploy that persists the Rust source alongside the binary.")]
+    #[tool(
+        description = "Add a pre-compiled WASM strategy to the engine. It will be enabled immediately. Use `deploy_strategy_source` if you want source-driven deploy that persists the Rust source alongside the binary."
+    )]
     async fn add_strategy(
         &self,
         Parameters(params): Parameters<AddStrategyParams>,

@@ -32,7 +32,11 @@ async fn initial_cex_balance_is_subtracted_on_engine_restart() -> Result<()> {
     init_tracing();
 
     let tmp = tempdir()?;
-    let db_path = tmp.path().join("rengine.duckdb").to_string_lossy().into_owned();
+    let db_path = tmp
+        .path()
+        .join("rengine.duckdb")
+        .to_string_lossy()
+        .into_owned();
 
     let subs = || {
         vec![SubscriptionSpec {
@@ -95,7 +99,9 @@ async fn initial_cex_balance_is_subtracted_on_engine_restart() -> Result<()> {
 
     // Sanity: no resting orders, trade flowed through.
     assert!(
-        first.read_open_orders(&mock_btc_usd_spot_book_key()).is_empty(),
+        first
+            .read_open_orders(&mock_btc_usd_spot_book_key())
+            .is_empty(),
         "market buy should not leave resting orders"
     );
 
@@ -105,11 +111,7 @@ async fn initial_cex_balance_is_subtracted_on_engine_restart() -> Result<()> {
     // +0.1 BTC on the next boot.
     first
         .duckdb
-        .upsert_initial_cex_balance(
-            spot_account.clone(),
-            Symbol::from("BTC"),
-            dec!(0.3),
-        )
+        .upsert_initial_cex_balance(spot_account.clone(), Symbol::from("BTC"), dec!(0.3))
         .await?;
 
     first.stop().await;
@@ -136,11 +138,7 @@ async fn initial_cex_balance_is_subtracted_on_engine_restart() -> Result<()> {
     // Override is rewritten to a smaller amount: +0.4 - 0.1 = +0.3 BTC.
     second
         .duckdb
-        .upsert_initial_cex_balance(
-            spot_account.clone(),
-            Symbol::from("BTC"),
-            dec!(0.1),
-        )
+        .upsert_initial_cex_balance(spot_account.clone(), Symbol::from("BTC"), dec!(0.1))
         .await?;
 
     // Override removal restores the raw trade exposure.

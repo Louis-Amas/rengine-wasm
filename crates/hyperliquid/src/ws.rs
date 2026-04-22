@@ -252,11 +252,7 @@ pub(crate) enum Message {
 pub(crate) enum ExtraData {
     Orders(Timestamp, Vec<(Symbol, OrderInfo)>, Instant),
     Cancel(Timestamp, Vec<(Symbol, OrderReference)>, Instant),
-    Modify(
-        Timestamp,
-        Vec<(Symbol, OrderReference, OrderInfo)>,
-        Instant,
-    ),
+    Modify(Timestamp, Vec<(Symbol, OrderReference, OrderInfo)>, Instant),
 }
 
 const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";

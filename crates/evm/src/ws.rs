@@ -163,10 +163,8 @@ where
                         error!("[evm_ws] Failed to send message to channel: {err:?}");
                     }
                 }
-                Err(err) => {
-                    if !raw.contains("\"result\"") {
-                        warn!("[evm_ws] Could not parse msg: {raw}, err: {err:?}");
-                    }
+                Err(err) if !raw.contains("\"result\"") => {
+                    warn!("[evm_ws] Could not parse msg: {raw}, err: {err:?}");
                 }
                 _ => {}
             }
