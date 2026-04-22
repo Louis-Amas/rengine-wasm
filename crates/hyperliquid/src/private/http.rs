@@ -7,11 +7,12 @@ use rengine_interfaces::ExchangePrivateReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, InstrumentDetails, Mapping, MarketType, OpenOrder,
-    OrderInfo, TimeInForce, Trade,
+    OrderInfo, Symbol, TimeInForce, Trade,
 };
 use rust_decimal::Decimal;
+use std::iter;
 use tokio::sync::broadcast;
-use tracing::error;
+use tracing::{error, warn};
 
 pub struct HyperLiquidPrivateReader {
     client: HttpClient,
@@ -19,6 +20,9 @@ pub struct HyperLiquidPrivateReader {
     changes_tx: ChangesTx,
     account_address: Address,
     mapping: Mapping,
+    /// HIP-3 builder-deployed dex names whose isolated clearinghouse/
+    /// openOrders/userFills should be polled alongside the canonical dex.
+    hip3_dexes: Vec<String>,
 }
 
 impl HyperLiquidPrivateReader {
@@ -27,6 +31,7 @@ impl HyperLiquidPrivateReader {
         changes_tx: ChangesTx,
         account_address: Address,
         instrument_mapping: Mapping,
+        hip3_dexes: Vec<String>,
     ) -> Self {
         Self {
             client: HttpClient::default(),
@@ -34,6 +39,7 @@ impl HyperLiquidPrivateReader {
             changes_tx,
             account_address,
             mapping: instrument_mapping,
+            hip3_dexes,
         }
     }
 
@@ -46,16 +52,45 @@ impl HyperLiquidPrivateReader {
         }
         Ok(())
     }
+
+    /// HIP-3 dexes keep their USDC in isolated clearinghouses. Using the
+    /// plain "USDC" key for every dex would make them overwrite each other
+    /// on every poll, so we namespace each balance by the dex.
+    fn hip3_usdc_symbol(dex: &str) -> Symbol {
+        Symbol::from(format!("usdc@{dex}").as_str())
+    }
 }
 
 #[async_trait]
 impl ExchangePrivateReader for HyperLiquidPrivateReader {
     async fn fetch_open_orders(&self) -> Result<()> {
-        let results = self.client.open_orders(self.account_address).await?;
+        let mut actions: Vec<Action> = Vec::new();
 
-        let actions: Vec<_> = results
-            .into_iter()
-            .map(|o| {
+        // Canonical perp dex + each configured HIP-3 dex: each has its own
+        // order book, so we must ask per-dex. Spot accounts only have the
+        // canonical book.
+        let dexes: Vec<Option<&str>> = if self.account.market_type == MarketType::Perp {
+            iter::once(None)
+                .chain(self.hip3_dexes.iter().map(|d| Some(d.as_str())))
+                .collect()
+        } else {
+            vec![None]
+        };
+
+        for dex in dexes {
+            let results = match self
+                .client
+                .open_orders_for_dex(self.account_address, dex)
+                .await
+            {
+                Ok(results) => results,
+                Err(err) => {
+                    warn!(?err, dex = ?dex, "open_orders fetch failed");
+                    continue;
+                }
+            };
+
+            for o in results {
                 let key = BookKey {
                     account: self.account.clone(),
                     instrument: o.coin.clone(),
@@ -72,9 +107,9 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                     original_size: size,
                     is_snapshot: false,
                 };
-                Action::SetOpenOrder(key, o.oid.to_string(), open_order)
-            })
-            .collect();
+                actions.push(Action::SetOpenOrder(key, o.oid.to_string(), open_order));
+            }
+        }
 
         send_changes(&self.changes_tx, actions);
 
@@ -110,31 +145,83 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
 
             Ok(balances)
         } else {
-            let result = self.client.user_state(self.account_address).await?;
-
             let usdc = "USDC".into();
-            let symbol = self
+            let canonical_symbol = self
                 .mapping
                 .map_symbol(&self.account.venue, &usdc)
                 .cloned()
                 .unwrap_or_else(|_| "usdc".into());
 
-            let key = BalanceKey {
-                symbol,
-                account: self.account.clone(),
-            };
+            let mut balances: Vec<(BalanceKey, Decimal)> = Vec::new();
 
-            Ok(vec![(key, result.withdrawable)])
+            // Canonical perp dex.
+            match self
+                .client
+                .user_state_for_dex(self.account_address, None)
+                .await
+            {
+                Ok(result) => {
+                    balances.push((
+                        BalanceKey {
+                            symbol: canonical_symbol,
+                            account: self.account.clone(),
+                        },
+                        result.withdrawable,
+                    ));
+                }
+                Err(err) => warn!(?err, "canonical clearinghouseState fetch failed"),
+            }
+
+            // Each HIP-3 dex has its own isolated USDC balance; namespace
+            // them so they don't overwrite the canonical entry or each
+            // other.
+            for dex in &self.hip3_dexes {
+                match self
+                    .client
+                    .user_state_for_dex(self.account_address, Some(dex))
+                    .await
+                {
+                    Ok(result) => {
+                        balances.push((
+                            BalanceKey {
+                                symbol: Self::hip3_usdc_symbol(dex),
+                                account: self.account.clone(),
+                            },
+                            result.withdrawable,
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(?err, %dex, "hip3 clearinghouseState fetch failed")
+                    }
+                }
+            }
+
+            Ok(balances)
         }
     }
 
     async fn fetch_trades(&self) -> Result<Vec<(BookKey, Trade)>> {
-        let trades = self.client.trades(self.account_address).await?;
-
         let time = Utc::now();
-        let trades: Vec<_> = trades
-            .into_iter()
-            .filter_map(|trade| {
+        let mut out: Vec<(BookKey, Trade)> = Vec::new();
+
+        let dexes: Vec<Option<&str>> = if self.account.market_type == MarketType::Perp {
+            iter::once(None)
+                .chain(self.hip3_dexes.iter().map(|d| Some(d.as_str())))
+                .collect()
+        } else {
+            vec![None]
+        };
+
+        for dex in dexes {
+            let trades = match self.client.trades_for_dex(self.account_address, dex).await {
+                Ok(t) => t,
+                Err(err) => {
+                    warn!(?err, dex = ?dex, "userFills fetch failed");
+                    continue;
+                }
+            };
+
+            for trade in trades {
                 let instrument = self
                     .mapping
                     .map_instrument(&self.account.venue, &trade.coin)
@@ -149,48 +236,58 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                     instrument: trade.coin.clone(),
                 };
 
-                if instrument.market_type == self.account.market_type {
-                    if self.account.market_type == MarketType::Spot {
-                        matches!(trade.dir, Direction::Buy | Direction::Sell).then(|| {
-                            (
-                                book_key,
-                                trade.to_engine_trade(&instrument, self.account.clone(), time),
-                            )
-                        })
-                    } else {
-                        (!matches!(trade.dir, Direction::Buy | Direction::Sell)).then(|| {
-                            (
-                                book_key,
-                                trade.to_engine_trade(&instrument, self.account.clone(), time),
-                            )
-                        })
-                    }
-                } else {
-                    None
+                if instrument.market_type != self.account.market_type {
+                    continue;
                 }
-            })
-            .collect();
 
-        Ok(trades)
+                let keep = if self.account.market_type == MarketType::Spot {
+                    matches!(trade.dir, Direction::Buy | Direction::Sell)
+                } else {
+                    !matches!(trade.dir, Direction::Buy | Direction::Sell)
+                };
+
+                if keep {
+                    out.push((
+                        book_key,
+                        trade.to_engine_trade(&instrument, self.account.clone(), time),
+                    ));
+                }
+            }
+        }
+
+        Ok(out)
     }
+
     async fn fetch_positions(&self) -> Result<()> {
         if self.account.market_type == MarketType::Spot {
             return Ok(());
         }
 
-        let result = self.client.user_state(self.account_address).await?;
+        let mut actions: Vec<Action> = Vec::new();
 
-        let actions: Vec<_> = result
-            .asset_positions
-            .into_iter()
-            .map(|pos| {
+        // `asset_positions` is keyed by the HIP-3 dex-prefixed coin name,
+        // so positions across dexes never collide.
+        for dex in iter::once(None).chain(self.hip3_dexes.iter().map(|d| Some(d.as_str()))) {
+            let result = match self
+                .client
+                .user_state_for_dex(self.account_address, dex)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(?err, dex = ?dex, "clearinghouseState fetch failed (positions)");
+                    continue;
+                }
+            };
+
+            for pos in result.asset_positions {
                 let key = BookKey {
                     account: self.account.clone(),
                     instrument: pos.position.coin.clone(),
                 };
-                Action::SetPerpPosition(key, pos.position.szi)
-            })
-            .collect();
+                actions.push(Action::SetPerpPosition(key, pos.position.szi));
+            }
+        }
 
         send_changes(&self.changes_tx, actions);
 
@@ -231,7 +328,7 @@ marketType = "spot"
             toml::from_str(toml_str).expect("should deserialize InstrumentMapping from TOML");
         let mapping = Mapping::new(mapping);
 
-        let client = HyperLiquidPrivateReader::new(account, tx, addr, mapping);
+        let client = HyperLiquidPrivateReader::new(account, tx, addr, mapping, Vec::new());
 
         let trades = client.fetch_trades().await.unwrap();
 
@@ -263,7 +360,7 @@ marketType = "spot"
             toml::from_str(toml_str).expect("should deserialize InstrumentMapping from TOML");
         let mapping = Mapping::new(mapping);
 
-        let client = HyperLiquidPrivateReader::new(account, tx, addr, mapping);
+        let client = HyperLiquidPrivateReader::new(account, tx, addr, mapping, Vec::new());
 
         let balances = client.fetch_balances().await.unwrap();
 

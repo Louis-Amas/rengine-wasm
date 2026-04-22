@@ -31,6 +31,7 @@ impl HyperLiquidPrivate {
         mappings: Mapping,
         asset_index: HyperliquidAssetIndex,
         changes_tx: ChangesTx,
+        hip3_dexes: Vec<String>,
     ) -> Self {
         let trading_address = config.trading_account.signer.address();
         info!("new hyperliquid {account} with trading address {trading_address}");
@@ -40,14 +41,28 @@ impl HyperLiquidPrivate {
 
         let (incoming_msgs_tx, incoming_msgs_rx) = mpsc::unbounded_channel();
 
-        let subs = vec![
+        // Subscribe per-dex: HIP-3 dexes emit order/user events on their
+        // own WS channels, and canonical subscriptions don't cover them.
+        let mut subs = vec![
             Subscription::UserEvents {
                 user: trading_address,
+                dex: None,
             },
             Subscription::OrderUpdates {
                 user: trading_address,
+                dex: None,
             },
         ];
+        for dex in &hip3_dexes {
+            subs.push(Subscription::UserEvents {
+                user: trading_address,
+                dex: Some(dex.clone()),
+            });
+            subs.push(Subscription::OrderUpdates {
+                user: trading_address,
+                dex: Some(dex.clone()),
+            });
+        }
 
         let (reconnect_tx, reconnect_rx) = broadcast::channel::<()>(1);
         let ws_client = WsClient::new(
@@ -69,6 +84,7 @@ impl HyperLiquidPrivate {
             changes_tx.clone(),
             config.account_address,
             mappings.clone(),
+            hip3_dexes.clone(),
         );
         let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(reconnect_rx));
 
@@ -77,6 +93,7 @@ impl HyperLiquidPrivate {
             changes_tx,
             config.account_address,
             mappings.clone(),
+            hip3_dexes,
         );
 
         let exchange = HyperLiquidPerp::new(

@@ -30,12 +30,27 @@ use tracing::{error, info, warn};
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Subscription {
     // AllMids,
-    Trades { coin: Symbol },
-    L2Book { coin: Symbol },
-    UserEvents { user: Address },
+    Trades {
+        coin: Symbol,
+    },
+    L2Book {
+        coin: Symbol,
+    },
+    UserEvents {
+        user: Address,
+        /// HIP-3 builder-deployed dexes emit user events on their own
+        /// channel. `None` subscribes the canonical dex. Flattens out of
+        /// the JSON when absent so canonical subscriptions stay unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
     // UserFills { user: Address },
     // Candle { coin: String, interval: String },
-    OrderUpdates { user: Address },
+    OrderUpdates {
+        user: Address,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
     // UserFundings { user: Address },
     // UserNonFundingLedgerUpdates { user: Address },
     // Notification { user: Address },
@@ -429,6 +444,7 @@ mod test {
     fn test_serialize_subscription_user() {
         let sub = Subscription::UserEvents {
             user: address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6"),
+            dex: None,
         };
 
         let sub_str = serde_json::to_string(&sub).unwrap();
@@ -440,6 +456,21 @@ mod test {
         let sub_str = serde_json::to_string(&sub).unwrap();
 
         println!("{sub_str}");
+    }
+
+    #[test]
+    fn test_serialize_subscription_user_hip3_dex() {
+        let sub = Subscription::OrderUpdates {
+            user: address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6"),
+            dex: Some("xyz".to_string()),
+        };
+
+        let sub_str = serde_json::to_string(&sub).unwrap();
+
+        assert_eq!(
+            sub_str,
+            r#"{"type":"orderUpdates","user":"0xa6f1ef0733fc462627f280053040f5f47d7fa0c6","dex":"xyz"}"#
+        );
     }
 
     #[test]

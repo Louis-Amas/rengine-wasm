@@ -287,6 +287,8 @@ pub(crate) enum InfoRequest {
     #[serde(rename = "clearinghouseState")]
     UserState {
         user: Address,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
     },
     #[serde(rename = "batchClearinghouseStates")]
     UserStates {
@@ -301,6 +303,8 @@ pub(crate) enum InfoRequest {
     },
     OpenOrders {
         user: Address,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
     },
     OrderStatus {
         user: Address,
@@ -319,6 +323,8 @@ pub(crate) enum InfoRequest {
     AllMids,
     UserFills {
         user: Address,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     FundingHistory {
@@ -389,13 +395,33 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn open_orders(&self, address: Address) -> Result<Vec<OpenOrdersResponse>> {
-        let input = InfoRequest::OpenOrders { user: address };
+    /// Open orders scoped to a specific perp dex. `None` hits the canonical
+    /// dex; `Some(name)` hits a HIP-3 builder-deployed dex, whose open
+    /// orders are segregated from the canonical book.
+    pub(crate) async fn open_orders_for_dex(
+        &self,
+        address: Address,
+        dex: Option<&str>,
+    ) -> Result<Vec<OpenOrdersResponse>> {
+        let input = InfoRequest::OpenOrders {
+            user: address,
+            dex: dex.map(str::to_string),
+        };
         self.send_info_request(input).await
     }
 
-    pub(crate) async fn user_state(&self, address: Address) -> Result<UserStateResponse> {
-        let input = InfoRequest::UserState { user: address };
+    /// Clearinghouse state scoped to a specific perp dex. HIP-3
+    /// builder-deployed dexes have their own isolated margin/positions —
+    /// the canonical `clearinghouseState` response does not include them.
+    pub(crate) async fn user_state_for_dex(
+        &self,
+        address: Address,
+        dex: Option<&str>,
+    ) -> Result<UserStateResponse> {
+        let input = InfoRequest::UserState {
+            user: address,
+            dex: dex.map(str::to_string),
+        };
         self.send_info_request(input).await
     }
 
@@ -412,8 +438,17 @@ impl HttpClient {
         self.send_info_request(input).await
     }
 
-    pub(crate) async fn trades(&self, address: Address) -> Result<Vec<Trade>> {
-        let input = InfoRequest::UserFills { user: address };
+    /// User fills scoped to a specific perp dex. HIP-3 dexes have their
+    /// own fill stream — canonical `userFills` does not include them.
+    pub(crate) async fn trades_for_dex(
+        &self,
+        address: Address,
+        dex: Option<&str>,
+    ) -> Result<Vec<Trade>> {
+        let input = InfoRequest::UserFills {
+            user: address,
+            dex: dex.map(str::to_string),
+        };
 
         let trades = self.send_info_request::<Vec<Trade>>(input).await?;
 
@@ -640,7 +675,7 @@ mod test {
         let client = HttpClient::default();
 
         let addr = address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6");
-        let result = client.open_orders(addr).await.unwrap();
+        let result = client.open_orders_for_dex(addr, None).await.unwrap();
 
         println!("{result:?}");
     }
@@ -651,7 +686,7 @@ mod test {
         let client = HttpClient::default();
 
         let addr = address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6");
-        let result = client.user_state(addr).await.unwrap();
+        let result = client.user_state_for_dex(addr, None).await.unwrap();
 
         println!("{result:?}");
     }
@@ -684,7 +719,7 @@ mod test {
         let client = HttpClient::default();
 
         let addr = address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6");
-        let result = client.trades(addr).await.unwrap();
+        let result = client.trades_for_dex(addr, None).await.unwrap();
 
         println!("{result:?}");
     }
