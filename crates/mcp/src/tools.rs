@@ -38,6 +38,16 @@ fn parse_market_type(s: &str) -> Result<MarketType, String> {
     MarketType::from_str(s).map_err(|e| format!("invalid market_type: {e}"))
 }
 
+/// Case-insensitive token match for instrument filtering. Splits on `/` and
+/// `-`, matches if any token equals the needle. So `"eth"` matches
+/// `"ETH/USDC-perp"` but not `"WETH/USDC-perp"` (whose tokens are `WETH`,
+/// `USDC`, `perp`).
+fn instrument_token_match(instrument: &str, needle: &str) -> bool {
+    instrument
+        .split(['/', '-'])
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
+}
+
 /// Validate that `account` is registered with the engine by checking the
 /// balances snapshot (every registered account has at least one balance
 /// entry). Returns an error listing the known accounts when not found, so
@@ -146,18 +156,12 @@ async fn build_and_decode(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct FilterByVenueSymbol {
-    /// Filter by venue name (e.g. "hyperliquid", "binance")
-    venue: Option<String>,
-    /// Filter by symbol (e.g. "eth", "usdc")
-    symbol: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FilterByVenueInstrument {
-    /// Filter by venue name
+    /// Filter by venue name (case-insensitive exact match, e.g. "hyperliquid").
     venue: Option<String>,
-    /// Filter by instrument (e.g. "eth/usdc-spot")
+    /// Filter by instrument token (case-insensitive). Matches if the token
+    /// appears as a full `/`- or `-`-delimited segment of the instrument.
+    /// So "eth" matches "ETH/USDC-perp" but not "WETH/USDC-perp".
     instrument: Option<String>,
 }
 
@@ -467,58 +471,32 @@ impl McpState {
             .map_err(|e| format!("serialization error: {e}"))
     }
 
-    #[tool(description = "Get account balances. Optionally filter by venue and/or symbol.")]
-    async fn get_balances(
-        &self,
-        Parameters(params): Parameters<FilterByVenueSymbol>,
-    ) -> Result<String, String> {
+    #[tool(description = "Get all account balances (one entry per account+symbol).")]
+    async fn get_balances(&self) -> Result<String, String> {
         let state = self.state.read();
-        let filtered: serde_json::Map<String, serde_json::Value> = state
+        let entries: serde_json::Map<String, serde_json::Value> = state
             .balances
             .iter()
-            .filter(|(key, _)| {
-                params
-                    .venue
-                    .as_ref()
-                    .is_none_or(|v| key.account.venue.as_str() == v)
-                    && params
-                        .symbol
-                        .as_ref()
-                        .is_none_or(|s| key.symbol.as_str() == s)
-            })
             .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
             .collect();
 
-        Ok(json_text(serde_json::Value::Object(filtered)))
+        Ok(json_text(serde_json::Value::Object(entries)))
     }
 
-    #[tool(description = "Get open positions. Optionally filter by venue and/or instrument.")]
-    async fn get_positions(
-        &self,
-        Parameters(params): Parameters<FilterByVenueInstrument>,
-    ) -> Result<String, String> {
+    #[tool(description = "Get all open positions (one entry per account+instrument).")]
+    async fn get_positions(&self) -> Result<String, String> {
         let state = self.state.read();
-        let filtered: serde_json::Map<String, serde_json::Value> = state
+        let entries: serde_json::Map<String, serde_json::Value> = state
             .positions
             .iter()
-            .filter(|(key, _)| {
-                params
-                    .venue
-                    .as_ref()
-                    .is_none_or(|v| key.account.venue.as_str() == v)
-                    && params
-                        .instrument
-                        .as_ref()
-                        .is_none_or(|i| key.instrument.as_str() == i)
-            })
             .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
             .collect();
 
-        Ok(json_text(serde_json::Value::Object(filtered)))
+        Ok(json_text(serde_json::Value::Object(entries)))
     }
 
     #[tool(
-        description = "Get top-of-book (best bid/ask) for instruments. Optionally filter by venue and/or instrument."
+        description = "Get top-of-book (best bid/ask) for instruments. Optionally filter by venue (case-insensitive exact) and/or instrument (case-insensitive token match: \"eth\" matches \"ETH/USDC-perp\" but not \"WETH/USDC-perp\")."
     )]
     async fn get_order_book(
         &self,
@@ -529,11 +507,14 @@ impl McpState {
             .book
             .iter()
             .filter(|(key, _)| {
-                params.venue.as_ref().is_none_or(|v| key.venue.as_str() == v)
+                params
+                    .venue
+                    .as_ref()
+                    .is_none_or(|v| key.venue.as_str().eq_ignore_ascii_case(v))
                     && params
                         .instrument
                         .as_ref()
-                        .is_none_or(|i| key.instrument.as_str() == i)
+                        .is_none_or(|i| instrument_token_match(key.instrument.as_str(), i))
             })
             .map(|(key, book)| {
                 serde_json::json!({
@@ -548,32 +529,19 @@ impl McpState {
         Ok(json_text(serde_json::json!(entries)))
     }
 
-    #[tool(description = "Get open orders. Optionally filter by venue and/or instrument.")]
-    async fn get_open_orders(
-        &self,
-        Parameters(params): Parameters<FilterByVenueInstrument>,
-    ) -> Result<String, String> {
+    #[tool(description = "Get all open orders (one entry per account+instrument).")]
+    async fn get_open_orders(&self) -> Result<String, String> {
         let state = self.state.read();
-        let filtered: serde_json::Map<String, serde_json::Value> = state
+        let entries: serde_json::Map<String, serde_json::Value> = state
             .open_orders
             .iter()
-            .filter(|(key, _)| {
-                params
-                    .venue
-                    .as_ref()
-                    .is_none_or(|v| key.account.venue.as_str() == v)
-                    && params
-                        .instrument
-                        .as_ref()
-                        .is_none_or(|i| key.instrument.as_str() == i)
-            })
             .map(|(k, orders)| {
                 let orders_json = serde_json::to_value(orders).unwrap_or_default();
                 (k.to_string(), orders_json)
             })
             .collect();
 
-        Ok(json_text(serde_json::Value::Object(filtered)))
+        Ok(json_text(serde_json::Value::Object(entries)))
     }
 
     #[tool(description = "Get indicator values. Optionally filter by key prefix.")]
@@ -624,7 +592,7 @@ impl McpState {
     }
 
     #[tool(
-        description = "Get market specifications (size/price decimals, increments, limits). Optionally filter by venue and/or instrument. Prefer `get_market_spec` if you already know the exact venue+instrument — this tool scans the full map."
+        description = "Get market specifications (size/price decimals, increments, limits). Optionally filter by venue (case-insensitive exact) and/or instrument (case-insensitive token match: \"eth\" matches \"ETH/USDC-perp\" but not \"WETH/USDC-perp\"). Prefer `get_market_spec` if you already know the exact venue+instrument — this tool scans the full map."
     )]
     async fn get_market_specs(
         &self,
@@ -638,11 +606,11 @@ impl McpState {
                 params
                     .venue
                     .as_ref()
-                    .is_none_or(|v| key.venue.as_str() == v)
+                    .is_none_or(|v| key.venue.as_str().eq_ignore_ascii_case(v))
                     && params
                         .instrument
                         .as_ref()
-                        .is_none_or(|i| key.instrument.as_str() == i)
+                        .is_none_or(|i| instrument_token_match(key.instrument.as_str(), i))
             })
             .map(|(key, spec)| {
                 let mut val = serde_json::to_value(spec).unwrap_or_default();

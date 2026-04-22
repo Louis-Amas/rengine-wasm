@@ -431,7 +431,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
 
     let balances = h
         .client
-        .call_tool_json("get_balances", json!({ "venue": "mock", "symbol": "USD" }))
+        .call_tool_json("get_balances", json!({}))
         .await?;
     assert_object(&balances, "get_balances")?;
     // The trader's USD balance is snapshotted from the mock on subscribe.
@@ -447,7 +447,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await?;
     let balances = h
         .client
-        .call_tool_json("get_balances", json!({ "venue": "mock", "symbol": "USD" }))
+        .call_tool_json("get_balances", json!({}))
         .await?;
     let balances_obj = balances.as_object().unwrap();
     assert!(
@@ -564,10 +564,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
 
     let open_after_post = h
         .client
-        .call_tool_json(
-            "get_open_orders",
-            json!({ "venue": "mock", "instrument": "BTC/USD-spot" }),
-        )
+        .call_tool_json("get_open_orders", json!({}))
         .await?;
     let open_after_post_obj = open_after_post
         .as_object()
