@@ -29,8 +29,8 @@ use rengine_types::{
         StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionRequest, ExecutionResult, Mapping, OpenOrder, OrderbookResults, PublicTrade,
-    PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
+    ExecutionRequest, ExecutionResult, Instrument, Mapping, OpenOrder, OrderbookResults,
+    PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -446,8 +446,34 @@ impl Engine {
         }
 
         self.reader_exchanges.stop_public_venue(&venue);
-        self.spawn_public_reader(venue, reader).await;
+        self.spawn_public_reader(venue.clone(), reader).await;
+        self.purge_unsubscribed_state(&venue, &markets);
         Ok(())
+    }
+
+    /// Drop `State` entries (top books, market specs) for markets on `venue`
+    /// that are no longer in the persisted selection. Without this, the UI
+    /// dropdown — which derives its instrument list from `state.book` keys —
+    /// keeps showing unselected markets with stale quotes after the reader
+    /// restart. The WS pump has already been aborted, so no new updates land
+    /// for these keys; we just remove the last-known values.
+    fn purge_unsubscribed_state(&self, venue: &Venue, markets: &[MarketSelectionDb]) {
+        let allowed: HashSet<Instrument> = markets
+            .iter()
+            .filter_map(|row| {
+                self.mappings
+                    .map_instrument(venue, &row.instrument)
+                    .ok()
+                    .map(|d| d.key())
+            })
+            .collect();
+        let mut state = self.state.write();
+        state
+            .book
+            .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
+        state
+            .market_specs
+            .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
     }
 
     /// Read the current persisted selection for `venue` straight from the DB.
