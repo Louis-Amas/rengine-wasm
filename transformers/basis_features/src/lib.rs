@@ -41,7 +41,7 @@ use rengine_types::{ExecutionRequest, StateUpdateKey, StrategyConfiguration};
 use rust_decimal::{Decimal, MathematicalOps};
 use rust_decimal_macros::dec;
 use std::{collections::HashSet, time::Duration};
-use strategy_api::{export, get_book, get_indicator, impl_guest_from_unsafe_plugin, UnsafePlugin};
+use strategy_api::{export, get_book, get_indicator, impl_guest_from_plugin, Plugin};
 
 struct BasisFeatures;
 
@@ -135,8 +135,6 @@ pub struct PairState {
     pub funding_rate: Decimal,
 }
 
-// SAFETY: PairState is repr(C), Copy, all Decimal fields
-unsafe impl strategy_api::Pod for PairState {}
 
 /// State for a cross-venue spread (e.g., ETH HL perp vs Binance perp).
 ///
@@ -158,8 +156,6 @@ pub struct CrossVenueState {
     pub spread_zscore: Decimal,
 }
 
-// SAFETY: CrossVenueState is repr(C), Copy, all Decimal fields
-unsafe impl strategy_api::Pod for CrossVenueState {}
 
 /// State for cross-asset (BTC vs ETH) correlation and funding deltas.
 ///
@@ -191,8 +187,6 @@ pub struct CrossAssetState {
     pub prev_btc_mid: Decimal,
 }
 
-// SAFETY: CrossAssetState is repr(C), Copy, all Decimal fields
-unsafe impl strategy_api::Pod for CrossAssetState {}
 
 /// Top-level state for the basis_features transformer.
 #[repr(C)]
@@ -206,14 +200,12 @@ pub struct State {
     pub cross_asset: CrossAssetState,
 }
 
-// SAFETY: State is repr(C), Copy, all fields are Pod
-unsafe impl strategy_api::Pod for State {}
 
 // ---------------------------------------------------------------------------
 // Plugin implementation
 // ---------------------------------------------------------------------------
 
-impl UnsafePlugin for BasisFeatures {
+impl Plugin for BasisFeatures {
     type Config = ();
     type State = State;
 
@@ -402,6 +394,6 @@ fn process_cross_asset(
     state.btc_funding_delta = btc_hl_funding - btc_bn_funding;
 }
 
-impl_guest_from_unsafe_plugin!(BasisFeatures, "basis_features");
+impl_guest_from_plugin!(BasisFeatures, "basis_features");
 
 export!(BasisFeatures with_types_in strategy_api::bindings);

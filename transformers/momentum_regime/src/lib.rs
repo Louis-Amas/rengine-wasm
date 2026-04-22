@@ -186,8 +186,8 @@ impl Plugin for MomentumRegime {
 
     fn execute(
         config: &Self::Config,
-        mut state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         if state.markets.len() != config.markets.len() {
             state
                 .markets
@@ -203,7 +203,7 @@ impl Plugin for MomentumRegime {
             requests.extend(momentum.indicators_with_market(&mid));
         }
 
-        Ok((state, requests))
+        Ok(requests)
     }
 }
 

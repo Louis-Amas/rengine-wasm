@@ -1,4 +1,3 @@
-use anyhow::Result;
 use rengine_types::{
     BookKey, ClientOrderId, ExecutionRequest, ExecutionType, OrderActions, OrderInfo,
     OrderReference, Side, StateUpdateKey, StrategyConfiguration, TimeInForce,
@@ -11,7 +10,7 @@ use strategy_api::{
 
 struct ClientOrderIdStrategy;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 impl Plugin for ClientOrderIdStrategy {
@@ -31,8 +30,8 @@ impl Plugin for ClientOrderIdStrategy {
 
     fn execute(
         _config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         let venue_book_key = "hyperliquid|eth/usdc-perp";
         let book = get_book(venue_book_key)?;
 
@@ -72,7 +71,7 @@ impl Plugin for ClientOrderIdStrategy {
                 cancels,
                 ExecutionType::Unmanaged,
             )));
-            return Ok((state, vec![cancel]));
+            return Ok(vec![cancel]);
         }
 
         trace!("No existing orders with cloids, placing new orders");
@@ -111,7 +110,7 @@ impl Plugin for ClientOrderIdStrategy {
             ExecutionType::Unmanaged,
         )));
 
-        Ok((state, vec![post]))
+        Ok(vec![post])
     }
 }
 

@@ -2,7 +2,6 @@ use alloy::{
     primitives::{address, Address, U256},
     sol_types::{SolCall, SolValue},
 };
-use anyhow::Result;
 use evm_types::{erc20::ERC20Mock, EvmTxRequest};
 use rengine_types::{EvmAccount, ExecutionRequest, StateUpdateKey, StrategyConfiguration, Venue};
 use std::{collections::HashSet, time::Duration};
@@ -10,7 +9,7 @@ use strategy_api::{bindings::export, impl_guest_from_plugin, Plugin};
 
 struct MyPlugin;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 impl Plugin for MyPlugin {
@@ -30,8 +29,8 @@ impl Plugin for MyPlugin {
 
     fn execute(
         _config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         let venue: Venue = "anvil".into();
         let account = EvmAccount {
             venue,
@@ -69,13 +68,10 @@ impl Plugin for MyPlugin {
         };
         let transfer_data = transfer_tx_request.abi_encode();
 
-        Ok((
-            state,
-            vec![
-                ExecutionRequest::EvmTx((account.clone(), data.into())),
-                ExecutionRequest::EvmTx((account, transfer_data.into())),
-            ],
-        ))
+        Ok(vec![
+            ExecutionRequest::EvmTx((account.clone(), data.into())),
+            ExecutionRequest::EvmTx((account, transfer_data.into())),
+        ])
     }
 }
 

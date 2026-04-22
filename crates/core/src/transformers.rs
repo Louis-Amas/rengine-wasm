@@ -42,9 +42,12 @@ struct TransformerWrapper {
     next_utc_execution: Option<DateTime<Utc>>,
     cooldown: Option<Duration>,
     last_execution: Option<Instant>,
-    state: Vec<u8>,
     latency_ids: LatencyIds,
     source: Option<String>,
+    /// Raw wasm bytes — kept so `update_config` can re-instantiate the
+    /// component, which is the only way to reset plugin state now that
+    /// state lives inside the component's linear memory.
+    wasm: Vec<u8>,
     #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
     config_toml: String,
 }
@@ -56,6 +59,7 @@ impl TransformerWrapper {
         config: StrategyConfiguration,
         enabled: bool,
         source: Option<String>,
+        wasm: Vec<u8>,
         config_toml: String,
     ) -> Self {
         let mut interval = None;
@@ -82,9 +86,9 @@ impl TransformerWrapper {
             next_utc_execution: None,
             cooldown: config.cooldown,
             last_execution: None,
-            state: Vec::new(),
             latency_ids: LatencyIds::new("transformer", id),
             source,
+            wasm,
             config_toml,
         }
     }
@@ -150,11 +154,9 @@ impl TransformerWrapper {
 
         if should_run {
             runtime
-                .execute(&self.strategy, &self.state, Some(&self.latency_ids))
-                .map(|(new_state, reqs)| {
-                    self.state = new_state;
+                .execute(&self.strategy, Some(&self.latency_ids))
+                .inspect(|_| {
                     self.last_execution = Some(now);
-                    reqs
                 })
         } else {
             Ok(Default::default())
@@ -223,6 +225,7 @@ impl TransformersHandler {
             config,
             enabled,
             source.clone(),
+            wasm.to_vec(),
             config_toml.clone(),
         );
 
@@ -270,11 +273,11 @@ impl TransformersHandler {
         Ok(())
     }
 
-    /// Hot-swap the config of a running transformer. Re-runs `init` on the
-    /// existing wasm instance with the new TOML so trigger keys / interval /
-    /// cooldown are picked up immediately. Transformer state is reset — the
-    /// plugin must rebuild any internal accumulators from scratch since the
-    /// markets list (and therefore the state's shape) may have changed.
+    /// Hot-swap the config of a running transformer. Re-instantiates the
+    /// component with the new TOML so trigger keys / interval / cooldown
+    /// are picked up immediately and the plugin's state (which now lives
+    /// in the component's linear memory) is rebuilt from scratch — the
+    /// markets list may have changed, so the state's shape may differ.
     pub async fn update_config(&self, id: TransformerId, config_toml: String) -> Result<()> {
         let mut lock = self.inner.write().await;
         let TransformersHandlerInner {
@@ -287,10 +290,12 @@ impl TransformersHandler {
             .get_mut(&id)
             .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
 
-        let config = runtime.subscriptions(&transformer.strategy, &config_toml)?;
+        let new_strategy = runtime.instantiate_strategy(&transformer.wasm)?;
+        let config = runtime.subscriptions(&new_strategy, &config_toml)?;
 
         db.set_transformer_config(&id, &config_toml).await?;
 
+        transformer.strategy = new_strategy;
         transformer.keys = config.triggers_keys.clone();
         transformer.cooldown = config.cooldown;
         transformer.interval = None;
@@ -305,7 +310,6 @@ impl TransformersHandler {
         transformer.next_execution = None;
         transformer.next_utc_execution = None;
         transformer.last_execution = None;
-        transformer.state.clear();
         transformer.config_toml = config_toml;
 
         Ok(())

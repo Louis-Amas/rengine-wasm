@@ -38,7 +38,6 @@ struct StrategyWrapper {
     next_utc_execution: Option<DateTime<Utc>>,
     cooldown: Option<Duration>,
     last_execution: Option<Instant>,
-    state: Vec<u8>,
     latency_ids: LatencyIds,
     source: Option<String>,
     #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
@@ -78,7 +77,6 @@ impl StrategyWrapper {
             next_utc_execution: None,
             cooldown: config.cooldown,
             last_execution: None,
-            state: Vec::new(),
             latency_ids: LatencyIds::new("strategy", id),
             source,
             config_toml,
@@ -146,11 +144,9 @@ impl StrategyWrapper {
 
         if should_run {
             runtime
-                .execute(&self.strategy, &self.state, Some(&self.latency_ids))
-                .map(|(new_state, reqs)| {
-                    self.state = new_state;
+                .execute(&self.strategy, Some(&self.latency_ids))
+                .inspect(|_| {
                     self.last_execution = Some(now);
-                    reqs
                 })
         } else {
             Ok(Default::default())

@@ -64,7 +64,7 @@ pub fn get_market_spec(key: &str) -> Result<MarketSpec, String> {
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
-pub fn trace(args: Arguments) {
+pub fn trace(args: Arguments<'_>) {
     bindings::trace(&args.to_string());
 }
 
@@ -76,70 +76,15 @@ macro_rules! trace {
     };
 }
 
+/// A plugin whose state lives in the component's own linear memory
+/// across `exec` calls. The host never sees — nor serialises — the
+/// state. The first call to `exec` lazily creates `State::default()`
+/// and subsequent calls receive the same instance by `&mut`.
 pub trait Plugin {
     type Config: serde::de::DeserializeOwned + Default + 'static;
-    type State: borsh::BorshSerialize + borsh::BorshDeserialize + Default;
+    type State: Default + 'static;
 
     fn init(config: &Self::Config) -> StrategyConfiguration;
-    fn execute(
-        config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String>;
-}
-
-/// Marker trait for types that can be safely transmuted from/to raw bytes.
-///
-/// # Safety
-/// Implementors must ensure:
-/// - The type is `#[repr(C)]` or `#[repr(transparent)]`
-/// - The type has no padding bytes (or padding is always zero-initialized)
-/// - The type contains no heap allocations (no Vec, String, Box, etc.)
-/// - The type contains no references or raw pointers
-/// - All bit patterns are valid for the type
-pub unsafe trait Pod: Default + 'static {}
-
-// With the "c-repr" feature enabled for rust_decimal, Decimal is #[repr(C)]
-// and can be safely used as a Pod type for zero-copy operations.
-// SAFETY: Decimal with c-repr feature is repr(C), 16 bytes, no heap allocations
-unsafe impl Pod for Decimal {}
-
-/// Zero-copy cast from bytes to a Pod type reference
-///
-/// # Safety
-/// - The byte slice must be properly aligned for T
-/// - The byte slice must have exactly size_of::<T>() bytes
-#[inline(always)]
-pub unsafe fn from_bytes<T: Pod>(bytes: &[u8]) -> &T {
-    debug_assert_eq!(bytes.len(), std::mem::size_of::<T>());
-    debug_assert_eq!(bytes.as_ptr() as usize % std::mem::align_of::<T>(), 0);
-    &*(bytes.as_ptr() as *const T)
-}
-
-/// Zero-copy cast from bytes to a mutable Pod type reference
-///
-/// # Safety
-/// - The byte slice must be properly aligned for T
-/// - The byte slice must have exactly size_of::<T>() bytes
-#[inline(always)]
-pub unsafe fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
-    debug_assert_eq!(bytes.len(), std::mem::size_of::<T>());
-    debug_assert_eq!(bytes.as_ptr() as usize % std::mem::align_of::<T>(), 0);
-    &mut *(bytes.as_mut_ptr() as *mut T)
-}
-
-/// Zero-copy cast from a Pod type to bytes
-#[inline(always)]
-pub fn as_bytes<T: Pod>(value: &T) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }
-}
-
-pub trait UnsafePlugin {
-    type Config: serde::de::DeserializeOwned + Default + 'static;
-    /// State must implement Pod (plain old data) for zero-copy transmutation
-    type State: Pod;
-
-    fn init(config: &Self::Config) -> StrategyConfiguration;
-    /// Execute with a mutable reference to the state - true zero-copy
     fn execute(
         config: &Self::Config,
         state: &mut Self::State,
@@ -157,91 +102,23 @@ pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
     }
 }
 
-#[macro_export]
-macro_rules! impl_guest_from_unsafe_plugin {
-    ($plugin_type:ty, $name:literal) => {
-        static __PLUGIN_CONFIG: std::sync::OnceLock<
-            <$plugin_type as $crate::UnsafePlugin>::Config,
-        > = std::sync::OnceLock::new();
-
-        impl $crate::bindings::Guest for $plugin_type {
-            fn init(config_toml: String) -> Vec<u8> {
-                let config = match $crate::parse_config::<
-                    <$plugin_type as $crate::UnsafePlugin>::Config,
-                >(&config_toml)
-                {
-                    Ok(c) => c,
-                    Err(err) => panic!(concat!($name, ": {}"), err),
-                };
-                let _ = __PLUGIN_CONFIG.set(config);
-                let config_ref = __PLUGIN_CONFIG.get().expect("config just set");
-                let keys = <$plugin_type as $crate::UnsafePlugin>::init(config_ref);
-                borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
-            }
-
-            fn exec(mut state: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
-                type State = <$plugin_type as $crate::UnsafePlugin>::State;
-                let config_ref = __PLUGIN_CONFIG
-                    .get()
-                    .ok_or_else(|| format!("{}: init() must be called before exec()", $name))?;
-
-                // If state is empty, allocate and initialize with default
-                if state.is_empty() {
-                    state = vec![0u8; std::mem::size_of::<State>()];
-                    // SAFETY: State implements Pod, zero-initialized is valid, we write default
-                    let state_ref: &mut State = unsafe { $crate::from_bytes_mut(&mut state) };
-                    *state_ref = State::default();
-                }
-
-                if state.len() != std::mem::size_of::<State>() {
-                    return Err(format!(
-                        "{}: state size mismatch: expected {}, got {}",
-                        $name,
-                        std::mem::size_of::<State>(),
-                        state.len()
-                    ));
-                }
-
-                // Check alignment - if not aligned, we need to copy (rare case)
-                let aligned = state.as_ptr() as usize % std::mem::align_of::<State>() == 0;
-
-                let requests = if aligned {
-                    // SAFETY: State implements Pod, alignment verified, size verified
-                    let state_ref: &mut State = unsafe { $crate::from_bytes_mut(&mut state) };
-                    <$plugin_type as $crate::UnsafePlugin>::execute(config_ref, state_ref)?
-                } else {
-                    // Fallback: reallocate with proper alignment (should be rare)
-                    let mut aligned_state: State =
-                        unsafe { std::ptr::read_unaligned(state.as_ptr() as *const State) };
-                    let requests = <$plugin_type as $crate::UnsafePlugin>::execute(
-                        config_ref,
-                        &mut aligned_state,
-                    )?;
-                    // Copy back
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            &aligned_state as *const State as *const u8,
-                            state.as_mut_ptr(),
-                            std::mem::size_of::<State>(),
-                        );
-                    }
-                    requests
-                };
-
-                Ok((
-                    state, // Return the same Vec, no allocation!
-                    borsh::to_vec(&requests).map_err(|err| err.to_string())?,
-                ))
-            }
-        }
-    };
-}
-
+/// Wire a `Plugin` implementation into the component `Guest` trait.
+///
+/// The plugin's `State` lives in a guest-side `thread_local!` and
+/// therefore resides in the component's linear memory for the
+/// lifetime of the instance. Each `exec` call borrows it mutably and
+/// passes it to `Plugin::execute`. WASI p2 components run
+/// single-threaded, so the `RefCell` borrow can never be contested.
 #[macro_export]
 macro_rules! impl_guest_from_plugin {
     ($plugin_type:ty, $name:literal) => {
         static __PLUGIN_CONFIG: std::sync::OnceLock<<$plugin_type as $crate::Plugin>::Config> =
             std::sync::OnceLock::new();
+
+        std::thread_local! {
+            static __PLUGIN_STATE: std::cell::RefCell<<$plugin_type as $crate::Plugin>::State> =
+                std::cell::RefCell::new(<<$plugin_type as $crate::Plugin>::State>::default());
+        }
 
         impl $crate::bindings::Guest for $plugin_type {
             fn init(config_toml: String) -> Vec<u8> {
@@ -257,36 +134,17 @@ macro_rules! impl_guest_from_plugin {
                 borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
             }
 
-            fn exec(state: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
+            fn exec() -> Result<Vec<u8>, String> {
                 let config_ref = __PLUGIN_CONFIG
                     .get()
                     .ok_or_else(|| format!("{}: init() must be called before exec()", $name))?;
-                let state = if state.is_empty() {
-                    <$plugin_type as $crate::Plugin>::State::default()
-                } else {
-                    let start = std::time::Instant::now();
-                    let result = borsh::from_slice(&state).map_err(|err| err.to_string())?;
-                    $crate::bindings::record_latency(
-                        concat!($name, "_state_deserialize"),
-                        start.elapsed().as_nanos() as u64,
-                    );
-                    result
-                };
 
-                let (new_state, requests) =
-                    <$plugin_type as $crate::Plugin>::execute(config_ref, state)?;
+                let requests = __PLUGIN_STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    <$plugin_type as $crate::Plugin>::execute(config_ref, &mut *state)
+                })?;
 
-                let start = std::time::Instant::now();
-                let serialized_state = borsh::to_vec(&new_state).map_err(|err| err.to_string())?;
-                $crate::bindings::record_latency(
-                    concat!($name, "_state_serialize"),
-                    start.elapsed().as_nanos() as u64,
-                );
-
-                Ok((
-                    serialized_state,
-                    borsh::to_vec(&requests).map_err(|err| err.to_string())?,
-                ))
+                borsh::to_vec(&requests).map_err(|err| err.to_string())
             }
         }
     };

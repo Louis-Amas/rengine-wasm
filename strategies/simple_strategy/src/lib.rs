@@ -1,10 +1,9 @@
-use anyhow::Result;
 use rengine_types::{ExecutionRequest, StrategyConfiguration};
 use strategy_api::{bindings::export, impl_guest_from_plugin, Plugin};
 
 struct MyPlugin;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 impl Plugin for MyPlugin {
@@ -20,9 +19,9 @@ impl Plugin for MyPlugin {
 
     fn execute(
         _config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
-        Ok((state, vec![ExecutionRequest::Nothing]))
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
+        Ok(vec![ExecutionRequest::Nothing])
     }
 }
 

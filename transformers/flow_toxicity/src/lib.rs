@@ -142,8 +142,8 @@ impl Plugin for FlowToxicity {
 
     fn execute(
         config: &Self::Config,
-        mut state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         if state.markets.len() != config.markets.len() {
             state
                 .markets
@@ -169,7 +169,7 @@ impl Plugin for FlowToxicity {
             requests.extend(flow_state.indicators_with_market(&mid));
         }
 
-        Ok((state, requests))
+        Ok(requests)
     }
 }
 

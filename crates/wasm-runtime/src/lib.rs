@@ -31,7 +31,7 @@ mod test {
 
         let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
         runtime.subscriptions(&strategy, "").unwrap();
-        runtime.execute(&strategy, &[], None).unwrap();
+        runtime.execute(&strategy, None).unwrap();
     }
 
     #[test]
@@ -48,9 +48,8 @@ mod test {
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
         let ExecutionRequest::Orderbook(OrderActions::BulkPost((venue, orders, _))) = runtime
-            .execute(&strategy, &[], None)
+            .execute(&strategy, None)
             .unwrap()
-            .1
             .requests
             .into_iter()
             .next()
@@ -67,6 +66,142 @@ mod test {
         assert_eq!(Side::Ask, order.side);
         assert_eq!(dec!(1), order.price);
         assert_eq!(dec!(15), order.size);
+    }
+
+    /// Verifies state lives in WASM linear memory across exec calls:
+    /// `test_strategy_state` increments a guest-side counter each call and
+    /// uses it as the client_order_id. Three sequential exec calls on the
+    /// same instance must yield 1, 2, 3.
+    #[test]
+    fn wasm_state_persists_across_exec_calls() {
+        let state: Arc<RwLock<State>> = Default::default();
+        let mut runtime = Runtime::new(state.clone()).unwrap();
+        let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&strategy, "").unwrap();
+
+        state.write().indicators.insert("test".into(), dec!(1));
+        state
+            .write()
+            .balances
+            .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
+
+        let mut counters = Vec::new();
+        for _ in 0..3 {
+            let ExecutionRequest::Orderbook(OrderActions::BulkPost((_, orders, _))) = runtime
+                .execute(&strategy, None)
+                .unwrap()
+                .requests
+                .into_iter()
+                .next()
+                .unwrap()
+            else {
+                panic!("wrong result");
+            };
+            let (_, order) = orders.into_iter().next().unwrap();
+            counters.push(
+                order
+                    .client_order_id
+                    .expect("client_order_id set")
+                    .to_string(),
+            );
+        }
+
+        assert_eq!(counters, vec!["1", "2", "3"]);
+    }
+
+    /// Reinstantiating the same wasm resets the linear memory — the counter
+    /// must start over from 1. This confirms that re-instantiation is the
+    /// way to reset plugin state under the new model.
+    #[test]
+    fn wasm_reinstantiation_resets_state() {
+        let state: Arc<RwLock<State>> = Default::default();
+        let mut runtime = Runtime::new(state.clone()).unwrap();
+
+        state.write().indicators.insert("test".into(), dec!(1));
+        state
+            .write()
+            .balances
+            .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
+
+        // First instance: advance counter to 3.
+        let first = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&first, "").unwrap();
+        for _ in 0..3 {
+            runtime.execute(&first, None).unwrap();
+        }
+
+        // Second instance: counter must restart at 1.
+        let second = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&second, "").unwrap();
+
+        let ExecutionRequest::Orderbook(OrderActions::BulkPost((_, orders, _))) = runtime
+            .execute(&second, None)
+            .unwrap()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap()
+        else {
+            panic!("wrong result");
+        };
+        let (_, order) = orders.into_iter().next().unwrap();
+        assert_eq!("1", order.client_order_id.unwrap().to_string());
+    }
+
+    /// Two instances of the same wasm must keep their linear memories
+    /// isolated — advancing one's counter does not affect the other.
+    #[test]
+    fn wasm_multiple_instances_isolated_state() {
+        let state: Arc<RwLock<State>> = Default::default();
+        let mut runtime = Runtime::new(state.clone()).unwrap();
+
+        state.write().indicators.insert("test".into(), dec!(1));
+        state
+            .write()
+            .balances
+            .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
+
+        let a = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&a, "").unwrap();
+        let b = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&b, "").unwrap();
+
+        // Advance A three times, B once.
+        for _ in 0..3 {
+            runtime.execute(&a, None).unwrap();
+        }
+        let b_order = {
+            let ExecutionRequest::Orderbook(OrderActions::BulkPost((_, orders, _))) = runtime
+                .execute(&b, None)
+                .unwrap()
+                .requests
+                .into_iter()
+                .next()
+                .unwrap()
+            else {
+                panic!("wrong result");
+            };
+            orders.into_iter().next().unwrap().1
+        };
+
+        // B's first call must see counter = 1, not 4.
+        assert_eq!("1", b_order.client_order_id.unwrap().to_string());
+
+        // A's next call must see counter = 4 (not 2).
+        let a_order = {
+            let ExecutionRequest::Orderbook(OrderActions::BulkPost((_, orders, _))) = runtime
+                .execute(&a, None)
+                .unwrap()
+                .requests
+                .into_iter()
+                .next()
+                .unwrap()
+            else {
+                panic!("wrong result");
+            };
+            orders.into_iter().next().unwrap().1
+        };
+        assert_eq!("4", a_order.client_order_id.unwrap().to_string());
     }
 
     const TEST_MULTICALL_BYTES: &[u8] =
