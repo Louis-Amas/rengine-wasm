@@ -162,7 +162,7 @@ async fn live_hyperliquid_discovery_matches_config_resolve() -> Result<()> {
     init_tracing();
 
     let venue: Venue = HL_VENUE.into();
-    let (direct, _index) = hyperliquid::discover_mapping(venue.clone()).await?;
+    let (direct, _index) = hyperliquid::discover_mapping(venue.clone(), &[]).await?;
 
     let mut config: Config = toml::from_str(CONFIG_TOML)?;
     config.resolve_mappings().await;

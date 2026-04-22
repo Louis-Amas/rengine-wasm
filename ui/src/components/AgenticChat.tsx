@@ -69,6 +69,7 @@ export function AgenticChat({ context, onClose }: AgenticChatProps) {
     setItems((prev) => {
       switch (ev.kind) {
         case "AssistantText": {
+          if (!ev.text) return prev;
           const id = assistantIdRef.current;
           if (id) {
             return prev.map((it) =>
@@ -244,14 +245,14 @@ function Item({ item }: { item: TurnItem }) {
     case "user":
       return (
         <div className="flex justify-end">
-          <div className="max-w-[85%] rounded-lg bg-brand-500/15 px-3 py-2 text-sm text-ink-high whitespace-pre-wrap">
+          <div className="max-w-[85%] min-w-0 rounded-lg bg-brand-500/15 px-3 py-2 text-sm text-ink-high whitespace-pre-wrap break-words">
             {item.text}
           </div>
         </div>
       );
     case "assistant":
       return (
-        <div className="max-w-[85%] rounded-lg border border-edge bg-bg-elevated px-3 py-2 text-sm text-ink-high whitespace-pre-wrap">
+        <div className="max-w-[85%] min-w-0 rounded-lg border border-edge bg-bg-elevated px-3 py-2 text-sm text-ink-high whitespace-pre-wrap break-words">
           {item.text || <span className="text-ink-dim">…</span>}
         </div>
       );
@@ -259,7 +260,7 @@ function Item({ item }: { item: TurnItem }) {
       return (
         <div
           className={clsx(
-            "max-w-[85%] rounded-md border px-3 py-2 font-mono text-[11px]",
+            "w-full min-w-0 max-w-[85%] rounded-md border px-3 py-2 font-mono text-[11px]",
             item.isError
               ? "border-bear/40 bg-bear/5"
               : "border-edge bg-bg-sunk",
@@ -269,18 +270,23 @@ function Item({ item }: { item: TurnItem }) {
             <span className="rounded bg-bg-elevated px-1.5 py-0.5 text-[10px] text-ink-muted">
               tool
             </span>
-            <span className="font-semibold text-ink-high">{item.name}</span>
+            <span className="truncate font-semibold text-ink-high">
+              {item.name}
+            </span>
             {item.result === undefined && (
-              <span className="text-ink-dim">· running…</span>
+              <span className="shrink-0 text-ink-dim">· running…</span>
             )}
           </div>
-          <div className="mt-1 truncate text-ink-muted" title={item.args}>
+          <div
+            className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-all text-ink-muted"
+            title={item.args}
+          >
             {item.args}
           </div>
           {item.result !== undefined && (
             <div
               className={clsx(
-                "mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap",
+                "mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-all",
                 item.isError ? "text-bear" : "text-ink-muted",
               )}
             >

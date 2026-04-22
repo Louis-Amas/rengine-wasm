@@ -144,10 +144,30 @@ pub(crate) struct PerpAssetCtx {
     pub prev_day_px: Decimal,
 }
 
-/// Response from Meta endpoint for perp markets
+/// Response from Meta endpoint for perp markets.
+///
+/// HIP-3 note: the same endpoint responds when a `dex` parameter is set;
+/// builder-deployed dexes carry extra per-asset fields (`marginTableId`,
+/// `marginMode`, `growthMode`, ...) that we intentionally ignore here —
+/// what a strategy needs to size an order is covered by [`PerpUniverseEntry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PerpMetaResponse {
     pub universe: Vec<PerpUniverseEntry>,
+}
+
+/// Entry from the `perpDexs` info endpoint. Index 0 is reserved for the
+/// canonical Hyperliquid perp dex and comes back as `null`; positive indices
+/// are HIP-3 builder-deployed dexes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PerpDex {
+    pub name: String,
+    #[serde(default)]
+    pub full_name: Option<String>,
+    #[serde(default)]
+    pub deployer: Option<String>,
+    #[serde(default)]
+    pub oracle_updater: Option<String>,
 }
 
 /// Combined perp meta and asset contexts
@@ -286,9 +306,16 @@ pub(crate) enum InfoRequest {
         user: Address,
         oid: u64,
     },
-    Meta,
+    Meta {
+        // `meta` with `dex = Some(name)` returns the universe of a HIP-3
+        // builder-deployed dex; omitting it (or `None`) hits the canonical
+        // Hyperliquid perp dex.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
     SpotMeta,
     SpotMetaAndAssetCtxs,
+    PerpDexs,
     AllMids,
     UserFills {
         user: Address,
@@ -339,6 +366,25 @@ impl HttpClient {
             .send_ok(&label)
             .await?
             .json::<T>()
+            .await
+            .map_err(Into::into)
+    }
+
+    /// POST a pre-built exchange payload to `/exchange`. Separated out so
+    /// ignored live tests can send signed orders without pulling in the
+    /// websocket executor.
+    #[cfg(test)]
+    pub(crate) async fn post_exchange(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{URL}/exchange");
+        self.client
+            .request(Method::POST, url)
+            .json(payload)
+            .send_ok("hyperliquid_exchange")
+            .await?
+            .json::<serde_json::Value>()
             .await
             .map_err(Into::into)
     }
@@ -396,7 +442,22 @@ impl HttpClient {
 
     /// Fetch perpetual market metadata including contract size decimals
     pub(crate) async fn perp_meta(&self) -> Result<PerpMetaResponse> {
-        let input = InfoRequest::Meta;
+        let input = InfoRequest::Meta { dex: None };
+        self.send_info_request(input).await
+    }
+
+    /// Fetch perpetual metadata for a HIP-3 builder-deployed dex.
+    pub(crate) async fn perp_meta_for_dex(&self, dex: &str) -> Result<PerpMetaResponse> {
+        let input = InfoRequest::Meta {
+            dex: Some(dex.to_string()),
+        };
+        self.send_info_request(input).await
+    }
+
+    /// List HIP-3 perp dexes. Position 0 is the canonical dex (returned as
+    /// `None`); subsequent positions are builder-deployed dexes.
+    pub(crate) async fn perp_dexs(&self) -> Result<Vec<Option<PerpDex>>> {
+        let input = InfoRequest::PerpDexs;
         self.send_info_request(input).await
     }
 
@@ -451,6 +512,42 @@ impl HttpClient {
             .ok_or_else(|| anyhow!("couldn't find token for spot market {}", symbol))?;
 
         Ok(market_spec_from_spot(market, token))
+    }
+
+    /// Resolve a HIP-3 builder-deployed dex name to its `perp_dex_index`.
+    ///
+    /// The index comes from the ordering of [`HttpClient::perp_dexs`]; the
+    /// canonical dex occupies position 0, so a valid HIP-3 index is always
+    /// `>= 1`.
+    pub(crate) async fn hip3_perp_dex_index(&self, dex: &str) -> Result<u32> {
+        let dexes = self.perp_dexs().await?;
+        for (idx, entry) in dexes.iter().enumerate() {
+            if let Some(d) = entry {
+                if d.name == dex {
+                    return Ok(idx as u32);
+                }
+            }
+        }
+        Err(anyhow!("hip3 perp dex '{}' not found", dex))
+    }
+
+    /// All market specs for a HIP-3 builder-deployed dex, keyed by the
+    /// `dex:coin` symbol form that Hyperliquid uses everywhere else (fills,
+    /// positions) for HIP-3 assets. The meta endpoint already returns names
+    /// in that qualified form, so we use `entry.name` verbatim.
+    pub(crate) async fn hip3_market_specs(
+        &self,
+        dex: &str,
+    ) -> Result<Vec<(Symbol, MarketSpec)>> {
+        let meta = self.perp_meta_for_dex(dex).await?;
+        Ok(meta
+            .universe
+            .iter()
+            .map(|entry| {
+                let spec = market_spec_from_perp(entry);
+                (entry.name.clone(), spec)
+            })
+            .collect())
     }
 
     /// Get all perp market specifications
@@ -636,6 +733,60 @@ mod test {
             println!(
                 "  Token {} - sz_decimals: {}, wei_decimals: {}",
                 token.name, token.sz_decimals, token.wei_decimals
+            );
+        }
+    }
+
+    /// List HIP-3 builder-deployed perp dexes. Canonical dex is `null` at
+    /// position 0; the rest are HIP-3. Dump them so we can configure
+    /// downstream tests from env.
+    #[tokio::test]
+    #[ignore]
+    async fn test_hip3_perp_dexs() {
+        let client = HttpClient::default();
+        let dexes = client.perp_dexs().await.unwrap();
+        println!("perp dexes: {} entries", dexes.len());
+        for (idx, entry) in dexes.iter().enumerate() {
+            match entry {
+                None => println!("  [{idx}] <canonical>"),
+                Some(d) => println!(
+                    "  [{idx}] {} (full: {:?}, deployer: {:?})",
+                    d.name, d.full_name, d.deployer
+                ),
+            }
+        }
+    }
+
+    /// Fetch market specs for a HIP-3 dex. Configure with:
+    ///   `HYPERLIQUID_HIP3_DEX=<dex-name>`
+    /// e.g. `HYPERLIQUID_HIP3_DEX=test`.
+    #[tokio::test]
+    #[ignore]
+    async fn test_hip3_market_specs() {
+        use crate::assets::{hip3_asset_id, HIP3_ID_OFFSET};
+        use std::env;
+
+        let dex =
+            env::var("HYPERLIQUID_HIP3_DEX").expect("set HYPERLIQUID_HIP3_DEX to the builder dex name");
+        let client = HttpClient::default();
+
+        let perp_dex_index = client.hip3_perp_dex_index(&dex).await.unwrap();
+        println!("hip3 dex '{dex}' perp_dex_index = {perp_dex_index}");
+
+        let specs = client.hip3_market_specs(&dex).await.unwrap();
+        println!("{} hip3 markets in '{dex}'", specs.len());
+        for (sym, spec) in specs.iter().take(10) {
+            println!(
+                "  {sym} sz_decimals={} px_decimals={} max_lev={:?}",
+                spec.size_decimals, spec.price_decimals, spec.max_leverage
+            );
+        }
+
+        for (idx, (sym, _)) in specs.iter().enumerate() {
+            let id = hip3_asset_id(perp_dex_index, idx as u32);
+            assert!(
+                id >= HIP3_ID_OFFSET,
+                "hip3 asset id for {sym} below expected range: {id}"
             );
         }
     }

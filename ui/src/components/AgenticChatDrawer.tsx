@@ -48,7 +48,7 @@ export function AgenticChatDrawer({ context }: Props) {
 
       <div
         className={clsx(
-          "fixed inset-y-0 right-0 z-50 flex w-full max-w-[440px] transform bg-bg-base transition-transform duration-200 ease-out border-l border-edge shadow-2xl",
+          "fixed inset-y-0 right-0 z-50 flex w-full max-w-[min(720px,90vw)] transform bg-bg-base transition-transform duration-200 ease-out border-l border-edge shadow-2xl",
           open ? "translate-x-0" : "translate-x-full",
         )}
       >

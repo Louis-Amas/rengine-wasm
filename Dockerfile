@@ -21,8 +21,12 @@
 # Override libduckdb / wasmtime versions at build time if you bump either
 # (wasmtime must match the `wasmtime` crate in `wasm-runtime/Cargo.toml`):
 #   docker build --build-arg DUCKDB_VERSION=1.3.2 --build-arg WASMTIME_VERSION=v39.0.1 .
+#
+# Base image tag must match the channel pinned in `rust-toolchain.toml` so
+# `rustup target add` only downloads the wasm std component instead of
+# swapping the whole toolchain. Keep them in sync when bumping Rust.
 
-FROM --platform=$BUILDPLATFORM rust:1-slim-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -64,7 +68,17 @@ RUN set -eux; \
     rm /tmp/wasmtime.tar.xz
 
 WORKDIR /app
-COPY . .
+
+# Pin the toolchain + wasm target in a dedicated layer so it only
+# reruns when rust-toolchain.toml changes. Channel matches the base
+# image tag, so `rustup target add` pulls just the wasm std component.
+COPY rust-toolchain.toml .
+RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
+    rustup target add wasm32-wasip2
+
+# ui/ is not consumed by the Rust build; excluding it keeps this COPY
+# layer stable across frontend-only edits. Requires BuildKit 1.7+.
+COPY --exclude=ui . .
 
 # One big RUN so every step shares the same cache mounts.
 #
@@ -77,15 +91,11 @@ COPY . .
 #                                 ends because cache mounts don't persist
 #                                 into the next stage.
 #   /usr/local/cargo/{registry,git} — crates.io + git dep caches.
-#
-# `rustup target add` has to run after COPY so it attaches to the
-# toolchain pinned by rust-toolchain.toml.
 RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
     --mount=type=cache,target=/app/target,id=rengine-target,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     set -eux; \
-    rustup target add wasm32-wasip2; \
     cargo build --release --target wasm32-wasip2 \
       -p market_features -p market_features_ema -p momentum_regime; \
     case "${TARGETARCH:-amd64}" in \

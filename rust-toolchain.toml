@@ -1,10 +1,7 @@
 [toolchain]
-channel = "1.91"
+channel = "1.95"
 components = [
   "cargo",
-  "clippy",
   "rust-std",
   "rustc",
-  "rustfmt",
-  "rust-analyzer",
 ]
