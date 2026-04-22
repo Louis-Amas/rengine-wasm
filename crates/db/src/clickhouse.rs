@@ -1,34 +1,60 @@
 use crate::migrate::Migration;
-use anyhow::Result;
-use chrono::Utc;
-use clickhouse::inserter::Inserter;
+use anyhow::{Context, Result};
+use clickhouse::{inserter::Inserter, Client};
 use rengine_config::ClickHouseConfig;
-use rengine_interfaces::db::AnalyticRepository;
-use rengine_metrics::{
-    counters::get_all_counters,
-    latencies::{get_all_nonempty_stats, reset_all_latencies},
-};
 use rengine_types::db::{
     BalanceDb, CounterRow, EvmTxDb, ExposureDb, IndicatorDb, LatencySnapshotRow, OpenOrderDb,
     PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TradeDb,
     TransformerLogsDb,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-    time::interval,
-};
-use tracing::error;
+use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-#[allow(clippy::large_enum_variant)]
-enum DbMessage {
-    Insert(Record),
-    Batch(Vec<Record>),
-    Flush(oneshot::Sender<Result<()>>),
+/// Stateless-ish `ClickHouse` sink. Owns the client and the migration bookkeeping; flushing
+/// a batch creates short-lived inserters, writes every row, then commits once.
+pub struct ClickHouseSink {
+    client: Arc<Client>,
 }
 
-struct BackgroundInserters {
+impl ClickHouseSink {
+    pub async fn try_new(config: &ClickHouseConfig) -> Result<Self> {
+        let client = Client::default()
+            .with_url(&config.url)
+            .with_user(&config.user)
+            .with_password(&config.password)
+            .with_database(&config.db_name)
+            .with_option("allow_experimental_json_type", "1")
+            .with_option("input_format_binary_read_json_as_string", "1")
+            .with_option("output_format_binary_write_json_as_string", "1");
+
+        let client = Arc::new(client);
+        Migration::new(client.clone())
+            .run()
+            .await
+            .context("ClickHouse migrations")?;
+
+        Ok(Self { client })
+    }
+
+    /// Insert a batch of records as a single commit. Returns the number of rows accepted.
+    pub async fn flush(&self, records: Vec<Record>) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+
+        let mut batch = Batch::new(&self.client);
+        let n = records.len();
+
+        for record in records {
+            batch.write(record).await?;
+        }
+
+        batch.commit().await?;
+        Ok(n)
+    }
+}
+
+/// A short-lived group of per-table inserters. Created per flush, destroyed on commit.
+struct Batch<'a> {
     top_book: Inserter<TopBookDb>,
     balance: Inserter<BalanceDb>,
     trade: Inserter<TradeDb>,
@@ -43,57 +69,43 @@ struct BackgroundInserters {
     counter: Inserter<CounterRow>,
     storage: Inserter<StorageDb>,
     evm_tx: Inserter<EvmTxDb>,
+    _marker: PhantomData<&'a ()>,
 }
 
-impl BackgroundInserters {
-    fn new(client: &clickhouse::Client, period: Duration) -> Self {
+impl Batch<'_> {
+    fn new(client: &Client) -> Self {
+        // Period is `None` — we commit explicitly at the end of the batch.
+        let p: Option<Duration> = None;
         Self {
-            top_book: client
-                .inserter::<TopBookDb>("top_book")
-                .with_period(Some(period)),
-            balance: client
-                .inserter::<BalanceDb>("balance")
-                .with_period(Some(period)),
-            trade: client
-                .inserter::<TradeDb>("trade")
-                .with_period(Some(period)),
-            open_order: client
-                .inserter::<OpenOrderDb>("open_order")
-                .with_period(Some(period)),
-            position: client
-                .inserter::<PositionDb>("position")
-                .with_period(Some(period)),
-            exposure: client
-                .inserter::<ExposureDb>("exposure")
-                .with_period(Some(period)),
-            indicator: client
-                .inserter::<IndicatorDb>("indicator")
-                .with_period(Some(period)),
+            top_book: client.inserter::<TopBookDb>("top_book").with_period(p),
+            balance: client.inserter::<BalanceDb>("balance").with_period(p),
+            trade: client.inserter::<TradeDb>("trade").with_period(p),
+            open_order: client.inserter::<OpenOrderDb>("open_order").with_period(p),
+            position: client.inserter::<PositionDb>("position").with_period(p),
+            exposure: client.inserter::<ExposureDb>("exposure").with_period(p),
+            indicator: client.inserter::<IndicatorDb>("indicator").with_period(p),
             strategy_log: client
                 .inserter::<StrategyLogsDb>("strategy_log")
-                .with_period(Some(period)),
+                .with_period(p),
             transformer_log: client
                 .inserter::<TransformerLogsDb>("transformer_log")
-                .with_period(Some(period)),
+                .with_period(p),
             public_trade: client
                 .inserter::<PublicTradeDb>("public_trade")
-                .with_period(Some(period)),
+                .with_period(p),
             latency: client
                 .inserter::<LatencySnapshotRow>("latency")
-                .with_period(Some(period)),
+                .with_period(p),
             counter: client
                 .inserter::<CounterRow>("counter_metric")
-                .with_period(Some(period)),
-            storage: client
-                .inserter::<StorageDb>("storage")
-                .with_period(Some(period)),
-            evm_tx: client
-                .inserter::<EvmTxDb>("evm_tx")
-                .with_period(Some(period)),
+                .with_period(p),
+            storage: client.inserter::<StorageDb>("storage").with_period(p),
+            evm_tx: client.inserter::<EvmTxDb>("evm_tx").with_period(p),
+            _marker: PhantomData,
         }
     }
 
-    async fn insert(&mut self, record: Record) -> Result<()> {
+    async fn write(&mut self, record: Record) -> Result<()> {
         match record {
             Record::TopBook(v) => self.top_book.write(&v).await,
             Record::Balance(v) => self.balance.write(&v).await,
@@ -110,185 +122,37 @@ impl BackgroundInserters {
             Record::PublicTrade(v) => self.public_trade.write(&v).await,
             Record::EvmTx(v) => self.evm_tx.write(&v).await,
         }
-        .map_err(|e| anyhow::anyhow!("ClickHouse write error: {}", e))
-    }
-
-    async fn insert_batch(&mut self, records: Vec<Record>) -> Result<()> {
-        for record in records {
-            self.insert(record).await?;
-        }
+        .context("ClickHouse write")?;
         Ok(())
     }
 
-    async fn commit(&mut self) -> Result<()> {
-        let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14) = tokio::join!(
-            self.top_book.commit(),
-            self.balance.commit(),
-            self.trade.commit(),
-            self.open_order.commit(),
-            self.position.commit(),
-            self.exposure.commit(),
-            self.indicator.commit(),
-            self.strategy_log.commit(),
-            self.transformer_log.commit(),
-            self.public_trade.commit(),
-            self.latency.commit(),
-            self.counter.commit(),
-            self.storage.commit(),
-            self.evm_tx.commit(),
+    async fn commit(self) -> Result<()> {
+        // Commit all tables. We keep committing on error so partial batches still land,
+        // then surface the first failure.
+        let results = tokio::join!(
+            self.top_book.end(),
+            self.balance.end(),
+            self.trade.end(),
+            self.open_order.end(),
+            self.position.end(),
+            self.exposure.end(),
+            self.indicator.end(),
+            self.strategy_log.end(),
+            self.transformer_log.end(),
+            self.public_trade.end(),
+            self.latency.end(),
+            self.counter.end(),
+            self.storage.end(),
+            self.evm_tx.end(),
         );
-        let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14];
 
-        // Collect errors
-        for res in results {
-            if let Err(e) = res {
-                error!("ClickHouse commit error: {:?}", e);
-                // We continue to check others, but we could return early.
-                // Returning the first error found.
-                return Err(anyhow::anyhow!("ClickHouse commit error: {}", e));
-            }
+        let results = [
+            results.0, results.1, results.2, results.3, results.4, results.5, results.6, results.7,
+            results.8, results.9, results.10, results.11, results.12, results.13,
+        ];
+        for r in results {
+            r.context("ClickHouse commit")?;
         }
         Ok(())
-    }
-}
-
-pub struct ClickHouseDb {
-    sender: mpsc::Sender<DbMessage>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl ClickHouseDb {
-    pub async fn try_new(config: ClickHouseConfig) -> Result<Self> {
-        let mut client = clickhouse::Client::default().with_url(config.url);
-        client = client.with_user(config.user);
-        client = client.with_password(config.password);
-        client = client.with_database(config.db_name);
-
-        let client = client
-            .with_option("allow_experimental_json_type", "1")
-            .with_option("input_format_binary_read_json_as_string", "1")
-            .with_option("output_format_binary_write_json_as_string", "1");
-
-        let client = Arc::new(client);
-        let migrate = Migration::new(client.clone());
-
-        migrate.run().await?;
-
-        let (tx, mut rx) = mpsc::channel(10000);
-        let mut inserters = BackgroundInserters::new(&client, config.flush_interval);
-        let flush_interval = config.flush_interval;
-
-        let db_handle = tokio::spawn(async move {
-            let mut ticker = interval(flush_interval);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        if let Err(err) = inserters.commit().await {
-                            error!("ClickHouse auto-flush error: {err:?}");
-                        }
-                    }
-                    msg = rx.recv() => {
-                        match msg {
-                            Some(DbMessage::Insert(record)) => {
-                                if let Err(err) = inserters.insert(record).await {
-                                    error!("ClickHouse insert error: {err:?}");
-                                }
-                            }
-                            Some(DbMessage::Batch(records)) => {
-                                if let Err(err) = inserters.insert_batch(records).await {
-                                    error!("ClickHouse batch insert error: {err:?}");
-                                }
-                            }
-                            Some(DbMessage::Flush(reply)) => {
-                                let res = inserters.commit().await;
-                                let _ = reply.send(res);
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            // Final flush
-            if let Err(err) = inserters.commit().await {
-                error!("ClickHouse final flush error: {err:?}");
-            }
-        });
-
-        let metrics_handle = Self::spawn_metrics_task(tx.clone(), config.metrics_interval);
-
-        Ok(Self {
-            sender: tx,
-            handles: vec![db_handle, metrics_handle],
-        })
-    }
-
-    pub async fn insert(&self, record: Record) -> Result<()> {
-        self.sender
-            .send(DbMessage::Insert(record))
-            .await
-            .map_err(|_| anyhow::anyhow!("Failed to send record to ClickHouse task"))
-    }
-
-    pub async fn flush(&self) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(DbMessage::Flush(tx))
-            .await
-            .map_err(|_| anyhow::anyhow!("Failed to send flush request"))?;
-        rx.await?
-    }
-
-    fn spawn_metrics_task(sender: mpsc::Sender<DbMessage>, period: Duration) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut ticker = interval(period);
-            loop {
-                ticker.tick().await;
-
-                let latencies = get_all_nonempty_stats();
-                reset_all_latencies();
-
-                for latency in latencies {
-                    if let Err(err) = sender
-                        .send(DbMessage::Insert(Record::Latency(latency)))
-                        .await
-                    {
-                        error!("Failed to send metrics: {:?}", err);
-                    }
-                }
-
-                let counters = get_all_counters();
-
-                let now = Utc::now();
-                for counter in counters {
-                    let row = CounterRow {
-                        recorded_at: now,
-                        name: counter.name.to_string(),
-                        count: counter.count,
-                    };
-                    if let Err(err) = sender.send(DbMessage::Insert(Record::Counter(row))).await {
-                        error!("Failed to send metrics: {:?}", err);
-                    }
-                }
-            }
-        })
-    }
-
-    pub async fn stop(&self) {
-        if let Err(err) = self.flush().await {
-            error!("final ClickHouse flush failed: {err:?}");
-        }
-        for handle in &self.handles {
-            handle.abort();
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl AnalyticRepository for ClickHouseDb {
-    async fn batch_insert(&self, records: Vec<Record>) -> Result<()> {
-        self.sender
-            .send(DbMessage::Batch(records))
-            .await
-            .map_err(|_| anyhow::anyhow!("Failed to send batch to ClickHouse task"))
     }
 }

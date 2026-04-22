@@ -15,8 +15,16 @@ fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Dec
 
 #[derive(Default, Debug, Clone)]
 struct State {
+    /// Session-local dedup by `trade_id` — authoritative for "have we
+    /// already counted this trade?" while the engine is up.
     seen_trade: HashSet<TradeId>,
-    latest_emitted: HashMap<BalanceKey, Timestamp>,
+    /// One-time floor seeded from `load_exposures` at startup: the highest
+    /// `emitted_at` already reflected in the persisted exposure for that key.
+    /// Live trades whose timestamp is `<= initial_cutoff` are assumed to be
+    /// replays already baked into `initial` and are skipped. **Never** updated
+    /// after the initial load — updating it per-trade silently drops live
+    /// trades that share a timestamp at ns precision.
+    initial_cutoff: HashMap<BalanceKey, Timestamp>,
     deltas: HashMap<BalanceKey, Decimal>, // cumulative trade-driven deltas
     initial: HashMap<BalanceKey, Decimal>, // initial balances snapshot
 }
@@ -61,11 +69,33 @@ impl TradesExposure {
                 .insert(quote_key.clone(), exposure.quote_exposure);
 
             self.state
-                .latest_emitted
+                .initial_cutoff
                 .insert(base_key, exposure.latest_emitted_at);
             self.state
-                .latest_emitted
+                .initial_cutoff
                 .insert(quote_key, exposure.latest_emitted_at);
+        }
+
+        // Subtract manual (non-trade) deposits so they don't count as
+        // trade-driven exposure. Strategies then see exposure relative to
+        // whatever balance was in the account before the engine took over.
+        let overrides = self
+            .trades_repo
+            .load_initial_cex_balances(account.clone())
+            .await
+            .unwrap_or_default();
+        if !overrides.is_empty() {
+            for row in &overrides {
+                let key = BalanceKey {
+                    account: row.account.clone(),
+                    symbol: row.symbol.clone(),
+                };
+                *self.state.initial.entry(key).or_insert(Decimal::ZERO) -= row.amount;
+            }
+            info!(
+                count = overrides.len(),
+                "Applied initial CEX balance overrides for account {account}",
+            );
         }
 
         info!(?self.state,  "Initialize exposure for account {account}");
@@ -95,7 +125,6 @@ impl TradesExposure {
                 debug!(?trade, "already handled trade");
                 continue;
             }
-            self.state.seen_trade.insert(trade.trade_id);
 
             let base_key = BalanceKey {
                 account: trade.account.clone(),
@@ -106,28 +135,23 @@ impl TradesExposure {
                 symbol: trade.quote.clone(),
             };
 
-            let base_latest_emitted = self
-                .state
-                .latest_emitted
-                .entry(base_key.clone())
-                .or_default();
-
-            if *base_latest_emitted >= trade.emitted_at {
+            // Skip trades already baked into the initial exposure from
+            // `load_exposures`. Check both legs because either could have
+            // been loaded with a different cutoff (pair (eth, usdc) and
+            // (eth, btc) share the `eth` balance key).
+            let below_cutoff = [&base_key, &quote_key].iter().any(|k| {
+                self.state
+                    .initial_cutoff
+                    .get(*k)
+                    .is_some_and(|c| trade.emitted_at <= *c)
+            });
+            if below_cutoff {
+                debug!(?trade, "trade below initial cutoff");
                 continue;
             }
-            *base_latest_emitted = trade.emitted_at;
 
-            let quote_latest_emitted = self
-                .state
-                .latest_emitted
-                .entry(quote_key.clone())
-                .or_default();
-
-            if *quote_latest_emitted >= trade.emitted_at {
-                continue;
-            }
+            self.state.seen_trade.insert(trade.trade_id);
             info!(?trade, "handle trade");
-            *quote_latest_emitted = trade.emitted_at;
 
             let notional = trade.price * trade.size;
 
@@ -208,9 +232,17 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use rengine_interfaces::db::MockTradesRepository;
-    use rengine_types::{db::Exposure, Account, MarketType};
+    use rengine_types::{
+        db::{Exposure, InitialCexBalance},
+        Account, MarketType,
+    };
     use rust_decimal_macros::dec;
     use std::sync::Arc;
+
+    fn expect_no_overrides(repo: &mut MockTradesRepository) {
+        repo.expect_load_initial_cex_balances()
+            .returning(|_| Box::pin(async { Ok(vec![]) }));
+    }
 
     fn acc() -> Account {
         Account {
@@ -300,6 +332,7 @@ mod tests {
                 ])
             })
         });
+        expect_no_overrides(&mut repo);
         let trades_repo = Arc::new(repo);
 
         let mut exp = TradesExposure::new(trades_repo);
@@ -415,6 +448,7 @@ mod tests {
                 }])
             })
         });
+        expect_no_overrides(&mut repo);
 
         let mut exp = TradesExposure::new(Arc::new(repo));
         exp.load_account_exposure(account.clone()).await.unwrap();
@@ -437,5 +471,81 @@ mod tests {
 
         // Second application should not change anything
         assert!(after_dup.is_empty());
+    }
+
+    /// An initial_cex_balance row for (account, symbol) is subtracted from the
+    /// trade-driven exposure seed, so a manual deposit doesn't show up as
+    /// strategy exposure.
+    #[tokio::test]
+    async fn initial_cex_balance_is_subtracted_from_seed() {
+        let account = acc();
+        let eth = key(&account, "eth");
+        let usdc = key(&account, "usdc");
+
+        let mut repo = MockTradesRepository::default();
+        let account_clone = account.clone();
+        repo.expect_load_exposures().return_once(move |_| {
+            Box::pin(async move {
+                Ok(vec![Exposure {
+                    account: account_clone,
+                    base: "eth".into(),
+                    quote: "usdc".into(),
+                    base_exposure: dec!(10),
+                    quote_exposure: dec!(-5000),
+                    at: Utc::now().into(),
+                    latest_emitted_at: Utc::now().into(),
+                }])
+            })
+        });
+        let account_overrides = account.clone();
+        repo.expect_load_initial_cex_balances()
+            .return_once(move |_| {
+                Box::pin(async move {
+                    Ok(vec![InitialCexBalance {
+                        account: account_overrides,
+                        symbol: "eth".into(),
+                        amount: dec!(4),
+                    }])
+                })
+            });
+
+        let mut exp = TradesExposure::new(Arc::new(repo));
+        let initial = exp.load_account_exposure(account.clone()).await.unwrap();
+
+        // Trades show 10 ETH of exposure; 4 were a manual deposit, so
+        // strategy-visible exposure is 10 - 4 = 6.
+        assert_eq!(initial[&eth], dec!(6));
+        // usdc has no override — untouched.
+        assert_eq!(initial[&usdc], dec!(-5000));
+    }
+
+    /// An override for a symbol that has no trade-driven exposure still shows
+    /// up as a negative seed — the strategy should see "you owe the account
+    /// this much before any trading started".
+    #[tokio::test]
+    async fn initial_cex_balance_seeds_unseen_symbol() {
+        let account = acc();
+        let sol = key(&account, "sol");
+
+        let mut repo = MockTradesRepository::default();
+        repo.expect_load_exposures()
+            .return_once(move |_| Box::pin(async move { Ok(vec![]) }));
+        let account_overrides = account.clone();
+        repo.expect_load_initial_cex_balances()
+            .return_once(move |_| {
+                Box::pin(async move {
+                    Ok(vec![InitialCexBalance {
+                        account: account_overrides,
+                        symbol: "sol".into(),
+                        amount: dec!(3),
+                    }])
+                })
+            });
+
+        let mut exp = TradesExposure::new(Arc::new(repo));
+        let initial = exp.load_account_exposure(account.clone()).await.unwrap();
+
+        // 0 trade exposure - 3 manual = -3.
+        assert_eq!(initial[&sol], dec!(-3));
     }
 }

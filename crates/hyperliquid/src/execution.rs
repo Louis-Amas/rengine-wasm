@@ -1,5 +1,5 @@
 use crate::{
-    assets::ASSETS_TO_IDS,
+    assets::HyperliquidAssetIndex,
     types::Tif,
     ws::{ExtraData, Payload, PostRequest, RequestType, WsHyperliquidMessage},
 };
@@ -9,7 +9,7 @@ use alloy::{
     sol,
     sol_types::{eip712_domain, Eip712Domain, SolStruct},
 };
-use anyhow::{anyhow, Result};
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use const_hex::Buffer;
@@ -81,16 +81,13 @@ where
     serializer.serialize_str(&trimmed)
 }
 
-fn asset_to_id(asset: &Symbol) -> Result<u32> {
-    ASSETS_TO_IDS
-        .get(asset)
-        .copied()
-        .ok_or_else(|| anyhow!("missing asset {asset}"))
-}
-
 impl OrderRequest {
-    fn from_order_info(asset: Symbol, order: OrderInfo) -> Result<Self> {
-        let id = asset_to_id(&asset)?;
+    fn from_order_info(
+        asset_index: &HyperliquidAssetIndex,
+        asset: Symbol,
+        order: OrderInfo,
+    ) -> Result<Self> {
+        let id = asset_index.resolve(&asset)?;
 
         let is_buy = order.side == Side::Bid;
 
@@ -149,6 +146,19 @@ pub(crate) struct BulkCancelByCloid {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModifyRequest {
+    pub oid: u64,
+    pub order: OrderRequest,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BulkModifyStruct {
+    pub modifies: Vec<ModifyRequest>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Actions {
@@ -159,7 +169,8 @@ pub(crate) enum Actions {
     Cancel(BulkCancel),
     #[serde(rename = "cancelByCloid")]
     CancelByCloid(BulkCancelByCloid),
-    // BatchModify(BulkModify),
+    #[serde(rename = "batchModify")]
+    BatchModify(BulkModifyStruct),
     // ApproveAgent(ApproveAgent),
     // Withdraw3(Withdraw3),
     // SpotUser(SpotUser),
@@ -267,6 +278,7 @@ pub struct HyperLiquidPerp {
     ws_id: AtomicU64,
     nonce_gen: NonceGen,
     pub instrument_mapping: Mapping,
+    pub asset_index: HyperliquidAssetIndex,
     max_response_duration: Duration,
 }
 
@@ -274,6 +286,7 @@ impl HyperLiquidPerp {
     pub(crate) fn new(
         key: PrivateKeySigner,
         instrument_mapping: Mapping,
+        asset_index: HyperliquidAssetIndex,
         outcoming_message_tx: UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
         max_response_duration: Duration,
     ) -> Self {
@@ -283,6 +296,7 @@ impl HyperLiquidPerp {
             ws_id: Default::default(),
             nonce_gen: Default::default(),
             instrument_mapping,
+            asset_index,
             max_response_duration,
         }
     }
@@ -321,7 +335,7 @@ impl ExchangeExecution for HyperLiquidPerp {
         let orders_cloned = orders.clone();
         let requests: Result<Vec<_>> = orders
             .into_iter()
-            .map(|(asset, order)| OrderRequest::from_order_info(asset, order))
+            .map(|(asset, order)| OrderRequest::from_order_info(&self.asset_index, asset, order))
             .collect();
 
         let action = Actions::Order(BulkOrder {
@@ -354,7 +368,7 @@ impl ExchangeExecution for HyperLiquidPerp {
                 .into_iter()
                 .map(|(asset, oid)| {
                     Ok(CancelRequest {
-                        asset: asset_to_id(&asset)?,
+                        asset: self.asset_index.resolve(&asset)?,
                         oid: oid.parse()?,
                     })
                 })
@@ -375,7 +389,7 @@ impl ExchangeExecution for HyperLiquidPerp {
                 .into_iter()
                 .map(|(asset, cloid)| {
                     Ok(CancelByCloidRequest {
-                        asset: asset_to_id(&asset)?,
+                        asset: self.asset_index.resolve(&asset)?,
                         cloid: cloid.to_string(),
                     })
                 })
@@ -387,6 +401,40 @@ impl ExchangeExecution for HyperLiquidPerp {
         }
 
         Ok(())
+    }
+
+    async fn modify_orders(
+        &self,
+        modifies: Vec<(Symbol, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        if modifies.is_empty() {
+            return Ok(());
+        }
+
+        let modifies_cloned = modifies.clone();
+        let requests: Result<Vec<_>> = modifies
+            .into_iter()
+            .map(|(asset, order_ref, order)| {
+                let oid = match &order_ref {
+                    OrderReference::ExternalOrderId(id) => id.parse()?,
+                    OrderReference::ClientOrderId(_) => {
+                        bail!("modify requires ExternalOrderId, got ClientOrderId")
+                    }
+                };
+                let order_request = OrderRequest::from_order_info(&self.asset_index, asset, order)?;
+                Ok(ModifyRequest {
+                    oid,
+                    order: order_request,
+                })
+            })
+            .collect();
+
+        let action = Actions::BatchModify(BulkModifyStruct {
+            modifies: requests?,
+        });
+        let extra_data = ExtraData::Modify(Timestamp::now(), modifies_cloned, Instant::now());
+
+        self.send_action(action, Some(extra_data)).await
     }
 
     fn max_response_duration(&self) -> Duration {

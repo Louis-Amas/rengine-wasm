@@ -6,3 +6,4 @@ strategies-wasm/
 transformers-wasm/
 evm_multicalls_wasm/
 evm_logs_wasm/
+.claude/

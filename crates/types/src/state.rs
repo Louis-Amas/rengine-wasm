@@ -27,7 +27,7 @@ pub struct State {
     pub storage: HashMap<StorageKey, Vec<u8>>,
 }
 
-#[derive(Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     SetBalance(BalanceKey, Decimal),
@@ -103,10 +103,4 @@ impl From<&Action> for StateUpdateKey {
             Action::RecordTrades(_) | Action::HandleExecutionResult(_) => Self::None,
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct SifResult {
-    pub condition: bool,
-    pub logs: String,
 }

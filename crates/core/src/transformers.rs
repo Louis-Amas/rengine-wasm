@@ -7,6 +7,19 @@ use rengine_types::{
     db::TransformerDb, ExecutionRequestsWithLogs, PublicTrade, State, StateUpdateKey,
     StrategyConfiguration, TransformerExecutionResult, TransformerId, VenueBookKey,
 };
+use serde::{Deserialize, Serialize};
+
+/// Runtime view of a transformer for the control UI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransformerInfo {
+    pub id: TransformerId,
+    pub enabled: bool,
+    pub source: Option<String>,
+    /// Current TOML config the plugin was initialised with. Shipped to the
+    /// UI so operators can read/edit without rebuilding the component.
+    #[serde(default)]
+    pub config_toml: String,
+}
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -31,6 +44,9 @@ struct TransformerWrapper {
     last_execution: Option<Instant>,
     state: Vec<u8>,
     latency_ids: LatencyIds,
+    source: Option<String>,
+    #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
+    config_toml: String,
 }
 
 impl TransformerWrapper {
@@ -39,6 +55,8 @@ impl TransformerWrapper {
         strategy: Strategy,
         config: StrategyConfiguration,
         enabled: bool,
+        source: Option<String>,
+        config_toml: String,
     ) -> Self {
         let mut interval = None;
         let mut utc_interval = None;
@@ -66,6 +84,8 @@ impl TransformerWrapper {
             last_execution: None,
             state: Vec::new(),
             latency_ids: LatencyIds::new("transformer", id),
+            source,
+            config_toml,
         }
     }
 
@@ -173,6 +193,8 @@ impl TransformersHandler {
                     transformer.transformer_name.into(),
                     &transformer.wasm,
                     transformer.enabled,
+                    transformer.source,
+                    transformer.config_toml,
                 )
                 .await
             {
@@ -183,24 +205,54 @@ impl TransformersHandler {
         Ok(handler)
     }
 
-    pub async fn add(&self, id: TransformerId, wasm: &[u8], enabled: bool) -> Result<()> {
+    pub async fn add(
+        &self,
+        id: TransformerId,
+        wasm: &[u8],
+        enabled: bool,
+        source: Option<String>,
+        config_toml: String,
+    ) -> Result<()> {
         let mut lock = self.inner.write().await;
         let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
-        let config = lock.runtime.subscriptions(&strategy)?;
-        let transformer = TransformerWrapper::new(&id, strategy, config, enabled);
+        let config = lock.runtime.subscriptions(&strategy, &config_toml)?;
+        let transformer = TransformerWrapper::new(
+            &id,
+            strategy,
+            config,
+            enabled,
+            source.clone(),
+            config_toml.clone(),
+        );
 
         lock.db
             .add_transformer(TransformerDb {
                 enabled,
                 wasm: wasm.to_vec(),
                 transformer_name: id.to_string(),
+                source,
+                config_toml,
             })
             .await?;
 
         lock.transformers.insert(id, transformer);
 
         Ok(())
+    }
+
+    /// List every registered transformer along with its last-deployed source (if any).
+    pub async fn list(&self) -> Vec<TransformerInfo> {
+        let lock = self.inner.read().await;
+        lock.transformers
+            .iter()
+            .map(|(id, w)| TransformerInfo {
+                id: id.clone(),
+                enabled: w.enabled,
+                source: w.source.clone(),
+                config_toml: w.config_toml.clone(),
+            })
+            .collect()
     }
 
     pub async fn set_enabled(&self, id: TransformerId, enabled: bool) -> Result<()> {
@@ -214,6 +266,47 @@ impl TransformersHandler {
             .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
 
         transformer.enabled = enabled;
+
+        Ok(())
+    }
+
+    /// Hot-swap the config of a running transformer. Re-runs `init` on the
+    /// existing wasm instance with the new TOML so trigger keys / interval /
+    /// cooldown are picked up immediately. Transformer state is reset — the
+    /// plugin must rebuild any internal accumulators from scratch since the
+    /// markets list (and therefore the state's shape) may have changed.
+    pub async fn update_config(&self, id: TransformerId, config_toml: String) -> Result<()> {
+        let mut lock = self.inner.write().await;
+        let TransformersHandlerInner {
+            transformers,
+            runtime,
+            db,
+        } = &mut *lock;
+
+        let transformer = transformers
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
+
+        let config = runtime.subscriptions(&transformer.strategy, &config_toml)?;
+
+        db.set_transformer_config(&id, &config_toml).await?;
+
+        transformer.keys = config.triggers_keys.clone();
+        transformer.cooldown = config.cooldown;
+        transformer.interval = None;
+        transformer.utc_interval = None;
+        for key in &config.triggers_keys {
+            match key {
+                StateUpdateKey::Timer { interval } => transformer.interval = Some(*interval),
+                StateUpdateKey::UtcTimer { interval } => transformer.utc_interval = Some(*interval),
+                _ => {}
+            }
+        }
+        transformer.next_execution = None;
+        transformer.next_utc_execution = None;
+        transformer.last_execution = None;
+        transformer.state.clear();
+        transformer.config_toml = config_toml;
 
         Ok(())
     }

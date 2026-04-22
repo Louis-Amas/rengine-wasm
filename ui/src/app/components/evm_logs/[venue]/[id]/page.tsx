@@ -1,0 +1,40 @@
+import ComponentEditor from "@/components/ComponentEditor";
+import { API_BASE } from "@/lib/api";
+import { decodeSource, templateFor, type EvmLogInfo } from "@/lib/components";
+
+async function loadSource(venue: string, id: string) {
+  try {
+    const res = await fetch(
+      `${API_BASE}/components/evm/${encodeURIComponent(venue)}/logs`,
+      { cache: "no-store" },
+    );
+    if (!res.ok) return null;
+    const list = (await res.json()) as EvmLogInfo[];
+    return list.find((m) => m.id === id) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export default async function Page({
+  params,
+}: {
+  params: Promise<{ venue: string; id: string }>;
+}) {
+  const { venue, id } = await params;
+  const info = await loadSource(venue, id);
+  const initialSource = info?.source
+    ? decodeSource(info.source)
+    : templateFor("evm_logs");
+
+  return (
+    <ComponentEditor
+      type="evm_logs"
+      id={id}
+      venue={venue}
+      initialSource={initialSource}
+      testable={false}
+      deployPath={`/api/components/evm/${encodeURIComponent(venue)}/logs/${encodeURIComponent(id)}/source`}
+    />
+  );
+}

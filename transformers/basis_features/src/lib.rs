@@ -214,9 +214,10 @@ unsafe impl strategy_api::Pod for State {}
 // ---------------------------------------------------------------------------
 
 impl UnsafePlugin for BasisFeatures {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
         for instrument in ALL_INSTRUMENTS {
             // Gracefully handle instruments that aren't parseable (shouldn't happen)
@@ -230,7 +231,10 @@ impl UnsafePlugin for BasisFeatures {
         }
     }
 
-    fn execute(state: &mut Self::State) -> Result<Vec<ExecutionRequest>, String> {
+    fn execute(
+        _config: &Self::Config,
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         // Read all mid prices. None = book unavailable for that instrument.
         let mids: Vec<Option<Decimal>> = ALL_INSTRUMENTS
             .iter()

@@ -10,7 +10,11 @@ bindgen!({world: "strategy", path: "../strategy_api/strategy.wit",});
 
 pub trait StrategyRuntime {
     fn instantiate_strategy(&mut self, wasm: &[u8]) -> Result<Strategy>;
-    fn subscriptions(&mut self, strategy: &Strategy) -> Result<StrategyConfiguration>;
+    fn subscriptions(
+        &mut self,
+        strategy: &Strategy,
+        config_toml: &str,
+    ) -> Result<StrategyConfiguration>;
     fn execute(
         &mut self,
         strategy: &Strategy,
@@ -45,9 +49,13 @@ impl StrategyRuntime for Runtime {
         Ok(strategy)
     }
 
-    fn subscriptions(&mut self, strategy: &Strategy) -> Result<StrategyConfiguration> {
+    fn subscriptions(
+        &mut self,
+        strategy: &Strategy,
+        config_toml: &str,
+    ) -> Result<StrategyConfiguration> {
         let results = strategy
-            .call_init(&mut self.store)
+            .call_init(&mut self.store, config_toml)
             .map_err(|err| anyhow!(err))?;
 
         borsh::from_slice(&results).map_err(|err| anyhow!(err))
@@ -86,7 +94,8 @@ impl StrategyRuntime for Runtime {
 
     fn instantiate_and_run(&mut self, wasm: &[u8]) -> Result<ExecutionRequestsWithLogs> {
         let strategy = self.instantiate_strategy(wasm)?;
-
+        // Fire init with empty config so defaults are used.
+        let _ = self.subscriptions(&strategy, "")?;
         self.execute(&strategy, &[], None).map(|(_, reqs)| reqs)
     }
 }

@@ -571,6 +571,8 @@ mod tests {
         let mut runtime = Runtime::new(state).unwrap();
 
         let instance = runtime.instantiate_strategy(wasm_bytes).unwrap();
+        // init() must be called before exec(); pass empty config for defaults.
+        runtime.subscriptions(&instance, "").unwrap();
 
         // Execute strategy
         let (_, requests_with_logs) = runtime.execute(&instance, &[], None).unwrap();

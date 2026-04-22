@@ -1,0 +1,170 @@
+# Full mock stack: mock exchange + its UI + rengine trader + rengine UI.
+#
+# Brings up everything wired locally against the in-process mock exchange,
+# no external venues or ClickHouse dependency:
+#   - mock-exchange       :9010 (HTTP), :9011 (WS) — pre-seeded with two-
+#                         sided books on BTC/USDC-perp, ETH/USDC-perp, and
+#                         BTC/USDC-spot, plus two pre-funded trader accounts:
+#                         `demo_spot` (USDC + BTC + ETH) and `demo_perp`
+#                         (USDC only). See `config/mock.toml`.
+#   - mock-exchange-ui    :9012 — control UI for the mock exchange.
+#   - trader              :9013 (HTTP API), :9014 (MCP) — rengine engine,
+#                         configured via config/mock.toml to read + trade
+#                         the mock.
+#   - rengine-ui          :9015 — rengine dashboard (incl. /markets page).
+#   - wasm-builder        :9016 — on-demand Rust → WASM compile service.
+#   - clickhouse          :9017 (HTTP), :9018 (native TCP) — analytics store
+#                         the trader offloads its `DuckDB` queue into.
+#
+# Companion rust-agentic web backend runs on :9500 on the host (see
+# `AGENTIC_API_URL` below).
+#
+# Usage:
+#   docker compose -f docker-compose.mock.yml up --build
+#
+# Open http://localhost:9015 (rengine UI) or http://localhost:9012 (mock UI).
+services:
+  mock-exchange:
+    # Shares the main `rengine:latest` image — the Dockerfile's single
+    # `cargo build --release -p trader -p mock-exchange-bin` produces both
+    # binaries, so pointing this service at the same image here means docker
+    # compose only runs the Rust build once (saving ~2 minutes and halving
+    # parallel CPU load) instead of twice.
+    image: rengine:latest
+    build:
+      context: .
+    command: ["/usr/local/bin/mock-exchange"]
+    ports:
+      - "9010:9000" # HTTP (container :9000, host :9010 to avoid local conflict)
+      - "9011:9001" # WS  (container :9001, host :9011)
+    environment:
+      - RUST_LOG=info
+      - MOCK_HTTP_PORT=9000
+      - MOCK_WS_PORT=9001
+      - MOCK_SEED=true
+      # Mirror live hyperliquid depth into the mock. Unset (or empty) leaves
+      # the seeded local books alone. Supported value: `hyperliquid`.
+      - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
+      # Restrict which hyperliquid markets are mirrored. Comma-separated list
+      # of `base/quote-marketType` strings. Omit to mirror every market the
+      # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp).
+      - MOCK_REPLICATE_MARKETS=ETH/USDC-perp
+    restart: unless-stopped
+    # No in-container healthcheck — the distroless image has no shell or
+    # network probe. Dependents use `service_started` and the HTTP clients
+    # retry on refused-connection, which covers the boot race naturally.
+
+  mock-exchange-ui:
+    build:
+      context: ./crates/mock-exchange/ui
+      # NEXT_PUBLIC_* are inlined into the Next.js bundle at build time, so
+      # the WS URL (and the HTTP URL shown in the header) must be passed as
+      # build args, not runtime env. Override via `--build-arg` if publishing
+      # the stack under a different host/port.
+      args:
+        NEXT_PUBLIC_MOCK_WS_URL: ws://localhost:9011
+        NEXT_PUBLIC_MOCK_HTTP_URL: http://localhost:9010
+    ports:
+      - "9012:3100"
+    environment:
+      # Server-side (Node) → mock-exchange via compose DNS
+      - MOCK_HTTP_URL=http://mock-exchange:9000
+    depends_on:
+      mock-exchange:
+        condition: service_started
+    restart: unless-stopped
+
+  # Rengine trader wired against the mock exchange only. Reads config/mock.toml
+  # which configures a single `mock-exchange` reader and two trader accounts —
+  # `demo_spot` (spot) and `demo_perp` (perp) — both pre-seeded by the mock.
+  trader:
+    image: rengine:latest
+    build:
+      context: .
+    command: ["/usr/local/bin/trader"]
+    ports:
+      - "9013:8080" # HTTP API
+      - "9014:9521" # MCP
+    volumes:
+      - ./config:/config:ro
+      - ./db:/db
+    environment:
+      - RUST_LOG=info
+      - RENGINE_CONFIG=/config/mock.toml
+    depends_on:
+      mock-exchange:
+        condition: service_started
+      wasm-builder:
+        condition: service_started
+      clickhouse:
+        condition: service_started
+    restart: unless-stopped
+
+  rengine-ui:
+    build:
+      context: ./ui
+      args:
+        # Inlined into the Next.js bundle — browser calls agentic-web on the
+        # host directly (CORS is permissive on that service). Override or
+        # unset to fall back to the `/agentic/*` rewrite path below.
+        NEXT_PUBLIC_AGENTIC_URL: http://localhost:9500/api
+    ports:
+      - "9015:3101"
+    environment:
+      - RENGINE_API_URL=http://trader:8080
+      # Fallback target for the Next.js `/agentic/*` rewrite (only hit if
+      # NEXT_PUBLIC_AGENTIC_URL above is left empty at build time). Docker
+      # Desktop resolves `host.docker.internal` to the host; on plain Linux
+      # the `extra_hosts` entry below maps it to the host gateway too.
+      - AGENTIC_API_URL=http://host.docker.internal:9500
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - trader
+    restart: unless-stopped
+
+  # WASM builder — compiles user-submitted Rust into WASM components on
+  # demand. Needed for the `build_component` / `check_component` MCP tools
+  # and any UI-driven strategy/transformer compilation. Ships with the
+  # full rust toolchain at runtime (~1.3 GB image) because it has to
+  # invoke `cargo build` against arbitrary user source.
+  wasm-builder:
+    build:
+      context: .
+      dockerfile: services/wasm-builder/Dockerfile
+    ports:
+      - "9016:3001"
+    environment:
+      - WASM_BUILDER_DEPS_DIR=/deps
+      - WASM_BUILDER_TARGET_DIR=/cache/target
+      - WASM_BUILDER_ADDR=0.0.0.0:3001
+      - RUST_LOG=wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
+  # Analytics store. The trader offloads its `DuckDB` queue here on the
+  # interval configured in `config/mock.toml` (`[db.clickhouse]`). Host
+  # ports are bumped out of the 8123/9000 defaults so this stack can run
+  # alongside `docker-compose.yml` without colliding.
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    ports:
+      - "9017:8123" # HTTP
+      - "9018:9000" # native TCP
+    volumes:
+      - ./deploy/docker/initdb.clickhouse:/docker-entrypoint-initdb.d
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      - CLICKHOUSE_DB=rengine
+      - CLICKHOUSE_USER=user
+      - CLICKHOUSE_PASSWORD=password
+    restart: unless-stopped
+
+volumes:
+  wasm-cache:
+  clickhouse_data:

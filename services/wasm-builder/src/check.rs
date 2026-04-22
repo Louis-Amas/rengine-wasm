@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -140,6 +141,7 @@ pub async fn execute_check(
 
     // 3. Run cargo check with JSON output targeting wasm32-wasip2
     info!(name = %req.name, "starting cargo check --target wasm32-wasip2");
+    let check_start = Instant::now();
     let child = spawn_killable(
         Command::new("cargo")
             .arg("check")
@@ -171,9 +173,17 @@ pub async fn execute_check(
             };
         }
     };
+    let check_elapsed = check_start.elapsed();
+    info!(
+        name = %req.name,
+        elapsed_s = check_elapsed.as_secs_f64(),
+        success = output.status.success(),
+        "cargo check finished"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    stderr.push_str(&format!("\ncargo check took {:.3}s\n", check_elapsed.as_secs_f64()));
 
     // 4. Parse JSON lines from stdout
     let user_files: HashMap<&str, ()> = req.files.keys().map(|k| (k.as_str(), ())).collect();
@@ -241,6 +251,6 @@ pub async fn execute_check(
     CheckResult {
         success: output.status.success(),
         diagnostics,
-        raw_stderr: stderr.into_owned(),
+        raw_stderr: stderr,
     }
 }

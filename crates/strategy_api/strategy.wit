@@ -12,7 +12,7 @@ world strategy {
   import trace: func(value: string);
   import record-latency: func(key: string, value: u64);
 
-  export init: func() -> list<u8>;
+  export init: func(config-toml: string) -> list<u8>;
   export exec: func(state: list<u8>) -> result<tuple<list<u8>, list<u8>>, string>;
 }
 

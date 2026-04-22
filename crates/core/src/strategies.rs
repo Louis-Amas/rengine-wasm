@@ -7,6 +7,7 @@ use rengine_types::{
     db::StrategyDb, ExecutionRequestsWithLogs, State, StateUpdateKey, StrategyConfiguration,
     StrategyExecutionResult, StrategyId,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -18,6 +19,14 @@ use wasm_runtime::{
     strategy::{LatencyIds, Strategy, StrategyRuntime},
     Runtime,
 };
+
+/// Runtime view of a strategy for the control UI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StrategyInfo {
+    pub id: StrategyId,
+    pub enabled: bool,
+    pub source: Option<String>,
+}
 
 struct StrategyWrapper {
     strategy: Strategy,
@@ -31,6 +40,9 @@ struct StrategyWrapper {
     last_execution: Option<Instant>,
     state: Vec<u8>,
     latency_ids: LatencyIds,
+    source: Option<String>,
+    #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
+    config_toml: String,
 }
 
 impl StrategyWrapper {
@@ -39,6 +51,8 @@ impl StrategyWrapper {
         strategy: Strategy,
         config: StrategyConfiguration,
         enabled: bool,
+        source: Option<String>,
+        config_toml: String,
     ) -> Self {
         let mut interval = None;
         let mut utc_interval = None;
@@ -66,6 +80,8 @@ impl StrategyWrapper {
             last_execution: None,
             state: Vec::new(),
             latency_ids: LatencyIds::new("strategy", id),
+            source,
+            config_toml,
         }
     }
 
@@ -173,6 +189,8 @@ impl StrategiesHandler {
                     strategy.strategy_name.into(),
                     &strategy.wasm,
                     strategy.enabled,
+                    strategy.source,
+                    strategy.config_toml,
                 )
                 .await
             {
@@ -183,24 +201,53 @@ impl StrategiesHandler {
         Ok(handler)
     }
 
-    pub async fn add(&self, id: StrategyId, wasm: &[u8], enabled: bool) -> Result<()> {
+    pub async fn add(
+        &self,
+        id: StrategyId,
+        wasm: &[u8],
+        enabled: bool,
+        source: Option<String>,
+        config_toml: String,
+    ) -> Result<()> {
         let mut lock = self.inner.write().await;
         let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
-        let config = lock.runtime.subscriptions(&strategy)?;
-        let strategy = StrategyWrapper::new(&id, strategy, config, enabled);
+        let config = lock.runtime.subscriptions(&strategy, &config_toml)?;
+        let strategy = StrategyWrapper::new(
+            &id,
+            strategy,
+            config,
+            enabled,
+            source.clone(),
+            config_toml.clone(),
+        );
 
         lock.db
             .add_strategy(StrategyDb {
                 enabled,
                 wasm: wasm.to_vec(),
                 strategy_name: id.to_string(),
+                source,
+                config_toml,
             })
             .await?;
 
         lock.strategies.insert(id, strategy);
 
         Ok(())
+    }
+
+    /// List every registered strategy along with its last-deployed source (if any).
+    pub async fn list(&self) -> Vec<StrategyInfo> {
+        let lock = self.inner.read().await;
+        lock.strategies
+            .iter()
+            .map(|(id, w)| StrategyInfo {
+                id: id.clone(),
+                enabled: w.enabled,
+                source: w.source.clone(),
+            })
+            .collect()
     }
 
     pub async fn set_enabled(&self, id: StrategyId, enabled: bool) -> Result<()> {
@@ -314,7 +361,13 @@ mod tests {
 
         // Act 1: add
         handler
-            .add(id.clone(), TEST_STRATEGY_BYTES, enabled_initial)
+            .add(
+                id.clone(),
+                TEST_STRATEGY_BYTES,
+                enabled_initial,
+                None,
+                String::new(),
+            )
             .await
             .unwrap();
 

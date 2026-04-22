@@ -1,5 +1,5 @@
 use crate::{
-    Account, AccountId, IndicatorKey, Instrument, OrderId, SharedStr, StorageKey,
+    Account, AccountId, IndicatorKey, Instrument, MarketType, OrderId, SharedStr, StorageKey,
     StrategyExecutionResult, StrategyId, Symbol, Timestamp, Trade, TradeId,
     TransformerExecutionResult, TransformerId, Venue,
 };
@@ -59,11 +59,20 @@ pub mod decimal_as_i128 {
     }
 }
 
+/// JSON-encoded source payload `{"files": {...}, "dependencies": [...]}` that
+/// originated a compiled WASM component. Persisted alongside the `.cwasm` so
+/// the UI can reopen, edit, and rebuild a component without re-uploading.
+pub type ComponentSource = Option<String>;
+
 #[derive(Clone, Debug)]
 pub struct StrategyDb {
     pub strategy_name: String,
     pub wasm: Vec<u8>,
     pub enabled: bool,
+    pub source: ComponentSource,
+    /// TOML blob interpreted by the strategy at init time. Empty string =
+    /// the plugin's `Config::default()`.
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +80,10 @@ pub struct TransformerDb {
     pub transformer_name: String,
     pub wasm: Vec<u8>,
     pub enabled: bool,
+    pub source: ComponentSource,
+    /// TOML blob interpreted by the transformer at init time. Empty string =
+    /// the plugin's `Config::default()`.
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +91,14 @@ pub struct MultiCallDb {
     pub name: String,
     pub venue: String,
     pub wasm: Vec<u8>,
+    pub source: ComponentSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketSelectionDb {
+    pub venue: Venue,
+    pub instrument: Instrument,
+    pub market_type: MarketType,
 }
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,6 +307,7 @@ pub struct EvmLogsDb {
     pub name: String,
     pub venue: String,
     pub wasm: Vec<u8>,
+    pub source: ComponentSource,
 }
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
@@ -304,7 +326,8 @@ pub struct StorageDb {
     pub value: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload")]
 pub enum Record {
     TopBook(TopBookDb),
     Balance(BalanceDb),
@@ -322,6 +345,27 @@ pub enum Record {
     EvmTx(EvmTxDb),
 }
 
+impl Record {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::TopBook(_) => "top_book",
+            Self::Balance(_) => "balance",
+            Self::Trade(_) => "trade",
+            Self::OpenOrder(_) => "open_order",
+            Self::Position(_) => "position",
+            Self::Exposure(_) => "exposure",
+            Self::Indicator(_) => "indicator",
+            Self::StrategyLog(_) => "strategy_log",
+            Self::TransformerLog(_) => "transformer_log",
+            Self::Latency(_) => "latency",
+            Self::Counter(_) => "counter",
+            Self::Storage(_) => "storage",
+            Self::PublicTrade(_) => "public_trade",
+            Self::EvmTx(_) => "evm_tx",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Exposure {
     pub account: Account,
@@ -331,6 +375,18 @@ pub struct Exposure {
     pub quote_exposure: Decimal,
     pub at: Timestamp,
     pub latest_emitted_at: Timestamp,
+}
+
+/// Manual deposit / withdrawal that should NOT count as trade-driven exposure.
+///
+/// Loaded at engine startup and subtracted from the seed produced by
+/// `load_exposures`, so strategies see exposure relative to whatever balance
+/// was in the account before the engine took over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialCexBalance {
+    pub account: Account,
+    pub symbol: Symbol,
+    pub amount: Decimal,
 }
 
 #[derive(Debug)]

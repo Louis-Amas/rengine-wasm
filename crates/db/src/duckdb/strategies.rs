@@ -11,8 +11,8 @@ pub(super) fn handle_add_strategy(
     resp: oneshot::Sender<Result<()>>,
 ) {
     let result = conn.execute(
-        "INSERT OR REPLACE INTO strategy (strategy_name, wasm, enabled) VALUES (?1, ?2, ?3);",
-        params![strategy.strategy_name, strategy.wasm, strategy.enabled],
+        "INSERT OR REPLACE INTO strategy (strategy_name, wasm, enabled, source, config_toml) VALUES (?1, ?2, ?3, ?4, ?5);",
+        params![strategy.strategy_name, strategy.wasm, strategy.enabled, strategy.source, strategy.config_toml],
     );
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
@@ -34,7 +34,9 @@ pub(super) fn handle_list_strategies(
     conn: &Connection,
     resp: oneshot::Sender<Result<Vec<StrategyDb>>>,
 ) {
-    let mut stmt = match conn.prepare("SELECT strategy_name, wasm, enabled FROM strategy;") {
+    let mut stmt = match conn
+        .prepare("SELECT strategy_name, wasm, enabled, source, config_toml FROM strategy;")
+    {
         Ok(s) => s,
         Err(e) => {
             let _ = resp.send(Err(e.into()));
@@ -47,6 +49,8 @@ pub(super) fn handle_list_strategies(
             strategy_name: row.get(0)?,
             wasm: row.get(1)?,
             enabled: row.get(2)?,
+            source: row.get(3)?,
+            config_toml: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         })
     });
 

@@ -19,6 +19,7 @@ pub enum LatencyId {
     TimescaleDbFlush,
     HyperLiquidOrderPlace,
     HyperLiquidOrderCancel,
+    HyperLiquidOrderModify,
     HyperliquidMarketUpdateWs,
     HandleChanges,
     HandleRequests,

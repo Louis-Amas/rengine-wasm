@@ -10,9 +10,10 @@ struct EmaPrice;
 pub struct State;
 
 impl Plugin for EmaPrice {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
         // Run every minute
         keys.insert(StateUpdateKey::UtcTimer {
@@ -24,7 +25,10 @@ impl Plugin for EmaPrice {
         }
     }
 
-    fn execute(state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         // Get current top book price
         let book = get_book("hyperliquid|eth/usdc-spot").map_err(|e| e.to_string())?;
         let mid_price = book.mid();

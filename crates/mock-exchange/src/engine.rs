@@ -1,0 +1,606 @@
+use crate::{
+    types::{
+        BookData, BookLevel, EngineOrder, EngineTrade, Market, Order, OrderStatus, OrderType, Side,
+        TimeInForce,
+    },
+    utils::serde_atomic_u64,
+};
+use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tracing::debug;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct MatchingEngine {
+    pub markets: HashMap<Market, MarketBook>,
+    orders_to_market: HashMap<u64, Market>,
+    next_order_id: u64,
+    #[serde(with = "serde_atomic_u64")]
+    next_trade_id: Arc<AtomicU64>,
+}
+
+impl MatchingEngine {
+    /// Fresh engine whose id counters are seeded from wall-clock millis so
+    /// order/trade ids stay monotonic across mock restarts. Without this,
+    /// every restart reissues `trade_id = 1..` and trips the trader
+    /// `DuckDB` `trade_id UNIQUE` constraint on replay.
+    pub fn new_seeded() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            next_order_id: seed,
+            next_trade_id: Arc::new(AtomicU64::new(seed)),
+            ..Default::default()
+        }
+    }
+
+    pub fn print_book(&self, market: &Market, n: usize) {
+        match self.markets.get(market) {
+            Some(book) => {
+                debug!("Order book for market \"{market}\" (top {n} levels):");
+                book.print_book(n);
+            }
+            None => {
+                debug!("Market \"{market}\" not found");
+            }
+        }
+    }
+
+    pub fn sequence_number(&mut self, market: &Market) -> u64 {
+        self.markets
+            .entry(market.clone())
+            .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()))
+            .sequence_number
+    }
+
+    pub fn get_order_from_id_and_market(&self, market: &Market, id: u64) -> Option<EngineOrder> {
+        let market = self.markets.get(market)?;
+        market.order_map.get(&id).cloned()
+    }
+
+    pub fn get_market_from_order_id(&self, order_id: u64) -> Option<Market> {
+        self.orders_to_market.get(&order_id).cloned()
+    }
+
+    pub fn get_book_data(
+        &self,
+        market: &Market,
+        time: DateTime<Utc>,
+        depth: usize,
+    ) -> Option<BookData> {
+        let book = self.markets.get(market)?;
+
+        let to_levels = |levels: Vec<(Decimal, Decimal)>| {
+            levels
+                .into_iter()
+                .map(|(price, size)| BookLevel { price, size })
+                .collect()
+        };
+
+        Some(BookData {
+            coin: market.to_string(),
+            sequence_number: book.sequence_number,
+            time,
+            levels: [
+                to_levels(book.get_top_levels(Side::Buy, depth)),
+                to_levels(book.get_top_levels(Side::Sell, depth)),
+            ],
+        })
+    }
+
+    pub fn collect_open_orders_clone_for_market(
+        &self,
+        market: &Market,
+        open_ids: &HashSet<u64>,
+    ) -> Vec<EngineOrder> {
+        self.markets
+            .get(market)
+            .map(|book| {
+                book.order_map
+                    .iter()
+                    .filter(|(&order_id, _)| open_ids.contains(&order_id))
+                    .map(|(_, order)| order.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn collect_open_orders_clone(&self, open_ids: &HashSet<u64>) -> Vec<Order> {
+        self.markets
+            .iter()
+            .flat_map(|(market, book)| {
+                book.order_map
+                    .iter()
+                    .filter(|(&order_id, _)| open_ids.contains(&order_id))
+                    .filter_map(|(_, order)| {
+                        order
+                            .clone()
+                            .into_order(market.to_string(), Utc::now(), OrderStatus::New)
+                            .ok()
+                    })
+            })
+            .collect::<Vec<_>>()
+    }
+
+    pub fn submit_order(
+        &mut self,
+        market: &Market,
+        side: Side,
+        order_type: OrderType,
+        quantity: Decimal,
+        cloid: Option<String>,
+        order_id: Option<u64>,
+    ) -> Result<(EngineOrder, Vec<EngineTrade>)> {
+        let order_id = if let Some(id) = order_id {
+            id
+        } else {
+            let order_id = self.next_order_id;
+            self.orders_to_market.insert(order_id, market.clone());
+            self.next_order_id += 1;
+            order_id
+        };
+
+        let market_book = self
+            .markets
+            .entry(market.clone())
+            .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()));
+
+        let order = EngineOrder {
+            id: order_id,
+            cloid,
+            side,
+            order_type,
+            original_size: quantity,
+            size: quantity,
+        };
+
+        let trades = market_book.process_order(order.clone())?;
+        Ok((order, trades))
+    }
+
+    pub fn cancel_order(&mut self, market: &Market, order_id: u64) -> bool {
+        self.markets
+            .get_mut(market)
+            .map(|book| book.cancel_order(order_id))
+            .unwrap_or(false)
+    }
+
+    pub fn get_book(&self, market: &Market) -> Option<&MarketBook> {
+        self.markets.get(market)
+    }
+
+    pub fn available_liquidity_until_price(
+        &self,
+        market: &Market,
+        side: Side,
+        price: Decimal,
+    ) -> Option<Decimal> {
+        self.markets
+            .get(market)
+            .map(|book| book.available_liquidity_until_price(side, price))
+    }
+
+    pub fn get_mid_price(&self, market: &Market) -> Option<Decimal> {
+        let book = self.markets.get(market)?;
+        book.get_mid_price()
+    }
+
+    pub fn set_funding_rate(&mut self, market: &Market, funding_rate: Decimal) {
+        let Some(book) = self.markets.get_mut(market) else {
+            return;
+        };
+        book.funding_rate = Some(funding_rate);
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MarketBook {
+    bids: BTreeMap<Decimal, VecDeque<EngineOrder>>,
+    asks: BTreeMap<Decimal, VecDeque<EngineOrder>>,
+    // /!\ We never remove the orders from here, currently only done when cancelling
+    order_map: HashMap<u64, EngineOrder>,
+    #[serde(with = "serde_atomic_u64")]
+    next_trade_id: Arc<AtomicU64>,
+    sequence_number: u64,
+    funding_rate: Option<Decimal>,
+}
+
+impl MarketBook {
+    fn new(trade_id: Arc<AtomicU64>) -> Self {
+        Self {
+            asks: Default::default(),
+            bids: Default::default(),
+            order_map: Default::default(),
+            next_trade_id: trade_id,
+            sequence_number: 0,
+            funding_rate: Default::default(),
+        }
+    }
+
+    pub fn print_book(&self, n: usize) {
+        let bids: Vec<(Decimal, Decimal)> = self
+            .bids
+            .iter()
+            .rev()
+            .take(n)
+            .map(|(price, orders)| {
+                let total = orders.iter().fold(Decimal::ZERO, |acc, o| acc + o.size);
+                (*price, total)
+            })
+            .collect();
+
+        let asks: Vec<(Decimal, Decimal)> = self
+            .asks
+            .iter()
+            .take(n)
+            .map(|(price, orders)| {
+                let total = orders.iter().fold(Decimal::ZERO, |acc, o| acc + o.size);
+                (*price, total)
+            })
+            .collect();
+
+        println!(
+            "{:>10} | {:>10}    {:>10} | {:>10}",
+            "BidPx", "BidSz", "AskPx", "AskSz"
+        );
+        println!("-----------+-----------    -----------+-----------");
+
+        for i in 0..n {
+            if let Some((px, sz)) = bids.get(i) {
+                print!("{px:>10} | {sz:>10}");
+            } else {
+                print!("{:>10} | {:>10}", "-", "-");
+            }
+
+            print!("    ");
+
+            if let Some((px, sz)) = asks.get(i) {
+                println!("{px:>10} | {sz:>10}");
+            } else {
+                println!("{:>10} | {:>10}", "-", "-");
+            }
+        }
+    }
+
+    pub fn available_liquidity_until_price(&self, side: Side, price: Decimal) -> Decimal {
+        let book = if side == Side::Sell {
+            &self.asks
+        } else {
+            &self.bids
+        };
+
+        book.iter()
+            .filter(|(&px, _)| {
+                if side == Side::Buy {
+                    px >= price
+                } else {
+                    px <= price
+                }
+            })
+            .flat_map(|(_, orders)| orders.iter().map(|o| o.size))
+            .sum()
+    }
+
+    pub fn get_top_levels(&self, side: Side, depth: usize) -> Vec<(Decimal, Decimal)> {
+        let book_iter: Box<dyn Iterator<Item = (&Decimal, &VecDeque<EngineOrder>)>> = match side {
+            Side::Buy => Box::new(self.bids.iter().rev()),
+            Side::Sell => Box::new(self.asks.iter()),
+        };
+
+        let mut result = Vec::with_capacity(depth);
+        for (price, orders) in book_iter.take(depth) {
+            let total_size = orders.iter().map(|o| o.size).sum();
+            result.push((*price, total_size));
+        }
+
+        result
+    }
+
+    pub fn process_order(&mut self, mut incoming: EngineOrder) -> Result<Vec<EngineTrade>> {
+        let mut trades = Vec::new();
+        let incoming_side = incoming.side;
+
+        match incoming.order_type {
+            OrderType::Market => {
+                let trades_executed = self.match_against_book(&mut incoming);
+                if !trades_executed.is_empty() {
+                    self.sequence_number += 1;
+                    trades.extend(trades_executed);
+                }
+            }
+            OrderType::Limit { price, tif } => {
+                let would_cross = self.would_match(&incoming);
+                if tif == TimeInForce::PostOnly && would_cross {
+                    bail!("PostOnly order would cross {incoming:?}");
+                }
+                trades.extend(self.match_against_book(&mut incoming));
+                if incoming.size > Decimal::ZERO {
+                    self.add_to_book(incoming, price);
+                }
+                self.sequence_number += 1;
+            }
+        }
+
+        // Keep `order_map` in sync with the book for resting orders that just got filled.
+        // `order_map` is the authoritative source used by cancels and external reads; without
+        // this reconciliation it would hold stale original sizes after partial fills.
+        for trade in &trades {
+            let resting_id = match incoming_side {
+                Side::Buy => trade.sell_id,
+                Side::Sell => trade.buy_id,
+            };
+            if let Some(entry) = self.order_map.get_mut(&resting_id) {
+                entry.size -= trade.quantity;
+                if entry.size.is_zero() {
+                    self.order_map.remove(&resting_id);
+                }
+            }
+        }
+
+        Ok(trades)
+    }
+
+    fn would_match(&self, order: &EngineOrder) -> bool {
+        if let OrderType::Limit { price, .. } = order.order_type {
+            match order.side {
+                Side::Buy => self
+                    .asks
+                    .first_key_value()
+                    .map(|(&ask, _)| price >= ask)
+                    .unwrap_or(false),
+                Side::Sell => self
+                    .bids
+                    .last_key_value()
+                    .map(|(&bid, _)| price <= bid)
+                    .unwrap_or(false),
+            }
+        } else {
+            false
+        }
+    }
+
+    fn match_against_book(&mut self, incoming: &mut EngineOrder) -> Vec<EngineTrade> {
+        let mut trades = Vec::new();
+        let book = match incoming.side {
+            Side::Buy => &mut self.asks,
+            Side::Sell => &mut self.bids,
+        };
+
+        let mut to_remove = Vec::new();
+        let iter: Box<dyn Iterator<Item = (&Decimal, &mut VecDeque<EngineOrder>)>> =
+            if incoming.side == Side::Buy {
+                Box::new(book.iter_mut())
+            } else {
+                Box::new(book.iter_mut().rev())
+            };
+
+        'outer: for (&price, orders_at_price) in iter {
+            while let Some(head) = orders_at_price.front_mut() {
+                if let OrderType::Limit { price: p, .. } = incoming.order_type {
+                    if (incoming.side == Side::Buy && p < price)
+                        || (incoming.side == Side::Sell && p > price)
+                    {
+                        break 'outer;
+                    }
+                }
+
+                let trade_qty = incoming.size.min(head.size);
+                incoming.size -= trade_qty;
+                head.size -= trade_qty;
+
+                let current_trade_id = self.next_trade_id.fetch_add(1, Ordering::SeqCst);
+
+                let (buy_id, buy_cloid, sell_id, sell_cloid, buy_is_finished, sell_is_finished) =
+                    if incoming.side == Side::Buy {
+                        (
+                            incoming.id,
+                            incoming.cloid.clone(),
+                            head.id,
+                            head.cloid.clone(),
+                            incoming.size.is_zero(),
+                            head.size.is_zero(),
+                        )
+                    } else {
+                        (
+                            head.id,
+                            head.cloid.clone(),
+                            incoming.id,
+                            incoming.cloid.clone(),
+                            head.size.is_zero(),
+                            incoming.size.is_zero(),
+                        )
+                    };
+
+                trades.push(EngineTrade {
+                    trade_id: current_trade_id,
+                    buy_id,
+                    buy_cloid,
+                    buy_is_finished,
+                    sell_id,
+                    sell_cloid,
+                    sell_is_finished,
+                    price,
+                    quantity: trade_qty,
+                });
+
+                if head.size.is_zero() {
+                    orders_at_price.pop_front();
+                    if orders_at_price.is_empty() {
+                        to_remove.push(price);
+                    }
+                }
+                if incoming.size.is_zero() {
+                    break 'outer;
+                }
+            }
+            if orders_at_price.is_empty() {
+                to_remove.push(price);
+            }
+        }
+
+        for price in to_remove {
+            book.remove(&price);
+        }
+
+        trades
+    }
+
+    fn add_to_book(&mut self, order: EngineOrder, price: Decimal) {
+        let book = match order.side {
+            Side::Buy => &mut self.bids,
+            Side::Sell => &mut self.asks,
+        };
+        self.order_map.insert(order.id, order.clone());
+        book.entry(price).or_default().push_back(order);
+    }
+
+    pub fn cancel_order(&mut self, order_id: u64) -> bool {
+        if let Some(order) = self.order_map.remove(&order_id) {
+            let OrderType::Limit { price, tif: _ } = order.order_type else {
+                return false;
+            };
+            let book = match order.side {
+                Side::Buy => &mut self.bids,
+                Side::Sell => &mut self.asks,
+            };
+            if let Some(queue) = book.get_mut(&price) {
+                if let Some(pos) = queue.iter().position(|o| o.id == order_id) {
+                    queue.remove(pos);
+                    self.sequence_number += 1;
+                    if queue.is_empty() {
+                        book.remove(&price);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn get_mid_price(&self) -> Option<Decimal> {
+        let best_ask = self.asks.iter().next().map(|(price, _)| *price)?;
+        let best_bid = self.bids.iter().next_back().map(|(price, _)| *price)?;
+
+        Some((best_bid + best_ask) / Decimal::TWO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    const MARKET: &str = "BTC/USD-spot";
+
+    fn limit(price: Decimal) -> OrderType {
+        OrderType::Limit {
+            price,
+            tif: TimeInForce::Gtc,
+        }
+    }
+
+    #[test]
+    fn test_cancel_nonexistent_order_returns_false() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+        assert!(!engine.cancel_order(&market, 999));
+    }
+
+    #[test]
+    fn test_cancel_order_removes_order_from_book() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+        let (order, _) = engine
+            .submit_order(&market, Side::Buy, limit(dec!(100)), dec!(1.0), None, None)
+            .unwrap();
+
+        assert!(engine.cancel_order(&market, order.id));
+
+        let book = engine.get_book(&market).unwrap();
+        assert!(book.bids.is_empty());
+    }
+
+    #[test]
+    fn test_market_order_no_match() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+        let (_, trades) = engine
+            .submit_order(&market, Side::Buy, OrderType::Market, dec!(1.0), None, None)
+            .unwrap();
+        assert!(trades.is_empty());
+    }
+
+    #[test]
+    fn test_multiple_price_levels_match() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+
+        engine
+            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
+            .unwrap();
+        engine
+            .submit_order(&market, Side::Sell, limit(dec!(101)), dec!(1.0), None, None)
+            .unwrap();
+
+        let (_, trades) = engine
+            .submit_order(&market, Side::Buy, OrderType::Market, dec!(2.0), None, None)
+            .unwrap();
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].price, dec!(100));
+        assert_eq!(trades[1].price, dec!(101));
+    }
+
+    #[test]
+    fn test_limit_match_between_buy_and_sell() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+
+        engine
+            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
+            .unwrap();
+
+        let (_, trades) = engine
+            .submit_order(&market, Side::Buy, limit(dec!(100)), dec!(1.0), None, None)
+            .unwrap();
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].price, dec!(100));
+
+        let book = engine.get_book(&market).unwrap();
+        assert!(!book.asks.contains_key(&dec!(100)));
+    }
+
+    #[test]
+    fn test_post_only_rejected_when_crossing() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+
+        engine
+            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
+            .unwrap();
+
+        let res = engine.submit_order(
+            &market,
+            Side::Buy,
+            OrderType::Limit {
+                tif: TimeInForce::PostOnly,
+                price: dec!(100),
+            },
+            dec!(1.0),
+            None,
+            None,
+        );
+        assert!(res.is_err());
+    }
+}

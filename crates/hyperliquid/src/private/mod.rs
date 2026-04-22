@@ -2,6 +2,7 @@ pub(crate) mod http;
 pub(crate) mod ws;
 
 use crate::{
+    assets::HyperliquidAssetIndex,
     hyperliquid::HyperLiquidPrivateConfig,
     private::{http::HyperLiquidPrivateReader, ws::HyperLiquidPrivateStreamer},
     ws::{ExtraData, Subscription, WsClient, WsHyperliquidMessage},
@@ -28,6 +29,7 @@ impl HyperLiquidPrivate {
         account: Account,
         config: HyperLiquidPrivateConfig,
         mappings: Mapping,
+        asset_index: HyperliquidAssetIndex,
         changes_tx: ChangesTx,
     ) -> Self {
         let trading_address = config.trading_account.signer.address();
@@ -80,6 +82,7 @@ impl HyperLiquidPrivate {
         let exchange = HyperLiquidPerp::new(
             config.trading_account.signer,
             mappings,
+            asset_index,
             outcoming_message_tx,
             config.max_response_duration,
         );

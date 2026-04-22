@@ -1,4 +1,6 @@
+mod analytics;
 mod evm_logs;
+mod market_selection;
 mod multicalls;
 mod strategies;
 mod trades;
@@ -6,22 +8,39 @@ mod transformers;
 mod utils;
 
 use self::{
+    analytics::{
+        handle_delete_analytics, handle_fetch_analytics, handle_queue_size, handle_record_analytics,
+    },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
+    market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
-    trades::{handle_add_trades, handle_list_trades, handle_load_exposures},
-    transformers::{handle_add_transformer, handle_list_transformers, handle_toggle_transformer},
+    trades::{
+        handle_add_trades, handle_delete_initial_cex_balance, handle_list_trades,
+        handle_load_exposures, handle_load_initial_cex_balances, handle_upsert_initial_cex_balance,
+    },
+    transformers::{
+        handle_add_transformer, handle_list_transformers, handle_toggle_transformer,
+        handle_update_transformer_config,
+    },
 };
 use anyhow::Result;
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    EvmLogsRepository, MultiCallRepository, StrategyRepository, TradesRepository,
-    TransformerRepository,
+    AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
+    StrategyRepository, TradesRepository, TransformerRepository,
 };
+
+/// Result of fetching analytic records: last seen seq + records, if any.
+pub(super) type FetchAnalyticsResult = Result<Option<(i64, Vec<Record>)>>;
 use rengine_types::{
-    db::{EvmLogsDb, Exposure, MultiCallDb, StrategyDb, TradeDb, TransformerDb},
-    Account, MultiCallId, Venue,
+    db::{
+        EvmLogsDb, Exposure, InitialCexBalance, MarketSelectionDb, MultiCallDb, Record, StrategyDb,
+        TradeDb, TransformerDb,
+    },
+    Account, MultiCallId, Symbol, Venue,
 };
+use rust_decimal::Decimal;
 use tokio::{
     sync::{
         mpsc::{self, unbounded_channel},
@@ -62,6 +81,11 @@ enum DuckDbMessage {
         enabled: bool,
         resp: oneshot::Sender<Result<()>>,
     },
+    UpdateTransformerConfig {
+        name: String,
+        config_toml: String,
+        resp: oneshot::Sender<Result<()>>,
+    },
     ListStrategies {
         resp: oneshot::Sender<Result<Vec<StrategyDb>>>,
     },
@@ -80,6 +104,21 @@ enum DuckDbMessage {
         account: Account,
         resp: oneshot::Sender<Result<Vec<Exposure>>>,
     },
+    UpsertInitialCexBalance {
+        account: Account,
+        symbol: Symbol,
+        amount: Decimal,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    LoadInitialCexBalances {
+        account: Account,
+        resp: oneshot::Sender<Result<Vec<InitialCexBalance>>>,
+    },
+    DeleteInitialCexBalance {
+        account: Account,
+        symbol: Symbol,
+        resp: oneshot::Sender<Result<bool>>,
+    },
     AddEvmLogs {
         evm_logs: EvmLogsDb,
         resp: oneshot::Sender<Result<()>>,
@@ -92,6 +131,33 @@ enum DuckDbMessage {
     ListEvmLogs {
         venue: Venue,
         resp: oneshot::Sender<Result<Vec<EvmLogsDb>>>,
+    },
+    RecordAnalytics {
+        records: Vec<Record>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    FetchAnalytics {
+        limit: usize,
+        resp: oneshot::Sender<FetchAnalyticsResult>,
+    },
+    DeleteAnalytics {
+        up_to_seq: i64,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    AnalyticsQueueSize {
+        resp: oneshot::Sender<Result<u64>>,
+    },
+    SetMarketSelection {
+        venue: Venue,
+        markets: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    ListMarketSelection {
+        venue: Venue,
+        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
+    },
+    ListAllMarketSelection {
+        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
     },
 }
 
@@ -106,22 +172,35 @@ async fn run_duckdb_actor(
         CREATE TABLE IF NOT EXISTS strategy (
             strategy_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
-            enabled BOOLEAN NOT NULL
+            enabled BOOLEAN NOT NULL,
+            source TEXT,
+            config_toml TEXT NOT NULL DEFAULT ''
         );
         "#,
         [],
     )?;
+    // Backfill column for pre-existing databases.
+    let _ = conn.execute(
+        "ALTER TABLE strategy ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        [],
+    );
 
     conn.execute(
         r#"
         CREATE TABLE IF NOT EXISTS transformer (
             transformer_name TEXT PRIMARY KEY,
             wasm BLOB NOT NULL,
-            enabled BOOLEAN NOT NULL
+            enabled BOOLEAN NOT NULL,
+            source TEXT,
+            config_toml TEXT NOT NULL DEFAULT ''
         );
         "#,
         [],
     )?;
+    let _ = conn.execute(
+        "ALTER TABLE transformer ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        [],
+    );
 
     conn.execute(
         r#"
@@ -129,6 +208,7 @@ async fn run_duckdb_actor(
             venue TEXT NOT NULL,
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
+            source TEXT,
             PRIMARY KEY (venue, name)
         );
         "#,
@@ -162,11 +242,41 @@ async fn run_duckdb_actor(
             venue TEXT NOT NULL,
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
+            source TEXT,
             PRIMARY KEY (venue, name)
         );
         "#,
         [],
     )?;
+
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS market_selection (
+            venue TEXT NOT NULL,
+            instrument TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            PRIMARY KEY (venue, instrument, market_type)
+        );
+        "#,
+        [],
+    )?;
+
+    // Manual deposits that should NOT count as trade-driven exposure.
+    // Loaded at engine startup and subtracted from the exposure seed.
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS initial_cex_balance (
+            account    TEXT           NOT NULL,
+            symbol     TEXT           NOT NULL,
+            amount     DECIMAL(28,18) NOT NULL,
+            updated_at TIMESTAMP      NOT NULL,
+            PRIMARY KEY (account, symbol)
+        );
+        "#,
+        [],
+    )?;
+
+    conn.execute_batch(analytics::INIT_SQL)?;
 
     let handle = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -200,6 +310,13 @@ async fn run_duckdb_actor(
                 } => {
                     handle_toggle_transformer(&conn, name, enabled, resp);
                 }
+                DuckDbMessage::UpdateTransformerConfig {
+                    name,
+                    config_toml,
+                    resp,
+                } => {
+                    handle_update_transformer_config(&conn, name, config_toml, resp);
+                }
 
                 DuckDbMessage::ListStrategies { resp } => {
                     handle_list_strategies(&conn, resp);
@@ -217,6 +334,24 @@ async fn run_duckdb_actor(
                 DuckDbMessage::LoadExposures { account, resp } => {
                     handle_load_exposures(&conn, account, resp);
                 }
+                DuckDbMessage::UpsertInitialCexBalance {
+                    account,
+                    symbol,
+                    amount,
+                    resp,
+                } => {
+                    handle_upsert_initial_cex_balance(&conn, account, symbol, amount, resp);
+                }
+                DuckDbMessage::LoadInitialCexBalances { account, resp } => {
+                    handle_load_initial_cex_balances(&conn, account, resp);
+                }
+                DuckDbMessage::DeleteInitialCexBalance {
+                    account,
+                    symbol,
+                    resp,
+                } => {
+                    handle_delete_initial_cex_balance(&conn, account, symbol, resp);
+                }
                 DuckDbMessage::AddEvmLogs { evm_logs, resp } => {
                     handle_add_evm_logs(&conn, evm_logs, resp);
                 }
@@ -225,6 +360,31 @@ async fn run_duckdb_actor(
                 }
                 DuckDbMessage::ListEvmLogs { venue, resp } => {
                     handle_list_evm_logs(&conn, venue, resp);
+                }
+                DuckDbMessage::RecordAnalytics { records, resp } => {
+                    handle_record_analytics(&mut conn, records, resp);
+                }
+                DuckDbMessage::FetchAnalytics { limit, resp } => {
+                    handle_fetch_analytics(&conn, limit, resp);
+                }
+                DuckDbMessage::DeleteAnalytics { up_to_seq, resp } => {
+                    handle_delete_analytics(&conn, up_to_seq, resp);
+                }
+                DuckDbMessage::AnalyticsQueueSize { resp } => {
+                    handle_queue_size(&conn, resp);
+                }
+                DuckDbMessage::SetMarketSelection {
+                    venue,
+                    markets,
+                    resp,
+                } => {
+                    handle_set_markets(&mut conn, venue, markets, resp);
+                }
+                DuckDbMessage::ListMarketSelection { venue, resp } => {
+                    handle_list_markets(&conn, venue, resp);
+                }
+                DuckDbMessage::ListAllMarketSelection { resp } => {
+                    handle_list_all_markets(&conn, resp);
                 }
             }
         }
@@ -248,6 +408,50 @@ impl DuckDb {
 
     pub fn stop(&self) {
         self.handle.abort();
+    }
+
+    pub(crate) async fn record_analytics(&self, records: Vec<Record>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::RecordAnalytics {
+            records,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub(crate) async fn fetch_analytics_batch(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(i64, Vec<Record>)>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::FetchAnalytics {
+            limit,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub(crate) async fn delete_analytics_up_to(&self, up_to_seq: i64) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::DeleteAnalytics {
+            up_to_seq,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    pub async fn analytics_queue_size(&self) -> Result<u64> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(DuckDbMessage::AnalyticsQueueSize { resp: resp_tx })?;
+        resp_rx.await?
+    }
+}
+
+#[async_trait::async_trait]
+impl AnalyticRepository for DuckDb {
+    async fn batch_insert(&self, records: Vec<Record>) -> Result<()> {
+        self.record_analytics(records).await
     }
 }
 
@@ -275,6 +479,48 @@ impl TradesRepository for DuckDb {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx.send(DuckDbMessage::LoadExposures {
             account,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn upsert_initial_cex_balance(
+        &self,
+        account: Account,
+        symbol: Symbol,
+        amount: Decimal,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpsertInitialCexBalance {
+            account,
+            symbol,
+            amount,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn load_initial_cex_balances(
+        &self,
+        account: Account,
+    ) -> Result<Vec<InitialCexBalance>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::LoadInitialCexBalances {
+            account,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn delete_initial_cex_balance(
+        &self,
+        account: Account,
+        symbol: Symbol,
+    ) -> Result<bool> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::DeleteInitialCexBalance {
+            account,
+            symbol,
             resp: resp_tx,
         })?;
         resp_rx.await?
@@ -331,6 +577,16 @@ impl TransformerRepository for DuckDb {
         resp_rx.await?
     }
 
+    async fn set_transformer_config(&self, name: &str, config_toml: &str) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpdateTransformerConfig {
+            name: name.to_string(),
+            config_toml: config_toml.to_string(),
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
     async fn list_transformers(&self) -> Result<Vec<TransformerDb>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
@@ -370,6 +626,35 @@ impl MultiCallRepository for DuckDb {
 }
 
 #[async_trait::async_trait]
+impl MarketSelectionRepository for DuckDb {
+    async fn set_markets(&self, venue: Venue, markets: Vec<MarketSelectionDb>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::SetMarketSelection {
+            venue,
+            markets,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn list_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::ListMarketSelection {
+            venue,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn list_all_markets(&self) -> Result<Vec<MarketSelectionDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(DuckDbMessage::ListAllMarketSelection { resp: resp_tx })?;
+        resp_rx.await?
+    }
+}
+
+#[async_trait::async_trait]
 impl EvmLogsRepository for DuckDb {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -404,9 +689,81 @@ impl EvmLogsRepository for DuckDb {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use rengine_interfaces::db::StrategyRepository;
-    use rengine_types::{db::StrategyDb, Side};
+    use rengine_interfaces::db::{MarketSelectionRepository, StrategyRepository};
+    use rengine_types::{db::StrategyDb, MarketType, Side};
     use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn market_selection_roundtrip_and_replace() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "hyperliquid".into();
+
+        // Initially empty.
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert!(rows.is_empty());
+
+        // Seed three rows.
+        let seed = vec![
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "@151".into(),
+                market_type: MarketType::Spot,
+            },
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "ETH".into(),
+                market_type: MarketType::Perp,
+            },
+            MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: "BTC".into(),
+                market_type: MarketType::Perp,
+            },
+        ];
+        db.set_markets(venue.clone(), seed.clone()).await.unwrap();
+
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert_eq!(rows.len(), 3);
+
+        let all = db.list_all_markets().await.unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Replace with a smaller set — old rows should be gone.
+        let replacement = vec![MarketSelectionDb {
+            venue: venue.clone(),
+            instrument: "@151".into(),
+            market_type: MarketType::Spot,
+        }];
+        db.set_markets(venue.clone(), replacement).await.unwrap();
+
+        let rows = db.list_markets(venue.clone()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].instrument.as_str(), "@151");
+
+        // Clearing (empty set) wipes the venue.
+        db.set_markets(venue.clone(), Vec::new()).await.unwrap();
+        assert!(db.list_markets(venue).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn market_selection_rejects_cross_venue_rows() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "hyperliquid".into();
+        let other: Venue = "binance-spot".into();
+
+        let err = db
+            .set_markets(
+                venue.clone(),
+                vec![MarketSelectionDb {
+                    venue: other,
+                    instrument: "BTCUSDT".into(),
+                    market_type: MarketType::Spot,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("doesn't match"));
+    }
 
     #[tokio::test]
     async fn test_duckdb_actor() -> Result<()> {
@@ -416,6 +773,8 @@ mod tests {
             strategy_name: "test_strategy".to_string(),
             wasm: vec![0x00, 0x61, 0x73, 0x6d],
             enabled: true,
+            source: None,
+            config_toml: String::new(),
         };
 
         db.add_strategy(strategy.clone()).await?;

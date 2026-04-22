@@ -271,6 +271,13 @@ impl ExchangeExecution for BinancePerpExecutor {
         Ok(())
     }
 
+    async fn modify_orders(
+        &self,
+        _modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+    ) -> Result<()> {
+        Err(anyhow!("modify_orders not supported on binance-perp"))
+    }
+
     fn max_response_duration(&self) -> Duration {
         Duration::from_millis(100)
     }

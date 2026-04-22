@@ -1,0 +1,52 @@
+# Rengine trader configuration wired against a local mock-exchange.
+#
+# The mock-exchange service in docker-compose.mock.yml exposes:
+#   HTTP: http://mock-exchange:9000  (list_markets, orderbook, orders…)
+#   WS:   ws://mock-exchange:9001    (l2Book, trades, openOrders, balances…)
+#
+# The default seed populates BTC/USDC-perp, ETH/USDC-perp, and BTC/USDC-spot
+# with balances + two-sided books, so the trader has something to read on
+# boot without extra steps.
+#
+# Run locally (no docker) by overriding the URLs with localhost on the host
+# ports the compose file publishes.
+
+http_api_port = 8080
+mcp_port = 9521
+
+# Compile-on-demand service for user WASM components. Same URL inside the
+# compose network; override or remove when running outside docker.
+wasm_builder_url = "http://wasm-builder:3001"
+
+[db]
+duckDbPath = "/db/rengine.duckdb"
+
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+offload_interval = "5s"
+metrics_interval = "5s"
+
+# Trading accounts on the mock. Mock exchange accepts any `account_id` the
+# engine sends, so no credentials are needed. Spot and perp use distinct
+# accounts so their balance views don't mix: `demo_spot` carries quote + the
+# base tokens of the seeded spot markets, while `demo_perp` carries only
+# USDC (perps collateralize in quote). The `mock-exchange-bin` pre-funds
+# both at startup when `MOCK_SEED=true`.
+[exchanges."mock-exchange|spot|demo_spot"]
+type = "mock"
+
+[exchanges."mock-exchange|perp|demo_perp"]
+type = "mock"
+
+[readers."mock-exchange"]
+type = "mock"
+http_url = "http://mock-exchange:9000"
+ws_url = "ws://mock-exchange:9001"
+markets = [
+  "BTC/USDC-spot",
+  "BTC/USDC-perp",
+  "ETH/USDC-perp",
+]

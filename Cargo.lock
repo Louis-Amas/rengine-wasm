@@ -3219,6 +3219,7 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -3329,11 +3330,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4276,6 +4277,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "integration-tests"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "binance-perp",
+ "binance-spot",
+ "chrono",
+ "hyperliquid",
+ "mock-exchange",
+ "mock-exchange-adapter",
+ "parking_lot",
+ "rengine-api",
+ "rengine-config",
+ "rengine-core",
+ "rengine-db",
+ "rengine-interfaces",
+ "rengine-mcp",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "io-extras"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4536,7 +4571,6 @@ version = "1.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d78bacb8933586cee3b550c39b610d314f9b7a48701ac7a914a046165a4ad8da"
 dependencies = [
- "cc",
  "flate2",
  "pkg-config",
  "reqwest",
@@ -4672,11 +4706,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4686,23 +4720,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
- "strategy-api",
-]
-
-[[package]]
-name = "market_features_types"
-version = "0.1.0"
-dependencies = [
- "borsh",
- "rengine-macros",
- "rengine-types",
- "rust_decimal",
- "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -4789,6 +4811,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "mock-exchange"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "humantime",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "strum 0.27.2",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mock-exchange-adapter"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "hyperliquid",
+ "mock-exchange",
+ "rengine-interfaces",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "rust_decimal",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
+name = "mock-exchange-bin"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "mock-exchange",
+ "mock-exchange-adapter",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mockall"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4820,11 +4900,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
- "market_features_types",
  "rengine-macros",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -5025,6 +5105,7 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "strategy-api",
 ]
 
@@ -5988,14 +6069,21 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chrono",
+ "evm",
+ "futures",
  "parking_lot",
+ "rengine-config",
  "rengine-core",
+ "rengine-interfaces",
  "rengine-types",
  "rengine-utils",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "tower-http",
  "tracing",
 ]
@@ -6009,10 +6097,13 @@ dependencies = [
  "binance-perp",
  "binance-spot",
  "hyperliquid",
+ "mock-exchange-adapter",
  "rengine-types",
  "rengine-utils",
  "serde",
+ "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -6031,6 +6122,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hyperliquid",
+ "mock-exchange-adapter",
  "mockall",
  "parking_lot",
  "rengine-config",
@@ -6060,10 +6152,12 @@ dependencies = [
  "clickhouse",
  "duckdb",
  "futures",
+ "mock-exchange",
  "rengine-config",
  "rengine-interfaces",
  "rengine-metrics",
  "rengine-types",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -6104,8 +6198,10 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "parking_lot",
  "rengine-core",
+ "rengine-interfaces",
  "rengine-types",
  "reqwest",
  "rmcp",
@@ -6148,6 +6244,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "hex",
+ "humantime",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -7116,6 +7213,8 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "toml",
  "wit-bindgen 0.42.1",
 ]
 
@@ -7868,6 +7967,7 @@ dependencies = [
  "rengine-core",
  "rengine-mcp",
  "rengine-types",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

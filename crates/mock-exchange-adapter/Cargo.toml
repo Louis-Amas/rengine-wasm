@@ -1,0 +1,28 @@
+[package]
+name = "mock-exchange-adapter"
+description = "Rengine exchange adapter that drives a running mock-exchange and forwards its events into rengine Actions"
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hyperliquid.workspace = true
+mock-exchange.workspace = true
+rengine-interfaces.workspace = true
+rengine-non-wasm-types.workspace = true
+rengine-types = { workspace = true, features = ["clickhouse"] }
+rust_decimal.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+

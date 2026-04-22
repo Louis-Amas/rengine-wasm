@@ -13,16 +13,20 @@ pub struct State {
 }
 
 impl Plugin for MyPlugin {
+    type Config = ();
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         StrategyConfiguration {
             triggers_keys: <_>::default(),
             cooldown: None,
         }
     }
 
-    fn execute(mut state: Self::State) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+    fn execute(
+        _config: &Self::Config,
+        mut state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
         state.counter += 1;
         let indicator = get_indicator("test")?;
 

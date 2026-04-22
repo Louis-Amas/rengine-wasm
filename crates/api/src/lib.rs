@@ -1,20 +1,31 @@
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path, State as AxumState},
+    extract::{DefaultBodyLimit, Path, Query, State as AxumState},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
 };
 use parking_lot::RwLock;
-use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler};
-use rengine_types::{ExecutionRequest, OrderActions, State, StrategyId, TransformerId, Venue};
+use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
+use rengine_interfaces::db::TradesRepository;
+use rengine_types::{
+    db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument, MarketType,
+    OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
+};
 use rengine_utils::as_base64;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
-use tokio::{net::TcpListener, sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, mpsc::UnboundedSender},
+    task::JoinHandle,
+};
 use tower_http::cors::CorsLayer;
 use tracing::info;
+
+mod components;
+pub mod events;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,15 +34,36 @@ pub struct AppState {
     pub evm_readers: EvmReaders,
     pub state: Arc<RwLock<State>>,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
+    pub venue_configurator: VenueConfigurator,
+    /// Shared handle to the trades / exposures store. Used by the UI to
+    /// render historical trades, aggregated exposures, and manage the
+    /// initial-balance overrides that the engine subtracts at startup.
+    pub trades_repo: Arc<dyn TradesRepository>,
+    /// URL of the `wasm-builder` sidecar. When `None`, the `/components`
+    /// source-driven routes return 503; the raw `.cwasm` POST routes keep
+    /// working unchanged.
+    pub wasm_builder_url: Option<String>,
+    /// Shared HTTP client used to reach the builder — keeping one client
+    /// lets reqwest pool connections across requests.
+    pub http_client: reqwest::Client,
+    /// Broadcast of live engine events (strategy/transformer logs) for the
+    /// UI debug tab; subscribe with `http_client.subscribe()` equivalent via
+    /// [`events::subscribe`].
+    pub events_tx: broadcast::Sender<events::LiveEvent>,
 }
 
 impl AppState {
-    pub const fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
         strategies_handler: StrategiesHandler,
         transformers_handler: TransformersHandler,
         evm_readers: EvmReaders,
         state: Arc<RwLock<State>>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
+        venue_configurator: VenueConfigurator,
+        trades_repo: Arc<dyn TradesRepository>,
+        wasm_builder_url: Option<String>,
+        events_tx: broadcast::Sender<events::LiveEvent>,
     ) -> Self {
         Self {
             strategies_handler,
@@ -39,6 +71,11 @@ impl AppState {
             evm_readers,
             state,
             external_requests_tx,
+            venue_configurator,
+            trades_repo,
+            wasm_builder_url,
+            http_client: reqwest::Client::new(),
+            events_tx,
         }
     }
 }
@@ -52,6 +89,8 @@ struct TogglePayload {
 struct WasmPayload {
     #[serde(with = "as_base64")]
     wasm: Vec<u8>,
+    #[serde(default)]
+    config_toml: String,
 }
 
 /// POST /strategies/:id
@@ -64,7 +103,10 @@ async fn add_strategy(
     let id: StrategyId = id.into();
     info!("add strategy {id}");
 
-    let result = state.strategies_handler.add(id, &payload.wasm, true).await;
+    let result = state
+        .strategies_handler
+        .add(id, &payload.wasm, true, None, payload.config_toml)
+        .await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -87,7 +129,7 @@ async fn add_transformer(
 
     let result = state
         .transformers_handler
-        .add(id, &payload.wasm, true)
+        .add(id, &payload.wasm, true, None, payload.config_toml)
         .await;
 
     match result {
@@ -116,7 +158,9 @@ async fn add_multicall(
         );
     };
 
-    let result = reader.add_multicall_reader(id.into(), payload.wasm).await;
+    let result = reader
+        .add_multicall_reader(id.into(), payload.wasm, None)
+        .await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -250,7 +294,7 @@ async fn add_evm_logs(
         );
     };
 
-    let result = reader.add_log_reader(id, payload.wasm).await;
+    let result = reader.add_log_reader(id, payload.wasm, None).await;
 
     match result {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
@@ -293,6 +337,213 @@ async fn get_state(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     Json(state)
 }
 
+// ---------------------------------------------------------------------------
+// Granular state filters — mirror the equivalent MCP getters so agents and
+// the UI can pull the same slices without downloading the full state blob.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FilterByVenueSymbol {
+    venue: Option<String>,
+    symbol: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilterByVenueInstrument {
+    venue: Option<String>,
+    instrument: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilterByPrefix {
+    prefix: Option<String>,
+}
+
+/// GET /state/balances?venue=&symbol=
+async fn get_state_balances(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueSymbol>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .balances
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .symbol
+                    .as_ref()
+                    .is_none_or(|s| key.symbol.as_str() == s)
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/positions?venue=&instrument=
+async fn get_state_positions(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .positions
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/book?venue=&instrument=
+async fn get_state_book(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let entries: Vec<serde_json::Value> = state
+        .book
+        .iter()
+        .filter(|(key, _)| {
+            params.venue.as_ref().is_none_or(|v| key.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(key, book)| {
+            serde_json::json!({
+                "key": key.to_string(),
+                "top_bid": { "price": book.top_bid.price.to_string(), "size": book.top_bid.size.to_string() },
+                "top_ask": { "price": book.top_ask.price.to_string(), "size": book.top_ask.size.to_string() },
+                "mid": book.mid().to_string(),
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!(entries)))
+}
+
+/// GET `/state/open_orders?venue=&instrument=`
+async fn get_state_open_orders(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .open_orders
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.account.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(k, orders)| {
+            let orders_json = serde_json::to_value(orders).unwrap_or_default();
+            (k.to_string(), orders_json)
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET /state/indicators?prefix=
+async fn get_state_indicators(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByPrefix>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let filtered: serde_json::Map<String, serde_json::Value> = state
+        .indicators
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .prefix
+                .as_ref()
+                .is_none_or(|p| key.as_str().starts_with(p.as_str()))
+        })
+        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
+}
+
+/// GET `/state/market_specs/{venue}/{instrument}`
+///
+/// Hash-lookup for a single market. Use this instead of `/state/market_specs`
+/// when you know both the venue and instrument — skips scanning the whole
+/// `HashMap`. Returns `null` if the market isn't known.
+async fn get_state_market_spec_one(
+    AxumState(state): AxumState<AppState>,
+    Path((venue, instrument)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let key = rengine_types::VenueBookKey {
+        venue: venue.into(),
+        instrument: instrument.into(),
+    };
+    let state = state.state.read();
+    match state.market_specs.get(&key) {
+        Some(spec) => {
+            let mut val = serde_json::to_value(spec).unwrap_or_default();
+            if let serde_json::Value::Object(ref mut m) = val {
+                m.insert(
+                    "key".to_string(),
+                    serde_json::Value::String(key.to_string()),
+                );
+            }
+            (StatusCode::OK, Json(val))
+        }
+        None => (StatusCode::OK, Json(serde_json::Value::Null)),
+    }
+}
+
+/// GET `/state/market_specs?venue=&instrument=`
+async fn get_state_market_specs(
+    AxumState(state): AxumState<AppState>,
+    Query(params): Query<FilterByVenueInstrument>,
+) -> impl IntoResponse {
+    let state = state.state.read();
+    let entries: Vec<serde_json::Value> = state
+        .market_specs
+        .iter()
+        .filter(|(key, _)| {
+            params
+                .venue
+                .as_ref()
+                .is_none_or(|v| key.venue.as_str() == v)
+                && params
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|i| key.instrument.as_str() == i)
+        })
+        .map(|(key, spec)| {
+            let mut val = serde_json::to_value(spec).unwrap_or_default();
+            if let serde_json::Value::Object(ref mut m) = val {
+                m.insert(
+                    "key".to_string(),
+                    serde_json::Value::String(key.to_string()),
+                );
+            }
+            val
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!(entries)))
+}
+
 /// POST /orders
 async fn post_orders(
     AxumState(state): AxumState<AppState>,
@@ -323,11 +574,370 @@ async fn delete_orders(
     }
 }
 
-async fn index_handler() -> impl IntoResponse {
-    Html(include_str!("../static/index.html"))
+#[derive(Serialize)]
+struct VenueEntry {
+    venue: Venue,
+    kind: rengine_config::ReaderKind,
+}
+
+/// GET /venues
+async fn list_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    let venues: Vec<VenueEntry> = state
+        .venue_configurator
+        .venues()
+        .into_iter()
+        .map(|(venue, kind)| VenueEntry { venue, kind })
+        .collect();
+    (StatusCode::OK, Json(venues))
+}
+
+#[derive(Serialize)]
+struct InstrumentEntry {
+    instrument: Instrument,
+    base: rengine_types::Symbol,
+    quote: rengine_types::Symbol,
+    market_type: MarketType,
+}
+
+/// GET /venues/{venue}/instruments
+async fn list_venue_instruments(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    let entries: Vec<InstrumentEntry> = state
+        .venue_configurator
+        .instruments(&venue)
+        .into_iter()
+        .map(|(instrument, details)| InstrumentEntry {
+            instrument,
+            base: details.base,
+            quote: details.quote,
+            market_type: details.market_type,
+        })
+        .collect();
+    (StatusCode::OK, Json(entries))
+}
+
+#[derive(Serialize)]
+struct EnabledMarketEntry {
+    instrument: Instrument,
+    market_type: MarketType,
+}
+
+/// GET /`venues/{venue}/enabled_markets`
+async fn list_enabled_markets(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    match state.venue_configurator.enabled_markets(venue).await {
+        Ok(rows) => {
+            let out: Vec<EnabledMarketEntry> = rows
+                .into_iter()
+                .map(|r| EnabledMarketEntry {
+                    instrument: r.instrument,
+                    market_type: r.market_type,
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::to_value(out).unwrap()))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetEnabledMarketsPayload {
+    markets: Vec<EnabledMarketInput>,
+}
+
+#[derive(Deserialize)]
+struct EnabledMarketInput {
+    instrument: Instrument,
+    market_type: MarketType,
+}
+
+/// PUT /`venues/{venue}/enabled_markets`
+/// Body: { markets: [{ instrument, `market_type` }] }
+async fn set_enabled_markets(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+    Json(payload): Json<SetEnabledMarketsPayload>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    let markets: Vec<MarketSelectionDb> = payload
+        .markets
+        .into_iter()
+        .map(|m| MarketSelectionDb {
+            venue: venue.clone(),
+            instrument: m.instrument,
+            market_type: m.market_type,
+        })
+        .collect();
+    info!(%venue, count = markets.len(), "set enabled markets");
+    match state
+        .venue_configurator
+        .set_enabled_markets(venue, markets)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trades / exposures / initial-balance overrides
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct AccountQuery {
+    /// Account in the canonical `venue|market_type|account_id` form (e.g.
+    /// `binance|spot|hotwallet`). Required so we don't dump every account
+    /// at once — `DuckDB` scans are cheap but callers still need to be
+    /// explicit about which account they're inspecting.
+    account: String,
+}
+
+fn parse_account_query(raw: &str) -> Result<Account, (StatusCode, Json<serde_json::Value>)> {
+    raw.parse::<Account>().map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({ "error": format!("invalid account `{raw}`: {err}") }),
+            ),
+        )
+    })
+}
+
+/// GET `/trades?account=venue|market_type|account_id`
+async fn list_trades_handler(
+    AxumState(state): AxumState<AppState>,
+    Query(q): Query<AccountQuery>,
+) -> impl IntoResponse {
+    let account = match parse_account_query(&q.account) {
+        Ok(a) => a,
+        Err(resp) => return resp.into_response(),
+    };
+    match state.trades_repo.list_trades(account).await {
+        Ok(trades) => {
+            let payload: Vec<serde_json::Value> = trades
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "received_at": t.received_at.to_rfc3339(),
+                        "emitted_at": t.emitted_at.to_rfc3339(),
+                        "order_id": t.order_id,
+                        "trade_id": t.trade_id,
+                        "account": t.account,
+                        "base": t.base.to_string(),
+                        "quote": t.quote.to_string(),
+                        "side": t.side,
+                        "market_type": t.market_type,
+                        "price": t.price.to_string(),
+                        "size": t.size.to_string(),
+                        "fee": t.fee.to_string(),
+                        "fee_symbol": t.fee_symbol.to_string(),
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!(payload))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET `/exposures?account=venue|market_type|account_id`
+async fn list_exposures_handler(
+    AxumState(state): AxumState<AppState>,
+    Query(q): Query<AccountQuery>,
+) -> impl IntoResponse {
+    let account = match parse_account_query(&q.account) {
+        Ok(a) => a,
+        Err(resp) => return resp.into_response(),
+    };
+    match state.trades_repo.load_exposures(account).await {
+        Ok(rows) => {
+            let payload: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "account": e.account.to_string(),
+                        "base": e.base.to_string(),
+                        "quote": e.quote.to_string(),
+                        "base_exposure": e.base_exposure.to_string(),
+                        "quote_exposure": e.quote_exposure.to_string(),
+                        "at": chrono::DateTime::<chrono::Utc>::from(e.at).to_rfc3339(),
+                        "latest_emitted_at": chrono::DateTime::<chrono::Utc>::from(e.latest_emitted_at).to_rfc3339(),
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!(payload))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET `/exposures/overrides?account=venue|market_type|account_id`
+async fn list_exposure_overrides_handler(
+    AxumState(state): AxumState<AppState>,
+    Query(q): Query<AccountQuery>,
+) -> impl IntoResponse {
+    let account = match parse_account_query(&q.account) {
+        Ok(a) => a,
+        Err(resp) => return resp.into_response(),
+    };
+    match state.trades_repo.load_initial_cex_balances(account).await {
+        Ok(rows) => {
+            let payload: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "account": r.account.to_string(),
+                        "symbol": r.symbol.to_string(),
+                        "amount": r.amount.to_string(),
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!(payload))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExposureOverridePayload {
+    account: String,
+    symbol: String,
+    /// Decimal string to preserve precision — JSON floats would round.
+    amount: String,
+}
+
+/// POST /exposures/overrides
+/// Body: { "account": "...", "symbol": "BTC", "amount": "0.3" }
+/// Writes an entry the engine subtracts from trade-derived exposure at
+/// startup. Takes effect on the next engine boot — the crank loop doesn't
+/// reload live.
+async fn upsert_exposure_override_handler(
+    AxumState(state): AxumState<AppState>,
+    Json(payload): Json<ExposureOverridePayload>,
+) -> impl IntoResponse {
+    let account: Account = match payload.account.parse() {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("invalid account `{}`: {err}", payload.account)
+                })),
+            )
+                .into_response();
+        }
+    };
+    let amount: Decimal = match payload.amount.parse() {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("invalid amount `{}`: {err}", payload.amount)
+                })),
+            )
+                .into_response();
+        }
+    };
+    let symbol: Symbol = payload.symbol.trim().into();
+    if symbol.as_str().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "symbol cannot be empty" })),
+        )
+            .into_response();
+    }
+    match state
+        .trades_repo
+        .upsert_initial_cex_balance(account, symbol, amount)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "note": "override takes effect on next engine restart"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExposureOverrideDeleteQuery {
+    account: String,
+    symbol: String,
+}
+
+/// DELETE `/exposures/overrides?account=...&symbol=...`
+async fn delete_exposure_override_handler(
+    AxumState(state): AxumState<AppState>,
+    Query(q): Query<ExposureOverrideDeleteQuery>,
+) -> impl IntoResponse {
+    let account = match parse_account_query(&q.account) {
+        Ok(a) => a,
+        Err(resp) => return resp.into_response(),
+    };
+    let symbol: Symbol = q.symbol.trim().into();
+    if symbol.as_str().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "symbol cannot be empty" })),
+        )
+            .into_response();
+    }
+    match state
+        .trades_repo
+        .delete_initial_cex_balance(account, symbol)
+        .await
+    {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "deleted": deleted })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Build the router so you can test it directly if needed.
+///
+/// The UI lives in a separate Bun/Next.js app under `ui/` and talks to this
+/// API through CORS. See `ui/README.md` and the repo-level `docker-compose.yml`
+/// for how to run it alongside the trader.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/strategies/execute", post(execute_strategy))
@@ -341,8 +951,72 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", post(add_evm_logs))
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
+        .route("/state/balances", get(get_state_balances))
+        .route("/state/positions", get(get_state_positions))
+        .route("/state/book", get(get_state_book))
+        .route("/state/open_orders", get(get_state_open_orders))
+        .route("/state/indicators", get(get_state_indicators))
+        .route("/state/market_specs", get(get_state_market_specs))
+        .route(
+            "/state/market_specs/{venue}/{instrument}",
+            get(get_state_market_spec_one),
+        )
         .route("/orders", post(post_orders).delete(delete_orders))
-        .route("/app", get(index_handler))
+        .route("/trades", get(list_trades_handler))
+        .route("/exposures", get(list_exposures_handler))
+        .route(
+            "/exposures/overrides",
+            get(list_exposure_overrides_handler)
+                .post(upsert_exposure_override_handler)
+                .delete(delete_exposure_override_handler),
+        )
+        .route("/venues", get(list_venues))
+        .route("/venues/{venue}/instruments", get(list_venue_instruments))
+        .route(
+            "/venues/{venue}/enabled_markets",
+            get(list_enabled_markets).put(set_enabled_markets),
+        )
+        // Source-driven component management for the UI. The `/source`
+        // endpoints build the provided Rust sources via the wasm-builder
+        // sidecar, persist both the .cwasm and the source JSON, and deploy.
+        .route("/components/strategies", get(components::list_strategies))
+        .route(
+            "/components/strategies/{id}/source",
+            post(components::deploy_strategy_source),
+        )
+        .route(
+            "/components/transformers",
+            get(components::list_transformers),
+        )
+        .route(
+            "/components/transformers/{id}/source",
+            post(components::deploy_transformer_source),
+        )
+        .route(
+            "/components/transformers/{id}/config",
+            post(components::update_transformer_config),
+        )
+        .route("/components/evm/venues", get(components::list_evm_venues))
+        .route(
+            "/components/evm/{venue}/multicalls",
+            get(components::list_multicalls),
+        )
+        .route(
+            "/components/evm/{venue}/multicalls/{id}/source",
+            post(components::deploy_multicall_source),
+        )
+        .route(
+            "/components/evm/{venue}/logs",
+            get(components::list_evm_logs),
+        )
+        .route(
+            "/components/evm/{venue}/logs/{id}/source",
+            post(components::deploy_evm_logs_source),
+        )
+        .route("/components/build", post(components::proxy_build))
+        .route("/components/check", post(components::proxy_check))
+        .route("/components/test", post(components::test_component))
+        .route("/events/stream", get(events::stream))
         .layer(CorsLayer::permissive())
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(state)

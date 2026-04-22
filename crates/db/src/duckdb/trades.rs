@@ -3,9 +3,10 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use duckdb::{params, Connection};
 use rengine_types::{
-    db::{Exposure, TradeDb},
-    Account,
+    db::{Exposure, InitialCexBalance, TradeDb},
+    Account, Symbol,
 };
+use rust_decimal::Decimal;
 use std::result::Result as StdResult;
 use tokio::sync::oneshot;
 use tracing::error;
@@ -215,4 +216,89 @@ pub(super) fn handle_load_exposures(
             let _ = resp.send(Err(e.into()));
         }
     }
+}
+
+pub(super) fn handle_upsert_initial_cex_balance(
+    conn: &Connection,
+    account: Account,
+    symbol: Symbol,
+    amount: Decimal,
+    resp: oneshot::Sender<Result<()>>,
+) {
+    let now = Utc::now();
+    let result = conn.execute(
+        r#"INSERT INTO initial_cex_balance (account, symbol, amount, updated_at)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT (account, symbol)
+           DO UPDATE SET amount = EXCLUDED.amount, updated_at = EXCLUDED.updated_at"#,
+        params![
+            account.to_string(),
+            symbol.to_string(),
+            amount.to_string(),
+            now.to_string(),
+        ],
+    );
+    let _ = resp.send(result.map(|_| ()).map_err(Into::into));
+}
+
+pub(super) fn handle_load_initial_cex_balances(
+    conn: &Connection,
+    account: Account,
+    resp: oneshot::Sender<Result<Vec<InitialCexBalance>>>,
+) {
+    let mut stmt = match conn
+        .prepare("SELECT account, symbol, amount FROM initial_cex_balance WHERE account = ?1")
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = resp.send(Err(err.into()));
+            return;
+        }
+    };
+    let rows = stmt.query_map([account.to_string()], |row| {
+        let account_str: String = row.get(0)?;
+        let symbol_str: String = row.get(1)?;
+        let amount = value_to_decimal(row.get(2)?)?;
+        Ok((account_str, symbol_str, amount))
+    });
+    match rows {
+        Ok(mapped) => {
+            let collected: StdResult<Vec<_>, duckdb::Error> = mapped.collect();
+            match collected {
+                Ok(raw) => {
+                    let out: Vec<InitialCexBalance> = raw
+                        .into_iter()
+                        .filter_map(|(acc, sym, amt)| {
+                            let account = acc.parse().ok()?;
+                            Some(InitialCexBalance {
+                                account,
+                                symbol: sym.into(),
+                                amount: amt,
+                            })
+                        })
+                        .collect();
+                    let _ = resp.send(Ok(out));
+                }
+                Err(err) => {
+                    let _ = resp.send(Err(err.into()));
+                }
+            }
+        }
+        Err(err) => {
+            let _ = resp.send(Err(err.into()));
+        }
+    }
+}
+
+pub(super) fn handle_delete_initial_cex_balance(
+    conn: &Connection,
+    account: Account,
+    symbol: Symbol,
+    resp: oneshot::Sender<Result<bool>>,
+) {
+    let result = conn.execute(
+        "DELETE FROM initial_cex_balance WHERE account = ?1 AND symbol = ?2",
+        params![account.to_string(), symbol.to_string()],
+    );
+    let _ = resp.send(result.map(|n| n > 0).map_err(Into::into));
 }

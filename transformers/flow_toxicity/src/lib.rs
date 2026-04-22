@@ -23,17 +23,34 @@
 //! - **Signed flow momentum**: Fast and slow EMAs of net signed flow, enabling crossover
 //!   signals (fast > slow = buying pressure building).
 
-use market_features_types::{get_market_id, INSTRUMENTS, NUM_INSTRUMENTS};
+use borsh::{BorshDeserialize, BorshSerialize};
 use rengine_macros::ToIndicators;
 use rengine_types::{
     ExecutionRequest, PublicTrade, Side, StateUpdateKey, StrategyConfiguration, VenueBookKey,
 };
 use rust_decimal::{Decimal, MathematicalOps};
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 use std::collections::HashSet;
-use strategy_api::{export, get_trade_flow, impl_guest_from_unsafe_plugin, UnsafePlugin};
+use strategy_api::{export, get_trade_flow, impl_guest_from_plugin, Plugin};
 
 struct FlowToxicity;
+
+/// Runtime configuration — supplied as TOML at init time.
+///
+/// ```toml
+/// markets = ["hyperliquid|eth/usd-perp"]
+/// ```
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Config {
+    /// Instruments to compute flow toxicity for.
+    #[serde(default)]
+    pub markets: Vec<String>,
+}
+
+fn market_id(instrument: &str) -> String {
+    instrument.replace(|c| "|/-".contains(c), "_")
+}
 
 /// Primary EMA smoothing factor for most toxicity metrics.
 const ALPHA: Decimal = dec!(0.05);
@@ -47,8 +64,7 @@ const ALPHA_SLOW: Decimal = dec!(0.01);
 /// All fields are [`Decimal`] for Pod compatibility. Fields marked "(internal)" are
 /// intermediate state needed for computation but are still emitted as indicators for
 /// observability.
-#[repr(C)]
-#[derive(Clone, Copy, Default, ToIndicators)]
+#[derive(Clone, Debug, Default, BorshSerialize, BorshDeserialize, ToIndicators)]
 #[indicator(prefix = "ft_")]
 pub struct FlowState {
     /// VPIN (Volume-synchronized Probability of Informed Trading).
@@ -101,26 +117,22 @@ pub struct FlowState {
     pub prev_price: Decimal,
 }
 
-// SAFETY: FlowState is repr(C), Copy, contains only Decimal (Pod with c-repr)
-unsafe impl strategy_api::Pod for FlowState {}
-
-/// Top-level state: one [`FlowState`] per instrument in [`INSTRUMENTS`].
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
+/// Top-level state: one [`FlowState`] per configured market.
+#[derive(Default, BorshSerialize, BorshDeserialize)]
 pub struct State {
-    pub markets: [FlowState; NUM_INSTRUMENTS],
+    pub markets: Vec<FlowState>,
 }
 
-// SAFETY: State is repr(C), Copy, fixed-size array of Pod types
-unsafe impl strategy_api::Pod for State {}
-
-impl UnsafePlugin for FlowToxicity {
+impl Plugin for FlowToxicity {
+    type Config = Config;
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
-        for instrument in INSTRUMENTS {
-            keys.insert(StateUpdateKey::SetTradeFlow(instrument.parse().unwrap()));
+        for instrument in &config.markets {
+            if let Ok(key) = instrument.parse::<VenueBookKey>() {
+                keys.insert(StateUpdateKey::SetTradeFlow(key));
+            }
         }
         StrategyConfiguration {
             triggers_keys: keys,
@@ -128,13 +140,24 @@ impl UnsafePlugin for FlowToxicity {
         }
     }
 
-    fn execute(state: &mut Self::State) -> Result<Vec<ExecutionRequest>, String> {
+    fn execute(
+        config: &Self::Config,
+        mut state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        if state.markets.len() != config.markets.len() {
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
+        }
+
         let all_trades = get_trade_flow().unwrap_or_default();
         let mut requests = Vec::new();
 
-        for (idx, instrument) in INSTRUMENTS.iter().enumerate() {
-            let instrument_key: VenueBookKey = instrument.parse().unwrap();
-            let market_id = get_market_id(instrument);
+        for (idx, instrument) in config.markets.iter().enumerate() {
+            let Ok(instrument_key) = instrument.parse::<VenueBookKey>() else {
+                continue;
+            };
+            let mid = market_id(instrument);
             let flow_state = &mut state.markets[idx];
 
             if let Some(trades) = all_trades.get(&instrument_key) {
@@ -143,10 +166,10 @@ impl UnsafePlugin for FlowToxicity {
                 }
             }
 
-            requests.extend(flow_state.indicators_with_market(&market_id));
+            requests.extend(flow_state.indicators_with_market(&mid));
         }
 
-        Ok(requests)
+        Ok((state, requests))
     }
 }
 
@@ -262,6 +285,6 @@ fn process_flow(state: &mut FlowState, trades: &[PublicTrade]) {
     state.prev_price = last_price;
 }
 
-impl_guest_from_unsafe_plugin!(FlowToxicity, "flow_toxicity");
+impl_guest_from_plugin!(FlowToxicity, "flow_toxicity");
 
 export!(FlowToxicity with_types_in strategy_api::bindings);

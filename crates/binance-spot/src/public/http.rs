@@ -3,10 +3,14 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{Action, Mapping, MarketSpec, MarketType, Symbol, Venue, VenueBookKey};
+use rengine_types::{
+    Action, Instrument, InstrumentDetails, Mapping, MappingInner, MarketSpec, MarketType, Symbol,
+    Venue, VenueBookKey,
+};
 use rengine_utils::http::RequestExt;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use tracing::error;
 
 pub const BINANCE_SPOT_DEFAULT_HTTP: &str = "https://api.binance.com";
@@ -67,6 +71,39 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
+    /// Discover the default instrument + token mapping for Binance Spot.
+    ///
+    /// Each TRADING SPOT symbol returned by `/api/v3/exchangeInfo` maps its
+    /// concatenated ticker (e.g. `ETHUSDT`) onto an [`InstrumentDetails`]
+    /// with lowercased `base`/`quote`, plus token aliases from the uppercase
+    /// asset names back to the lowercase form used internally.
+    pub async fn discover_mapping(&self, venue: Venue) -> Result<MappingInner> {
+        let info = self.exchange_info().await?;
+        let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
+        let mut tokens: HashMap<Symbol, Symbol> = HashMap::new();
+
+        for sym in info.symbols {
+            let base = sym.base_asset.to_lowercase();
+            let quote = sym.quote_asset.to_lowercase();
+            let details = InstrumentDetails {
+                base: Symbol::from(base.as_str()),
+                quote: Symbol::from(quote.as_str()),
+                market_type: MarketType::Spot,
+            };
+            instruments.insert(Instrument::from(sym.symbol.as_str()), details);
+            tokens.insert(
+                Symbol::from(sym.base_asset.as_str()),
+                Symbol::from(base.as_str()),
+            );
+            tokens.insert(
+                Symbol::from(sym.quote_asset.as_str()),
+                Symbol::from(quote.as_str()),
+            );
+        }
+
+        Ok(MappingInner::from_venue_parts(venue, instruments, tokens))
+    }
+
     pub async fn all_market_specs(&self) -> Result<Vec<(Symbol, MarketSpec)>> {
         let info = self.exchange_info().await?;
         let mut specs = Vec::new();
@@ -93,14 +130,7 @@ impl HttpClient {
                 let size_decimals = qty_step_size.normalize().scale();
 
                 let spec = MarketSpec {
-                    symbol: sym.base_asset.clone().into(), // Note: MarketSpec symbol usually refers to the pair, but here we might need to adjust.
-                    // Hyperliquid uses the coin name for perps, but for spot it uses pair?
-                    // Let's check hyperliquid implementation again.
-                    // Hyperliquid spot: symbol: market.name.clone() (e.g. "ETH/USDC")
-                    // Binance symbols are like "ETHUSDC".
-                    // I should probably construct the pair name or use the binance symbol.
-                    // For now I'll use the binance symbol as the key, but maybe I should format it as Base/Quote if that's the convention.
-                    // But rengine-types Symbol is SharedStr.
+                    symbol: Symbol::from(sym.symbol.as_str()),
                     size_decimals,
                     min_size: qty_step_size,
                     size_increment: qty_step_size,
@@ -113,12 +143,7 @@ impl HttpClient {
                     min_notional: Some(min_notional),
                 };
 
-                // Construct symbol name. Hyperliquid uses "ETH/USDC". Binance has "ETH" and "USDC" as base/quote.
-                // I'll use "BASE/QUOTE" format to match Hyperliquid spot if possible, or just the symbol if that's what's expected.
-                // In hyperliquid/src/http.rs: market_spec_from_spot uses market.name.
-                let symbol_name = format!("{}{}", sym.base_asset, sym.quote_asset);
-
-                specs.push((symbol_name.into(), spec));
+                specs.push((Symbol::from(sym.symbol.as_str()), spec));
             }
         }
 

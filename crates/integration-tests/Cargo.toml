@@ -1,0 +1,46 @@
+[package]
+name = "integration-tests"
+description = "Cross-crate end-to-end tests: full rengine Engine + real WASM strategies + in-process mock exchange."
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+binance-perp.workspace = true
+binance-spot.workspace = true
+chrono.workspace = true
+hyperliquid.workspace = true
+mock-exchange.workspace = true
+mock-exchange-adapter.workspace = true
+parking_lot.workspace = true
+rengine-config.workspace = true
+rengine-core.workspace = true
+rengine-db.workspace = true
+rengine-interfaces.workspace = true
+rengine-non-wasm-types.workspace = true
+rengine-types = { workspace = true, features = ["clickhouse"] }
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+rengine-api.workspace = true
+rengine-mcp.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rust_decimal_macros.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util", "process"] }
+tokio-util = { workspace = true }

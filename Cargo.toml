@@ -122,6 +122,7 @@ frunk_ws = { path = "crates/frunk_ws" }
 hyperliquid = { path = "crates/hyperliquid" }
 binance-spot = { path = "crates/binance-spot" }
 binance-perp = { path = "crates/binance-perp" }
+mock-exchange = { path = "crates/mock-exchange" }
 rengine-api = { path = "crates/api" }
 rengine-config = { path = "crates/config" }
 rengine-core = { path = "crates/core" }
@@ -130,6 +131,7 @@ rengine-interfaces = { path = "crates/interfaces" }
 rengine-macros = { path = "crates/macros" }
 rengine-metrics = { path = "crates/metrics" }
 rengine-mcp = { path = "crates/mcp" }
+mock-exchange-adapter = { path = "crates/mock-exchange-adapter" }
 rengine-non-wasm-types = { path = "crates/non_wasm_types" }
 rengine-types = { path = "crates/types" }
 rengine-utils = { path = "crates/utils" }
@@ -148,7 +150,13 @@ chrono = { version = "0.4.38", features = ["serde"] }
 clickhouse = "0.14.0"
 const-hex = "1.14.1"
 once_cell = "1.21.3"
-duckdb = { version = "1.3.2", features = ["bundled"] }
+# We link against a prebuilt `libduckdb` rather than the `bundled` feature,
+# which compiles DuckDB's ~400 MB C++ tree at -O3 and routinely OOMs Docker.
+# Local dev: `brew install duckdb` (macOS) or download the release zip from
+# https://github.com/duckdb/duckdb/releases (Linux) and point
+# `DUCKDB_LIB_DIR` / `DUCKDB_INCLUDE_DIR` at it. Docker builds fetch the
+# matching release in the builder stage — see `Dockerfile`.
+duckdb = "1.3.2"
 futures = "0.3.31"
 futures-util = "0.3.30"
 frunk = "0.4.4"

@@ -27,15 +27,41 @@
 //! - **Trend strength**: |return_medium| / sqrt(vol_medium). ADX-like signal-to-noise ratio.
 //!   Higher = stronger directional trend relative to noise.
 
-use market_features_types::{get_market_id, MarketState, INSTRUMENTS, NUM_INSTRUMENTS};
-use rengine_macros::ToIndicators;
+use borsh::{BorshDeserialize, BorshSerialize};
+use rengine_macros::{FromIndicators, ToIndicators};
 use rengine_types::{ExecutionRequest, StateUpdateKey, StrategyConfiguration};
 use rust_decimal::{Decimal, MathematicalOps};
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 use std::{collections::HashSet, time::Duration};
-use strategy_api::{export, impl_guest_from_unsafe_plugin, UnsafePlugin};
+use strategy_api::{export, impl_guest_from_plugin, Plugin};
 
 struct MomentumRegime;
+
+/// Runtime configuration — supplied as TOML at init time.
+///
+/// ```toml
+/// markets = ["hyperliquid|eth/usd-perp"]
+/// ```
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Config {
+    /// Instruments to compute momentum/regime metrics for. Must agree with the
+    /// producer transformer (`market_features`) so the indicator reads succeed.
+    #[serde(default)]
+    pub markets: Vec<String>,
+}
+
+fn market_id(instrument: &str) -> String {
+    instrument.replace(|c| "|/-".contains(c), "_")
+}
+
+/// Subset of the producer's `MarketState` we read back via indicators.
+#[derive(Clone, Debug, Default, FromIndicators)]
+#[indicator(prefix = "mf_")]
+pub struct MarketState {
+    pub log_return: Decimal,
+    pub volume: Decimal,
+}
 
 /// Fast EMA smoothing factor (~10-sample effective window).
 const ALPHA_FAST: Decimal = dec!(0.1);
@@ -48,8 +74,7 @@ const ALPHA_SLOW: Decimal = dec!(0.001);
 ///
 /// Fields marked "(internal)" are intermediate state for computation but are still emitted
 /// as indicators for observability and potential downstream use.
-#[repr(C)]
-#[derive(Clone, Copy, Default, ToIndicators)]
+#[derive(Clone, Debug, Default, BorshSerialize, BorshDeserialize, ToIndicators)]
 #[indicator(prefix = "mr_")]
 pub struct MomentumState {
     // -- Multi-scale return EMAs --
@@ -133,29 +158,22 @@ pub struct MomentumState {
     pub prev_volume: Decimal,
 }
 
-// SAFETY: MomentumState is repr(C), Copy, contains only Decimal (Pod with c-repr)
-unsafe impl strategy_api::Pod for MomentumState {}
-
-/// Top-level state: one [`MomentumState`] per instrument in [`INSTRUMENTS`].
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
+/// Top-level state: one [`MomentumState`] per configured market.
+#[derive(Default, BorshSerialize, BorshDeserialize)]
 pub struct State {
-    pub markets: [MomentumState; NUM_INSTRUMENTS],
+    pub markets: Vec<MomentumState>,
 }
 
-// SAFETY: State is repr(C), Copy, fixed-size array of Pod types
-unsafe impl strategy_api::Pod for State {}
-
 /// RSI smoothing factors for the three timescales.
-/// These differ from the return/vol alphas to better match traditional RSI periods.
 const RSI_ALPHA_FAST: Decimal = dec!(0.1); // ≈ RSI-14
 const RSI_ALPHA_MEDIUM: Decimal = dec!(0.04); // ≈ RSI-50
 const RSI_ALPHA_SLOW: Decimal = dec!(0.01); // ≈ RSI-200
 
-impl UnsafePlugin for MomentumRegime {
+impl Plugin for MomentumRegime {
+    type Config = Config;
     type State = State;
 
-    fn init() -> StrategyConfiguration {
+    fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
         keys.insert(StateUpdateKey::Timer {
             interval: Duration::from_secs(60),
@@ -166,22 +184,26 @@ impl UnsafePlugin for MomentumRegime {
         }
     }
 
-    fn execute(state: &mut Self::State) -> Result<Vec<ExecutionRequest>, String> {
-        let mut requests = Vec::new();
-
-        for (idx, instrument) in INSTRUMENTS.iter().enumerate() {
-            let market_id = get_market_id(instrument);
-
-            // Read current cumulative market features
-            let mf = MarketState::from_indicators_with_market(&market_id);
-
-            let momentum = &mut state.markets[idx];
-            process_momentum(momentum, &mf);
-
-            requests.extend(momentum.indicators_with_market(&market_id));
+    fn execute(
+        config: &Self::Config,
+        mut state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        if state.markets.len() != config.markets.len() {
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
         }
 
-        Ok(requests)
+        let mut requests = Vec::new();
+        for (idx, instrument) in config.markets.iter().enumerate() {
+            let mid = market_id(instrument);
+            let mf = MarketState::from_indicators_with_market(&mid);
+            let momentum = &mut state.markets[idx];
+            process_momentum(momentum, &mf);
+            requests.extend(momentum.indicators_with_market(&mid));
+        }
+
+        Ok((state, requests))
     }
 }
 
@@ -295,6 +317,6 @@ fn compute_rsi(avg_gain: Decimal, avg_loss: Decimal) -> Decimal {
     }
 }
 
-impl_guest_from_unsafe_plugin!(MomentumRegime, "momentum_regime");
+impl_guest_from_plugin!(MomentumRegime, "momentum_regime");
 
 export!(MomentumRegime with_types_in strategy_api::bindings);

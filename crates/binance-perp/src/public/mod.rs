@@ -17,7 +17,7 @@ use futures::{FutureExt, SinkExt};
 use http::{BinancePerpPublicReader, HttpClient};
 use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
 use rengine_types::{Mapping, Venue};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use tokio_stream::wrappers::{IntervalStream, UnboundedReceiverStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -31,6 +31,7 @@ pub struct BinancePerpPublic {
 impl BinancePerpPublic {
     pub async fn new(
         venue: Venue,
+        config: crate::BinancePerpPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
         registry: Arc<TopBookRegistry>,
@@ -46,6 +47,7 @@ impl BinancePerpPublic {
         };
 
         let venue_clone = venue.clone();
+        let subscription_filter = config.markets;
 
         let ws_handle = tokio::spawn(async move {
             let (_request_tx, request_rx) = mpsc::unbounded_channel::<String>();
@@ -58,12 +60,21 @@ impl BinancePerpPublic {
             let on_connect: PerpConnectHandler = Box::new(move |ws, state| {
                 let mapping = mapping.clone();
                 let venue = venue_clone.clone();
+                let subscription_filter = subscription_filter.clone();
                 async move {
                     let last: &mut LastMsg = state.get_mut();
                     last.last_msg = chrono::Utc::now();
 
                     if let Some(instruments) = mapping.instruments(&venue) {
-                        for details in instruments.values() {
+                        let allow: Option<HashSet<_>> = subscription_filter
+                            .as_ref()
+                            .map(|v| v.iter().cloned().collect());
+                        for (instrument, details) in instruments {
+                            if let Some(allow) = allow.as_ref() {
+                                if !allow.contains(instrument) {
+                                    continue;
+                                }
+                            }
                             let symbol =
                                 format!("{}{}", details.base, details.quote).to_lowercase();
 
@@ -159,6 +170,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_binance_perp_discover_mapping_from_live_api() {
+        use rengine_types::{Instrument, MarketType};
+        let http = HttpClient::default();
+        let venue: Venue = "binance-perp".into();
+        let mapping = http
+            .discover_mapping(venue.clone())
+            .await
+            .expect("discover_mapping succeeds against live Binance futures");
+
+        let instruments = mapping
+            .instrument_mapping()
+            .get(&venue)
+            .expect("venue populated");
+        assert!(
+            instruments.len() > 100,
+            "Binance perp should expose hundreds of markets (got {})",
+            instruments.len()
+        );
+
+        let key = Instrument::from("BTCUSDT");
+        let btcusdt = instruments.get(&key).expect("BTCUSDT perp present");
+        assert_eq!(btcusdt.base.as_str(), "btc");
+        assert_eq!(btcusdt.quote.as_str(), "usdt");
+        assert_eq!(btcusdt.market_type, MarketType::Perp);
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_binance_perp_fetch_funding_rates() {
         let http = HttpClient::default();
         let funding_rates = http.funding_rates().await.unwrap();
@@ -185,7 +224,14 @@ mod tests {
         let mapping = Mapping::default();
         let (registry, mut register_rx) = TopBookRegistry::new();
 
-        let exchange = BinancePerpPublic::new(venue, changes_tx, mapping, registry).await;
+        let exchange = BinancePerpPublic::new(
+            venue,
+            crate::BinancePerpPublicConfig::default(),
+            changes_tx,
+            mapping,
+            registry,
+        )
+        .await;
 
         // Wait for registration
         let (key, mut receiver) = tokio::time::timeout(Duration::from_secs(10), register_rx.recv())
@@ -196,7 +242,7 @@ mod tests {
         println!("Registered key: {:?}", key);
 
         // Wait for update
-        let _ = tokio::time::timeout(Duration::from_secs(10), receiver.changed())
+        tokio::time::timeout(Duration::from_secs(10), receiver.changed())
             .await
             .expect("timeout waiting for update")
             .expect("receiver closed");
@@ -231,7 +277,14 @@ marketType = "perp"
 
         let (registry, _register_rx) = TopBookRegistry::new();
 
-        let exchange = BinancePerpPublic::new(venue, changes_tx, mapping, registry).await;
+        let exchange = BinancePerpPublic::new(
+            venue,
+            crate::BinancePerpPublicConfig::default(),
+            changes_tx,
+            mapping,
+            registry,
+        )
+        .await;
 
         // Wait for trade flow action
         let action = tokio::time::timeout(Duration::from_secs(10), changes_rx.recv())

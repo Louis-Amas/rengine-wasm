@@ -7,7 +7,6 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-market_features_types = { path = "../market_features_types" }
 rengine-types.workspace = true
 rengine-macros.workspace = true
 strategy-api.workspace = true
@@ -16,3 +15,4 @@ anyhow.workspace = true
 borsh.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
+serde.workspace = true

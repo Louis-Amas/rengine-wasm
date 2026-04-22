@@ -1,0 +1,98 @@
+use anyhow::{anyhow, Result};
+use rengine_config::ReaderKind;
+use rengine_db::DuckDb;
+use rengine_interfaces::db::MarketSelectionRepository;
+use rengine_types::{db::MarketSelectionDb, InstrumentDetails, Mapping, Venue};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{mpsc, oneshot};
+
+/// Commands that reach the `Engine` through the crank loop. Kept separate
+/// from `ExecutionRequest` so venue-config plumbing doesn't pollute the hot
+/// trading path.
+pub enum VenueCommand {
+    SetEnabledMarkets {
+        venue: Venue,
+        markets: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+}
+
+/// Clone-able handle the HTTP API and MCP server use to inspect the
+/// configured venues, discover available instruments, read the persisted
+/// market selection, and ask the engine to apply a new one.
+#[derive(Clone)]
+pub struct VenueConfigurator {
+    reader_kinds: Arc<HashMap<Venue, ReaderKind>>,
+    mappings: Mapping,
+    db: Arc<DuckDb>,
+    cmd_tx: mpsc::UnboundedSender<VenueCommand>,
+}
+
+impl VenueConfigurator {
+    pub fn new(
+        reader_kinds: HashMap<Venue, ReaderKind>,
+        mappings: Mapping,
+        db: Arc<DuckDb>,
+        cmd_tx: mpsc::UnboundedSender<VenueCommand>,
+    ) -> Self {
+        Self {
+            reader_kinds: Arc::new(reader_kinds),
+            mappings,
+            db,
+            cmd_tx,
+        }
+    }
+
+    /// Configured venues and their reader kind. Used for the venue-tab list
+    /// in the UI.
+    pub fn venues(&self) -> Vec<(Venue, ReaderKind)> {
+        let mut v: Vec<_> = self
+            .reader_kinds
+            .iter()
+            .map(|(venue, kind)| (venue.clone(), *kind))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Every instrument the venue's mapping knows about. This is the
+    /// superset the user can pick from in the UI, regardless of what's
+    /// currently enabled.
+    pub fn instruments(
+        &self,
+        venue: &Venue,
+    ) -> Vec<(rengine_types::Instrument, InstrumentDetails)> {
+        let Some(instruments) = self.mappings.instruments(venue) else {
+            return Vec::new();
+        };
+        let mut v: Vec<_> = instruments
+            .iter()
+            .map(|(k, d)| (k.clone(), d.clone()))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    pub async fn enabled_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
+        self.db.list_markets(venue).await
+    }
+
+    /// Ask the engine to persist + apply a new selection for `venue`.
+    /// Blocks on the engine's oneshot response so callers know whether the
+    /// restart actually happened.
+    pub async fn set_enabled_markets(
+        &self,
+        venue: Venue,
+        markets: Vec<MarketSelectionDb>,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::SetEnabledMarkets {
+                venue,
+                markets,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow!("engine venue-command channel closed"))?;
+        resp_rx.await?
+    }
+}

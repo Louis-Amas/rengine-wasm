@@ -1,96 +1,271 @@
 //! **Market Features EMA Transformer** — exponential smoothing of tick-level microstructure.
 //!
-//! Triggered on a 60-second [`Timer`](rengine_types::StateUpdateKey::Timer). On each tick
-//! it reads the cumulative [`MarketState`] indicators produced by `market_features` via
-//! [`FromIndicators`](rengine_macros::FromIndicators), computes deltas (change since last
-//! tick), and updates exponential moving averages (α = 0.01).
+//! Reads `mf_{market_id}_{field}` indicators produced by `market_features`, computes
+//! deltas, and emits EMA-smoothed variants. Driven by a TOML config whose shape is
+//! [`Config`]; must agree with the producer's market list.
 //!
-//! **Inputs**: `mf_{market_id}_{field}` indicators (via `MarketState::from_indicators_with_market`).
+//! # Example config
 //!
-//! **Outputs**: `mf_{market_id}_{field}` indicators for delta, EMA, and derived ratio fields
-//! defined in [`MarketEmaState`].
-//!
-//! ## Delta-based EMA pattern
-//!
-//! Since [`MarketState`] fields are cumulative, the EMA is computed on the *delta*:
-//! ```text
-//! delta = current_value - last_value
-//! ema += α × (delta - ema)
-//! last_value = current_value
+//! ```toml
+//! markets = ["hyperliquid|eth/usd-perp"]
+//! interval_secs = 60
+//! alpha = "0.01"
 //! ```
-//! Some fields (e.g., `trade_flow`, `liquidity_imp`) are instantaneous rather than
-//! cumulative — these are smoothed directly without delta computation.
-//!
-//! ## Derived ratios
-//!
-//! After updating all EMAs, the transformer computes composite signals:
-//! - **liquidity_real_ema**: volume_ema / variance_ema
-//! - **momentum_ema**: variance2_ema / variance_ema (return clustering)
-//! - **power_ema**: slippage/variation ratio, bounded
-//! - **q_pnl_ema**: synthetic PnL from volume, liquidity, skew, and power
-//! - **smile_ema**: directional variance asymmetry
 
 use anyhow::Result;
-use market_features_types::{get_market_id, EmaState, MarketEmaState, MarketState, INSTRUMENTS};
+use borsh::{BorshDeserialize, BorshSerialize};
+use rengine_macros::{FromIndicators, ToIndicators};
 use rengine_types::{ExecutionRequest, StateUpdateKey, StrategyConfiguration};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 use std::{collections::HashSet, time::Duration};
-use strategy_api::{export, impl_guest_from_unsafe_plugin, UnsafePlugin};
+use strategy_api::{export, impl_guest_from_plugin, Plugin};
 
 struct EmaVolume;
 
-impl UnsafePlugin for EmaVolume {
-    type State = EmaState;
+/// Runtime configuration — supplied as TOML at init time.
+///
+/// ```toml
+/// markets = ["hyperliquid|eth/usd-perp"]
+/// interval_secs = 60
+/// alpha = "0.01"
+/// ```
+#[derive(Clone, Debug, Deserialize)]
+pub struct Config {
+    /// Instruments to compute EMAs for. MUST match the producer transformer's
+    /// (`market_features`) market list or the `from_indicators_with_market`
+    /// reads will return zeros.
+    #[serde(default)]
+    pub markets: Vec<String>,
+    /// Timer interval in seconds between EMA updates.
+    #[serde(default = "default_interval_secs")]
+    pub interval_secs: u64,
+    /// EMA smoothing factor. Higher = reacts faster.
+    #[serde(default = "default_alpha")]
+    pub alpha: Decimal,
+}
 
-    fn init() -> StrategyConfiguration {
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            markets: Vec::new(),
+            interval_secs: default_interval_secs(),
+            alpha: default_alpha(),
+        }
+    }
+}
+
+const fn default_interval_secs() -> u64 {
+    60
+}
+fn default_alpha() -> Decimal {
+    dec!(0.01)
+}
+
+/// Duplicated shape of the producer's `MarketState` — we only need the fields
+/// the EMA reads back via indicators. Kept identical so `FromIndicators` emits
+/// the same key set.
+#[derive(Clone, Debug, Default, FromIndicators)]
+#[indicator(prefix = "mf_")]
+pub struct MarketState {
+    pub volume: Decimal,
+    pub log_return: Decimal,
+    pub last_price: Decimal,
+    pub last_event_time: Decimal,
+    pub micro_cluster_count: Decimal,
+    pub micro_cluster_log: Decimal,
+    pub micro_cluster_size: Decimal,
+    pub micro_cluster_volume: Decimal,
+    pub micro_cluster_geom: Decimal,
+    pub micro_cluster_geom_sq: Decimal,
+    pub slippage: Decimal,
+    pub slippage_sq: Decimal,
+    pub antiselek: Decimal,
+    pub micro_liquidity: Decimal,
+    pub micro_price_hot: Decimal,
+    pub micro_price_warm: Decimal,
+    pub micro_price_cold: Decimal,
+    pub micro_price_hot_variance: Decimal,
+    pub micro_price_warm_variance: Decimal,
+    pub micro_price_cold_variance: Decimal,
+    pub mean_reversion_hot: Decimal,
+    pub mean_reversion_warm: Decimal,
+    pub mean_reversion_cold: Decimal,
+    pub mean_reversion: Decimal,
+    pub pnl_hot: Decimal,
+    pub pnl_warm: Decimal,
+    pub pnl_cold: Decimal,
+    pub variation: Decimal,
+    pub variance: Decimal,
+    pub skew: Decimal,
+    pub size_up: Decimal,
+    pub size_dw: Decimal,
+    pub flow_up: Decimal,
+    pub flow_dw: Decimal,
+    pub var_up: Decimal,
+    pub var_dw: Decimal,
+    pub trade_flow: Decimal,
+    pub smile: Decimal,
+    pub volume_retail: Decimal,
+    pub trade_flow_retail: Decimal,
+    pub volume_retail_up: Decimal,
+    pub volume_retail_down: Decimal,
+    pub spread: Decimal,
+    pub liquidity_imp: Decimal,
+    pub liquidity_imbalance: Decimal,
+    pub liquidity_real: Decimal,
+    pub liq_up: Decimal,
+    pub liq_dw: Decimal,
+}
+
+/// Per-market EMA state. Holds `*_last` snapshots to compute deltas,
+/// `*_delta` outputs, `*_ema` smoothed values, and derived ratios.
+#[derive(Clone, Debug, Default, BorshSerialize, BorshDeserialize, ToIndicators)]
+#[indicator(prefix = "mf_")]
+pub struct MarketEmaState {
+    pub micro_cluster_count_last: Decimal,
+    pub log_return_last: Decimal,
+    pub variation_last: Decimal,
+    pub variance_last: Decimal,
+    pub variance_felt_last: Decimal,
+    pub skew_last: Decimal,
+    pub volume_last: Decimal,
+    pub volume_retail_last: Decimal,
+    pub volume_retail_up_last: Decimal,
+    pub volume_retail_down_last: Decimal,
+    pub antiselek_last: Decimal,
+    pub slippage_last: Decimal,
+    pub slippage_sq_last: Decimal,
+    pub micro_price_hot_variance_last: Decimal,
+    pub micro_price_warm_variance_last: Decimal,
+    pub micro_price_cold_variance_last: Decimal,
+    pub mean_reversion_last: Decimal,
+    pub mean_reversion_hot_last: Decimal,
+    pub mean_reversion_warm_last: Decimal,
+    pub mean_reversion_cold_last: Decimal,
+    pub pnl_hot_last: Decimal,
+    pub pnl_warm_last: Decimal,
+    pub pnl_cold_last: Decimal,
+    pub size_up_last: Decimal,
+    pub size_dw_last: Decimal,
+    pub flow_up_last: Decimal,
+    pub flow_dw_last: Decimal,
+    pub var_up_last: Decimal,
+    pub var_dw_last: Decimal,
+
+    pub micro_cluster_count_delta: Decimal,
+    pub log_return_delta: Decimal,
+    pub volume_delta: Decimal,
+    pub variance_delta: Decimal,
+    pub variation_delta: Decimal,
+
+    pub micro_cluster_count_ema: Decimal,
+    pub log_return_ema: Decimal,
+    pub variance_ema: Decimal,
+    pub variance_felt_ema: Decimal,
+    pub variance2_ema: Decimal,
+    pub variation_ema: Decimal,
+    pub skew_ema: Decimal,
+    pub volume_ema: Decimal,
+    pub volume_retail_ema: Decimal,
+    pub volume_retail_up_ema: Decimal,
+    pub volume_retail_down_ema: Decimal,
+    pub trade_flow_ema: Decimal,
+    pub trade_flow_retail_ema: Decimal,
+    pub slippage_ema: Decimal,
+    pub slippage_sq_ema: Decimal,
+    pub antiselek_ema: Decimal,
+    pub micro_price_hot_variance_ema: Decimal,
+    pub micro_price_warm_variance_ema: Decimal,
+    pub micro_price_cold_variance_ema: Decimal,
+    pub mean_reversion_ema: Decimal,
+    pub mean_reversion_hot_ema: Decimal,
+    pub mean_reversion_warm_ema: Decimal,
+    pub mean_reversion_cold_ema: Decimal,
+    pub pnl_hot_ema: Decimal,
+    pub pnl_warm_ema: Decimal,
+    pub pnl_cold_ema: Decimal,
+    pub flow_up_ema: Decimal,
+    pub flow_dw_ema: Decimal,
+    pub size_up_ema: Decimal,
+    pub size_dw_ema: Decimal,
+    pub var_up_ema: Decimal,
+    pub var_dw_ema: Decimal,
+    pub liquidity_imp_ema: Decimal,
+    pub liquidity_imbalance_ema: Decimal,
+    pub power_ema: Decimal,
+    pub power2_ema: Decimal,
+
+    pub liquidity_real_ema: Decimal,
+    pub liq_up_ema: Decimal,
+    pub liq_dw_ema: Decimal,
+    pub momentum_ema: Decimal,
+    pub q_pnl_ema: Decimal,
+    pub q_pnl2_ema: Decimal,
+    pub q_perf_ema: Decimal,
+    pub smile_ema: Decimal,
+
+    pub liquidity_real_sq_ema: Decimal,
+    pub liq_spread_ema: Decimal,
+    pub liq_ratio_ema: Decimal,
+    pub liq_total_ema: Decimal,
+    pub volume_variance_ratio_ema: Decimal,
+}
+
+#[derive(Default, BorshSerialize, BorshDeserialize)]
+pub struct State {
+    pub markets: Vec<MarketEmaState>,
+}
+
+fn market_id(instrument: &str) -> String {
+    instrument.replace(|c| "|/-".contains(c), "_")
+}
+
+impl Plugin for EmaVolume {
+    type Config = Config;
+    type State = State;
+
+    fn init(config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
-        // Run every 60 seconds
         keys.insert(StateUpdateKey::Timer {
-            interval: Duration::from_secs(60),
+            interval: Duration::from_secs(config.interval_secs.max(1)),
         });
+        // Markets are consumed during execute; no extra trigger keys needed.
+        let _ = &config.markets;
         StrategyConfiguration {
             triggers_keys: keys,
             cooldown: None,
         }
     }
 
-    fn execute(state: &mut Self::State) -> Result<Vec<ExecutionRequest>, String> {
+    fn execute(
+        config: &Self::Config,
+        mut state: Self::State,
+    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        if state.markets.len() != config.markets.len() {
+            state
+                .markets
+                .resize_with(config.markets.len(), Default::default);
+        }
+
         let mut requests = Vec::new();
-
-        for (idx, instrument) in INSTRUMENTS.iter().enumerate() {
-            let market_id = get_market_id(instrument);
-
-            // Get current values from market_features using FromIndicators
+        for (idx, instrument) in config.markets.iter().enumerate() {
+            let market_id = market_id(instrument);
             let mf = MarketState::from_indicators_with_market(&market_id);
-
-            // Work directly on Pod state - no conversion needed
             let ema_state = &mut state.markets[idx];
-
-            // Process EMA for this market
-            process_ema(ema_state, &mf);
-
-            // Collect indicators with market prefix
+            process_ema(ema_state, &mf, config.alpha);
             requests.extend(ema_state.indicators_with_market(&market_id));
         }
 
-        Ok(requests)
+        Ok((state, requests))
     }
 }
 
-/// Updates all EMA fields for a single instrument.
-///
-/// 1. Computes deltas between the current [`MarketState`] snapshot and the stored `*_last` values.
-/// 2. Updates each `*_ema` field: `ema += α × (delta - ema)` with α = 0.01.
-/// 3. Computes derived ratios (liquidity, momentum, power, q-learning PnL, smile).
-/// 4. Stores current values as `*_last` for the next tick.
-///
-/// Variance-related EMAs are initialized to small positive values (1e-10) to prevent
-/// division by zero in ratio calculations on the first ticks.
-fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
-    // Calculate EMAs with alpha = 0.01 (matching Python ema parameter)
-    let alpha = dec!(0.01);
-
-    // Initialize defaults if zero (first run)
+/// Updates all EMA fields for a single instrument. See the producer transformer
+/// for the physical meaning of each `*_delta` / `*_ema` field.
+fn process_ema(state: &mut MarketEmaState, mf: &MarketState, alpha: Decimal) {
+    // Avoid divide-by-zero in the derived ratios on the first few ticks.
     if state.variance_ema == dec!(0) {
         state.variance_ema = dec!(0.0000000001);
     }
@@ -116,12 +291,11 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
         state.var_dw_ema = dec!(0.00000001);
     }
 
-    // Calculate deltas
     state.micro_cluster_count_delta = mf.micro_cluster_count - state.micro_cluster_count_last;
     state.log_return_delta = mf.log_return - state.log_return_last;
     state.variation_delta = mf.variation - state.variation_last;
     state.variance_delta = mf.variance - state.variance_last;
-    let variance_felt_delta = dec!(0) - state.variance_felt_last; // variance_felt not in MarketState
+    let variance_felt_delta = dec!(0) - state.variance_felt_last;
     let skew_delta = mf.skew - state.skew_last;
     state.volume_delta = mf.volume - state.volume_last;
     let volume_retail_delta = mf.volume_retail - state.volume_retail_last;
@@ -130,7 +304,6 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     let antiselek_delta = mf.antiselek - state.antiselek_last;
     let slippage_delta = mf.slippage - state.slippage_last;
     let slippage_sq_delta = mf.slippage_sq - state.slippage_sq_last;
-
     let micro_price_hot_variance_delta =
         mf.micro_price_hot_variance - state.micro_price_hot_variance_last;
     let micro_price_warm_variance_delta =
@@ -152,7 +325,6 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     let var_up_delta = mf.var_up - state.var_up_last;
     let var_dw_delta = mf.var_dw - state.var_dw_last;
 
-    // Update EMAs: ema += alpha * (delta - ema)
     state.micro_cluster_count_ema +=
         alpha * (state.micro_cluster_count_delta - state.micro_cluster_count_ema);
     state.log_return_ema += alpha * (state.log_return_delta - state.log_return_ema);
@@ -169,7 +341,6 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     state.volume_retail_down_ema +=
         alpha * (volume_retail_down_delta - state.volume_retail_down_ema);
 
-    // trade_flow uses current value, not delta
     state.trade_flow_ema += alpha * (mf.trade_flow - state.trade_flow_ema);
     state.trade_flow_retail_ema += alpha * (mf.trade_flow_retail - state.trade_flow_retail_ema);
 
@@ -201,7 +372,6 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     state.var_up_ema += alpha * (var_up_delta - state.var_up_ema);
     state.var_dw_ema += alpha * (var_dw_delta - state.var_dw_ema);
 
-    // Ratio EMAs (computed from other EMAs)
     state.liquidity_real_ema = if state.variance_ema > dec!(0) {
         state.volume_ema / state.variance_ema
     } else {
@@ -226,13 +396,11 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
         dec!(0)
     };
 
-    // Power calculations
     let slip = if state.variation_ema > dec!(0) {
         state.slippage_ema / state.variation_ema
     } else {
         dec!(0)
     };
-
     if slip < dec!(1) {
         state.power_ema = slip / (dec!(1) - slip);
     }
@@ -242,12 +410,10 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     } else {
         dec!(0)
     };
-
     if slip_sq < dec!(1) {
         state.power2_ema = dec!(2) * slip_sq / (dec!(1) - slip_sq);
     }
 
-    // Q-learning PNL calculations
     state.q_pnl_ema = dec!(0.00005) * state.volume_ema
         - state.liquidity_real_ema * state.skew_ema / (state.power_ema + dec!(1));
     state.q_pnl2_ema =
@@ -258,35 +424,27 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
         dec!(0)
     };
 
-    // liquidity_imp uses current value, not delta
     state.liquidity_imp_ema += alpha * (mf.liquidity_imp - state.liquidity_imp_ema);
     state.liquidity_imbalance_ema +=
         alpha * (mf.liquidity_imbalance - state.liquidity_imbalance_ema);
 
-    // Smile calculation
     state.smile_ema = state.var_up_ema - state.var_dw_ema;
 
-    // Additional liquidity metrics based on variance and volumes
-    // Liquidity squared EMA for measuring liquidity variance/stability
     let liquidity_real_sq = state.liquidity_real_ema * state.liquidity_real_ema;
     state.liquidity_real_sq_ema += alpha * (liquidity_real_sq - state.liquidity_real_sq_ema);
 
-    // Liquidity spread: difference between up and down directional liquidity
     state.liq_spread_ema = state.liq_up_ema - state.liq_dw_ema;
 
-    // Liquidity ratio: up/down directional liquidity ratio
     state.liq_ratio_ema = if state.liq_dw_ema > dec!(0) {
         state.liq_up_ema / state.liq_dw_ema
     } else if state.liq_up_ema > dec!(0) {
-        dec!(100) // Cap at 100 when denominator is zero but numerator exists
+        dec!(100)
     } else {
-        dec!(1) // Neutral when both are zero
+        dec!(1)
     };
 
-    // Total directional liquidity
     state.liq_total_ema = state.liq_up_ema + state.liq_dw_ema;
 
-    // Volume-variance ratio: higher means more stable liquidity
     state.volume_variance_ratio_ema = if state.variance_ema > dec!(0) {
         let vol_sq = state.volume_ema * state.volume_ema;
         vol_sq / state.variance_ema
@@ -294,12 +452,11 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
         dec!(0)
     };
 
-    // Update last values
     state.micro_cluster_count_last = mf.micro_cluster_count;
     state.log_return_last = mf.log_return;
     state.variation_last = mf.variation;
     state.variance_last = mf.variance;
-    state.variance_felt_last = dec!(0); // variance_felt not in MarketState
+    state.variance_felt_last = dec!(0);
     state.skew_last = mf.skew;
     state.volume_last = mf.volume;
     state.volume_retail_last = mf.volume_retail;
@@ -326,6 +483,6 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState) {
     state.var_dw_last = mf.var_dw;
 }
 
-impl_guest_from_unsafe_plugin!(EmaVolume, "market_features_ema");
+impl_guest_from_plugin!(EmaVolume, "market_features_ema");
 
 export!(EmaVolume with_types_in strategy_api::bindings);
