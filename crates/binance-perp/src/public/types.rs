@@ -68,6 +68,16 @@ pub struct FundingInfo {
     pub funding_interval_hours: u8,
 }
 
+/// Response from `/fapi/v1/openInterest?symbol=<SYMBOL>` — notional-agnostic
+/// contract count for the given perpetual (base-asset units).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BinanceOpenInterest {
+    pub symbol: String,
+    pub open_interest: Decimal,
+    pub time: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceDepth {

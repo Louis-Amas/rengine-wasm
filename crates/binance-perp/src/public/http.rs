@@ -1,9 +1,10 @@
 use crate::public::types::{
-    BinanceDepth, BinanceFundingRate, BinanceInstrumentsPayload, ContractStatus, ContractType,
-    FundingInfo, SymbolFilter,
+    BinanceDepth, BinanceFundingRate, BinanceInstrumentsPayload, BinanceOpenInterest,
+    ContractStatus, ContractType, FundingInfo, SymbolFilter,
 };
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::future::join_all;
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
@@ -80,6 +81,20 @@ impl HttpClient {
             .get(url)
             .query(&[("symbol", symbol), ("limit", &limit.to_string())])
             .send_ok("binance_perp_depth")
+            .await?
+            .json()
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Current open interest (base-asset units) for a single perp symbol.
+    /// Binance has no batched endpoint — one HTTP round-trip per symbol.
+    pub async fn open_interest(&self, symbol: &str) -> Result<BinanceOpenInterest> {
+        let url = format!("{}/fapi/v1/openInterest", self.base_url);
+        self.client
+            .get(url)
+            .query(&[("symbol", symbol)])
+            .send_ok("binance_perp_open_interest")
             .await?
             .json()
             .await
@@ -190,6 +205,60 @@ pub struct BinancePerpPublicReader {
     pub venue: Venue,
     pub changes_tx: ChangesTx,
     pub mapping: Mapping,
+    /// Native instrument keys (e.g. `BTCUSDT`) whose open interest we poll.
+    /// `None` means "every mapped perp on this venue" — matches the WS
+    /// subscription-filter semantics in `BinancePerpPublicConfig::markets`.
+    pub markets: Option<Vec<Instrument>>,
+}
+
+impl BinancePerpPublicReader {
+    /// Poll `/fapi/v1/openInterest` per configured symbol and publish the
+    /// result as `{venue}-open_interest-{symbol}` indicators. One request
+    /// per symbol — Binance has no batched endpoint here — so keep the
+    /// market list tight.
+    pub async fn fetch_open_interest(&self) -> Result<()> {
+        let symbols: Vec<Instrument> = match &self.markets {
+            Some(list) => list.clone(),
+            None => self
+                .mapping
+                .instruments(&self.venue)
+                .map(|it| it.keys().cloned().collect())
+                .unwrap_or_default(),
+        };
+
+        if symbols.is_empty() {
+            return Ok(());
+        }
+
+        let futures: Vec<_> = symbols
+            .iter()
+            .map(|s| self.client.open_interest(s.as_str()))
+            .collect();
+
+        let actions: Vec<_> = join_all(futures)
+            .await
+            .into_iter()
+            .zip(symbols.iter())
+            .filter_map(|(result, sym)| match result {
+                Ok(oi) => {
+                    let mapped = self.mapping.map_instrument(&self.venue, sym).ok()?;
+                    let key_str = mapped.key();
+                    let indicator_key = format!("{}-open_interest-{}", self.venue, key_str)
+                        .as_str()
+                        .into();
+                    Some(Action::SetIndicator(indicator_key, oi.open_interest))
+                }
+                Err(err) => {
+                    error!(%sym, "couldn't fetch open interest: {err:?}");
+                    None
+                }
+            })
+            .collect();
+
+        send_changes(&self.changes_tx, actions);
+
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -199,6 +268,9 @@ impl PublicExchangeReader for BinancePerpPublicReader {
     }
 
     async fn fetch_funding(&self) -> Result<()> {
+        // OI is a slow-moving per-market indicator — reuse the funding poll
+        // cadence (5 min default) instead of adding a separate knob.
+        let _ = self.fetch_open_interest().await;
         Ok(())
     }
 

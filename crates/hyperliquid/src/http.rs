@@ -317,6 +317,10 @@ pub(crate) enum InfoRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dex: Option<String>,
     },
+    MetaAndAssetCtxs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
     SpotMeta,
     SpotMetaAndAssetCtxs,
     PerpDexs,
@@ -485,6 +489,20 @@ impl HttpClient {
     pub(crate) async fn perp_meta_for_dex(&self, dex: &str) -> Result<PerpMetaResponse> {
         let input = InfoRequest::Meta {
             dex: Some(dex.to_string()),
+        };
+        self.send_info_request(input).await
+    }
+
+    /// Fetch perp meta + per-asset contexts (`mark_px`, `oracle_px`,
+    /// `open_interest`, `funding`, ...) in a single request. `dex = None` hits
+    /// the canonical Hyperliquid perp dex; `Some(name)` scopes the call to a
+    /// HIP-3 builder-deployed dex whose universe is disjoint from canonical.
+    pub(crate) async fn perp_meta_and_asset_ctxs(
+        &self,
+        dex: Option<&str>,
+    ) -> Result<PerpMetaAndAssetCtxs> {
+        let input = InfoRequest::MetaAndAssetCtxs {
+            dex: dex.map(str::to_string),
         };
         self.send_info_request(input).await
     }

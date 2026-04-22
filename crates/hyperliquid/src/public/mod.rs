@@ -184,4 +184,117 @@ mod tests {
         }
         println!("Total specs received: {}", count);
     }
+
+    /// Live-check: `fetch_open_interest` pulls `metaAndAssetCtxs` from
+    /// Hyperliquid and publishes one `{venue}-open_interest-{symbol}`
+    /// indicator per configured perp. Requires network access, hence
+    /// `#[ignore]`.
+    #[tokio::test]
+    #[ignore]
+    async fn test_fetch_open_interest_live() {
+        use crate::hyperliquid::MarketConfig;
+        use rengine_types::MarketType;
+
+        let (tx, mut rx) = mpsc::channel(100);
+        let venue: Venue = "hyperliquid".into();
+
+        let toml_str = r#"
+[instrument_mapping]
+
+[token_mapping."hyperliquid"]
+"BTC" = "btc"
+"ETH" = "eth"
+"#;
+        let mapping_inner: rengine_types::MappingInner = toml::from_str(toml_str).unwrap();
+        let mapping = Mapping::new(mapping_inner);
+
+        let markets = vec![
+            MarketConfig {
+                symbol: "BTC".into(),
+                market_type: MarketType::Perp,
+            },
+            MarketConfig {
+                symbol: "ETH".into(),
+                market_type: MarketType::Perp,
+            },
+        ];
+
+        let reader = HyperLiquidPublicReader::new(venue, tx, markets, vec![], mapping);
+        reader.fetch_open_interest().await.unwrap();
+
+        let mut btc_oi = None;
+        let mut eth_oi = None;
+        while let Ok(actions) = rx.try_recv() {
+            for action in actions {
+                if let Action::SetIndicator(key, value) = action {
+                    println!("{key} = {value}");
+                    match key.as_str() {
+                        "hyperliquid-open_interest-btc" => btc_oi = Some(value),
+                        "hyperliquid-open_interest-eth" => eth_oi = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let btc = btc_oi.expect("BTC open interest not published");
+        let eth = eth_oi.expect("ETH open interest not published");
+        assert!(btc > rust_decimal::Decimal::ZERO);
+        assert!(eth > rust_decimal::Decimal::ZERO);
+    }
+
+    /// Live-check: same as above, but for an HIP-3 builder-deployed dex.
+    /// Configure with:
+    ///   `HYPERLIQUID_HIP3_DEX=<dex-name> HYPERLIQUID_HIP3_SYMBOL=<dex:coin>`
+    /// e.g. `HYPERLIQUID_HIP3_DEX=test HYPERLIQUID_HIP3_SYMBOL=test:BTC`.
+    #[tokio::test]
+    #[ignore]
+    async fn test_fetch_open_interest_hip3_live() {
+        use crate::hyperliquid::MarketConfig;
+        use rengine_types::MarketType;
+        use std::env;
+
+        let dex = env::var("HYPERLIQUID_HIP3_DEX")
+            .expect("set HYPERLIQUID_HIP3_DEX to the builder dex name");
+        let symbol = env::var("HYPERLIQUID_HIP3_SYMBOL")
+            .expect("set HYPERLIQUID_HIP3_SYMBOL (e.g. test:BTC)");
+
+        let (tx, mut rx) = mpsc::channel(100);
+        let venue: Venue = "hyperliquid".into();
+
+        // Token mapping required by `map_symbol`; we map the HIP-3 symbol
+        // to itself so the indicator key preserves the `dex:coin` form.
+        let toml_str = format!(
+            r#"
+[instrument_mapping]
+
+[token_mapping."hyperliquid"]
+"{symbol}" = "{symbol}"
+"#
+        );
+        let mapping_inner: rengine_types::MappingInner = toml::from_str(&toml_str).unwrap();
+        let mapping = Mapping::new(mapping_inner);
+
+        let markets = vec![MarketConfig {
+            symbol: symbol.as_str().into(),
+            market_type: MarketType::Perp,
+        }];
+
+        let reader = HyperLiquidPublicReader::new(venue, tx, markets, vec![dex.clone()], mapping);
+        reader.fetch_open_interest().await.unwrap();
+
+        let mut found = None;
+        while let Ok(actions) = rx.try_recv() {
+            for action in actions {
+                if let Action::SetIndicator(key, value) = action {
+                    println!("{key} = {value}");
+                    if key.as_str() == format!("hyperliquid-open_interest-{symbol}").as_str() {
+                        found = Some(value);
+                    }
+                }
+            }
+        }
+        let oi = found.unwrap_or_else(|| panic!("HIP-3 open_interest for {symbol} not published"));
+        assert!(oi >= rust_decimal::Decimal::ZERO);
+    }
 }
