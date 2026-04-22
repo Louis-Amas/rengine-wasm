@@ -11,7 +11,7 @@ use rengine_types::{Symbol, Venue};
 async fn dump_hyperliquid_discovery() -> Result<()> {
     init_tracing();
     let venue: Venue = "hyperliquid".into();
-    let (mapping, index) = hyperliquid::discover_mapping(venue.clone()).await?;
+    let (mapping, index) = hyperliquid::discover_mapping(venue.clone(), &[]).await?;
 
     let instruments = mapping.instrument_mapping().get(&venue).unwrap();
     let tokens = mapping.token_mapping().get(&venue).unwrap();

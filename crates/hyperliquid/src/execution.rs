@@ -470,12 +470,15 @@ impl NonceGen {
 #[cfg(test)]
 mod test {
     use crate::{
+        assets::hip3_asset_id,
         execution::{sign_l1_action, Actions, BulkOrder, Limit, Order, OrderRequest, Tif},
+        http::HttpClient,
         ws::{Payload, PostRequest, RequestType, WsHyperliquidMessage},
     };
     use alloy::{primitives::B256, signers::local::PrivateKeySigner};
     use anyhow::Result;
     use chrono::Utc;
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::str::FromStr;
 
@@ -550,6 +553,93 @@ mod test {
 
         println!("{ws_message_str}");
 
+        Ok(())
+    }
+
+    /// Live HIP-3 order placement against mainnet. Reads configuration from
+    /// env so the secret never lands in a committed string:
+    ///
+    /// ```text
+    /// HYPERLIQUID_PRIVATE_KEY  = 0x.. (64 hex chars, the agent/API wallet)
+    /// HYPERLIQUID_HIP3_DEX     = dex name from perpDexs (e.g. "test")
+    /// HYPERLIQUID_HIP3_COIN    = coin name inside that dex's meta (e.g. "ABC")
+    /// HYPERLIQUID_HIP3_PX      = limit price, decimal string
+    /// HYPERLIQUID_HIP3_SZ      = size in base units, decimal string
+    /// HYPERLIQUID_HIP3_IS_BUY  = "true" | "false" (default: true)
+    /// ```
+    ///
+    /// Pick a price deep on the passive side of the book so the order rests
+    /// rather than executing — this test is for plumbing, not for moving the
+    /// market. The response is printed for inspection.
+    #[ignore]
+    #[tokio::test]
+    async fn test_hip3_place_order_live() -> Result<()> {
+        use serde_json::json;
+        use std::env;
+
+        let pk = env::var("HYPERLIQUID_PRIVATE_KEY")
+            .expect("set HYPERLIQUID_PRIVATE_KEY to the agent wallet key (hex)");
+        let dex = env::var("HYPERLIQUID_HIP3_DEX")
+            .expect("set HYPERLIQUID_HIP3_DEX to the builder-deployed dex name");
+        let coin = env::var("HYPERLIQUID_HIP3_COIN")
+            .expect("set HYPERLIQUID_HIP3_COIN to a coin inside that dex");
+        let px: Decimal = env::var("HYPERLIQUID_HIP3_PX")
+            .expect("set HYPERLIQUID_HIP3_PX (decimal string)")
+            .parse()?;
+        let sz: Decimal = env::var("HYPERLIQUID_HIP3_SZ")
+            .expect("set HYPERLIQUID_HIP3_SZ (decimal string)")
+            .parse()?;
+        let is_buy = env::var("HYPERLIQUID_HIP3_IS_BUY")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+
+        let wallet: PrivateKeySigner = pk.trim_start_matches("0x").parse()?;
+        let client = HttpClient::default();
+
+        // Resolve perp_dex_index + position of coin in that dex's meta.
+        let perp_dex_index = client.hip3_perp_dex_index(&dex).await?;
+        let meta = client.perp_meta_for_dex(&dex).await?;
+        let index_in_meta = meta
+            .universe
+            .iter()
+            .position(|e| e.name.as_str() == coin)
+            .unwrap_or_else(|| panic!("coin {coin} not in hip3 dex {dex}"));
+        let asset_id = hip3_asset_id(perp_dex_index, index_in_meta as u32);
+        println!(
+            "placing on {dex}:{coin} perp_dex_index={perp_dex_index} index_in_meta={index_in_meta} asset_id={asset_id}"
+        );
+
+        let order = OrderRequest {
+            asset: asset_id,
+            is_buy,
+            limit_px: px,
+            sz,
+            reduce_only: false,
+            order_type: Order::Limit(Limit { tif: Tif::Alo }),
+            cloid: None,
+        };
+        let action = Actions::Order(BulkOrder {
+            orders: vec![order],
+            grouping: "na".to_string(),
+        });
+
+        let nonce = Utc::now().timestamp_millis() as u64;
+        let connection_id = action.hash(nonce, None)?;
+        let signature = sign_l1_action(&wallet, connection_id).await?;
+
+        // Mirror the exchange-endpoint payload shape: {action, nonce, signature}.
+        let body = json!({
+            "action": action,
+            "nonce": nonce,
+            "signature": {
+                "r": format!("0x{:064x}", signature.r),
+                "s": format!("0x{:064x}", signature.s),
+                "v": signature.v,
+            },
+        });
+
+        let resp = client.post_exchange(&body).await?;
+        println!("exchange response: {resp}");
         Ok(())
     }
 }

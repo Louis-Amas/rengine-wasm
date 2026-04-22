@@ -22,6 +22,20 @@ use std::{
 /// Base id offset used by Hyperliquid to distinguish spot from perp assets.
 pub const SPOT_ID_OFFSET: u32 = 10_000;
 
+/// Base id offset for HIP-3 builder-deployed perpetuals.
+///
+/// Per the Hyperliquid docs, the asset id for a HIP-3 perp is
+/// `HIP3_ID_OFFSET + perp_dex_index * HIP3_DEX_STRIDE + index_in_meta`,
+/// where `perp_dex_index` comes from the `perpDexs` info endpoint (position
+/// 0 is the canonical dex and is not reachable through this formula).
+pub const HIP3_ID_OFFSET: u32 = 100_000;
+pub const HIP3_DEX_STRIDE: u32 = 10_000;
+
+/// Compute the on-chain asset id for a HIP-3 builder-deployed perp.
+pub const fn hip3_asset_id(perp_dex_index: u32, index_in_meta: u32) -> u32 {
+    HIP3_ID_OFFSET + perp_dex_index * HIP3_DEX_STRIDE + index_in_meta
+}
+
 /// Name → asset id lookup. Cheap to clone — the inner table is `Arc`-shared.
 #[derive(Clone, Default, Debug)]
 pub struct HyperliquidAssetIndex {
@@ -80,10 +94,57 @@ impl HyperliquidAssetIndex {
         self.refresh_with_client(&client).await
     }
 
+    /// Like [`Self::refresh`], but additionally registers each listed HIP-3
+    /// builder-deployed dex. A failure on any single HIP-3 dex is logged and
+    /// skipped — a typo or a de-listed dex shouldn't prevent the canonical
+    /// venue from coming up.
+    pub async fn refresh_with_hip3(&self, hip3_dexes: &[String]) -> Result<()> {
+        let client = HttpClient::default();
+        self.refresh_with_client(&client).await?;
+        for dex in hip3_dexes {
+            if let Err(err) = self.register_hip3_dex(&client, dex).await {
+                tracing::warn!(
+                    dex = %dex,
+                    ?err,
+                    "failed to register hip3 dex — its assets will not be signable"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_with_client(&self, client: &HttpClient) -> Result<()> {
         let (perp, spot) = tokio::try_join!(client.perp_meta(), client.spot_meta())?;
         let table = Self::from_metas(&perp, &spot);
         *self.inner.write().expect("asset index lock poisoned") = table;
+        Ok(())
+    }
+
+    /// Register every asset of a HIP-3 builder-deployed dex into the index.
+    ///
+    /// The Hyperliquid meta endpoint returns names for HIP-3 assets
+    /// pre-qualified as `dex:coin` (e.g. `xyz:XYZ100`), so we insert
+    /// uppercase/lowercase aliases of that form directly. We also register a
+    /// bare-coin alias (`XYZ100`) so strategies can address the market
+    /// without knowing the dex — but only via `or_insert` so a HIP-3 ticker
+    /// never shadows a canonical Hyperliquid perp (e.g. `BTC`).
+    pub(crate) async fn register_hip3_dex(&self, client: &HttpClient, dex: &str) -> Result<()> {
+        let perp_dex_index = client.hip3_perp_dex_index(dex).await?;
+        let meta = client.perp_meta_for_dex(dex).await?;
+
+        let mut guard = self.inner.write().expect("asset index lock poisoned");
+        for (idx, entry) in meta.universe.iter().enumerate() {
+            let id = hip3_asset_id(perp_dex_index, idx as u32);
+            insert_aliases(&mut guard, entry.name.as_str(), id);
+
+            // Bare-coin alias — the part after the last `:`. Only claim it
+            // if nothing else holds it.
+            if let Some(bare) = entry.name.as_str().rsplit(':').next() {
+                if bare != entry.name.as_str() {
+                    guard.entry(Symbol::from(bare)).or_insert(id);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -122,7 +183,39 @@ fn insert_aliases(table: &mut HashMap<Symbol, u32>, name: &str, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{PerpUniverseEntry, SpotMetaResponse, SpotToken, SpotUniverseEntry};
+    use crate::http::{HttpClient, PerpUniverseEntry, SpotMetaResponse, SpotToken, SpotUniverseEntry};
+
+    #[test]
+    fn hip3_asset_id_formula_matches_docs_example() {
+        // From the docs: `test:ABC` on testnet with perp_dex_index = 1 and
+        // index_in_meta = 0 resolves to asset id 110_000.
+        assert_eq!(hip3_asset_id(1, 0), 110_000);
+        assert_eq!(hip3_asset_id(2, 3), 120_003);
+    }
+
+    /// Live registration of a HIP-3 dex into the asset index. Configure with
+    /// `HYPERLIQUID_HIP3_DEX=<name>`; the test then round-trips each listed
+    /// coin back through `resolve()` and compares against the explicit
+    /// formula.
+    #[tokio::test]
+    #[ignore]
+    async fn register_hip3_dex_live() {
+        use std::env;
+        let dex = env::var("HYPERLIQUID_HIP3_DEX")
+            .expect("set HYPERLIQUID_HIP3_DEX for this live test");
+        let client = HttpClient::default();
+        let index = HyperliquidAssetIndex::new();
+        index.register_hip3_dex(&client, &dex).await.unwrap();
+
+        let perp_dex_index = client.hip3_perp_dex_index(&dex).await.unwrap();
+        let meta = client.perp_meta_for_dex(&dex).await.unwrap();
+        for (i, entry) in meta.universe.iter().enumerate() {
+            let qualified = Symbol::from(format!("{dex}:{}", entry.name).as_str());
+            let expected = hip3_asset_id(perp_dex_index, i as u32);
+            let got = index.resolve(&qualified).unwrap();
+            assert_eq!(got, expected, "mismatch for {qualified}");
+        }
+    }
 
     fn sample_metas() -> (PerpMetaResponse, SpotMetaResponse) {
         let perp = PerpMetaResponse {
