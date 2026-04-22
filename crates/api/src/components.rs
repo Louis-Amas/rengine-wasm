@@ -24,11 +24,15 @@ use tracing::info;
 ///
 /// Shape is symmetric across all component types so the UI can use a single
 /// Monaco-editor pane regardless of which component is being edited.
+/// `config_toml` is required so a deploy always carries source + cfg + wasm
+/// (wasm is produced by the builder); it's ignored by `multicall`/`evm_logs`
+/// which have no init-config.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SourcePayload {
     pub files: HashMap<String, String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -240,6 +244,7 @@ pub(crate) async fn test_component(
     let src = SourcePayload {
         files: payload.files,
         dependencies: payload.dependencies,
+        config_toml: String::new(),
     };
     let wasm = match build_and_decode(&state, &payload.component_type, &payload.name, &src).await {
         Ok((wasm, _, log)) => {
@@ -322,7 +327,7 @@ pub(crate) async fn deploy_strategy_source(
 
     match state
         .strategies_handler
-        .add(sid, &wasm, true, Some(source), String::new())
+        .add(sid, &wasm, true, Some(source), payload.config_toml.clone())
         .await
     {
         Ok(()) => (
@@ -392,7 +397,7 @@ pub(crate) async fn deploy_transformer_source(
 
     match state
         .transformers_handler
-        .add(tid, &wasm, true, Some(source), String::new())
+        .add(tid, &wasm, true, Some(source), payload.config_toml.clone())
         .await
     {
         Ok(()) => (

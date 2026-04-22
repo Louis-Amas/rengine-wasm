@@ -1537,9 +1537,9 @@ impl McpState {
             .venue_configurator
             .instruments(&venue)
             .into_iter()
-            .map(|(instrument, details)| {
+            .map(|(_native, details)| {
                 serde_json::json!({
-                    "instrument": instrument.to_string(),
+                    "instrument": details.key().to_string(),
                     "base": details.base.to_string(),
                     "quote": details.quote.to_string(),
                     "market_type": details.market_type.to_string(),
@@ -1559,14 +1559,18 @@ impl McpState {
         let venue: Venue = params.venue.as_str().into();
         let rows = self
             .venue_configurator
-            .enabled_markets(venue)
+            .enabled_markets(venue.clone())
             .await
             .map_err(|e| e.to_string())?;
         let out: Vec<serde_json::Value> = rows
             .into_iter()
             .map(|r| {
+                let instrument = self
+                    .venue_configurator
+                    .to_canonical(&venue, &r.instrument)
+                    .unwrap_or(r.instrument);
                 serde_json::json!({
-                    "instrument": r.instrument.to_string(),
+                    "instrument": instrument.to_string(),
                     "market_type": r.market_type.to_string(),
                 })
             })
@@ -1588,9 +1592,14 @@ impl McpState {
         let mut markets = Vec::with_capacity(raw.len());
         for input in raw {
             let market_type = parse_market_type(&input.market_type)?;
+            let canonical: Instrument = input.instrument.into();
+            let native = self
+                .venue_configurator
+                .to_native(&venue, &canonical)
+                .unwrap_or(canonical);
             markets.push(MarketSelectionDb {
                 venue: venue.clone(),
-                instrument: input.instrument.into(),
+                instrument: native,
                 market_type,
             });
         }

@@ -1,4 +1,4 @@
-use crate::runtime::Runtime;
+use crate::runtime::{in_wasm_context, Runtime};
 use anyhow::Result;
 use wasmtime::component::{bindgen, Component};
 
@@ -17,16 +17,18 @@ pub trait EvmLogsRuntime {
 
 impl EvmLogsRuntime for Runtime {
     fn instantiate_evm_logs(&mut self, wasm: &[u8]) -> Result<EvmLogs> {
-        let component = unsafe {
-            Component::deserialize(&self.engine, wasm)
-                .or_else(|_| Component::new(&self.engine, wasm))?
-        };
-        let evm_logs = EvmLogs::instantiate(&mut self.store, &component, &self.linker)?;
-        Ok(evm_logs)
+        in_wasm_context(|| {
+            let component = unsafe {
+                Component::deserialize(&self.engine, wasm)
+                    .or_else(|_| Component::new(&self.engine, wasm))?
+            };
+            let evm_logs = EvmLogs::instantiate(&mut self.store, &component, &self.linker)?;
+            Ok(evm_logs)
+        })
     }
 
     fn execute_evm_logs_init(&mut self, logs: &EvmLogs) -> Result<(Vec<u8>, Vec<u8>)> {
-        logs.call_init(&mut self.store)
+        in_wasm_context(|| logs.call_init(&mut self.store))
     }
 
     fn execute_evm_logs_handle(
@@ -35,6 +37,6 @@ impl EvmLogsRuntime for Runtime {
         state: &[u8],
         log: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        logs.call_handle_log_message(&mut self.store, state, log)
+        in_wasm_context(|| logs.call_handle_log_message(&mut self.store, state, log))
     }
 }

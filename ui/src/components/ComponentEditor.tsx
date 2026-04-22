@@ -142,6 +142,7 @@ export default function ComponentEditor({
     const res = await run<DeployResponse>("deploy", deployPath, {
       files,
       dependencies: parseDeps(),
+      config_toml: configToml,
     });
     if (!res) return;
     const label = res.success ? "// deployed" : "// deploy failed";

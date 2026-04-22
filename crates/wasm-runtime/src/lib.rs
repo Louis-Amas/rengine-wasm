@@ -30,6 +30,7 @@ mod test {
         let mut runtime = Runtime::new(state).unwrap();
 
         let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&strategy, "").unwrap();
         runtime.execute(&strategy, &[], None).unwrap();
     }
 
@@ -38,6 +39,7 @@ mod test {
         let state: Arc<RwLock<State>> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
         let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&strategy, "").unwrap();
 
         state.write().indicators.insert("test".into(), dec!(1));
         state

@@ -15,6 +15,31 @@ use wasmtime_wasi::{
     p2::add_to_linker_sync, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
 };
 
+/// Execute a WASM host call safely from any thread context.
+///
+/// `add_to_linker_sync` routes WASI host calls through a shim that does
+/// `tokio::runtime::Handle::block_on`, which panics with
+/// "Cannot start a runtime from within a runtime" when the caller is itself a
+/// tokio worker. Lifting the current thread out of the async pool via
+/// `block_in_place` removes the worker marker so the nested `block_on` is
+/// allowed. Outside a runtime (unit tests) we just call the closure directly.
+pub(crate) fn in_wasm_context<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(h)
+            if matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) =>
+        {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 pub struct WasmState {
     pub inner: WasmStateWrapper,
     pub wasi_ctx: WasiCtx,

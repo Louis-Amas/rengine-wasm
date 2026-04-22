@@ -14,6 +14,14 @@ fn wasm_strategy_farb() {
     let state: Arc<RwLock<State>> = Default::default();
     let mut runtime = Runtime::new(state.clone()).unwrap();
     let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
+    let config_toml = r#"
+spot_account = "hyperliquid|spot|hotwallet"
+perp_account = "hyperliquid|perp|hotwallet"
+base = "eth"
+quote = "usdc"
+funding_indicator = "hyperliquid-funding-eth"
+"#;
+    runtime.subscriptions(&strategy, config_toml).unwrap();
 
     // 0.0000125 * 100 * 24 * 365
     let mut guard = state.write();

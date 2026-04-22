@@ -31,7 +31,7 @@ services:
         # Inlined into the Next.js bundle — browser calls agentic-web on the
         # host directly (CORS is permissive on that service). Override or
         # unset to fall back to the `/agentic/*` rewrite path below.
-        NEXT_PUBLIC_AGENTIC_URL: http://localhost:3001/api
+        NEXT_PUBLIC_AGENTIC_URL: http://localhost:9500/api
     ports:
       - "9015:3101"
     environment:
@@ -40,7 +40,7 @@ services:
       # NEXT_PUBLIC_AGENTIC_URL above is left empty at build time). Docker
       # Desktop resolves `host.docker.internal` to the host; on plain Linux
       # the `extra_hosts` entry below maps it to the host gateway too.
-      - AGENTIC_API_URL=${AGENTIC_API_URL:-http://host.docker.internal:3001}
+      - AGENTIC_API_URL=${AGENTIC_API_URL:-http://host.docker.internal:9500}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

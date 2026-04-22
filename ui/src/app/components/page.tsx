@@ -15,6 +15,20 @@ import {
 
 const fetcher = (url: string) => fetch(url).then((r) => r.json());
 
+type ToggleKind = "strategies" | "transformers";
+
+async function toggleEnabled(kind: ToggleKind, id: string, enabled: boolean) {
+  const res = await fetch(
+    `/api/${kind}/${encodeURIComponent(id)}/toggle`,
+    {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  if (!res.ok) throw new Error(`toggle failed: ${res.status}`);
+}
+
 export default function ComponentsPage() {
   const [tab, setTab] = useState<ComponentType>("strategy");
 
@@ -74,21 +88,35 @@ export default function ComponentsPage() {
 
 function FlatList({ type }: { type: "strategy" | "transformer" }) {
   const endpoint = `/api/components/${apiType(type)}`;
-  const { data, error, isLoading } = useSWR<
+  const { data, error, isLoading, mutate } = useSWR<
     (StrategyInfo | TransformerInfo)[]
   >(endpoint, fetcher, { refreshInterval: 4000 });
 
   if (isLoading) return <p className="text-xs text-ink-muted">loading…</p>;
   if (error) return <p className="text-xs text-bear">failed to load</p>;
   const items = data ?? [];
+  const toggleKind: ToggleKind = type === "strategy" ? "strategies" : "transformers";
 
   return (
     <Table
       rows={items.map((item) => ({
         id: item.id,
         href: `/components/${type}/${encodeURIComponent(item.id)}`,
-        badges: [item.enabled ? "enabled" : "disabled"],
+        enabled: item.enabled,
         hasSource: item.source !== null,
+        onToggle: async (next: boolean) => {
+          // Optimistic flip; SWR rolls back if the PUT fails.
+          const optimistic = items.map((it) =>
+            it.id === item.id ? { ...it, enabled: next } : it,
+          );
+          await mutate(
+            async () => {
+              await toggleEnabled(toggleKind, item.id, next);
+              return optimistic;
+            },
+            { optimisticData: optimistic, rollbackOnError: true, revalidate: true },
+          );
+        },
       }))}
       emptyLabel={`no ${componentTypeLabelPlural(type).toLowerCase()} deployed yet`}
     />
@@ -148,7 +176,7 @@ function EvmVenueSection({
           rows={(data ?? []).map((item) => ({
             id: item.id,
             href: `/components/${type}/${encodeURIComponent(venue)}/${encodeURIComponent(item.id)}`,
-            badges: [venue],
+            venue,
             hasSource: item.source !== null,
           }))}
           emptyLabel={`no ${type} readers in ${venue}`}
@@ -161,8 +189,14 @@ function EvmVenueSection({
 interface Row {
   id: string;
   href: string;
-  badges: string[];
   hasSource: boolean;
+  /// Present for strategies/transformers; absent for multicall/evm_logs which
+  /// have no toggle endpoint.
+  enabled?: boolean;
+  onToggle?: (next: boolean) => Promise<void>;
+  /// Badge label for evm-scoped rows; absent for strategies/transformers
+  /// where the enable state already occupies the badge slot.
+  venue?: string;
 }
 
 function Table({ rows, emptyLabel }: { rows: Row[]; emptyLabel: string }) {
@@ -184,11 +218,14 @@ function Table({ rows, emptyLabel }: { rows: Row[]; emptyLabel: string }) {
             <tr key={row.href} className="border-t border-edge">
               <td className="px-3 py-2 font-mono text-ink-high">{row.id}</td>
               <td className="px-3 py-2">
-                {row.badges.map((b) => (
-                  <span key={b} className="pill mr-1">
-                    {b}
-                  </span>
-                ))}
+                {row.onToggle !== undefined && row.enabled !== undefined ? (
+                  <ToggleButton
+                    enabled={row.enabled}
+                    onToggle={row.onToggle}
+                  />
+                ) : row.venue ? (
+                  <span className="pill">{row.venue}</span>
+                ) : null}
               </td>
               <td className="px-3 py-2 text-ink-muted">
                 {row.hasSource ? "available" : "binary-only"}
@@ -205,6 +242,55 @@ function Table({ rows, emptyLabel }: { rows: Row[]; emptyLabel: string }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function ToggleButton({
+  enabled,
+  onToggle,
+}: {
+  enabled: boolean;
+  onToggle: (next: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={enabled}
+        disabled={busy}
+        onClick={async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setBusy(true);
+          setErr(null);
+          try {
+            await onToggle(!enabled);
+          } catch (caught) {
+            setErr(caught instanceof Error ? caught.message : String(caught));
+          } finally {
+            setBusy(false);
+          }
+        }}
+        className={
+          "relative inline-flex h-4 w-7 items-center rounded-full transition-colors disabled:opacity-50 " +
+          (enabled ? "bg-brand-500" : "bg-bg-sunk")
+        }
+      >
+        <span
+          className={
+            "inline-block h-3 w-3 transform rounded-full bg-white transition-transform " +
+            (enabled ? "translate-x-3.5" : "translate-x-0.5")
+          }
+        />
+      </button>
+      <span className={enabled ? "text-ink-high" : "text-ink-muted"}>
+        {enabled ? "enabled" : "disabled"}
+      </span>
+      {err && <span className="text-bear">{err}</span>}
     </div>
   );
 }
