@@ -51,6 +51,18 @@ macro_rules! impl_imports_for {
                 borsh::to_vec(book).map_err(|err| err.to_string())
             }
 
+            fn orderbook(&mut self, key: String) -> Result<Vec<u8>, String> {
+                let venue_key = rengine_types::VenueBookKey::from_str(&key)?;
+                let state = self.inner.state.read();
+
+                let book = state
+                    .orderbooks
+                    .get(&venue_key)
+                    .ok_or_else(|| format!("missing orderbook for venue {venue_key:?}"))?;
+
+                borsh::to_vec(book).map_err(|err| err.to_string())
+            }
+
             fn open_orders(&mut self, key: String) -> Result<Vec<u8>, String> {
                 let key = rengine_types::BookKey::from_str(&key).map_err(|err| err.to_string())?;
                 let state = self.inner.state.read();

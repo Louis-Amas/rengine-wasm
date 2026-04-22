@@ -23,14 +23,14 @@ use rengine_interfaces::db::{
     TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
-use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
+use rengine_non_wasm_types::{ChangesTx, L2DepthRegistry, TopBookRegistry};
 use rengine_types::{
     db::{
         BalanceDb, ExposureDb, IndicatorDb, MarketSelectionDb, PositionDb, PublicTradeDb, Record,
         StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionRequest, ExecutionResult, Instrument, Mapping, OpenOrder, OrderbookResults,
+    ExecutionRequest, ExecutionResult, Instrument, Mapping, OpenOrder, OrderBook, OrderbookResults,
     PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
@@ -85,6 +85,9 @@ pub struct Engine {
     top_book_streams: StreamMap<VenueBookKey, WatchStream<TopBookUpdate>>,
     register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
     top_book_registry: Arc<TopBookRegistry>,
+    l2_depth_streams: StreamMap<VenueBookKey, WatchStream<OrderBook>>,
+    l2_register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<OrderBook>)>,
+    l2_depth_registry: Arc<L2DepthRegistry>,
     pub evm_readers: EvmReaders,
     pub evm_executors: HashMap<EvmAccount, Arc<EvmExecutor>>,
     /// Current reader configuration per venue. Kept in sync with whatever
@@ -267,6 +270,7 @@ impl Engine {
     async fn spawn_public_reader(&mut self, venue: Venue, exchange: ReaderExchangeConfig) {
         info!("setup venue {venue}");
         let registry = self.top_book_registry.clone();
+        let l2_registry = self.l2_depth_registry.clone();
         match exchange.clone() {
             ReaderExchangeConfig::Hyperliquid(config) => {
                 let exchange = HyperLiquidPublic::new(
@@ -275,6 +279,7 @@ impl Engine {
                     self.changes_tx.clone(),
                     self.mappings.clone(),
                     registry,
+                    Some(l2_registry),
                 );
 
                 for h in &exchange.handles {
@@ -299,6 +304,7 @@ impl Engine {
                     self.changes_tx.clone(),
                     self.mappings.clone(),
                     registry,
+                    Some(l2_registry),
                 )
                 .await;
 
@@ -324,6 +330,7 @@ impl Engine {
                     self.changes_tx.clone(),
                     self.mappings.clone(),
                     registry,
+                    Some(l2_registry),
                 )
                 .await;
 
@@ -676,6 +683,7 @@ impl Engine {
 
         let mappings = Mapping::new(config.mappings);
         let (top_book_registry, register_rx) = TopBookRegistry::new();
+        let (l2_depth_registry, l2_register_rx) = L2DepthRegistry::new();
         let (venue_cmd_tx, venue_cmd_rx) = unbounded_channel::<VenueCommand>();
 
         let mut engine = Self {
@@ -698,6 +706,9 @@ impl Engine {
             top_book_streams: StreamMap::new(),
             register_rx,
             top_book_registry,
+            l2_depth_streams: StreamMap::new(),
+            l2_register_rx,
+            l2_depth_registry,
             readers_config: Default::default(),
             mock_accounts: Default::default(),
             venue_cmd_tx,
@@ -752,6 +763,25 @@ impl Engine {
             received_at: time,
             symbol: key.symbol,
         })
+    }
+
+    /// Persist the latest L2 orderbook into state so strategies can read it
+    /// via the `orderbook` binding. The registry guarantees each book is
+    /// already trimmed to the configured max depth.
+    fn handle_set_orderbook(
+        &self,
+        updated_keys: &mut HashSet<StateUpdateKey>,
+        state: &mut State,
+        mut venue_key: VenueBookKey,
+        book: OrderBook,
+    ) -> Result<()> {
+        let instrument = self
+            .mappings
+            .map_instrument(&venue_key.venue, &venue_key.instrument)?;
+        venue_key.instrument = instrument.key();
+        updated_keys.insert(StateUpdateKey::SetOrderbook(venue_key.clone()));
+        state.orderbooks.insert(venue_key, book);
+        Ok(())
     }
 
     fn handle_set_top_book(
@@ -983,6 +1013,13 @@ impl Engine {
                         Ok(record) => records.push(record),
                         Err(err) => error!("couldn't create top book record {err}"),
                     };
+                }
+                Action::SetOrderbook(book_key, book) => {
+                    if let Err(err) =
+                        self.handle_set_orderbook(&mut updated_keys, &mut state, book_key, book)
+                    {
+                        warn!("couldn't apply orderbook update {err}");
+                    }
                 }
                 Action::SetOpenOrder(book_key, id, open_order) => {
                     if let Err(err) =
@@ -1258,6 +1295,30 @@ impl Engine {
                 }
                 Some((key, rx)) = self.register_rx.recv() => {
                     self.top_book_streams.insert(key, WatchStream::new(rx));
+                }
+                Some((key, rx)) = self.l2_register_rx.recv() => {
+                    self.l2_depth_streams.insert(key, WatchStream::new(rx));
+                }
+                Some((key, update)) = self.l2_depth_streams.next() => {
+                    let action = Action::SetOrderbook(key, update);
+                    actions.push(vec![action]);
+
+                    loop {
+                        if actions.len() >= Self::BUFFER_SIZE {
+                            break;
+                        }
+                        match self.l2_depth_streams.next().now_or_never() {
+                            Some(Some((key, update))) => {
+                                actions.push(vec![Action::SetOrderbook(key, update)]);
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
+                        error!(?err, "couldn't handle changes from l2 depth stream");
+                    }
+                    actions.clear();
                 }
                 Some((key, update)) = self.top_book_streams.next() => {
                     let action = Action::SetTopBook(key, update);

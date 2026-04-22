@@ -4,11 +4,17 @@ use crate::{
     ws::{ExtraData, Message},
 };
 use anyhow::Result;
+use chrono::Utc;
 use rengine_metrics::latencies::{record_latency, LatencyId};
-use rengine_non_wasm_types::{send_changes, ChangesTx, TopBookRegistry};
-use rengine_types::{Action, Level, PublicTrade, PublicTrades, TopBookUpdate, Venue, VenueBookKey};
+use rengine_non_wasm_types::{send_changes, ChangesTx, L2DepthRegistry, TopBookRegistry};
+use rengine_types::{
+    Action, Level, OrderBook, PublicTrade, PublicTrades, TopBookUpdate, Venue, VenueBookKey,
+};
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -19,6 +25,8 @@ pub(crate) struct HyperLiquidPublicStreamer {
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
     depth_tx: Option<UnboundedSender<BookDepthUpdate>>,
+    l2_registry: Option<Arc<L2DepthRegistry>>,
+    sequence: AtomicU64,
 }
 
 impl HyperLiquidPublicStreamer {
@@ -32,11 +40,18 @@ impl HyperLiquidPublicStreamer {
             changes_tx,
             registry,
             depth_tx: None,
+            l2_registry: None,
+            sequence: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn with_depth_channel(mut self, depth_tx: UnboundedSender<BookDepthUpdate>) -> Self {
         self.depth_tx = Some(depth_tx);
+        self
+    }
+
+    pub(crate) fn with_l2_registry(mut self, l2_registry: Arc<L2DepthRegistry>) -> Self {
+        self.l2_registry = Some(l2_registry);
         self
     }
 
@@ -69,28 +84,51 @@ impl HyperLiquidPublicStreamer {
             debug!("Failed to send TopBookUpdate for {:?}: {:?}", key, e);
         }
 
+        // Hyperliquid WS frames are full snapshots, so we can build the
+        // BookDepthUpdate + OrderBook straight from the frame without
+        // maintaining book state ourselves.
+        let bids_out: Vec<Level> = bids
+            .into_iter()
+            .map(|b| Level {
+                price: b.px,
+                size: b.sz,
+            })
+            .collect();
+        let asks_out: Vec<Level> = asks
+            .into_iter()
+            .map(|a| Level {
+                price: a.px,
+                size: a.sz,
+            })
+            .collect();
+
         if let Some(depth_tx) = &self.depth_tx {
-            let bids_out = bids
-                .into_iter()
-                .map(|b| Level {
-                    price: b.px,
-                    size: b.sz,
-                })
-                .collect();
-            let asks_out = asks
-                .into_iter()
-                .map(|a| Level {
-                    price: a.px,
-                    size: a.sz,
-                })
-                .collect();
             let update = BookDepthUpdate {
                 key: key.clone(),
-                bids: bids_out,
-                asks: asks_out,
+                bids: bids_out.clone(),
+                asks: asks_out.clone(),
             };
             if depth_tx.send(update).is_err() {
                 warn!("depth channel closed for {:?}", key);
+            }
+        }
+
+        if let Some(l2_registry) = &self.l2_registry {
+            let max_depth = l2_registry.max_depth();
+            let mut bids_trim = bids_out;
+            let mut asks_trim = asks_out;
+            bids_trim.truncate(max_depth);
+            asks_trim.truncate(max_depth);
+            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let book = OrderBook {
+                bids: bids_trim,
+                asks: asks_trim,
+                sequence,
+                received_at_ms: Utc::now().timestamp_millis() as u64,
+            };
+            let sender = l2_registry.get_sender(key.clone());
+            if sender.send(book).is_err() {
+                debug!("failed to publish OrderBook for {:?}", key);
             }
         }
         Ok(())

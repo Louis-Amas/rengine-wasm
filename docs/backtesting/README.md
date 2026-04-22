@@ -22,6 +22,10 @@ into a backtestable engine on top of the existing live plumbing.
   pragmatic rollout.
 - [`format-conversion.md`](format-conversion.md) — Parquet → NPY later:
   easy cases, impossible cases, and the "store at max granularity" rule.
+- [`orderbook-persistence.md`](orderbook-persistence.md) — Design for
+  persisting live L2 snapshots to DuckDB for replay: schema shape
+  (arrays per snapshot), cadence + dedup knobs, and the write hook in
+  `Engine::handle_set_orderbook`. Implementation deferred.
 
 ## TL;DR
 

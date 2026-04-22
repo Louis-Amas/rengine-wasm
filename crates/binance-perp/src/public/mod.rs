@@ -1,8 +1,13 @@
+pub mod book;
 pub mod http;
 pub mod types;
 pub mod ws;
 
-use crate::public::{types::BinancePublicMessage, ws::BinancePerpPublicStreamer};
+use crate::public::{
+    book::run_book_tracker,
+    types::{BinanceDepthWsMessage, BinancePublicMessage},
+    ws::BinancePerpPublicStreamer,
+};
 use anyhow::Result;
 use frunk_ws::{
     engine::{bind_stream, run_ws_loop},
@@ -15,9 +20,13 @@ use frunk_ws::{
 };
 use futures::{FutureExt, SinkExt};
 use http::{BinancePerpPublicReader, HttpClient};
-use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
-use rengine_types::{Mapping, Venue};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use rengine_non_wasm_types::{ChangesTx, L2DepthRegistry, TopBookRegistry};
+use rengine_types::{Mapping, Venue, VenueBookKey};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use tokio_stream::wrappers::{IntervalStream, UnboundedReceiverStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +44,7 @@ impl BinancePerpPublic {
         changes_tx: ChangesTx,
         mapping: Mapping,
         registry: Arc<TopBookRegistry>,
+        l2_registry: Option<Arc<L2DepthRegistry>>,
     ) -> Self {
         let (incoming_msgs_tx, incoming_msgs_rx) =
             mpsc::unbounded_channel::<BinancePublicMessage>();
@@ -48,8 +58,11 @@ impl BinancePerpPublic {
 
         let venue_clone = venue.clone();
         let subscription_filter = config.markets;
+        let subscription_filter_for_tracker = subscription_filter.clone();
+        let mapping_for_ws = mapping.clone();
 
         let ws_handle = tokio::spawn(async move {
+            let mapping = mapping_for_ws;
             let (_request_tx, request_rx) = mpsc::unbounded_channel::<String>();
             let request_stream = UnboundedReceiverStream::new(request_rx);
 
@@ -80,9 +93,10 @@ impl BinancePerpPublic {
 
                             let book_stream = format!("{}@bookTicker", symbol);
                             let trade_stream = format!("{}@aggTrade", symbol);
+                            let depth_stream = format!("{}@depth@100ms", symbol);
                             let subscribe_msg = serde_json::json!({
                                 "method": "SUBSCRIBE",
-                                "params": [book_stream, trade_stream],
+                                "params": [book_stream, trade_stream, depth_stream],
                                 "id": 1
                             })
                             .to_string();
@@ -140,13 +154,49 @@ impl BinancePerpPublic {
             Ok(())
         });
 
-        let streamer = BinancePerpPublicStreamer::new(venue, changes_tx, registry);
+        let mut depth_routes: HashMap<String, mpsc::UnboundedSender<BinanceDepthWsMessage>> =
+            HashMap::new();
+        let mut tracker_handles: Vec<JoinHandle<Result<()>>> = Vec::new();
+
+        if let Some(l2_registry) = l2_registry {
+            if let Some(instruments) = mapping.instruments(&venue) {
+                let allow: Option<HashSet<_>> = subscription_filter_for_tracker
+                    .as_ref()
+                    .map(|v| v.iter().cloned().collect());
+                for instrument in instruments.keys() {
+                    if let Some(allow) = allow.as_ref() {
+                        if !allow.contains(instrument) {
+                            continue;
+                        }
+                    }
+                    let symbol_on_wire = instrument.as_str().to_uppercase();
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    depth_routes.insert(symbol_on_wire.clone(), tx);
+
+                    let venue_key = VenueBookKey {
+                        venue: venue.clone(),
+                        instrument: instrument.clone(),
+                    };
+                    let handle = tokio::spawn(run_book_tracker(
+                        http.client.clone(),
+                        symbol_on_wire,
+                        venue_key,
+                        l2_registry.clone(),
+                        rx,
+                    ));
+                    tracker_handles.push(handle);
+                }
+            }
+        }
+
+        let streamer = BinancePerpPublicStreamer::new(venue, changes_tx, registry)
+            .with_depth_routes(depth_routes);
         let handle_connection_handle = tokio::spawn(streamer.handle_connection(incoming_msgs_rx));
 
-        Self {
-            http,
-            handles: vec![ws_handle, handle_connection_handle],
-        }
+        let mut handles = vec![ws_handle, handle_connection_handle];
+        handles.extend(tracker_handles);
+
+        Self { http, handles }
     }
 }
 
@@ -230,6 +280,7 @@ mod tests {
             changes_tx,
             mapping,
             registry,
+            None,
         )
         .await;
 
@@ -283,6 +334,7 @@ marketType = "perp"
             changes_tx,
             mapping,
             registry,
+            None,
         )
         .await;
 

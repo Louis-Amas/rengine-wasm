@@ -429,10 +429,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "expected seeded top_bid 29999 in get_order_book: {entries:?}"
     );
 
-    let balances = h
-        .client
-        .call_tool_json("get_balances", json!({}))
-        .await?;
+    let balances = h.client.call_tool_json("get_balances", json!({})).await?;
     assert_object(&balances, "get_balances")?;
     // The trader's USD balance is snapshotted from the mock on subscribe.
     let usd_key = BalanceKey {
@@ -445,10 +442,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
             s.balances.get(&usd_key).copied() == Some(dec!(100_000))
         })
         .await?;
-    let balances = h
-        .client
-        .call_tool_json("get_balances", json!({}))
-        .await?;
+    let balances = h.client.call_tool_json("get_balances", json!({})).await?;
     let balances_obj = balances.as_object().unwrap();
     assert!(
         balances_obj.values().any(|v| v.as_str() == Some("100000")),

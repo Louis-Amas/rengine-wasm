@@ -1,26 +1,40 @@
-use crate::public::types::{BinanceAggTrade, BinanceBookTicker, BinanceSpotPublicMessage};
+use crate::public::types::{
+    BinanceAggTrade, BinanceBookTicker, BinanceSpotPublicMessage, DepthUpdate,
+};
 use anyhow::Result;
 use rengine_non_wasm_types::{send_changes, ChangesTx, TopBookRegistry};
 use rengine_types::{
     Action, Level, PublicTrade, PublicTrades, Side, TopBookUpdate, Venue, VenueBookKey,
 };
-use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::warn;
 
 pub struct BinanceSpotPublicStreamer {
     venue: Venue,
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
+    /// One sender per subscribed symbol (uppercase `ETHUSDT`-style key) —
+    /// depth diffs are fanned out to per-market book tracker tasks.
+    depth_routes: HashMap<String, UnboundedSender<DepthUpdate>>,
 }
 
 impl BinanceSpotPublicStreamer {
-    pub const fn new(venue: Venue, changes_tx: ChangesTx, registry: Arc<TopBookRegistry>) -> Self {
+    pub fn new(venue: Venue, changes_tx: ChangesTx, registry: Arc<TopBookRegistry>) -> Self {
         Self {
             venue,
             changes_tx,
             registry,
+            depth_routes: HashMap::new(),
         }
+    }
+
+    pub fn with_depth_routes(
+        mut self,
+        depth_routes: HashMap<String, UnboundedSender<DepthUpdate>>,
+    ) -> Self {
+        self.depth_routes = depth_routes;
+        self
     }
 
     fn handle_book_ticker(&self, ticker: BinanceBookTicker) -> Result<()> {
@@ -94,8 +108,12 @@ impl BinanceSpotPublicStreamer {
                         warn!(?err, "Failed to handle book ticker");
                     }
                 }
-                BinanceSpotPublicMessage::DepthUpdate(_depth) => {
-                    // Handle depth update if needed
+                BinanceSpotPublicMessage::DepthUpdate(depth) => {
+                    if let Some(sender) = self.depth_routes.get(&depth.symbol) {
+                        if sender.send(depth).is_err() {
+                            warn!("depth route closed, dropping update");
+                        }
+                    }
                 }
                 BinanceSpotPublicMessage::SubscriptionResponse(_) => {
                     // Ignore subscription response

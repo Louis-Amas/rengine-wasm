@@ -1,5 +1,5 @@
 use crate::{
-    book::TopBookUpdate,
+    book::{OrderBook, TopBookUpdate},
     config::MarketSpec,
     execution::ExecutionResult,
     identifiers::{BalanceKey, BookKey, VenueBookKey},
@@ -18,6 +18,10 @@ pub struct State {
     pub indicators: HashMap<IndicatorKey, Decimal>,
     pub balances: HashMap<BalanceKey, Decimal>,
     pub book: HashMap<VenueBookKey, TopBookUpdate>,
+    /// Latest L2 order book per venue/instrument. Populated from
+    /// connectors via `Action::SetOrderbook`. Each entry is trimmed to the
+    /// venue's configured `max_depth`.
+    pub orderbooks: HashMap<VenueBookKey, OrderBook>,
     pub open_orders: HashMap<BookKey, HashMap<String, OrderInfo>>,
     pub positions: HashMap<BookKey, Decimal>,
     pub spot_exposures: HashMap<BalanceKey, Decimal>,
@@ -33,6 +37,7 @@ pub enum Action {
     SetBalance(BalanceKey, Decimal),
     SetIndicator(IndicatorKey, Decimal),
     SetTopBook(VenueBookKey, TopBookUpdate),
+    SetOrderbook(VenueBookKey, OrderBook),
     SetOpenOrder(BookKey, String, OpenOrder),
     RemoveOpenOrder(BookKey, String),
     UpdateOpenOrder(BookKey, String, Decimal),
@@ -63,6 +68,7 @@ pub enum StateUpdateKey {
     SetBalance(BalanceKey),
     SetIndicator(IndicatorKey),
     SetTopBook(VenueBookKey),
+    SetOrderbook(VenueBookKey),
     SetPerpOpenOrder(BookKey),
     RemovePerpOpenOrder(BookKey),
     UpdatePerpOpenOrder(BookKey),
@@ -93,6 +99,7 @@ impl From<&Action> for StateUpdateKey {
             Action::SetBalance(key, _) => Self::SetBalance(key.clone()),
             Action::SetIndicator(key, _) => Self::SetIndicator(key.clone()),
             Action::SetTopBook(key, _) => Self::SetTopBook(key.clone()),
+            Action::SetOrderbook(key, _) => Self::SetOrderbook(key.clone()),
             Action::SetOpenOrder(key, _, _) => Self::SetPerpOpenOrder(key.clone()),
             Action::RemoveOpenOrder(key, _) => Self::RemovePerpOpenOrder(key.clone()),
             Action::UpdateOpenOrder(key, _, _) => Self::UpdatePerpOpenOrder(key.clone()),

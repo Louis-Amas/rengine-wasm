@@ -2,8 +2,8 @@ pub mod orderbook;
 
 use anyhow::Result;
 use rengine_types::{
-    Decimal, ExecutionRequest, MarketSpec, OrderInfo, PublicTrade, StrategyConfiguration,
-    TopBookUpdate, VenueBookKey,
+    Decimal, ExecutionRequest, MarketSpec, OrderBook, OrderInfo, PublicTrade, Side,
+    StrategyConfiguration, TopBookUpdate, VenueBookKey,
 };
 use std::{collections::HashMap, fmt::Arguments};
 
@@ -29,6 +29,22 @@ pub fn get_book(key: &str) -> Result<TopBookUpdate, String> {
     let value = bindings::book(key)?;
 
     borsh::from_slice(&value).map_err(|err| err.to_string())
+}
+
+/// Fetch the latest L2 order book for `key`. Returns up to the venue's
+/// configured max depth per side, best-first.
+pub fn get_orderbook(key: &str) -> Result<OrderBook, String> {
+    let value = bindings::orderbook(key)?;
+    borsh::from_slice(&value).map_err(|err| err.to_string())
+}
+
+/// Average fill price induced by sweeping `size` against the current
+/// book on `side`. `Side::Bid` models a buy (consumes asks), `Side::Ask`
+/// models a sell (consumes bids). Returns `None` if the book can't cover
+/// the requested size.
+pub fn get_induced_price(key: &str, side: Side, size: Decimal) -> Result<Option<Decimal>, String> {
+    let book = get_orderbook(key)?;
+    Ok(book.induced_price(side, size))
 }
 
 pub fn get_open_orders(key: &str) -> Result<HashMap<String, OrderInfo>, String> {

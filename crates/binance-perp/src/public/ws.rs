@@ -1,26 +1,38 @@
-use crate::public::types::{BinanceAggTrade, BinanceBookTicker, BinancePublicMessage};
+use crate::public::types::{
+    BinanceAggTrade, BinanceBookTicker, BinanceDepthWsMessage, BinancePublicMessage,
+};
 use anyhow::Result;
 use rengine_non_wasm_types::{send_changes, ChangesTx, TopBookRegistry};
 use rengine_types::{
     Action, Level, PublicTrade, PublicTrades, Side, TopBookUpdate, Venue, VenueBookKey,
 };
-use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::warn;
 
 pub struct BinancePerpPublicStreamer {
     venue: Venue,
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
+    depth_routes: HashMap<String, UnboundedSender<BinanceDepthWsMessage>>,
 }
 
 impl BinancePerpPublicStreamer {
-    pub const fn new(venue: Venue, changes_tx: ChangesTx, registry: Arc<TopBookRegistry>) -> Self {
+    pub fn new(venue: Venue, changes_tx: ChangesTx, registry: Arc<TopBookRegistry>) -> Self {
         Self {
             venue,
             changes_tx,
             registry,
+            depth_routes: HashMap::new(),
         }
+    }
+
+    pub fn with_depth_routes(
+        mut self,
+        depth_routes: HashMap<String, UnboundedSender<BinanceDepthWsMessage>>,
+    ) -> Self {
+        self.depth_routes = depth_routes;
+        self
     }
 
     fn handle_book_ticker(&self, ticker: BinanceBookTicker) -> Result<()> {
@@ -96,8 +108,12 @@ impl BinancePerpPublicStreamer {
                         warn!(?err, "Failed to handle book ticker");
                     }
                 }
-                BinancePublicMessage::DepthUpdate(_depth) => {
-                    // Handle depth update if needed
+                BinancePublicMessage::DepthUpdate(depth) => {
+                    if let Some(sender) = self.depth_routes.get(&depth.symbol) {
+                        if sender.send(depth).is_err() {
+                            warn!("depth route closed, dropping update");
+                        }
+                    }
                 }
                 _ => {}
             }

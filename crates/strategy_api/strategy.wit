@@ -4,6 +4,7 @@ world strategy {
   import indicator: func(key: string) -> result<list<u8>, string>;
   import balance: func(key: string) -> result<list<u8>, string>;
   import book: func(key: string) -> result<list<u8>, string>;
+  import orderbook: func(key: string) -> result<list<u8>, string>;
   import open-orders: func(key: string) -> result<list<u8>, string>;
   import perp-positions: func(key: string) -> result<list<u8>, string>;
   import spot-exposure: func(key: string) -> result<list<u8>, string>;
