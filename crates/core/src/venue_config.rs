@@ -77,6 +77,30 @@ impl VenueConfigurator {
         self.db.list_markets(venue).await
     }
 
+    /// Translate a venue-native instrument (e.g. `"ETH"`, `"@151"`) into its
+    /// canonical `base/quote-market_type` form (e.g. `"eth/usdc-perp"`). Used
+    /// at the API boundary so UI callers speak in canonical keys and don't
+    /// leak exchange-specific symbol shapes.
+    pub fn to_canonical(
+        &self,
+        venue: &Venue,
+        native: &rengine_types::Instrument,
+    ) -> Option<rengine_types::Instrument> {
+        self.mappings
+            .map_instrument(venue, native)
+            .ok()
+            .map(|d| d.key())
+    }
+
+    /// Inverse of [`Self::to_canonical`]: canonical key → venue-native.
+    pub fn to_native(
+        &self,
+        venue: &Venue,
+        canonical: &rengine_types::Instrument,
+    ) -> Option<rengine_types::Instrument> {
+        self.mappings.reverse_map_instrument(venue, canonical).ok()
+    }
+
     /// Ask the engine to persist + apply a new selection for `venue`.
     /// Blocks on the engine's oneshot response so callers know whether the
     /// restart actually happened.

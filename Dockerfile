@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Multi-arch, multi-stage build for `trader` and `mock-exchange`.
 #
 # Linking strategy: instead of compiling DuckDB's ~400 MB C++ tree at -O3
@@ -6,13 +7,16 @@
 # drops build memory ~10x and build time ~5x, and the final image ships
 # only the single shared library.
 #
+# Cache mounts: the cargo target dir and registry are mounted as BuildKit
+# caches so iterative builds reuse incremental state. Cache-mount contents
+# are NOT preserved into the next stage, so release binaries are copied to
+# `/out/` inside the builder before we hand off to the runtime stage.
+#
 # Final image: gcr.io/distroless/cc-debian12 (~20 MB base, glibc + libssl
 # for reqwest's native-tls). No shell — compose selects binaries with
 # absolute paths.
 #
-#   docker build -t rengine:latest .
-#   docker run rengine:latest                                  # trader (default)
-#   docker run rengine:latest /usr/local/bin/mock-exchange     # mock-exchange
+#   DOCKER_BUILDKIT=1 docker build -t rengine:latest .
 #
 # Override libduckdb / wasmtime versions at build time if you bump either
 # (wasmtime must match the `wasmtime` crate in `wasm-runtime/Cargo.toml`):
@@ -62,27 +66,28 @@ RUN set -eux; \
 WORKDIR /app
 COPY . .
 
-# `rustup target add` must run *after* COPY so it attaches the wasm target
-# to the toolchain pinned by `rust-toolchain.toml` — running it earlier
-# installs the target for the base image's default toolchain, which rustup
-# then swaps out when it sees the pin, and the wasm build fails with
-# "can't find crate for `std` … the wasm32-wasip2 target may not be installed".
-RUN rustup target add wasm32-wasip2
-
-# The workspace `duckdb` entry has no `bundled` feature, so libduckdb-sys'
-# build.rs links against the prebuilt lib we fetched above (via
-# DUCKDB_LIB_DIR / DUCKDB_INCLUDE_DIR) instead of recompiling DuckDB's
-# whole C++ tree.
+# One big RUN so every step shares the same cache mounts.
 #
-# The transformer .cwasm files checked into `transformers-wasm/` are
-# host-compiled (usually aarch64-apple-darwin) and wasmtime refuses
-# to deserialize them into a Linux runtime. Rebuild them here for the
-# container's triple before `cargo build -p trader` picks them up via
-# `include_bytes!` in bin/trader/src/main.rs.
-RUN cargo build --release --target wasm32-wasip2 \
-      -p market_features -p market_features_ema -p momentum_regime
-
-RUN set -eux; \
+#   /usr/local/rustup           — toolchains + wasm target. Must be
+#                                 mounted on every RUN that invokes cargo
+#                                 or rustup; otherwise rustup re-downloads
+#                                 the pinned toolchain every build (~60 s).
+#   /app/target                 — cargo incremental build output. Release
+#                                 binaries copied to /out/ before the RUN
+#                                 ends because cache mounts don't persist
+#                                 into the next stage.
+#   /usr/local/cargo/{registry,git} — crates.io + git dep caches.
+#
+# `rustup target add` has to run after COPY so it attaches to the
+# toolchain pinned by rust-toolchain.toml.
+RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
+    --mount=type=cache,target=/app/target,id=rengine-target,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    set -eux; \
+    rustup target add wasm32-wasip2; \
+    cargo build --release --target wasm32-wasip2 \
+      -p market_features -p market_features_ema -p momentum_regime; \
     case "${TARGETARCH:-amd64}" in \
       amd64) triple=x86_64-unknown-linux-gnu ;; \
       arm64) triple=aarch64-unknown-linux-gnu ;; \
@@ -91,9 +96,10 @@ RUN set -eux; \
       wasmtime compile --target "${triple}" \
         --output "transformers-wasm/${name}.cwasm" \
         "target/wasm32-wasip2/release/${name}.wasm"; \
-    done
-
-RUN cargo build --release -p trader -p mock-exchange-bin
+    done; \
+    cargo build --release -p trader -p mock-exchange-bin; \
+    mkdir -p /out; \
+    cp target/release/trader target/release/mock-exchange /out/
 
 # -----------------------------------------------------------------------------
 # Runtime: distroless/cc — glibc + libssl + ca-certs, no shell, no package manager.
@@ -101,8 +107,8 @@ RUN cargo build --release -p trader -p mock-exchange-bin
 FROM gcr.io/distroless/cc-debian12
 
 COPY --from=builder /opt/duckdb/libduckdb.so /usr/lib/libduckdb.so
-COPY --from=builder /app/target/release/trader /usr/local/bin/trader
-COPY --from=builder /app/target/release/mock-exchange /usr/local/bin/mock-exchange
+COPY --from=builder /out/trader /usr/local/bin/trader
+COPY --from=builder /out/mock-exchange /usr/local/bin/mock-exchange
 
 # Default to trader. `docker run rengine:latest /usr/local/bin/mock-exchange`
 # or compose `command:` overrides picks the other binary.

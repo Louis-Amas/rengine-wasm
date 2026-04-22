@@ -6,12 +6,12 @@ use chrono::Utc;
 use rengine_interfaces::ExchangePrivateReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Account, Action, BalanceKey, BookKey, Mapping, MarketType, OpenOrder, OrderInfo, TimeInForce,
-    Trade,
+    Account, Action, BalanceKey, BookKey, InstrumentDetails, Mapping, MarketType, OpenOrder,
+    OrderInfo, TimeInForce, Trade,
 };
 use rust_decimal::Decimal;
 use tokio::sync::broadcast;
-use tracing::{error, warn};
+use tracing::error;
 
 pub struct HyperLiquidPrivateReader {
     client: HttpClient,
@@ -135,14 +135,14 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
         let trades: Vec<_> = trades
             .into_iter()
             .filter_map(|trade| {
-                let Some(instrument) = self
+                let instrument = self
                     .mapping
                     .map_instrument(&self.account.venue, &trade.coin)
-                    .ok()
-                else {
-                    warn!(?self.account, ?trade.coin, "missing mapping for");
-                    return None;
-                };
+                    .unwrap_or_else(|_| InstrumentDetails {
+                        base: trade.coin.as_str().to_ascii_lowercase().into(),
+                        quote: "usdc".into(),
+                        market_type: self.account.market_type,
+                    });
 
                 let book_key = BookKey {
                     account: self.account.clone(),

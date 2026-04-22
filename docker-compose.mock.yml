@@ -153,7 +153,6 @@ services:
       - "9017:8123" # HTTP
       - "9018:9000" # native TCP
     volumes:
-      - ./deploy/docker/initdb.clickhouse:/docker-entrypoint-initdb.d
       - clickhouse_data:/var/lib/clickhouse
     ulimits:
       nofile:

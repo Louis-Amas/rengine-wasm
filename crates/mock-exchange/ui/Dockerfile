@@ -1,7 +1,9 @@
+# syntax=docker/dockerfile:1.7
 FROM oven/bun:1.3 AS deps
 WORKDIR /app
-COPY package.json ./
-RUN bun install
+COPY package.json bun.lock* bun.lockb* ./
+RUN --mount=type=cache,target=/root/.bun/install/cache,id=bun-cache \
+    bun install --frozen-lockfile || bun install
 
 FROM oven/bun:1.3 AS build
 WORKDIR /app
@@ -16,12 +18,13 @@ ENV NEXT_PUBLIC_MOCK_WS_URL=$NEXT_PUBLIC_MOCK_WS_URL
 ENV NEXT_PUBLIC_MOCK_HTTP_URL=$NEXT_PUBLIC_MOCK_HTTP_URL
 RUN bun run build
 
-FROM oven/bun:1.3 AS run
+# Runtime: Next.js standalone bundle — see main ui Dockerfile for rationale.
+FROM oven/bun:1.3-alpine AS run
 WORKDIR /app
-ENV NODE_ENV=production
-COPY --from=build /app/.next ./.next
-COPY --from=build /app/package.json ./
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/next.config.mjs ./
+ENV NODE_ENV=production \
+    PORT=3100 \
+    HOSTNAME=0.0.0.0
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/.next/static ./.next/static
 EXPOSE 3100
-CMD ["bun", "run", "start"]
+CMD ["bun", "server.js"]

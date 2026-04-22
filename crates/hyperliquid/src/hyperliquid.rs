@@ -32,6 +32,7 @@ pub struct MarketConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct HyperLiquidPublicConfig {
+    #[serde(default)]
     pub markets: Vec<MarketConfig>,
     #[serde(default)]
     pub public_exchange_polling_config: PublicExchangePollingConfig,

@@ -1,30 +1,40 @@
+# syntax=docker/dockerfile:1.7
 # ============================================================
-# Stage 1: Build the wasm-builder HTTP service
+# Shared base — apt packages, wasmtime CLI, wasm32-wasip2 target.
+# Used by the builder stage and the runtime stage so this work is
+# done once, not twice.
 # ============================================================
-FROM rust:1.91-slim AS builder
+FROM rust:1.91-slim AS base
 
-RUN apt-get update && apt-get install -y \
-    build-essential pkg-config libssl-dev curl \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libssl-dev curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /build
-COPY services/wasm-builder/ .
-RUN cargo build --release
-
-# ============================================================
-# Stage 2: Prepare deps — the API crates that user code imports
-# ============================================================
-FROM rust:1.91-slim AS deps-prep
-
-RUN apt-get update && apt-get install -y \
-    build-essential pkg-config libssl-dev curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install wasmtime CLI (pinned to match wasm-runtime crate, arch-aware)
 ENV WASMTIME_VERSION=v39.0.1
 RUN ARCH=$(uname -m) && \
     curl -LsSf "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-${ARCH}-linux.tar.xz" \
     | tar xJf - --strip-components=1 -C /usr/local/bin/ "wasmtime-${WASMTIME_VERSION}-${ARCH}-linux/wasmtime"
+
+RUN rustup target add wasm32-wasip2
+
+# ============================================================
+# Stage: Build the wasm-builder HTTP service
+# ============================================================
+FROM base AS builder
+
+WORKDIR /build
+COPY services/wasm-builder/ .
+RUN --mount=type=cache,target=/build/target,id=wasm-builder-target \
+    --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    cargo build --release \
+ && mkdir -p /out \
+ && cp target/release/wasm-builder /out/wasm-builder
+
+# ============================================================
+# Stage: Prepare deps — the API crates that user code imports
+# ============================================================
+FROM base AS deps-prep
 
 # Copy only the crates needed as deps for user WASM components
 WORKDIR /deps
@@ -161,7 +171,9 @@ serde_json = "1"
 alloy = { version = "1.0", default-features = false, features = ["rpc-types"] }
 TOML
 
-# Pre-build deps to cache them (build a dummy project that imports all API crates)
+# Pre-warm the cargo registry cache by fetching deps for a dummy project
+# that imports the API crates. Best-effort — don't fail the build if the
+# network is flaky.
 RUN mkdir -p /tmp/warmup/src && \
     echo 'fn main() {}' > /tmp/warmup/src/main.rs && \
     cat > /tmp/warmup/Cargo.toml <<'TOML'
@@ -174,37 +186,25 @@ edition = "2021"
 strategy-api = { path = "/deps/strategy-api" }
 rengine-types = { path = "/deps/rengine-types" }
 TOML
-# Warm up the cargo registry cache (best-effort, don't fail the build)
-RUN cd /tmp/warmup && cargo fetch 2>/dev/null || true && rm -rf /tmp/warmup
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    (cd /tmp/warmup && cargo fetch 2>/dev/null || true) && \
+    rm -rf /tmp/warmup
 
 # ============================================================
-# Stage 3: Final runtime image
+# Stage: Final runtime image (reuses `base` so apt+wasmtime+target
+# install from the shared layer instead of being reinstalled).
 # ============================================================
-FROM rust:1.91-slim
+FROM base AS runtime
 
-RUN apt-get update && apt-get install -y \
-    build-essential pkg-config libssl-dev curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install wasmtime CLI (pinned to match wasm-runtime crate, arch-aware)
-ENV WASMTIME_VERSION=v39.0.1
-RUN ARCH=$(uname -m) && \
-    curl -LsSf "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-${ARCH}-linux.tar.xz" \
-    | tar xJf - --strip-components=1 -C /usr/local/bin/ "wasmtime-${WASMTIME_VERSION}-${ARCH}-linux/wasmtime"
-
-# Add wasm32-wasip2 target
-RUN rustup target add wasm32-wasip2
-
-# Copy API crates (deps for user builds)
 COPY --from=deps-prep /deps /deps
+COPY --from=builder /out/wasm-builder /usr/local/bin/wasm-builder
 
-# Copy the wasm-builder binary
-COPY --from=builder /build/target/release/wasm-builder /usr/local/bin/wasm-builder
-
-ENV WASM_BUILDER_DEPS_DIR=/deps
-ENV WASM_BUILDER_TARGET_DIR=/cache/target
-ENV WASM_BUILDER_ADDR=0.0.0.0:3001
-ENV RUST_LOG=wasm_builder=info
+ENV WASM_BUILDER_DEPS_DIR=/deps \
+    WASM_BUILDER_TARGET_DIR=/cache/target \
+    WASM_BUILDER_ADDR=0.0.0.0:3001 \
+    RUST_LOG=wasm_builder=info
 
 EXPOSE 3001
 
