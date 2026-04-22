@@ -32,6 +32,7 @@ pub struct MarketConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct HyperLiquidPublicConfig {
+    #[serde(default)]
     pub markets: Vec<MarketConfig>,
     /// Names of HIP-3 builder-deployed perp dexes to enable at startup.
     /// Each entry is the dex's short name (e.g. `"xyz"`); its assets then

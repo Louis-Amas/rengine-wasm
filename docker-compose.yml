@@ -6,8 +6,8 @@ services:
       context: .
     command: ["/usr/local/bin/trader"]
     ports:
-      - "8080:8080" # HTTP API
-      - "9521:9521" # MCP
+      - "9013:8080" # HTTP API
+      - "9014:9521" # MCP
     volumes:
       - ./config:/config:ro
       - ./db:/db
@@ -20,29 +20,12 @@ services:
       - wasm-builder
     restart: unless-stopped
 
-  # Mock exchange — a standalone binary running the in-process matching
-  # engine's HTTP + WS API. Useful for local integration and for driving the
-  # mock-exchange UI.
-  mock-exchange:
-    image: rengine:latest
-    build:
-      context: .
-    command: ["/usr/local/bin/mock-exchange"]
-    ports:
-      - "9010:9000" # HTTP — host-side bumped to avoid clashing with engine's clickhouse native
-      - "9001:9001" # WS
-    environment:
-      - RUST_LOG=info,mock_exchange=debug
-      - MOCK_HTTP_PORT=9000
-      - MOCK_WS_PORT=9001
-    restart: unless-stopped
-
   # Next.js dashboard for the rengine trader.
   ui:
     build:
       context: ./ui
     ports:
-      - "3101:3101"
+      - "9015:3101"
     environment:
       - RENGINE_API_URL=http://trader:8080
       # Target for the Next.js `/agentic/*` rewrite. Defaults to `agentic-web`
@@ -56,28 +39,12 @@ services:
       - trader
     restart: unless-stopped
 
-  # Next.js dashboard for the mock exchange.
-  mock-exchange-ui:
-    build:
-      context: ./crates/mock-exchange/ui
-    ports:
-      - "3100:3100"
-    environment:
-      - MOCK_HTTP_URL=http://mock-exchange:9000
-      # NEXT_PUBLIC_ vars are baked in at build-time — leave this pointing at
-      # the host-visible address. Override `docker compose build` with
-      # `--build-arg` if you need a different one.
-      - NEXT_PUBLIC_MOCK_WS_URL=ws://localhost:9001
-    depends_on:
-      - mock-exchange
-    restart: unless-stopped
-
   wasm-builder:
     build:
       context: .
       dockerfile: services/wasm-builder/Dockerfile
     ports:
-      - "3001:3001"
+      - "9016:3001"
     environment:
       - WASM_BUILDER_DEPS_DIR=/deps
       - WASM_BUILDER_TARGET_DIR=/cache/target
@@ -91,8 +58,8 @@ services:
     image: clickhouse/clickhouse-server:25.8-alpine
     container_name: rengine-clickhouse
     ports:
-      - "8124:8123" # HTTP interface — host-side bumped to avoid clashing with engine's clickhouse
-      - "9002:9000" # native TCP — bumped to avoid clashing with the mock WS
+      - "9017:8123" # HTTP
+      - "9018:9000" # native TCP
     volumes:
       - ${PWD}/deploy/docker/initdb.clickhouse:/docker-entrypoint-initdb.d
       - clickhouse_data:/var/lib/clickhouse

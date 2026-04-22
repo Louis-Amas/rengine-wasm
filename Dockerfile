@@ -18,7 +18,7 @@
 # (wasmtime must match the `wasmtime` crate in `wasm-runtime/Cargo.toml`):
 #   docker build --build-arg DUCKDB_VERSION=1.3.2 --build-arg WASMTIME_VERSION=v39.0.1 .
 
-FROM --platform=$BUILDPLATFORM rust:1-slim-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -62,11 +62,9 @@ RUN set -eux; \
 WORKDIR /app
 COPY . .
 
-# `rustup target add` must run *after* COPY so it attaches the wasm target
-# to the toolchain pinned by `rust-toolchain.toml` — running it earlier
-# installs the target for the base image's default toolchain, which rustup
-# then swaps out when it sees the pin, and the wasm build fails with
-# "can't find crate for `std` … the wasm32-wasip2 target may not be installed".
+# Base image tag (`rust:1.95-slim-bookworm`) matches the channel pinned in
+# `rust-toolchain.toml`, so this only downloads the wasm std component
+# instead of a full toolchain swap. Keep them in sync when bumping Rust.
 RUN rustup target add wasm32-wasip2
 
 # The workspace `duckdb` entry has no `bundled` feature, so libduckdb-sys'
