@@ -111,12 +111,19 @@ impl HyperLiquidPublic {
             venue.clone(),
             changes_tx.clone(),
             config.markets.clone(),
+            config.hip3_dexes.clone(),
             mapping.clone(),
         );
 
         let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(reconnect_rx));
 
-        let reader = HyperLiquidPublicReader::new(venue, changes_tx, config.markets, mapping);
+        let reader = HyperLiquidPublicReader::new(
+            venue,
+            changes_tx,
+            config.markets,
+            config.hip3_dexes,
+            mapping,
+        );
 
         Self {
             http: reader,
@@ -160,7 +167,8 @@ mod tests {
         let mapping = Mapping::new(mapping_inner);
         let config = HyperLiquidPublicConfig::default();
 
-        let reader = HyperLiquidPublicReader::new(venue, tx, config.markets, mapping);
+        let reader =
+            HyperLiquidPublicReader::new(venue, tx, config.markets, config.hip3_dexes, mapping);
         reader.fetch_market_specs().await.unwrap();
 
         // Read from channel

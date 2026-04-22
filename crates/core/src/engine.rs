@@ -168,8 +168,17 @@ impl Engine {
                     let asset_index = match hl_asset_index.clone() {
                         Some(idx) => idx,
                         None => {
+                            // Pull HIP-3 dex list from the matching reader
+                            // config so signed orders on builder-deployed
+                            // perps can resolve their asset ids.
+                            let hip3_dexes = match readers.get(&account.venue) {
+                                Some(ReaderExchangeConfig::Hyperliquid(rcfg)) => {
+                                    rcfg.hip3_dexes.clone()
+                                }
+                                _ => Vec::new(),
+                            };
                             let idx = HyperliquidAssetIndex::new();
-                            if let Err(err) = idx.refresh().await {
+                            if let Err(err) = idx.refresh_with_hip3(&hip3_dexes).await {
                                 warn!(?err, "hyperliquid asset index refresh failed — signed orders may fail until a retry");
                             }
                             hl_asset_index = Some(idx.clone());

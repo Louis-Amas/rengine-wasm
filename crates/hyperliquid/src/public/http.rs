@@ -13,6 +13,7 @@ pub struct HyperLiquidPublicReader {
     client: HttpClient,
     mapping: Mapping,
     markets: Vec<MarketConfig>,
+    hip3_dexes: Vec<String>,
     changes_tx: ChangesTx,
 }
 
@@ -21,12 +22,14 @@ impl HyperLiquidPublicReader {
         venue: Venue,
         changes_tx: ChangesTx,
         markets: Vec<MarketConfig>,
+        hip3_dexes: Vec<String>,
         mapping: Mapping,
     ) -> Self {
         Self {
             venue,
             client: HttpClient::default(),
             markets,
+            hip3_dexes,
             mapping,
             changes_tx,
         }
@@ -67,6 +70,26 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                 }
             }
             Err(err) => error!("couldn't fetch perp market specs {err:?}"),
+        }
+
+        // Fetch HIP-3 builder-deployed perp specs for each configured dex.
+        for dex in &self.hip3_dexes {
+            match self.client.hip3_market_specs(dex).await {
+                Ok(specs) => {
+                    for (symbol, mut spec) in specs {
+                        if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
+                            let mapped_symbol = details.key();
+                            let key = VenueBookKey {
+                                venue: self.venue.clone(),
+                                instrument: mapped_symbol.clone(),
+                            };
+                            spec.symbol = mapped_symbol.clone();
+                            actions.push(Action::SetMarketSpec(key, spec));
+                        }
+                    }
+                }
+                Err(err) => error!(%dex, "couldn't fetch hip3 market specs {err:?}"),
+            }
         }
 
         // Fetch spot market specs

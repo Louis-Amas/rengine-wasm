@@ -22,7 +22,16 @@ use std::collections::HashMap;
 /// Spot entries named like `@151` (unnamed retail pairs) are included only
 /// in the asset index, not the instrument mapping — strategies can't
 /// sensibly trade them without human-readable tickers.
-pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, HyperliquidAssetIndex)> {
+///
+/// `hip3_dexes` names any HIP-3 builder-deployed perp dexes the caller
+/// wants enabled at startup. Each listed dex is fetched and its markets
+/// (keyed as `dex:coin`) are added to the mapping and asset index. A
+/// failing dex is logged and skipped so one bad name doesn't break the
+/// whole venue.
+pub async fn discover_mapping(
+    venue: Venue,
+    hip3_dexes: &[String],
+) -> Result<(MappingInner, HyperliquidAssetIndex)> {
     let client = http::HttpClient::default();
     let (perp, spot) = tokio::try_join!(client.perp_meta(), client.spot_meta())?;
 
@@ -97,6 +106,35 @@ pub async fn discover_mapping(venue: Venue) -> Result<(MappingInner, Hyperliquid
         *asset_index.inner_write() = table;
     }
 
+    // Fold HIP-3 dexes into both the instrument mapping and the asset index.
+    // A per-dex failure logs and skips — a bad dex name must not sink the
+    // canonical venue setup.
+    for dex in hip3_dexes {
+        match client.perp_meta_for_dex(dex).await {
+            Ok(meta) => {
+                for entry in &meta.universe {
+                    // The meta endpoint returns pre-qualified names like
+                    // `xyz:XYZ100`; use them verbatim as the instrument key.
+                    let coin = entry.name.as_str();
+                    // Base ticker: strip the dex prefix if present.
+                    let base = coin.rsplit(':').next().unwrap_or(coin).to_lowercase();
+                    instruments.insert(
+                        Instrument::from(coin),
+                        InstrumentDetails {
+                            base: Symbol::from(base.as_str()),
+                            quote: Symbol::from("usdc"),
+                            market_type: MarketType::Perp,
+                        },
+                    );
+                }
+                if let Err(err) = asset_index.register_hip3_dex(&client, dex).await {
+                    tracing::warn!(dex = %dex, ?err, "failed to register hip3 asset index");
+                }
+            }
+            Err(err) => tracing::warn!(dex = %dex, ?err, "skipping hip3 dex — meta fetch failed"),
+        }
+    }
+
     let mapping = MappingInner::from_venue_parts(venue, instruments, tokens);
     Ok((mapping, asset_index))
 }
@@ -109,7 +147,7 @@ mod tests {
     #[ignore]
     async fn discover_mapping_covers_btc_eth_and_purr_usdc() {
         let venue: Venue = "hyperliquid".into();
-        let (mapping, index) = discover_mapping(venue.clone())
+        let (mapping, index) = discover_mapping(venue.clone(), &[])
             .await
             .expect("discover_mapping succeeds against live Hyperliquid");
 

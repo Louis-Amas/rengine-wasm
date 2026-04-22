@@ -210,8 +210,8 @@ impl Config {
             }
             info!(%venue, "no mapping configured — discovering from exchange");
             let discovered = match reader {
-                ReaderExchangeConfig::Hyperliquid(_) => {
-                    hyperliquid::discover_mapping(venue.clone())
+                ReaderExchangeConfig::Hyperliquid(cfg) => {
+                    hyperliquid::discover_mapping(venue.clone(), &cfg.hip3_dexes)
                         .await
                         .map(|(mapping, _index)| mapping)
                 }
@@ -338,7 +338,24 @@ impl Config {
                             market_type: r.market_type,
                         })
                         .collect();
-                    info!(%venue, count = cfg.markets.len(), "applied hyperliquid market selection");
+                    // Selected symbols like `xyz:COIN` implicitly activate
+                    // the `xyz` HIP-3 dex. Fold any such prefixes into
+                    // `hip3_dexes` so a DB-driven selection can't end up
+                    // with an unregistered asset id at signing time.
+                    for market in &cfg.markets {
+                        let s = market.symbol.as_str();
+                        if let Some((dex, _)) = s.split_once(':') {
+                            if !dex.is_empty() && !cfg.hip3_dexes.iter().any(|d| d == dex) {
+                                cfg.hip3_dexes.push(dex.to_string());
+                            }
+                        }
+                    }
+                    info!(
+                        %venue,
+                        count = cfg.markets.len(),
+                        hip3_dexes = ?cfg.hip3_dexes,
+                        "applied hyperliquid market selection"
+                    );
                 }
                 ReaderExchangeConfig::BinanceSpot(cfg) => {
                     let instruments: Vec<_> = rows
@@ -670,6 +687,7 @@ markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
                         market_type: MarketType::Spot,
                     },
                 ],
+                hip3_dexes: Vec::new(),
                 public_exchange_polling_config: Default::default(),
             }),
         );
@@ -711,6 +729,7 @@ markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
                         market_type: MarketType::Perp,
                     },
                 ],
+                hip3_dexes: Vec::new(),
                 public_exchange_polling_config: Default::default(),
             });
 

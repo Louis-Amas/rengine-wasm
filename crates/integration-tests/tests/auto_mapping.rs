@@ -143,7 +143,7 @@ async fn binance_perp_discover_mapping_live() -> Result<()> {
 async fn hyperliquid_discover_mapping_live() -> Result<()> {
     init_tracing();
     let venue: Venue = "hyperliquid".into();
-    let (mapping, index) = hyperliquid::discover_mapping(venue.clone()).await?;
+    let (mapping, index) = hyperliquid::discover_mapping(venue.clone(), &[]).await?;
     let instruments = mapping.instrument_mapping().get(&venue).unwrap();
     assert!(instruments.get(&Instrument::from("BTC")).is_some());
     assert!(instruments.get(&Instrument::from("PURR/USDC")).is_some());
