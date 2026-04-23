@@ -15,24 +15,24 @@ use futures_util::{SinkExt, StreamExt};
 use mock_exchange::{
     client::ExchangeClient,
     types::{
-        Balance as MockBalance, BookData as MockBookData, MarketType as MockMarketType,
-        ModifyOrder, Order as MockWireOrder, OrderStatus as MockOrderStatus,
-        OrderType as MockOrderType, PlaceOrder, PositionMetrics as MockPositionMetrics,
-        Trade as MockTrade,
+        Balance as MockBalance, BookData as MockBookData, BookLevel as MockBookLevel,
+        MarketType as MockMarketType, ModifyOrder, Order as MockWireOrder,
+        OrderStatus as MockOrderStatus, OrderType as MockOrderType, PlaceOrder,
+        PositionMetrics as MockPositionMetrics, Trade as MockTrade,
     },
     ws::AccountMessage,
 };
 use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, PublicExchangeReader};
-use rengine_non_wasm_types::{send_changes, ChangesTx};
+use rengine_non_wasm_types::{send_changes, ChangesTx, DEFAULT_L2_MAX_DEPTH};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
     BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
-    InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderInfo, OrderReference,
-    OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade, Venue,
-    VenueBookKey,
+    InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo,
+    OrderReference, OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade,
+    Venue, VenueBookKey,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -1103,7 +1103,9 @@ fn handle_book_frame(
     // Book frames don't carry an account — fan out against every subscription
     // whose venue has this coin mapped.
     let top = top_book_from_mock(&book);
+    let depth = orderbook_from_mock(&book);
     let mut actions = Vec::new();
+    let mut seen: HashSet<VenueBookKey> = HashSet::new();
     for spec in subscriptions {
         if let Some((details, _instrument)) =
             instrument_from_coin(mapping, &spec.account.venue, &book.coin)
@@ -1112,11 +1114,33 @@ fn handle_book_frame(
                 venue: spec.account.venue.clone(),
                 instrument: details.key(),
             };
-            actions.push(Action::SetTopBook(key, top.clone()));
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            actions.push(Action::SetTopBook(key.clone(), top.clone()));
+            actions.push(Action::SetOrderbook(key, depth.clone()));
         }
     }
     if !actions.is_empty() {
         send_changes(changes_tx, actions);
     }
     Ok(())
+}
+
+fn orderbook_from_mock(book: &MockBookData) -> OrderBook {
+    let to_levels = |side: &[MockBookLevel]| -> Vec<Level> {
+        side.iter()
+            .take(DEFAULT_L2_MAX_DEPTH)
+            .map(|l| Level {
+                price: l.price,
+                size: l.size,
+            })
+            .collect()
+    };
+    OrderBook {
+        bids: to_levels(&book.levels[0]),
+        asks: to_levels(&book.levels[1]),
+        sequence: book.sequence_number,
+        received_at_ms: book.time.timestamp_millis().max(0) as u64,
+    }
 }
