@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { Header } from "@/components/Header";
 import { TopBook } from "@/components/TopBook";
+import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { PositionsPanel } from "@/components/PositionsPanel";
 import { BalancesPanel } from "@/components/BalancesPanel";
 import { OpenOrdersPanel } from "@/components/OpenOrdersPanel";
@@ -70,6 +71,13 @@ export default function Page() {
             />
             <PositionsPanel state={data} />
           </div>
+
+          <OrderBookPanel
+            state={data}
+            selectedVenue={selection.venue}
+            selectedInstrument={selection.instrument}
+            onClickPrice={(_, price) => setPrefilledPrice(price)}
+          />
 
           <OpenOrdersPanel state={data} onCancel={cancelOrder} />
 

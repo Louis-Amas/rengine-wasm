@@ -14,6 +14,13 @@ export interface TopBookUpdate {
   top_bid: Level;
 }
 
+export interface OrderBook {
+  bids: Level[];
+  asks: Level[];
+  sequence: number;
+  received_at_ms: number;
+}
+
 export type Side = "Bid" | "Ask";
 export type OrderType = "Limit" | "Market" | "Pegged";
 export type TimeInForce =
@@ -57,6 +64,7 @@ export interface RengineState {
   indicators?: Record<string, DecimalString>;
   balances?: Record<string, DecimalString>;
   book?: Record<string, TopBookUpdate>;
+  orderbooks?: Record<string, OrderBook>;
   open_orders?: Record<string, Record<string, OrderInfo>>;
   positions?: Record<string, DecimalString>;
   spot_exposures?: Record<string, DecimalString>;
