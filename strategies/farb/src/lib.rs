@@ -34,7 +34,7 @@ use strategy_api::{
 
 struct Farb;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -151,10 +151,10 @@ impl Plugin for Farb {
 
     fn execute(
         config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         if config.spot_account.is_empty() || config.perp_account.is_empty() {
-            return Ok((state, Vec::new()));
+            return Ok(Vec::new());
         }
 
         let resolved = Resolved::from_config(config).map_err(|err| err.to_string())?;
@@ -208,7 +208,7 @@ impl Plugin for Farb {
         } else if funding_rate < dec!(0) {
             Decimal::ZERO
         } else {
-            return Ok((state, vec![]));
+            return Ok(vec![]);
         };
 
         if spot_exposure.abs() <= max_exposure || target_exposure == Decimal::ZERO {
@@ -279,7 +279,7 @@ impl Plugin for Farb {
             &mut cancels,
         );
 
-        Ok((state, orders(posts, cancels)))
+        Ok(orders(posts, cancels))
     }
 }
 

@@ -1,4 +1,3 @@
-use anyhow::Result;
 use rengine_types::{
     Account, ExecutionRequest, ExecutionType, Instrument, OrderActions, OrderInfo, Side,
     StrategyConfiguration, TimeInForce, Venue,
@@ -7,7 +6,7 @@ use strategy_api::{bindings::export, get_balance, get_indicator, impl_guest_from
 
 struct MyPlugin;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State {
     pub counter: u64,
 }
@@ -25,8 +24,8 @@ impl Plugin for MyPlugin {
 
     fn execute(
         _config: &Self::Config,
-        mut state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         state.counter += 1;
         let indicator = get_indicator("test")?;
 
@@ -49,7 +48,7 @@ impl Plugin for MyPlugin {
         let order_action =
             OrderActions::BulkPost((account, vec![(instrument, order)], ExecutionType::Managed));
 
-        Ok((state, vec![ExecutionRequest::Orderbook(order_action)]))
+        Ok(vec![ExecutionRequest::Orderbook(order_action)])
     }
 }
 

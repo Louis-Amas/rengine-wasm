@@ -575,7 +575,7 @@ mod tests {
         runtime.subscriptions(&instance, "").unwrap();
 
         // Execute strategy
-        let (_, requests_with_logs) = runtime.execute(&instance, &[], None).unwrap();
+        let requests_with_logs = runtime.execute(&instance, None).unwrap();
         let requests = requests_with_logs.requests;
         assert_eq!(requests.len(), 1);
 

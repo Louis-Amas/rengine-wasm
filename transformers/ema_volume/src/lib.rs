@@ -1,4 +1,3 @@
-use anyhow::Result;
 use rengine_types::{ExecutionRequest, StateUpdateKey, StrategyConfiguration, VenueBookKey};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -9,7 +8,7 @@ const INSTRUMENT: &str = "hyperliquid|eth/usdc-spot";
 
 struct EmaVolume;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 impl Plugin for EmaVolume {
@@ -30,8 +29,8 @@ impl Plugin for EmaVolume {
 
     fn execute(
         _config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         // Get trades since last execution
         let instrument_key: VenueBookKey = INSTRUMENT.parse().unwrap();
         let all_trades = get_trade_flow().unwrap_or_default();
@@ -52,13 +51,10 @@ impl Plugin for EmaVolume {
         let new_ema = current_volume * k + prev_ema * (dec!(1) - k);
 
         // Emit SetIndicator request
-        Ok((
-            state,
-            vec![ExecutionRequest::SetIndicator(
-                "eth_ema_volume".into(),
-                new_ema,
-            )],
-        ))
+        Ok(vec![ExecutionRequest::SetIndicator(
+            "eth_ema_volume".into(),
+            new_ema,
+        )])
     }
 }
 

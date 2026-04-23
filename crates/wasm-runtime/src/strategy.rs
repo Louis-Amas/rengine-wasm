@@ -18,23 +18,20 @@ pub trait StrategyRuntime {
     fn execute(
         &mut self,
         strategy: &Strategy,
-        state: &[u8],
         latency_ids: Option<&LatencyIds>,
-    ) -> Result<(Vec<u8>, ExecutionRequestsWithLogs)>;
+    ) -> Result<ExecutionRequestsWithLogs>;
     fn instantiate_and_run(&mut self, wasm: &[u8]) -> Result<ExecutionRequestsWithLogs>;
 }
 
 /// Precomputed latency IDs for a strategy/transformer to avoid allocations on the hot path
 pub struct LatencyIds {
     pub wasm_exec: SmolStr,
-    pub state_deserialize: SmolStr,
 }
 
 impl LatencyIds {
     pub fn new(prefix: &str, id: &str) -> Self {
         Self {
             wasm_exec: format!("{}_{}_wasm_exec", prefix, id).into(),
-            state_deserialize: format!("{}_{}_state_deserialize", prefix, id).into(),
         }
     }
 }
@@ -68,33 +65,25 @@ impl StrategyRuntime for Runtime {
     fn execute(
         &mut self,
         strategy: &Strategy,
-        state: &[u8],
         latency_ids: Option<&LatencyIds>,
-    ) -> Result<(Vec<u8>, ExecutionRequestsWithLogs)> {
+    ) -> Result<ExecutionRequestsWithLogs> {
         in_wasm_context(|| {
             let exec_start = Instant::now();
-            let (new_state, requests_bytes) = strategy
-                .call_exec(&mut self.store, state)
+            let requests_bytes = strategy
+                .call_exec(&mut self.store)
                 .map_err(|err| anyhow!(err))?
                 .map_err(|err| anyhow!(err))?;
             if let Some(ids) = latency_ids {
                 record_latency(ids.wasm_exec.clone(), exec_start);
             }
 
-            let deserialize_start = Instant::now();
             let requests: Vec<ExecutionRequest> =
                 borsh::from_slice(&requests_bytes).map_err(|err| anyhow!(err))?;
-            if let Some(ids) = latency_ids {
-                record_latency(ids.state_deserialize.clone(), deserialize_start);
-            }
 
-            Ok((
-                new_state,
-                ExecutionRequestsWithLogs {
-                    requests,
-                    logs: self.take_logs(),
-                },
-            ))
+            Ok(ExecutionRequestsWithLogs {
+                requests,
+                logs: self.take_logs(),
+            })
         })
     }
 
@@ -102,6 +91,6 @@ impl StrategyRuntime for Runtime {
         let strategy = self.instantiate_strategy(wasm)?;
         // Fire init with empty config so defaults are used.
         let _ = self.subscriptions(&strategy, "")?;
-        self.execute(&strategy, &[], None).map(|(_, reqs)| reqs)
+        self.execute(&strategy, None)
     }
 }

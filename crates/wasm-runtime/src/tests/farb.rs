@@ -65,7 +65,7 @@ funding_indicator = "hyperliquid-funding-eth"
     );
     drop(guard);
 
-    let (_, result) = runtime.execute(&strategy, &[], None).unwrap();
+    let result = runtime.execute(&strategy, None).unwrap();
 
     let mut spot_req = None;
     let mut perp_req = None;
@@ -116,7 +116,7 @@ funding_indicator = "hyperliquid-funding-eth"
     guard.positions.insert(position_key, -dec!(0.0044));
     drop(guard);
 
-    let (_, result) = runtime.execute(&strategy, &[], None).unwrap();
+    let result = runtime.execute(&strategy, None).unwrap();
     assert!(result.requests.is_empty());
 
     let mut guard = state.write();
@@ -125,7 +125,7 @@ funding_indicator = "hyperliquid-funding-eth"
         .insert("hyperliquid-funding-eth".into(), -dec!(0.00001));
     drop(guard);
 
-    let (_, result) = runtime.execute(&strategy, &[], None).unwrap();
+    let result = runtime.execute(&strategy, None).unwrap();
 
     let mut spot_req = None;
     let mut perp_req = None;
@@ -173,7 +173,7 @@ funding_indicator = "hyperliquid-funding-eth"
     guard.spot_exposures.clear();
     drop(guard);
 
-    let (_, result) = runtime.execute(&strategy, &[], None).unwrap();
+    let result = runtime.execute(&strategy, None).unwrap();
 
     assert!(result.requests.is_empty());
 }

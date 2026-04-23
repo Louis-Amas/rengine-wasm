@@ -146,8 +146,8 @@ impl Plugin for MarketFeatures {
 
     fn execute(
         config: &Self::Config,
-        mut state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         // Lazy-grow the state vector to match the configured market count.
         if state.markets.len() != config.markets.len() {
             state
@@ -178,7 +178,7 @@ impl Plugin for MarketFeatures {
             requests.extend(market_state.indicators_with_market(&market_id));
         }
 
-        Ok((state, requests))
+        Ok(requests)
     }
 }
 

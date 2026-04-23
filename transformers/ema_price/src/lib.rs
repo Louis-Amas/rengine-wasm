@@ -1,4 +1,3 @@
-use anyhow::Result;
 use rengine_types::{ExecutionRequest, StateUpdateKey, StrategyConfiguration};
 use rust_decimal_macros::dec;
 use std::{collections::HashSet, time::Duration};
@@ -6,7 +5,7 @@ use strategy_api::{export, get_book, get_indicator, impl_guest_from_plugin, Plug
 
 struct EmaPrice;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 impl Plugin for EmaPrice {
@@ -27,8 +26,8 @@ impl Plugin for EmaPrice {
 
     fn execute(
         _config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         // Get current top book price
         let book = get_book("hyperliquid|eth/usdc-spot").map_err(|e| e.to_string())?;
         let mid_price = book.mid();
@@ -46,13 +45,10 @@ impl Plugin for EmaPrice {
         let new_ema = mid_price * k + prev_ema * (dec!(1) - k);
 
         // Emit SetIndicator request
-        Ok((
-            state,
-            vec![ExecutionRequest::SetIndicator(
-                "eth_ema_price".into(),
-                new_ema,
-            )],
-        ))
+        Ok(vec![ExecutionRequest::SetIndicator(
+            "eth_ema_price".into(),
+            new_ema,
+        )])
     }
 }
 

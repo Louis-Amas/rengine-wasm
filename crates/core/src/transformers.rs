@@ -42,7 +42,6 @@ struct TransformerWrapper {
     next_utc_execution: Option<DateTime<Utc>>,
     cooldown: Option<Duration>,
     last_execution: Option<Instant>,
-    state: Vec<u8>,
     latency_ids: LatencyIds,
     source: Option<String>,
     #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
@@ -82,7 +81,6 @@ impl TransformerWrapper {
             next_utc_execution: None,
             cooldown: config.cooldown,
             last_execution: None,
-            state: Vec::new(),
             latency_ids: LatencyIds::new("transformer", id),
             source,
             config_toml,
@@ -150,11 +148,9 @@ impl TransformerWrapper {
 
         if should_run {
             runtime
-                .execute(&self.strategy, &self.state, Some(&self.latency_ids))
-                .map(|(new_state, reqs)| {
-                    self.state = new_state;
+                .execute(&self.strategy, Some(&self.latency_ids))
+                .inspect(|_| {
                     self.last_execution = Some(now);
-                    reqs
                 })
         } else {
             Ok(Default::default())
@@ -270,11 +266,12 @@ impl TransformersHandler {
         Ok(())
     }
 
-    /// Hot-swap the config of a running transformer. Re-runs `init` on the
-    /// existing wasm instance with the new TOML so trigger keys / interval /
-    /// cooldown are picked up immediately. Transformer state is reset — the
-    /// plugin must rebuild any internal accumulators from scratch since the
-    /// markets list (and therefore the state's shape) may have changed.
+    /// Hot-swap the config of a running transformer. Re-runs `init` on
+    /// the existing wasm instance with the new TOML; trigger keys /
+    /// interval / cooldown are picked up immediately, and the plugin's
+    /// state (which lives inside the component's linear memory) is
+    /// reset — `init` in the guest macro writes a fresh
+    /// `State::default()` on every call.
     pub async fn update_config(&self, id: TransformerId, config_toml: String) -> Result<()> {
         let mut lock = self.inner.write().await;
         let TransformersHandlerInner {
@@ -305,7 +302,6 @@ impl TransformersHandler {
         transformer.next_execution = None;
         transformer.next_utc_execution = None;
         transformer.last_execution = None;
-        transformer.state.clear();
         transformer.config_toml = config_toml;
 
         Ok(())

@@ -34,7 +34,7 @@ use strategy_api::{
 
 struct OneAskOneBidWithSpread;
 
-#[derive(Default, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Default)]
 pub struct State;
 
 /// Runtime configuration. `account` and `instrument` together locate the book
@@ -91,10 +91,10 @@ impl Plugin for OneAskOneBidWithSpread {
 
     fn execute(
         config: &Self::Config,
-        state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         if config.account.is_empty() || config.instrument.is_empty() {
-            return Ok((state, Vec::new()));
+            return Ok(Vec::new());
         }
 
         let venue_book = resolved_venue_book_key(config).map_err(|err| err.to_string())?;
@@ -139,7 +139,7 @@ impl Plugin for OneAskOneBidWithSpread {
 
         trace!("orders {orders:?}");
 
-        Ok((state, orders))
+        Ok(orders)
     }
 }
 

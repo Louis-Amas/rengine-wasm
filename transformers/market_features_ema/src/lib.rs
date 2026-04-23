@@ -241,8 +241,8 @@ impl Plugin for EmaVolume {
 
     fn execute(
         config: &Self::Config,
-        mut state: Self::State,
-    ) -> Result<(Self::State, Vec<ExecutionRequest>), String> {
+        state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
         if state.markets.len() != config.markets.len() {
             state
                 .markets
@@ -258,7 +258,7 @@ impl Plugin for EmaVolume {
             requests.extend(ema_state.indicators_with_market(&market_id));
         }
 
-        Ok((state, requests))
+        Ok(requests)
     }
 }
 
