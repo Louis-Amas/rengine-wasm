@@ -7,8 +7,8 @@ use prediction_markets::{mapping_and_metadata_from_outcomes, PredictionMarketRea
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{
-    db::MarketMetadataDb, Action, Instrument, Level, Mapping, MarketSpec, MarketType, OrderBook,
-    Symbol, TopBookUpdate, Venue, VenueBookKey,
+    db::MarketMetadataDb, Action, Instrument, Level, MarketSpec, MarketType, OrderBook, Symbol,
+    TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -32,13 +32,11 @@ impl PolymarketPublic {
         venue: Venue,
         config: PolymarketPublicConfig,
         changes_tx: ChangesTx,
-        mappings: Mapping,
         md_registry: MarketDataRegistry,
     ) -> Self {
         let http = Arc::new(PolymarketPublicHttp::new(
             venue.clone(),
             config,
-            mappings,
             changes_tx,
             md_registry,
         ));
@@ -55,7 +53,6 @@ impl PolymarketPublic {
 pub struct PolymarketPublicHttp {
     venue: Venue,
     config: PolymarketPublicConfig,
-    mappings: Mapping,
     changes_tx: ChangesTx,
     md_registry: MarketDataRegistry,
     client: reqwest::Client,
@@ -69,7 +66,6 @@ impl PolymarketPublicHttp {
     fn new(
         venue: Venue,
         config: PolymarketPublicConfig,
-        mappings: Mapping,
         changes_tx: ChangesTx,
         md_registry: MarketDataRegistry,
     ) -> Self {
@@ -81,7 +77,6 @@ impl PolymarketPublicHttp {
         Self {
             venue,
             config,
-            mappings,
             changes_tx,
             md_registry,
             client,
@@ -98,17 +93,18 @@ impl PolymarketPublicHttp {
         )
     }
 
-    /// Return the instrument list the reader should stream. Either the
-    /// explicit allow-list from the config, or every instrument the
-    /// mapping currently knows about for this venue.
+    /// Return the instrument list the reader should stream. Only the
+    /// explicit allow-list from the config is subscribed to. A missing
+    /// allow-list means "nothing" — matching how other venues (binance
+    /// spot/perp, hyperliquid) behave. Gamma discovery populates the
+    /// mapping with every active outcome so the UI can offer the full
+    /// superset to pick from, but we must not silently poll every one of
+    /// them.
     fn target_instruments(&self) -> Vec<Instrument> {
-        if let Some(list) = self.config.markets.as_deref() {
-            return list.to_vec();
-        }
-        match self.mappings.instruments(&self.venue) {
-            Some(map) => map.keys().cloned().collect(),
-            None => Vec::new(),
-        }
+        self.config
+            .markets
+            .as_deref()
+            .map_or_else(Vec::new, <[_]>::to_vec)
     }
 
     async fn refresh_token_index(&self) -> Result<()> {

@@ -1,7 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Header } from "@/components/Header";
+import { MarketSelector } from "@/components/MarketSelector";
 import { TopBook } from "@/components/TopBook";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { PositionsPanel } from "@/components/PositionsPanel";
@@ -13,6 +14,9 @@ import { AgenticChatDrawer } from "@/components/AgenticChatDrawer";
 import { TradesPanel } from "@/components/TradesPanel";
 import { ExposuresPanel } from "@/components/ExposuresPanel";
 import { useRengineState } from "@/lib/useRengineState";
+import { parseVenueBookKey } from "@/lib/types";
+import { useVenueOutcomes } from "@/lib/useVenueOutcomes";
+import { outcomeDisplayLabel } from "@/lib/predictionMarkets";
 
 export default function Page() {
   const [refreshMs, setRefreshMs] = useState(2000);
@@ -25,6 +29,36 @@ export default function Page() {
     instrument: string;
   }>({ venue: "", instrument: "" });
   const [prefilledPrice, setPrefilledPrice] = useState<string | undefined>();
+
+  const outcomes = useVenueOutcomes(selection.venue);
+
+  const availableMarkets = useMemo(() => {
+    const list: { venue: string; instrument: string }[] = [];
+    for (const k of Object.keys(data?.book ?? {})) {
+      const p = parseVenueBookKey(k);
+      if (p) list.push(p);
+    }
+    return list;
+  }, [data]);
+
+  useEffect(() => {
+    if (availableMarkets.length === 0) return;
+    const stillValid = availableMarkets.some(
+      (m) => m.venue === selection.venue && m.instrument === selection.instrument,
+    );
+    if (!stillValid) {
+      const first = availableMarkets[0];
+      setSelection({ venue: first.venue, instrument: first.instrument });
+    }
+  }, [availableMarkets, selection]);
+
+  const displayLabel = useMemo(() => {
+    if (!selection.venue || !selection.instrument) return undefined;
+    const outcome = outcomes.get(selection.instrument);
+    if (!outcome) return undefined;
+    const question = outcome.question ?? outcome.instrument;
+    return `${selection.venue} · ${question} — ${outcomeDisplayLabel(outcome)}`;
+  }, [outcomes, selection]);
 
   const updatedAt = useMemo(() => (data ? new Date() : undefined), [data]);
 
@@ -60,6 +94,16 @@ export default function Page() {
         onRefreshChange={setRefreshMs}
       />
 
+      <div className="mb-5">
+        <MarketSelector
+          state={data}
+          venue={selection.venue}
+          instrument={selection.instrument}
+          outcomes={outcomes}
+          onChange={setSelection}
+        />
+      </div>
+
       <main className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="flex flex-col gap-5">
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -67,6 +111,7 @@ export default function Page() {
               state={data}
               selectedVenue={selection.venue}
               selectedInstrument={selection.instrument}
+              displayLabel={displayLabel}
               onClickPrice={(_, price) => setPrefilledPrice(price)}
             />
             <PositionsPanel state={data} />
@@ -76,6 +121,7 @@ export default function Page() {
             state={data}
             selectedVenue={selection.venue}
             selectedInstrument={selection.instrument}
+            displayLabel={displayLabel}
             onClickPrice={(_, price) => setPrefilledPrice(price)}
           />
 
@@ -93,8 +139,10 @@ export default function Page() {
         <aside className="flex flex-col gap-5 xl:sticky xl:top-6 xl:self-start">
           <OrderForm
             state={data}
+            venue={selection.venue}
+            instrument={selection.instrument}
+            displayLabel={displayLabel}
             prefilledPrice={prefilledPrice}
-            onSelectionChange={setSelection}
           />
           <ConnectionHint error={error} />
         </aside>

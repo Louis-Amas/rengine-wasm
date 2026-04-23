@@ -29,10 +29,13 @@ pub struct PolymarketPublicConfig {
     /// Defaults to [`DEFAULT_MAX_MARKETS`].
     #[serde(default = "default_max_markets")]
     pub max_markets: usize,
-    /// Optional subscription allow-list. When present, only these
-    /// instrument keys (canonical form, e.g.
-    /// `trump-wins-2028-yes-f3a24b91/usdc-prediction`) are streamed; empty
-    /// or missing means "every discovered market".
+    /// Subscription allow-list: only these instrument keys (canonical
+    /// form, e.g. `trump-wins-2028-yes-f3a24b91/usdc-prediction`) are
+    /// polled for books. Missing or empty means "no subscriptions" —
+    /// matching how the other venues behave. The engine's
+    /// `set_enabled_markets` flow mutates this list at runtime; Gamma
+    /// discovery still populates the full mapping so the UI can offer the
+    /// superset to pick from.
     #[serde(default)]
     pub markets: Option<Vec<rengine_types::Instrument>>,
     #[serde(default = "default_public_polling_config")]

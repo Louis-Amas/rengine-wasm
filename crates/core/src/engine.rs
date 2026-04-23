@@ -378,7 +378,6 @@ impl Engine {
                     venue.clone(),
                     config.clone(),
                     self.changes_tx.clone(),
-                    self.mappings.clone(),
                     md,
                 );
                 for h in &exchange.handles {

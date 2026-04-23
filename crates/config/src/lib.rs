@@ -209,43 +209,56 @@ impl Config {
     /// exchange is unreachable, that venue is simply left unmapped and the
     /// failure is logged.
     pub async fn resolve_mappings(&mut self) {
-        for (venue, reader) in &self.readers {
-            if !self.mappings.is_empty_for(venue) {
-                continue;
-            }
-            info!(%venue, "no mapping configured — discovering from exchange");
-            let discovered = match reader {
-                ReaderExchangeConfig::Hyperliquid(cfg) => {
-                    hyperliquid::discover_mapping(venue.clone(), &cfg.hip3_dexes)
-                        .await
-                        .map(|(mapping, _index)| mapping)
+        let discoveries = self
+            .readers
+            .iter()
+            .filter(|(venue, _)| self.mappings.is_empty_for(venue))
+            .map(|(venue, reader)| {
+                info!(%venue, "no mapping configured — discovering from exchange");
+                let venue = venue.clone();
+                async move {
+                    let discovered = match reader {
+                        ReaderExchangeConfig::Hyperliquid(cfg) => {
+                            hyperliquid::discover_mapping(venue.clone(), &cfg.hip3_dexes)
+                                .await
+                                .map(|(mapping, _index)| mapping)
+                        }
+                        ReaderExchangeConfig::BinanceSpot(_) => {
+                            BinanceSpotHttpClient::default()
+                                .discover_mapping(venue.clone())
+                                .await
+                        }
+                        ReaderExchangeConfig::BinancePerp(_) => {
+                            BinancePerpHttpClient::default()
+                                .discover_mapping(venue.clone())
+                                .await
+                        }
+                        ReaderExchangeConfig::Mock(cfg) => {
+                            // Mock exchange publishes its markets over HTTP. If
+                            // it isn't up yet we just log and skip; the
+                            // adapter's WS pump will retry on its own schedule.
+                            mock_exchange_adapter::discover_mapping(
+                                &cfg.http_url,
+                                venue.clone(),
+                            )
+                            .await
+                        }
+                        ReaderExchangeConfig::Polymarket(cfg) => {
+                            // Gamma serves the catalogue over HTTP. The
+                            // metadata rows it also produces are persisted by
+                            // the engine when it seeds `market_metadata`; at
+                            // config-load time we only keep the mapping
+                            // fragment.
+                            polymarket::discover_mapping(venue.clone(), cfg)
+                                .await
+                                .map(|(mapping, _meta)| mapping)
+                        }
+                    };
+                    (venue, discovered)
                 }
-                ReaderExchangeConfig::BinanceSpot(_) => {
-                    BinanceSpotHttpClient::default()
-                        .discover_mapping(venue.clone())
-                        .await
-                }
-                ReaderExchangeConfig::BinancePerp(_) => {
-                    BinancePerpHttpClient::default()
-                        .discover_mapping(venue.clone())
-                        .await
-                }
-                ReaderExchangeConfig::Mock(cfg) => {
-                    // Mock exchange publishes its markets over HTTP. If it
-                    // isn't up yet we just log and skip; the adapter's WS
-                    // pump will retry on its own schedule.
-                    mock_exchange_adapter::discover_mapping(&cfg.http_url, venue.clone()).await
-                }
-                ReaderExchangeConfig::Polymarket(cfg) => {
-                    // Gamma serves the catalogue over HTTP. The metadata
-                    // rows it also produces are persisted by the engine
-                    // when it seeds `market_metadata`; at config-load
-                    // time we only keep the mapping fragment.
-                    polymarket::discover_mapping(venue.clone(), cfg)
-                        .await
-                        .map(|(mapping, _meta)| mapping)
-                }
-            };
+            });
+
+        for (venue, discovered) in futures::future::join_all(discoveries).await {
             match discovered {
                 Ok(fragment) => self.mappings.merge(fragment),
                 Err(err) => {

@@ -2,25 +2,25 @@
 
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { parseBalanceKey, parseBookKey, parseVenueBookKey } from "@/lib/types";
+import { parseBalanceKey, parseBookKey } from "@/lib/types";
 import type { RengineState, Side, OrderType, TimeInForce } from "@/lib/types";
 
 type Toast = { kind: "ok" | "err"; text: string } | null;
 
 interface Props {
   state: RengineState | undefined;
+  venue: string;
+  instrument: string;
+  displayLabel?: string;
   prefilledPrice?: string;
-  instrumentOverride?: string;
-  venueOverride?: string;
-  onSelectionChange?: (sel: { venue: string; instrument: string }) => void;
 }
 
 export function OrderForm({
   state,
+  venue,
+  instrument,
+  displayLabel,
   prefilledPrice,
-  venueOverride,
-  instrumentOverride,
-  onSelectionChange,
 }: Props) {
   const accounts = useMemo(() => {
     const set = new Set<string>();
@@ -37,19 +37,12 @@ export function OrderForm({
     return [...set].sort();
   }, [state]);
 
-  const markets = useMemo(() => {
-    const byVenue = new Map<string, Set<string>>();
-    for (const k of Object.keys(state?.book ?? {})) {
-      const p = parseVenueBookKey(k);
-      if (!p) continue;
-      if (!byVenue.has(p.venue)) byVenue.set(p.venue, new Set());
-      byVenue.get(p.venue)!.add(p.instrument);
-    }
-    return byVenue;
-  }, [state]);
+  const matchingAccounts = useMemo(
+    () => accounts.filter((a) => a.split("|")[0] === venue),
+    [accounts, venue],
+  );
 
   const [account, setAccount] = useState("");
-  const [instrument, setInstrument] = useState("");
   const [side, setSide] = useState<Side>("Bid");
   const [orderType, setOrderType] = useState<OrderType>("Limit");
   const [price, setPrice] = useState("");
@@ -59,40 +52,28 @@ export function OrderForm({
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    if (!account && accounts.length > 0) {
-      setAccount(accounts[0]);
-    } else if (account && !accounts.includes(account) && accounts.length > 0) {
-      setAccount(accounts[0]);
-    }
-  }, [accounts, account]);
-
-  const venueFromAccount = account.split("|")[0] ?? "";
-  const activeVenue = venueOverride ?? venueFromAccount;
-  const instrumentsForVenue = [...(markets.get(activeVenue) ?? [])].sort();
-
-  useEffect(() => {
-    if (instrumentOverride) {
-      setInstrument(instrumentOverride);
+    if (matchingAccounts.length === 0) {
+      if (account) setAccount("");
       return;
     }
-    if (
-      instrumentsForVenue.length > 0 &&
-      !instrumentsForVenue.includes(instrument)
-    ) {
-      setInstrument(instrumentsForVenue[0]);
+    if (!matchingAccounts.includes(account)) {
+      setAccount(matchingAccounts[0]);
     }
-  }, [instrumentsForVenue, instrument, instrumentOverride]);
+  }, [matchingAccounts, account]);
 
   useEffect(() => {
     if (prefilledPrice) setPrice(prefilledPrice);
   }, [prefilledPrice]);
 
-  useEffect(() => {
-    onSelectionChange?.({ venue: activeVenue, instrument });
-  }, [activeVenue, instrument, onSelectionChange]);
-
+  const noAccount = matchingAccounts.length === 0;
   const canSubmit =
-    account && instrument && price && size && !submitting && side && orderType;
+    !!account &&
+    !!instrument &&
+    !!price &&
+    !!size &&
+    !submitting &&
+    !!side &&
+    !!orderType;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,7 +122,7 @@ export function OrderForm({
   };
 
   return (
-    <form onSubmit={submit} className="card">
+    <form onSubmit={submit} className={clsx("card", noAccount && "opacity-60")}>
       <div className="card-header">
         <span className="text-sm font-semibold">Place order</span>
         <span className="pill">unmanaged</span>
@@ -150,43 +131,35 @@ export function OrderForm({
       <div className="card-body space-y-3">
         <div>
           <label className="mb-1 block text-[11px] uppercase tracking-wider text-ink-muted">
+            Market
+          </label>
+          <div className="field flex items-center justify-between text-xs">
+            <span className="truncate font-mono">
+              {venue && instrument
+                ? (displayLabel ?? `${venue} · ${instrument}`)
+                : "— pick market above —"}
+            </span>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-[11px] uppercase tracking-wider text-ink-muted">
             Account
           </label>
           <select
             className="field"
             value={account}
             onChange={(e) => setAccount(e.target.value)}
-            disabled={accounts.length === 0}
+            disabled={noAccount}
           >
-            {accounts.length === 0 && (
-              <option value="">— no accounts yet —</option>
+            {noAccount && (
+              <option value="">
+                {venue ? `no account for ${venue}` : "— no accounts yet —"}
+              </option>
             )}
-            {accounts.map((a) => (
+            {matchingAccounts.map((a) => (
               <option key={a} value={a}>
                 {a}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-[11px] uppercase tracking-wider text-ink-muted">
-            Instrument
-          </label>
-          <select
-            className="field"
-            value={instrument}
-            onChange={(e) => setInstrument(e.target.value)}
-            disabled={instrumentsForVenue.length === 0}
-          >
-            {instrumentsForVenue.length === 0 && (
-              <option value="">
-                {activeVenue ? `no books for ${activeVenue}` : "select account"}
-              </option>
-            )}
-            {instrumentsForVenue.map((i) => (
-              <option key={i} value={i}>
-                {i}
               </option>
             ))}
           </select>
@@ -258,18 +231,22 @@ export function OrderForm({
 
         <button
           type="submit"
-          disabled={!canSubmit}
+          disabled={!canSubmit || noAccount}
           className={clsx(
             "btn-primary w-full",
-            side === "Bid" && "bg-bull hover:bg-bull/90",
-            side === "Ask" && "bg-bear hover:bg-bear/90",
+            !noAccount && side === "Bid" && "bg-bull hover:bg-bull/90",
+            !noAccount && side === "Ask" && "bg-bear hover:bg-bear/90",
+            noAccount && "cursor-not-allowed bg-ink-muted/40 hover:bg-ink-muted/40",
           )}
+          title={noAccount ? `no account registered for ${venue || "this market"}` : undefined}
         >
-          {submitting
-            ? "submitting…"
-            : side === "Bid"
-              ? `Buy ${instrument || ""}`.trim()
-              : `Sell ${instrument || ""}`.trim()}
+          {noAccount
+            ? `no account for ${venue || "market"}`
+            : submitting
+              ? "submitting…"
+              : side === "Bid"
+                ? `Buy ${instrument || ""}`.trim()
+                : `Sell ${instrument || ""}`.trim()}
         </button>
 
         {toast && (

@@ -14,6 +14,7 @@ interface Props {
   state: RengineState | undefined;
   selectedVenue: string;
   selectedInstrument: string;
+  displayLabel?: string;
   onClickPrice?: (side: "bid" | "ask", price: string) => void;
 }
 
@@ -23,6 +24,7 @@ export function OrderBookPanel({
   state,
   selectedVenue,
   selectedInstrument,
+  displayLabel,
   onClickPrice,
 }: Props) {
   const [depth, setDepth] = useState<(typeof DEPTH_OPTIONS)[number]>(10);
@@ -50,8 +52,8 @@ export function OrderBookPanel({
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold">Order book</span>
           {parts ? (
-            <span className="pill font-mono">
-              {parts.venue} · {parts.instrument}
+            <span className="pill max-w-[50ch] truncate font-mono">
+              {displayLabel ?? `${parts.venue} · ${parts.instrument}`}
             </span>
           ) : (
             <span className="pill">no feed</span>

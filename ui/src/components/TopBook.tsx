@@ -8,6 +8,7 @@ interface Props {
   state: RengineState | undefined;
   selectedVenue: string;
   selectedInstrument: string;
+  displayLabel?: string;
   onClickPrice: (side: "bid" | "ask", price: string) => void;
 }
 
@@ -15,6 +16,7 @@ export function TopBook({
   state,
   selectedVenue,
   selectedInstrument,
+  displayLabel,
   onClickPrice,
 }: Props) {
   if (!state?.book) {
@@ -53,8 +55,8 @@ export function TopBook({
     <div className="card">
       <div className="card-header">
         <span className="text-sm font-semibold">Top book</span>
-        <span className="pill font-mono">
-          {selectedVenue} · {selectedInstrument}
+        <span className="pill max-w-[50ch] truncate font-mono">
+          {displayLabel ?? `${selectedVenue} · ${selectedInstrument}`}
         </span>
       </div>
       <div className="card-body space-y-3">

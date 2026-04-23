@@ -6164,6 +6164,7 @@ dependencies = [
  "anyhow",
  "binance-perp",
  "binance-spot",
+ "futures",
  "hyperliquid",
  "mock-exchange-adapter",
  "polymarket",
