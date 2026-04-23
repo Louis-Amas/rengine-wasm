@@ -97,14 +97,22 @@ RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     set -eux; \
     cargo build --release --target wasm32-wasip2 \
-      -p market_features -p market_features_ema -p momentum_regime; \
+      -p market_features -p market_features_ema -p momentum_regime \
+      -p price_tape -p ta_classic \
+      -p farb -p one_ask_one_bid_with_spread -p twap -p exposure_band; \
     case "${TARGETARCH:-amd64}" in \
       amd64) triple=x86_64-unknown-linux-gnu ;; \
       arm64) triple=aarch64-unknown-linux-gnu ;; \
     esac; \
-    for name in market_features market_features_ema momentum_regime; do \
+    for name in market_features market_features_ema momentum_regime price_tape ta_classic; do \
       wasmtime compile --target "${triple}" \
         --output "transformers-wasm/${name}.cwasm" \
+        "target/wasm32-wasip2/release/${name}.wasm"; \
+    done; \
+    mkdir -p strategies-wasm; \
+    for name in farb one_ask_one_bid_with_spread twap exposure_band; do \
+      wasmtime compile --target "${triple}" \
+        --output "strategies-wasm/${name}.cwasm" \
         "target/wasm32-wasip2/release/${name}.wasm"; \
     done; \
     cargo build --release -p trader -p mock-exchange-bin; \

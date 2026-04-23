@@ -107,11 +107,17 @@ pub trait Plugin {
     ) -> Result<Vec<ExecutionRequest>, String>;
 }
 
-/// Parse TOML config for a plugin. Empty string yields `Config::default()`.
+/// Parse TOML config for a plugin. A comment-only or whitespace-only TOML
+/// yields `Config::default()` — this lets us seed built-in plugins with a
+/// commented-out field template that operators can uncomment in the UI
+/// without tripping serde's "missing field" errors at boot.
 pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
     config_toml: &str,
 ) -> Result<C, String> {
-    if config_toml.trim().is_empty() {
+    let has_directives = config_toml
+        .lines()
+        .any(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty());
+    if !has_directives {
         Ok(C::default())
     } else {
         toml::from_str(config_toml).map_err(|err| format!("invalid config TOML: {err}"))

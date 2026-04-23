@@ -279,70 +279,26 @@ async fn seed_builtin_strategies(handler: &StrategiesHandler) {
     const TWAP_SRC: &str = include_str!("../../../strategies/twap/src/lib.rs");
     const EXPOSURE_BAND_SRC: &str = include_str!("../../../strategies/exposure_band/src/lib.rs");
 
-    const FARB_CONFIG: &str = "\
-# Funding-rate arbitrage: long spot / short perp when funding is positive
-# above threshold. Uncomment and edit, then enable from the UI.
-#
-# spot_account       = \"hyperliquid|spot|hotwallet\"
-# perp_account       = \"hyperliquid|perp|hotwallet\"
-# base               = \"eth\"
-# quote              = \"usdc\"
-# funding_indicator  = \"hyperliquid-funding-eth\"
-# funding_rate_threshold = \"0.0000115\"
-# clip_size_base         = \"0.0044\"
-";
-
-    const ONE_ASK_ONE_BID_CONFIG: &str = "\
-# Quote one ask + one bid on a single market, each offset from top-of-book
-# by `spread_in_usd`. Uncomment and edit, then enable from the UI.
-#
-# account       = \"hyperliquid|spot|hotwallet\"
-# instrument    = \"eth/usdc-spot\"
-# usd_size      = \"20\"
-# spread_in_usd = \"1000\"
-";
-
-    const TWAP_CONFIG: &str = "\
-# TWAP accumulation via a single `PostOnly` clip at top-of-book. The clip is
-# re-priced whenever the book moves (reconcile); `total_size` is reached when
-# cumulative spot exposure advances by that many base units from the baseline
-# captured on the plugin's first run. Uncomment and edit, then enable from the UI.
-#
-# account    = \"hyperliquid|spot|hotwallet\"
-# instrument = \"eth/usdc-spot\"
-# base       = \"eth\"
-# side       = \"buy\"           # \"buy\" or \"sell\"
-# total_size = \"1.0\"
-# clip_size  = \"0.1\"
-";
-
-    const EXPOSURE_BAND_CONFIG: &str = "\
-# Exposure-band controller: keep base exposure within [lower_bound, upper_bound].
-# Buys at top_bid when below the band, sells at top_ask when above. Uncomment
-# and edit, then enable from the UI.
-#
-# account      = \"hyperliquid|spot|hotwallet\"
-# instrument   = \"eth/usdc-spot\"
-# base         = \"eth\"
-# lower_bound  = \"0.5\"
-# upper_bound  = \"1.5\"
-# target       = \"1.0\"
-";
+    // Seed configs are intentionally empty — see the plugin source in the UI
+    // editor for the field list. A non-empty comment-only TOML is rejected by
+    // older `strategy_api::parse_config` (serde sees "missing field"), and an
+    // empty string always short-circuits to `Config::default()`.
+    const EMPTY_CONFIG: &str = "";
 
     let builtins = [
-        ("farb", FARB_WASM, FARB_SRC, FARB_CONFIG),
+        ("farb", FARB_WASM, FARB_SRC, EMPTY_CONFIG),
         (
             "one_ask_one_bid_with_spread",
             ONE_ASK_ONE_BID_WASM,
             ONE_ASK_ONE_BID_SRC,
-            ONE_ASK_ONE_BID_CONFIG,
+            EMPTY_CONFIG,
         ),
-        ("twap", TWAP_WASM, TWAP_SRC, TWAP_CONFIG),
+        ("twap", TWAP_WASM, TWAP_SRC, EMPTY_CONFIG),
         (
             "exposure_band",
             EXPOSURE_BAND_WASM,
             EXPOSURE_BAND_SRC,
-            EXPOSURE_BAND_CONFIG,
+            EMPTY_CONFIG,
         ),
     ];
 
