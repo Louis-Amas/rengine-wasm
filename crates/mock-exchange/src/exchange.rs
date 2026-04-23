@@ -38,6 +38,11 @@ pub struct Exchange {
     pub events_tx: EventSender,
     pub latency_events_tx: EventSender,
     pub is_initialized: bool,
+    /// When true, per-order Book events are suppressed so that a multi-step
+    /// replay operation (snapshot resync, depth delta) can emit a single
+    /// consolidated Book event at the end instead of leaking the transient
+    /// empty/partial book states subscribers would otherwise see.
+    pub suppress_book_events: bool,
     pub latency_config: Arc<RwLock<LatencyConfig>>,
 }
 
@@ -60,6 +65,7 @@ impl Exchange {
             events_tx,
             latency_events_tx,
             is_initialized: false,
+            suppress_book_events: false,
             latency_config,
         };
 
@@ -92,6 +98,7 @@ impl Exchange {
                 events_tx,
                 latency_events_tx,
                 is_initialized: false,
+                suppress_book_events: false,
                 latency_config,
             },
             events_rx,
@@ -243,7 +250,7 @@ impl Exchange {
                 .get_book_data(market, time, BOOK_LEVEL_DEPTH)
                 .ok_or_else(|| anyhow!("couldn't find book"))?;
 
-            if self.is_initialized {
+            if self.is_initialized && !self.suppress_book_events {
                 self.send_with_latency(ExchangeEvent::Book(book));
             }
         }
@@ -611,13 +618,15 @@ impl Exchange {
                 self.emit_balance_events();
             }
 
-            let time = Utc::now();
-            if let Some(book) = self
-                .state
-                .engine
-                .get_book_data(&market, time, BOOK_LEVEL_DEPTH)
-            {
-                self.send_with_latency(ExchangeEvent::Book(book));
+            if !self.suppress_book_events {
+                let time = Utc::now();
+                if let Some(book) = self
+                    .state
+                    .engine
+                    .get_book_data(&market, time, BOOK_LEVEL_DEPTH)
+                {
+                    self.send_with_latency(ExchangeEvent::Book(book));
+                }
             }
 
             true
@@ -702,50 +711,56 @@ impl Exchange {
     /// Resync a market's book to match a snapshot of bids and asks, posted
     /// by `DEFAULT_ACCOUNT`. Any existing replay-account liquidity in the
     /// market is cancelled first so repeated snapshots don't stack.
+    ///
+    /// The clear-then-repopulate sequence happens under a book-event
+    /// suppression guard so subscribers never observe the transient empty
+    /// book — only a single consolidated Book event is emitted at the end.
     pub fn resync_live_market(
         &mut self,
         market: &Market,
         bids: &[BookLevel],
-        asks: &[BookLevel],
+        asks: &[BookLevel]
     ) -> Result<()> {
-        self.top_up_replay_balances(market);
-        self.clear_replay_orders(market);
+        self.with_suppressed_book_events(market, |exchange| {
+            exchange.top_up_replay_balances(market);
+            exchange.clear_replay_orders(market);
 
-        for bid in bids {
-            if bid.price.is_zero() || bid.size.is_zero() {
-                continue;
+            for bid in bids {
+                if bid.price.is_zero() || bid.size.is_zero() {
+                    continue;
+                }
+                let order = PlaceOrder {
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    side: Side::Buy,
+                    order_type: OrderType::Limit {
+                        price: bid.price,
+                        tif: TimeInForce::Gtc,
+                    },
+                    quantity: bid.size,
+                    cloid: None,
+                };
+                exchange.execute_order(market, order)?;
             }
-            let order = PlaceOrder {
-                account: DEFAULT_ACCOUNT.to_string(),
-                side: Side::Buy,
-                order_type: OrderType::Limit {
-                    price: bid.price,
-                    tif: TimeInForce::Gtc,
-                },
-                quantity: bid.size,
-                cloid: None,
-            };
-            self.execute_order(market, order)?;
-        }
 
-        for ask in asks {
-            if ask.price.is_zero() || ask.size.is_zero() {
-                continue;
+            for ask in asks {
+                if ask.price.is_zero() || ask.size.is_zero() {
+                    continue;
+                }
+                let order = PlaceOrder {
+                    account: DEFAULT_ACCOUNT.to_string(),
+                    side: Side::Sell,
+                    order_type: OrderType::Limit {
+                        price: ask.price,
+                        tif: TimeInForce::Gtc,
+                    },
+                    quantity: ask.size,
+                    cloid: None,
+                };
+                exchange.execute_order(market, order)?;
             }
-            let order = PlaceOrder {
-                account: DEFAULT_ACCOUNT.to_string(),
-                side: Side::Sell,
-                order_type: OrderType::Limit {
-                    price: ask.price,
-                    tif: TimeInForce::Gtc,
-                },
-                quantity: ask.size,
-                cloid: None,
-            };
-            self.execute_order(market, order)?;
-        }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Apply a single live depth delta: replace the level at `(side, price)`
@@ -761,60 +776,98 @@ impl Exchange {
         price: Decimal,
         size: Decimal,
     ) -> Result<()> {
-        let reversed_side = side.reverse();
+        self.with_suppressed_book_events(market, |exchange| {
+            let reversed_side = side.reverse();
 
-        let same_book_liquidity = self
-            .state
-            .engine
-            .available_liquidity_until_price(market, side, price);
-        let other_book_liquidity =
-            self.state
+            let same_book_liquidity = exchange
+                .state
+                .engine
+                .available_liquidity_until_price(market, side, price);
+            let other_book_liquidity = exchange
+                .state
                 .engine
                 .available_liquidity_until_price(market, reversed_side, price);
 
-        self.top_up_replay_balances(market);
+            exchange.top_up_replay_balances(market);
 
-        let mut orders: Vec<PlaceOrder> = Vec::new();
+            let mut orders: Vec<PlaceOrder> = Vec::new();
 
-        if let Some(other_book_qty) = other_book_liquidity {
-            if other_book_qty > Decimal::ZERO {
+            if let Some(other_book_qty) = other_book_liquidity {
+                if other_book_qty > Decimal::ZERO {
+                    orders.push(PlaceOrder {
+                        side,
+                        account: DEFAULT_ACCOUNT.to_string(),
+                        order_type: OrderType::Market,
+                        quantity: other_book_qty,
+                        cloid: None,
+                    });
+                }
+            }
+
+            if let Some(same_book_qty) = same_book_liquidity {
+                if same_book_qty > Decimal::ZERO {
+                    orders.push(PlaceOrder {
+                        side: reversed_side,
+                        account: DEFAULT_ACCOUNT.to_string(),
+                        order_type: OrderType::Market,
+                        quantity: same_book_qty,
+                        cloid: None,
+                    });
+                }
+            }
+
+            if !price.is_zero() && !size.is_zero() {
                 orders.push(PlaceOrder {
                     side,
                     account: DEFAULT_ACCOUNT.to_string(),
-                    order_type: OrderType::Market,
-                    quantity: other_book_qty,
+                    order_type: OrderType::Limit {
+                        price,
+                        tif: TimeInForce::Gtc,
+                    },
+                    quantity: size,
                     cloid: None,
                 });
             }
-        }
 
-        if let Some(same_book_qty) = same_book_liquidity {
-            if same_book_qty > Decimal::ZERO {
-                orders.push(PlaceOrder {
-                    side: reversed_side,
-                    account: DEFAULT_ACCOUNT.to_string(),
-                    order_type: OrderType::Market,
-                    quantity: same_book_qty,
-                    cloid: None,
-                });
+            for order in orders {
+                exchange.execute_order(market, order)?;
             }
-        }
 
-        if !price.is_zero() && !size.is_zero() {
-            orders.push(PlaceOrder {
-                side,
-                account: DEFAULT_ACCOUNT.to_string(),
-                order_type: OrderType::Limit {
-                    price,
-                    tif: TimeInForce::Gtc,
-                },
-                quantity: size,
-                cloid: None,
-            });
-        }
+            Ok(())
+        })
+    }
 
-        for order in orders {
-            self.execute_order(market, order)?;
+    /// Run `op` with `suppress_book_events` set, then emit a single Book
+    /// event reflecting the final state of `market` iff the book actually
+    /// changed (tracked via the engine sequence number). Restores the prior
+    /// suppression flag so nested calls compose correctly.
+    fn with_suppressed_book_events<F>(&mut self, market: &Market, op: F) -> Result<()>
+    where
+        F: FnOnce(&mut Self) -> Result<()>,
+    {
+        let before_sequence_number = self.state.engine.sequence_number(market);
+        let previous_suppressed = self.suppress_book_events;
+        self.suppress_book_events = true;
+
+        let result = op(self);
+
+        self.suppress_book_events = previous_suppressed;
+
+        result?;
+
+        let after_sequence_number = self.state.engine.sequence_number(market);
+        if before_sequence_number != after_sequence_number
+            && self.is_initialized
+            && !self.suppress_book_events
+        {
+            let time = Utc::now();
+            if let Some(book) = self
+                .state
+                .engine
+                .get_book_data(market, time, BOOK_LEVEL_DEPTH)
+            {
+                self.send_with_latency(ExchangeEvent::Book(book));
+            }
         }
 
         Ok(())

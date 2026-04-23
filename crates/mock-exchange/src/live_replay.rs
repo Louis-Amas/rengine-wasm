@@ -220,6 +220,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_resync_never_exposes_empty_book() {
+        use crate::types::ExchangeEvent;
+        use std::time::Duration;
+        use tokio::time::sleep;
+
+        let (mut exchange, mut rx) = Exchange::new(Default::default());
+        exchange.is_initialized = true;
+
+        let market: Market = "ETH/USDC-perp".parse().unwrap();
+
+        // Seed the book with an initial snapshot.
+        exchange
+            .resync_live_market(
+                &market,
+                &[level(dec!(2999), dec!(1)), level(dec!(2998), dec!(2))],
+                &[level(dec!(3001), dec!(1)), level(dec!(3002), dec!(2))],
+            )
+            .unwrap();
+
+        // Replace the book with a fresh snapshot — internally this cancels
+        // every existing level and re-posts the new ones.
+        exchange
+            .resync_live_market(
+                &market,
+                &[level(dec!(2990), dec!(5))],
+                &[level(dec!(3010), dec!(5))],
+            )
+            .unwrap();
+
+        sleep(Duration::from_millis(50)).await;
+
+        let mut book_events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ExchangeEvent::Book(book) = event {
+                book_events.push(book);
+            }
+        }
+
+        assert!(!book_events.is_empty(), "expected at least one Book event");
+        for book in &book_events {
+            assert!(
+                !book.levels[0].is_empty() && !book.levels[1].is_empty(),
+                "observed transient empty book during replay: {book:?}"
+            );
+        }
+
+        let last = book_events.last().unwrap();
+        assert_eq!(last.levels[0][0].price, dec!(2990));
+        assert_eq!(last.levels[1][0].price, dec!(3010));
+    }
+
+    #[tokio::test]
     async fn snapshot_wipes_stale_replay_levels() {
         let (exchange, _rx) = Exchange::new(Default::default());
         let exchange = Arc::new(RwLock::new(exchange));
