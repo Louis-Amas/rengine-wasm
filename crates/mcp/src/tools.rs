@@ -378,6 +378,15 @@ struct MarketInputMcp {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct VenueInstrumentMcp {
+    /// Venue name.
+    venue: String,
+    /// Either canonical (`base/quote-market_type`) or venue-native form.
+    /// Canonical is translated automatically.
+    instrument: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct IdOnlyParams {
     /// Component identifier
     id: String,
@@ -1494,23 +1503,50 @@ impl McpState {
     }
 
     #[tool(
-        description = "List every instrument known for a venue (i.e. every market the venue exposes, not just the currently enabled subset)."
+        description = "List every instrument known for a venue (i.e. every market the venue exposes, not just the currently enabled subset). Prediction-market entries also include `question` and `outcome_label` pulled from cached metadata so agents don't have to call `list_market_metadata` to match by prose."
     )]
     async fn list_venue_instruments(
         &self,
         Parameters(params): Parameters<VenueOnly>,
     ) -> Result<String, String> {
         let venue: Venue = params.venue.as_str().into();
+
+        // Best-effort metadata join so prediction-market rows carry the
+        // human-readable question/outcome_label. CEX venues won't have these
+        // keys in extra_json and the fields simply come back null.
+        let meta_by_native: HashMap<Instrument, serde_json::Value> = self
+            .venue_configurator
+            .market_metadata(venue.clone())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| {
+                let v = serde_json::from_str::<serde_json::Value>(&row.extra_json).ok()?;
+                Some((row.instrument, v))
+            })
+            .collect();
+
         let entries: Vec<serde_json::Value> = self
             .venue_configurator
             .instruments(&venue)
             .into_iter()
-            .map(|(_native, details)| {
+            .map(|(native, details)| {
+                let extra = meta_by_native.get(&native);
+                let question = extra
+                    .and_then(|v| v.get("question"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let outcome_label = extra
+                    .and_then(|v| v.get("outcome_label"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
                 serde_json::json!({
                     "instrument": details.key().to_string(),
                     "base": details.base.to_string(),
                     "quote": details.quote.to_string(),
                     "market_type": details.market_type.to_string(),
+                    "question": question,
+                    "outcome_label": outcome_label,
                 })
             })
             .collect();
@@ -1578,6 +1614,59 @@ impl McpState {
             .map_err(|e| e.to_string())?;
 
         Ok(json_text(serde_json::json!({ "status": "ok" })))
+    }
+
+    #[tool(
+        description = "List extended market metadata persisted for a venue (24h volume, liquidity, open interest, expiry, resolution source, venue-specific extras). Intended for agents deciding which markets to enable/disable."
+    )]
+    async fn list_market_metadata(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let rows = self
+            .venue_configurator
+            .market_metadata(venue)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!(rows)))
+    }
+
+    #[tool(
+        description = "Fetch extended market metadata for a single instrument on a venue. `instrument` may be canonical or venue-native; canonical is auto-translated."
+    )]
+    async fn get_market_metadata(
+        &self,
+        Parameters(params): Parameters<VenueInstrumentMcp>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let inst: Instrument = params.instrument.into();
+        let native = self
+            .venue_configurator
+            .to_native(&venue, &inst)
+            .unwrap_or(inst);
+        let row = self
+            .venue_configurator
+            .market_metadata_for(venue, native)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!(row)))
+    }
+
+    #[tool(
+        description = "Force an immediate metadata refresh for a venue (skips the scheduled poll). Returns how many rows were persisted."
+    )]
+    async fn refresh_market_metadata(
+        &self,
+        Parameters(params): Parameters<VenueOnly>,
+    ) -> Result<String, String> {
+        let venue: Venue = params.venue.as_str().into();
+        let n = self
+            .venue_configurator
+            .refresh_market_metadata(venue)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!({ "refreshed": n })))
     }
 
     // =======================================================================

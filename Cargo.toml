@@ -138,6 +138,8 @@ rengine-utils = { path = "crates/utils" }
 simple-strategy = { path = "strategies/simple_strategy" }
 strategy-api = { path = "crates/strategy_api" }
 wasm-runtime = { path = "crates/wasm-runtime" }
+prediction-markets = { path = "crates/prediction-markets" }
+polymarket = { path = "crates/polymarket" }
 
 alloy = { version = "1.0.9", features = ["eip712"], default-features = false }
 async-trait = "0.1.88"

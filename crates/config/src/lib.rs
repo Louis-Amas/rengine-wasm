@@ -7,6 +7,7 @@ use binance_spot::{
     public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
 };
 use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
+use polymarket::{PolymarketPrivateConfig, PolymarketPublicConfig};
 use rengine_types::{
     db::MarketSelectionDb, Account, EvmAccount, Instrument, MappingInner, MarketType, Venue,
 };
@@ -95,6 +96,7 @@ pub enum ExchangeConfig {
     BinancePerp(BinancePerpConfig),
     BinanceSpot(BinanceSpotConfig),
     Mock(MockExchangePrivateConfig),
+    Polymarket(PolymarketPrivateConfig),
 }
 
 #[derive(Clone, Deserialize, Debug, Serialize)]
@@ -105,6 +107,7 @@ pub enum ReaderExchangeConfig {
     BinanceSpot(BinanceSpotPublicConfig),
     BinancePerp(BinancePerpPublicConfig),
     Mock(MockExchangePublicConfig),
+    Polymarket(PolymarketPublicConfig),
 }
 
 /// Lightweight kind marker for the UI/API so callers can render venue tabs
@@ -117,6 +120,7 @@ pub enum ReaderKind {
     BinanceSpot,
     BinancePerp,
     Mock,
+    Polymarket,
 }
 
 impl From<&ReaderExchangeConfig> for ReaderKind {
@@ -126,6 +130,7 @@ impl From<&ReaderExchangeConfig> for ReaderKind {
             ReaderExchangeConfig::BinanceSpot(_) => Self::BinanceSpot,
             ReaderExchangeConfig::BinancePerp(_) => Self::BinancePerp,
             ReaderExchangeConfig::Mock(_) => Self::Mock,
+            ReaderExchangeConfig::Polymarket(_) => Self::Polymarket,
         }
     }
 }
@@ -231,6 +236,15 @@ impl Config {
                     // pump will retry on its own schedule.
                     mock_exchange_adapter::discover_mapping(&cfg.http_url, venue.clone()).await
                 }
+                ReaderExchangeConfig::Polymarket(cfg) => {
+                    // Gamma serves the catalogue over HTTP. The metadata
+                    // rows it also produces are persisted by the engine
+                    // when it seeds `market_metadata`; at config-load
+                    // time we only keep the mapping fragment.
+                    polymarket::discover_mapping(venue.clone(), cfg)
+                        .await
+                        .map(|(mapping, _meta)| mapping)
+                }
             };
             match discovered {
                 Ok(fragment) => self.mappings.merge(fragment),
@@ -303,6 +317,17 @@ impl Config {
                         instrument: i.clone(),
                         market_type,
                     })
+                })
+                .collect(),
+            ReaderExchangeConfig::Polymarket(cfg) => cfg
+                .markets
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|i| MarketSelectionDb {
+                    venue: venue.clone(),
+                    instrument: i.clone(),
+                    market_type: MarketType::Prediction,
                 })
                 .collect(),
         }
@@ -381,6 +406,15 @@ impl Config {
                     // trust the DB row's `instrument` field verbatim.
                     cfg.markets = rows.iter().map(|r| r.instrument.clone()).collect();
                     info!(%venue, count = cfg.markets.len(), "applied mock market selection");
+                }
+                ReaderExchangeConfig::Polymarket(cfg) => {
+                    let instruments: Vec<_> = rows
+                        .iter()
+                        .filter(|r| r.market_type == MarketType::Prediction)
+                        .map(|r| r.instrument.clone())
+                        .collect();
+                    info!(%venue, count = instruments.len(), "applied polymarket market selection");
+                    cfg.markets = Some(instruments);
                 }
             }
         }

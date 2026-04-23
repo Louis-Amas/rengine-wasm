@@ -1,10 +1,10 @@
 use anyhow::Result;
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, InitialCexBalance, MarketSelectionDb, MultiCallDb, Record, StrategyDb,
-        TradeDb, TransformerDb,
+        EvmLogsDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb, MultiCallDb,
+        Record, StrategyDb, TradeDb, TransformerDb,
     },
-    Account, Decimal, MultiCallId, Symbol, Venue,
+    Account, Decimal, Instrument, MultiCallId, Symbol, Venue,
 };
 
 #[async_trait::async_trait]
@@ -66,6 +66,30 @@ pub trait EvmLogsRepository: Send + Sync {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()>;
     async fn remove_evm_logs(&self, venue: Venue, name: String) -> Result<()>;
     async fn list_evm_logs(&self, venue: Venue) -> Result<Vec<EvmLogsDb>>;
+}
+
+#[async_trait::async_trait]
+#[mockall::automock]
+pub trait MarketMetadataRepository: Send + Sync {
+    /// Upsert a batch of rows. Rows targeting different venues can be mixed.
+    /// `updated_at` on the incoming rows is authoritative.
+    async fn upsert_market_metadata(&self, rows: Vec<MarketMetadataDb>) -> Result<()>;
+
+    /// Every row for `venue`. Intended for bulk-inspection tools (MCP,
+    /// dashboards).
+    async fn list_market_metadata(&self, venue: Venue) -> Result<Vec<MarketMetadataDb>>;
+
+    /// Single-row lookup; returns `None` if no row exists yet.
+    async fn get_market_metadata(
+        &self,
+        venue: Venue,
+        instrument: Instrument,
+    ) -> Result<Option<MarketMetadataDb>>;
+
+    /// Clear rows for instruments no longer in the enabled-market set. The
+    /// engine calls this after a selection change so the table doesn't
+    /// accumulate stale entries.
+    async fn purge_market_metadata(&self, venue: Venue, keep: Vec<Instrument>) -> Result<()>;
 }
 
 #[async_trait::async_trait]

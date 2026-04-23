@@ -104,12 +104,12 @@ RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
       amd64) triple=x86_64-unknown-linux-gnu ;; \
       arm64) triple=aarch64-unknown-linux-gnu ;; \
     esac; \
+    mkdir -p transformers-wasm strategies-wasm; \
     for name in market_features market_features_ema momentum_regime price_tape ta_classic; do \
       wasmtime compile --target "${triple}" \
         --output "transformers-wasm/${name}.cwasm" \
         "target/wasm32-wasip2/release/${name}.wasm"; \
     done; \
-    mkdir -p strategies-wasm; \
     for name in farb one_ask_one_bid_with_spread twap exposure_band; do \
       wasmtime compile --target "${triple}" \
         --output "strategies-wasm/${name}.cwasm" \

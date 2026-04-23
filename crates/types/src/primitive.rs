@@ -53,6 +53,9 @@ impl fmt::Display for Side {
 pub enum MarketType {
     Spot,
     Perp,
+    /// On/off-chain prediction market outcome (Polymarket et al).
+    /// Outcome tokens are binary (or multi-outcome) claims priced 0..1.
+    Prediction,
 }
 
 impl fmt::Display for MarketType {
@@ -60,6 +63,7 @@ impl fmt::Display for MarketType {
         let value = match self {
             Self::Spot => "spot",
             Self::Perp => "perp",
+            Self::Prediction => "prediction",
         };
         write!(f, "{value}")
     }
@@ -72,6 +76,7 @@ impl FromStr for MarketType {
         match s {
             "spot" => Ok(Self::Spot),
             "perp" => Ok(Self::Perp),
+            "prediction" => Ok(Self::Prediction),
             other => Err(anyhow!("unknown market type: `{other}`")),
         }
     }

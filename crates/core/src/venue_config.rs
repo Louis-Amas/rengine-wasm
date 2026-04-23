@@ -1,8 +1,11 @@
 use anyhow::{anyhow, Result};
 use rengine_config::ReaderKind;
 use rengine_db::DuckDb;
-use rengine_interfaces::db::MarketSelectionRepository;
-use rengine_types::{db::MarketSelectionDb, InstrumentDetails, Mapping, Venue};
+use rengine_interfaces::db::{MarketMetadataRepository, MarketSelectionRepository};
+use rengine_types::{
+    db::{MarketMetadataDb, MarketSelectionDb},
+    Instrument, InstrumentDetails, Mapping, Venue,
+};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
@@ -14,6 +17,14 @@ pub enum VenueCommand {
         venue: Venue,
         markets: Vec<MarketSelectionDb>,
         resp: oneshot::Sender<Result<()>>,
+    },
+    /// Ask the engine to force an on-demand metadata refresh for `venue`
+    /// without waiting for the next scheduled poll. Useful from the MCP
+    /// surface when an agent wants the freshest volume/liquidity numbers
+    /// before deciding to enable a market.
+    RefreshMarketMetadata {
+        venue: Venue,
+        resp: oneshot::Sender<Result<usize>>,
     },
 }
 
@@ -114,6 +125,38 @@ impl VenueConfigurator {
             .send(VenueCommand::SetEnabledMarkets {
                 venue,
                 markets,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow!("engine venue-command channel closed"))?;
+        resp_rx.await?
+    }
+
+    /// Read every persisted [`MarketMetadataDb`] row for `venue`. Returns an
+    /// empty vec when the venue hasn't populated any rows yet (e.g. fresh
+    /// CEX adapter that hasn't overridden `fetch_market_metadata`).
+    pub async fn market_metadata(&self, venue: Venue) -> Result<Vec<MarketMetadataDb>> {
+        self.db.list_market_metadata(venue).await
+    }
+
+    /// Point-query: single-instrument metadata. Returns `None` when no row
+    /// has been persisted yet.
+    pub async fn market_metadata_for(
+        &self,
+        venue: Venue,
+        instrument: Instrument,
+    ) -> Result<Option<MarketMetadataDb>> {
+        self.db.get_market_metadata(venue, instrument).await
+    }
+
+    /// Synchronously ask the engine to refresh metadata for `venue` right
+    /// now, bypassing the scheduled poll. Returns the number of rows
+    /// persisted. Useful from MCP when an agent wants the freshest
+    /// snapshot before making an enable/disable decision.
+    pub async fn refresh_market_metadata(&self, venue: Venue) -> Result<usize> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::RefreshMarketMetadata {
+                venue,
                 resp: resp_tx,
             })
             .map_err(|_| anyhow!("engine venue-command channel closed"))?;

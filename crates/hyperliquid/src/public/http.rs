@@ -1,11 +1,13 @@
 use crate::{http::HttpClient, hyperliquid::MarketConfig};
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::Utc;
 use futures::future::join_all;
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Action, Level, Mapping, MarketType, Symbol, TopBookUpdate, Venue, VenueBookKey,
+    db::MarketMetadataDb, Action, Level, Mapping, MarketType, Symbol, TopBookUpdate, Venue,
+    VenueBookKey,
 };
 use std::collections::HashSet;
 use tokio::sync::broadcast::Receiver;
@@ -219,6 +221,125 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
         Ok(())
     }
 
+    async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadataDb>> {
+        use rust_decimal::Decimal;
+        let now = Utc::now();
+        let mut out: Vec<MarketMetadataDb> = Vec::new();
+
+        // Perp: one request per dex (canonical + each HIP-3) returns the
+        // full universe. Hyperliquid reports quote notional (`dayNtlVlm`),
+        // open interest (in base units), mark/oracle/mid/prev prices,
+        // current funding and a two-element `impactPxs` array estimating
+        // execution prices for a standard-sized trade. We derive base
+        // volume from `dayNtlVlm / markPx`. Impact prices are kept in
+        // `extra_json` for agents that want a depth-quality proxy.
+        let mut dexes: Vec<Option<&str>> = vec![None];
+        dexes.extend(self.hip3_dexes.iter().map(|d| Some(d.as_str())));
+        for dex in dexes {
+            match self.client.perp_meta_and_asset_ctxs(dex).await {
+                Ok(meta_and_ctxs) => {
+                    let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
+                    for (entry, ctx) in meta.universe.iter().zip(ctxs.iter()) {
+                        let base_volume = if ctx.mark_px > Decimal::ZERO {
+                            Some(ctx.day_ntl_vlm / ctx.mark_px)
+                        } else {
+                            None
+                        };
+                        let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
+                        // Hyperliquid reports `openInterest` in base
+                        // units (contracts). To keep the column
+                        // comparable to the 24h USD volume next to it we
+                        // publish the notional form (base × mark). The
+                        // raw base-unit figure stays in `extra_json` for
+                        // anything that wants it.
+                        let open_interest_usd = if ctx.mark_px > Decimal::ZERO {
+                            Some(ctx.open_interest * ctx.mark_px)
+                        } else {
+                            None
+                        };
+                        let extra = serde_json::json!({
+                            "mark_px": ctx.mark_px,
+                            "oracle_px": ctx.oracle_px,
+                            "mid_px": ctx.mid_px,
+                            "prev_day_px": ctx.prev_day_px,
+                            "funding": ctx.funding,
+                            "premium": ctx.premium,
+                            "impact_pxs": ctx.impact_pxs,
+                            "change_24h_pct": change_pct,
+                            "open_interest_base": ctx.open_interest,
+                        });
+                        out.push(MarketMetadataDb {
+                            venue: self.venue.clone(),
+                            instrument: entry.name.as_str().into(),
+                            market_type: MarketType::Perp,
+                            base_volume_24h: base_volume,
+                            quote_volume_24h: Some(ctx.day_ntl_vlm),
+                            open_interest: open_interest_usd,
+                            expiry: None,
+                            resolution_source: None,
+                            extra_json: extra.to_string(),
+                            updated_at: now,
+                        });
+                    }
+                }
+                Err(err) => {
+                    error!(?dex, "couldn't fetch perp asset ctxs: {err:?}");
+                }
+            }
+        }
+
+        // Spot: no open interest or funding; we do get `circulating_supply`
+        // which lets us publish a USD market cap alongside the usual
+        // price/volume fields.
+        match self.client.spot_meta_and_asset_ctxs().await {
+            Ok(meta_and_ctxs) => {
+                let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
+                for (entry, ctx) in meta.universe.iter().zip(ctxs.iter()) {
+                    let base_volume = if ctx.mark_px > Decimal::ZERO {
+                        Some(ctx.day_ntl_vlm / ctx.mark_px)
+                    } else {
+                        None
+                    };
+                    let market_cap = if ctx.circulating_supply > Decimal::ZERO
+                        && ctx.mark_px > Decimal::ZERO
+                    {
+                        Some(ctx.circulating_supply * ctx.mark_px)
+                    } else {
+                        None
+                    };
+                    let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
+                    // Market cap lives in `extra_json` only — it's not
+                    // a liquidity/depth figure.
+                    let extra = serde_json::json!({
+                        "mark_px": ctx.mark_px,
+                        "mid_px": ctx.mid_px,
+                        "prev_day_px": ctx.prev_day_px,
+                        "circulating_supply": ctx.circulating_supply,
+                        "market_cap": market_cap,
+                        "change_24h_pct": change_pct,
+                    });
+                    out.push(MarketMetadataDb {
+                        venue: self.venue.clone(),
+                        instrument: entry.name.as_str().into(),
+                        market_type: MarketType::Spot,
+                        base_volume_24h: base_volume,
+                        quote_volume_24h: Some(ctx.day_ntl_vlm),
+                        open_interest: None,
+                        expiry: None,
+                        resolution_source: None,
+                        extra_json: extra.to_string(),
+                        updated_at: now,
+                    });
+                }
+            }
+            Err(err) => {
+                error!("couldn't fetch spot asset ctxs: {err:?}");
+            }
+        }
+
+        Ok(out)
+    }
+
     async fn fetch_funding(&self) -> Result<()> {
         let markets = self
             .markets
@@ -257,4 +378,14 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
 
         Ok(())
     }
+}
+
+/// Simple 24h price change in percent: `(mark - prev) / prev * 100`.
+/// `None` when `prev` is zero/negative so we don't explode on new
+/// listings.
+fn pct_change(prev: rust_decimal::Decimal, mark: rust_decimal::Decimal) -> Option<rust_decimal::Decimal> {
+    if prev <= rust_decimal::Decimal::ZERO {
+        return None;
+    }
+    Some(((mark - prev) / prev) * rust_decimal::Decimal::ONE_HUNDRED)
 }

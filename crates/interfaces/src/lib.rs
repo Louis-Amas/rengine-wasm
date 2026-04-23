@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use futures::{future::join_all, FutureExt};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Action, BalanceKey, BookKey, Decimal, Instrument, OrderInfo, OrderReference, Trade,
+    db::MarketMetadataDb, Action, BalanceKey, BookKey, Decimal, Instrument, OrderInfo,
+    OrderReference, Trade,
 };
 use std::time::Duration;
 use tracing::error;
@@ -28,6 +29,17 @@ pub trait PublicExchangeReader {
     async fn fetch_book(&self) -> Result<()>;
     async fn fetch_funding(&self) -> Result<()>;
     async fn fetch_market_specs(&self) -> Result<()>;
+    /// Return per-instrument metadata the engine can persist into the
+    /// `market_metadata` table: volumes, liquidity, open interest, expiry,
+    /// resolution source, plus any venue-specific escape-hatch JSON blob.
+    ///
+    /// Default implementation returns an empty vec: existing venue adapters
+    /// don't have to fill this in until they opt in. Prediction-market
+    /// adapters and the CEX adapters that want to feed an auto
+    /// enable/disable policy should override.
+    async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadataDb>> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]

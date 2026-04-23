@@ -22,6 +22,7 @@ hyperliquid.workspace = true
 binance-perp.workspace = true
 binance-spot.workspace = true
 mock-exchange-adapter.workspace = true
+polymarket.workspace = true
 evm.workspace = true
 evm-types.workspace = true
 
