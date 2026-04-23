@@ -20,11 +20,10 @@ use frunk_ws::{
     types::{ConnectHandler, ContextState, HandlerOutcome},
 };
 use futures::{FutureExt, SinkExt};
-use rengine_non_wasm_types::{ChangesTx, L2DepthRegistry, TopBookRegistry};
+use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{Mapping, Venue, VenueBookKey};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::mpsc, task::JoinHandle, time};
@@ -43,8 +42,7 @@ impl BinanceSpotPublic {
         config: crate::BinanceSpotPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
-        registry: Arc<TopBookRegistry>,
-        l2_registry: Option<Arc<L2DepthRegistry>>,
+        md: MarketDataRegistry,
     ) -> Self {
         let (incoming_msgs_tx, incoming_msgs_rx) =
             mpsc::unbounded_channel::<BinanceSpotPublicMessage>();
@@ -162,38 +160,36 @@ impl BinanceSpotPublic {
             HashMap::new();
         let mut tracker_handles: Vec<JoinHandle<Result<()>>> = Vec::new();
 
-        if let Some(l2_registry) = l2_registry {
-            if let Some(instruments) = mapping.instruments(&venue) {
-                let allow: Option<HashSet<_>> = subscription_filter_for_tracker
-                    .as_ref()
-                    .map(|v| v.iter().cloned().collect());
-                for instrument in instruments.keys() {
-                    if let Some(allow) = allow.as_ref() {
-                        if !allow.contains(instrument) {
-                            continue;
-                        }
+        if let Some(instruments) = mapping.instruments(&venue) {
+            let allow: Option<HashSet<_>> = subscription_filter_for_tracker
+                .as_ref()
+                .map(|v| v.iter().cloned().collect());
+            for instrument in instruments.keys() {
+                if let Some(allow) = allow.as_ref() {
+                    if !allow.contains(instrument) {
+                        continue;
                     }
-                    let symbol_on_wire = instrument.as_str().to_uppercase();
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    depth_routes.insert(symbol_on_wire.clone(), tx);
-
-                    let venue_key = VenueBookKey {
-                        venue: venue.clone(),
-                        instrument: instrument.clone(),
-                    };
-                    let handle = tokio::spawn(run_book_tracker(
-                        reader.client.clone(),
-                        symbol_on_wire,
-                        venue_key,
-                        l2_registry.clone(),
-                        rx,
-                    ));
-                    tracker_handles.push(handle);
                 }
+                let symbol_on_wire = instrument.as_str().to_uppercase();
+                let (tx, rx) = mpsc::unbounded_channel();
+                depth_routes.insert(symbol_on_wire.clone(), tx);
+
+                let venue_key = VenueBookKey {
+                    venue: venue.clone(),
+                    instrument: instrument.clone(),
+                };
+                let handle = tokio::spawn(run_book_tracker(
+                    reader.client.clone(),
+                    symbol_on_wire,
+                    venue_key,
+                    md.l2.clone(),
+                    rx,
+                ));
+                tracker_handles.push(handle);
             }
         }
 
-        let streamer = BinanceSpotPublicStreamer::new(venue, changes_tx, registry)
+        let streamer = BinanceSpotPublicStreamer::new(venue, changes_tx, md.top)
             .with_depth_routes(depth_routes);
         let handle_connection_handle = tokio::spawn(streamer.handle_connection(incoming_msgs_rx));
 
@@ -264,23 +260,23 @@ mod tests {
         let venue: Venue = "binance-spot".into();
         let (changes_tx, _changes_rx) = tokio::sync::mpsc::channel(100);
         let mapping = Mapping::default();
-        let (registry, mut register_rx) = TopBookRegistry::new();
+        let (md, mut receivers) = MarketDataRegistry::new();
 
         let exchange = BinanceSpotPublic::new(
             venue,
             crate::BinanceSpotPublicConfig::default(),
             changes_tx,
             mapping,
-            registry,
-            None,
+            md,
         )
         .await;
 
         // Wait for registration
-        let (key, mut receiver) = tokio::time::timeout(Duration::from_secs(10), register_rx.recv())
-            .await
-            .expect("timeout waiting for registration")
-            .expect("register_rx closed");
+        let (key, mut receiver) =
+            tokio::time::timeout(Duration::from_secs(10), receivers.top_rx.recv())
+                .await
+                .expect("timeout waiting for registration")
+                .expect("register_rx closed");
 
         println!("Registered key: {:?}", key);
 
@@ -318,15 +314,14 @@ marketType = "spot"
         let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
         let mapping = Mapping::new(mapping_inner);
 
-        let (registry, _register_rx) = TopBookRegistry::new();
+        let (md, _receivers) = MarketDataRegistry::new();
 
         let exchange = BinanceSpotPublic::new(
             venue,
             crate::BinanceSpotPublicConfig::default(),
             changes_tx,
             mapping,
-            registry,
-            None,
+            md,
         )
         .await;
 

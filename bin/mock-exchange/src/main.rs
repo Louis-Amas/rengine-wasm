@@ -23,7 +23,7 @@ use mock_exchange::{
     MockExchange, DEFAULT_ACCOUNT,
 };
 use mock_exchange_adapter::HyperliquidLiveSource;
-use rengine_non_wasm_types::TopBookRegistry;
+use rengine_non_wasm_types::MarketDataRegistry;
 use rengine_types::{Instrument, Mapping, Venue};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -127,11 +127,11 @@ fn build_live_sources(
 /// `market_filter`, when provided, restricts the mirrored set to only those
 /// markets (matched by `Display` form, e.g. `ETH/USDC-perp`).
 fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn LiveBookSource>> {
-    // `HyperLiquidPublic` still wants a rengine Action channel and a top-book
-    // registry even though the live source only cares about full depth —
-    // drain both so the underlying tasks stay alive.
+    // `HyperLiquidPublic` still wants a rengine Action channel and a
+    // market-data registry even though the live source only cares about
+    // full depth — drain both so the underlying tasks stay alive.
     let (changes_tx, _changes_rx) = mpsc::channel(1024);
-    let (registry, _register_rx) = TopBookRegistry::new();
+    let (md, _receivers) = MarketDataRegistry::new();
 
     let all_markets: Vec<(Instrument, Market)> = vec![
         (Instrument::from("BTC"), "BTC/USDC-perp".parse().unwrap()),
@@ -160,7 +160,7 @@ fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn 
         markets,
         changes_tx,
         Mapping::default(),
-        registry,
+        md,
     )))
 }
 

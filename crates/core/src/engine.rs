@@ -23,7 +23,7 @@ use rengine_interfaces::db::{
     TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
-use rengine_non_wasm_types::{ChangesTx, L2DepthRegistry, TopBookRegistry};
+use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
         BalanceDb, ExposureDb, IndicatorDb, MarketSelectionDb, PositionDb, PublicTradeDb, Record,
@@ -84,10 +84,12 @@ pub struct Engine {
     save_public_trades: bool,
     top_book_streams: StreamMap<VenueBookKey, WatchStream<TopBookUpdate>>,
     register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
-    top_book_registry: Arc<TopBookRegistry>,
     l2_depth_streams: StreamMap<VenueBookKey, WatchStream<OrderBook>>,
     l2_register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<OrderBook>)>,
-    l2_depth_registry: Arc<L2DepthRegistry>,
+    /// Shared top-of-book + L2 depth fan-out bus. Handed to every public
+    /// connector; connectors publish, engine consumes via `register_rx` /
+    /// `l2_register_rx`.
+    md_registry: MarketDataRegistry,
     pub evm_readers: EvmReaders,
     pub evm_executors: HashMap<EvmAccount, Arc<EvmExecutor>>,
     /// Current reader configuration per venue. Kept in sync with whatever
@@ -269,8 +271,7 @@ impl Engine {
     /// so `stop_public_reader` can tear down just that venue.
     async fn spawn_public_reader(&mut self, venue: Venue, exchange: ReaderExchangeConfig) {
         info!("setup venue {venue}");
-        let registry = self.top_book_registry.clone();
-        let l2_registry = self.l2_depth_registry.clone();
+        let md = self.md_registry.clone();
         match exchange.clone() {
             ReaderExchangeConfig::Hyperliquid(config) => {
                 let exchange = HyperLiquidPublic::new(
@@ -278,8 +279,7 @@ impl Engine {
                     config.clone(),
                     self.changes_tx.clone(),
                     self.mappings.clone(),
-                    registry,
-                    Some(l2_registry),
+                    md,
                 );
 
                 for h in &exchange.handles {
@@ -303,8 +303,7 @@ impl Engine {
                     config.clone(),
                     self.changes_tx.clone(),
                     self.mappings.clone(),
-                    registry,
-                    Some(l2_registry),
+                    md,
                 )
                 .await;
 
@@ -329,8 +328,7 @@ impl Engine {
                     config.clone(),
                     self.changes_tx.clone(),
                     self.mappings.clone(),
-                    registry,
-                    Some(l2_registry),
+                    md,
                 )
                 .await;
 
@@ -682,8 +680,7 @@ impl Engine {
         .await;
 
         let mappings = Mapping::new(config.mappings);
-        let (top_book_registry, register_rx) = TopBookRegistry::new();
-        let (l2_depth_registry, l2_register_rx) = L2DepthRegistry::new();
+        let (md_registry, md_receivers) = MarketDataRegistry::new();
         let (venue_cmd_tx, venue_cmd_rx) = unbounded_channel::<VenueCommand>();
 
         let mut engine = Self {
@@ -704,11 +701,10 @@ impl Engine {
             save_public_trades,
             db,
             top_book_streams: StreamMap::new(),
-            register_rx,
-            top_book_registry,
+            register_rx: md_receivers.top_rx,
             l2_depth_streams: StreamMap::new(),
-            l2_register_rx,
-            l2_depth_registry,
+            l2_register_rx: md_receivers.l2_rx,
+            md_registry,
             readers_config: Default::default(),
             mock_accounts: Default::default(),
             venue_cmd_tx,

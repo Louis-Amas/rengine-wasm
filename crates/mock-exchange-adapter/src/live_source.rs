@@ -14,9 +14,9 @@ use mock_exchange::{
     live_replay::{LiveBookEvent, LiveBookFeed, LiveBookSource, LiveSourceConnection},
     types::{BookLevel, Market, MarketType},
 };
-use rengine_non_wasm_types::{ChangesTx, TopBookRegistry};
+use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{Instrument, Mapping, Venue, VenueBookKey};
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{info, warn};
 
@@ -31,7 +31,7 @@ pub struct HyperliquidLiveSource {
     pub markets: Vec<(Instrument, Market)>,
     pub changes_tx: ChangesTx,
     pub mapping: Mapping,
-    pub registry: Arc<TopBookRegistry>,
+    pub md: MarketDataRegistry,
 }
 
 impl HyperliquidLiveSource {
@@ -40,14 +40,14 @@ impl HyperliquidLiveSource {
         markets: Vec<(Instrument, Market)>,
         changes_tx: ChangesTx,
         mapping: Mapping,
-        registry: Arc<TopBookRegistry>,
+        md: MarketDataRegistry,
     ) -> Self {
         Self {
             venue,
             markets,
             changes_tx,
             mapping,
-            registry,
+            md,
         }
     }
 }
@@ -60,7 +60,7 @@ impl LiveBookSource for HyperliquidLiveSource {
             markets,
             changes_tx,
             mapping,
-            registry,
+            md,
         } = *self;
 
         let mut feeds = Vec::with_capacity(markets.len());
@@ -98,7 +98,7 @@ impl LiveBookSource for HyperliquidLiveSource {
             config,
             changes_tx,
             mapping,
-            registry,
+            md,
             depth_tx,
         );
 

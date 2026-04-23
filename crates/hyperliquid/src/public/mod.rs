@@ -7,9 +7,9 @@ use crate::{
     ws::{ExtraData, Subscription, WsClient, WsHyperliquidMessage},
 };
 use anyhow::Result;
-use rengine_non_wasm_types::{ChangesTx, L2DepthRegistry, TopBookRegistry};
+use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{Level, Mapping, Venue, VenueBookKey};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
@@ -38,40 +38,24 @@ impl HyperLiquidPublic {
         config: HyperLiquidPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
-        registry: Arc<TopBookRegistry>,
-        l2_registry: Option<Arc<L2DepthRegistry>>,
+        md: MarketDataRegistry,
     ) -> Self {
-        Self::build(
-            venue,
-            config,
-            changes_tx,
-            mapping,
-            registry,
-            None,
-            l2_registry,
-        )
+        Self::build(venue, config, changes_tx, mapping, md, None)
     }
 
     /// Same as [`HyperLiquidPublic::new`] but additionally forwards the full
-    /// L2 book for every subscribed market through `depth_tx`. Callers that
-    /// only need top-of-book should keep using [`new`](Self::new).
+    /// L2 book for every subscribed market through `depth_tx`. Used by
+    /// `mock-exchange-adapter` to drive live replay into the mock exchange
+    /// without going through the registry fan-out.
     pub fn new_with_depth(
         venue: Venue,
         config: HyperLiquidPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
-        registry: Arc<TopBookRegistry>,
+        md: MarketDataRegistry,
         depth_tx: mpsc::UnboundedSender<BookDepthUpdate>,
     ) -> Self {
-        Self::build(
-            venue,
-            config,
-            changes_tx,
-            mapping,
-            registry,
-            Some(depth_tx),
-            None,
-        )
+        Self::build(venue, config, changes_tx, mapping, md, Some(depth_tx))
     }
 
     fn build(
@@ -79,9 +63,8 @@ impl HyperLiquidPublic {
         config: HyperLiquidPublicConfig,
         changes_tx: ChangesTx,
         mapping: Mapping,
-        registry: Arc<TopBookRegistry>,
+        md: MarketDataRegistry,
         depth_tx: Option<mpsc::UnboundedSender<BookDepthUpdate>>,
-        l2_registry: Option<Arc<L2DepthRegistry>>,
     ) -> Self {
         let (_, outcoming_message_rx) =
             mpsc::unbounded_channel::<(WsHyperliquidMessage, Option<ExtraData>)>();
@@ -117,12 +100,10 @@ impl HyperLiquidPublic {
         let ws_run_handle = tokio::spawn(ws_client.run());
 
         let mut streamer_reader =
-            HyperLiquidPublicStreamer::new(venue.clone(), changes_tx.clone(), registry);
+            HyperLiquidPublicStreamer::new(venue.clone(), changes_tx.clone(), md.top)
+                .with_l2_registry(md.l2);
         if let Some(depth_tx) = depth_tx {
             streamer_reader = streamer_reader.with_depth_channel(depth_tx);
-        }
-        if let Some(l2_registry) = l2_registry {
-            streamer_reader = streamer_reader.with_l2_registry(l2_registry);
         }
 
         let handle_connection_handle =

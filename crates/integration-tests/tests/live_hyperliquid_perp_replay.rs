@@ -21,7 +21,7 @@ use mock_exchange::{
     MockExchange,
 };
 use mock_exchange_adapter::HyperliquidLiveSource;
-use rengine_non_wasm_types::TopBookRegistry;
+use rengine_non_wasm_types::MarketDataRegistry;
 use rengine_types::{Instrument, Mapping, Venue};
 use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
@@ -42,17 +42,17 @@ async fn live_hyperliquid_perp_eth_replays_into_mock() -> Result<()> {
     let ws_port = get_available_port();
 
     // `HyperLiquidPublic` still wants a rengine Action channel and a
-    // top-book registry even when we only care about full depth. Drain
-    // them to keep the tasks alive.
+    // market-data registry even when we only care about full depth.
+    // Drain them to keep the tasks alive.
     let (changes_tx, _changes_rx) = mpsc::channel(1024);
-    let (registry, _register_rx) = TopBookRegistry::new();
+    let (md, _receivers) = MarketDataRegistry::new();
 
     let source: Box<dyn LiveBookSource> = Box::new(HyperliquidLiveSource::new(
         Venue::from(HL_VENUE),
         vec![(Instrument::from(HL_PERP_ETH_NATIVE), market.clone())],
         changes_tx,
         Mapping::default(),
-        registry,
+        md,
     ));
 
     let mut mock = MockExchange::new_with_sources(

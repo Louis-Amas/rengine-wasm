@@ -129,3 +129,38 @@ impl L2DepthRegistry {
         senders.get(key).map(|tx| tx.borrow().clone())
     }
 }
+
+/// Bundle of the two market-data registries connectors publish into.
+///
+/// Top-of-book and L2 depth are deliberately kept as separate watch
+/// channels because their cadences diverge at the venue — Binance's
+/// `@bookTicker` stream fires faster than `@depth@100ms`, and the
+/// top-of-book payload is ~16× smaller. Bundling them here is a
+/// signature-cleanup, not a semantic merge.
+///
+/// Cheap to clone — both fields are `Arc`s.
+#[derive(Clone)]
+pub struct MarketDataRegistry {
+    pub top: Arc<TopBookRegistry>,
+    pub l2: Arc<L2DepthRegistry>,
+}
+
+/// The consumer side of [`MarketDataRegistry`]. The engine owns these
+/// receivers and feeds them into its crank-loop `StreamMap`s.
+pub struct MarketDataReceivers {
+    pub top_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
+    pub l2_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<OrderBook>)>,
+}
+
+impl MarketDataRegistry {
+    /// Build both registries with the [`L2DepthRegistry`] default depth.
+    pub fn new() -> (Self, MarketDataReceivers) {
+        Self::with_max_depth(DEFAULT_L2_MAX_DEPTH)
+    }
+
+    pub fn with_max_depth(max_depth: usize) -> (Self, MarketDataReceivers) {
+        let (top, top_rx) = TopBookRegistry::new();
+        let (l2, l2_rx) = L2DepthRegistry::with_max_depth(max_depth);
+        (Self { top, l2 }, MarketDataReceivers { top_rx, l2_rx })
+    }
+}
