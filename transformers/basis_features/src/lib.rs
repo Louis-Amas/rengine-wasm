@@ -135,7 +135,6 @@ pub struct PairState {
     pub funding_rate: Decimal,
 }
 
-
 /// State for a cross-venue spread (e.g., ETH HL perp vs Binance perp).
 ///
 /// Tracks the inter-venue price differential, its EMA, and z-score.
@@ -155,7 +154,6 @@ pub struct CrossVenueState {
     /// Mean-reverting signal for cross-venue arbitrage.
     pub spread_zscore: Decimal,
 }
-
 
 /// State for cross-asset (BTC vs ETH) correlation and funding deltas.
 ///
@@ -187,7 +185,6 @@ pub struct CrossAssetState {
     pub prev_btc_mid: Decimal,
 }
 
-
 /// Top-level state for the basis_features transformer.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -199,7 +196,6 @@ pub struct State {
     /// Single cross-asset correlation and funding delta state.
     pub cross_asset: CrossAssetState,
 }
-
 
 // ---------------------------------------------------------------------------
 // Plugin implementation

@@ -161,8 +161,7 @@ macro_rules! impl_guest_from_plugin {
                 __PLUGIN.with(|cell| {
                     let mut slot = cell.borrow_mut();
                     let (config, state) = &mut *slot;
-                    let requests =
-                        <$plugin_type as $crate::Plugin>::execute(config, state)?;
+                    let requests = <$plugin_type as $crate::Plugin>::execute(config, state)?;
                     borsh::to_vec(&requests).map_err(|err| err.to_string())
                 })
             }
