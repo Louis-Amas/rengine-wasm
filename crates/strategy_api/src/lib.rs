@@ -104,20 +104,24 @@ pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
 
 /// Wire a `Plugin` implementation into the component `Guest` trait.
 ///
-/// The plugin's `State` lives in a guest-side `thread_local!` and
-/// therefore resides in the component's linear memory for the
-/// lifetime of the instance. Each `exec` call borrows it mutably and
-/// passes it to `Plugin::execute`. WASI p2 components run
+/// Config and State both live in one guest-side `thread_local!` so they
+/// reside in the component's linear memory for the lifetime of the
+/// instance. `init` overwrites both; `exec` borrows them mutably and
+/// passes them to `Plugin::execute`. WASI p2 components run
 /// single-threaded, so the `RefCell` borrow can never be contested.
+/// The host contract guarantees `init` is called before `exec`, so no
+/// "initialised?" flag is needed — `Default` just seeds the cell.
 #[macro_export]
 macro_rules! impl_guest_from_plugin {
     ($plugin_type:ty, $name:literal) => {
-        static __PLUGIN_CONFIG: std::sync::OnceLock<<$plugin_type as $crate::Plugin>::Config> =
-            std::sync::OnceLock::new();
-
         std::thread_local! {
-            static __PLUGIN_STATE: std::cell::RefCell<<$plugin_type as $crate::Plugin>::State> =
-                std::cell::RefCell::new(<<$plugin_type as $crate::Plugin>::State>::default());
+            static __PLUGIN: std::cell::RefCell<(
+                <$plugin_type as $crate::Plugin>::Config,
+                <$plugin_type as $crate::Plugin>::State,
+            )> = std::cell::RefCell::new((
+                <<$plugin_type as $crate::Plugin>::Config>::default(),
+                <<$plugin_type as $crate::Plugin>::State>::default(),
+            ));
         }
 
         impl $crate::bindings::Guest for $plugin_type {
@@ -128,23 +132,23 @@ macro_rules! impl_guest_from_plugin {
                     Ok(c) => c,
                     Err(err) => panic!(concat!($name, ": {}"), err),
                 };
-                let _ = __PLUGIN_CONFIG.set(config);
-                let config_ref = __PLUGIN_CONFIG.get().expect("config just set");
-                let keys = <$plugin_type as $crate::Plugin>::init(config_ref);
-                borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
+                __PLUGIN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    slot.0 = config;
+                    slot.1 = <<$plugin_type as $crate::Plugin>::State>::default();
+                    let keys = <$plugin_type as $crate::Plugin>::init(&slot.0);
+                    borsh::to_vec(&keys).map_err(|err| err.to_string()).unwrap()
+                })
             }
 
             fn exec() -> Result<Vec<u8>, String> {
-                let config_ref = __PLUGIN_CONFIG
-                    .get()
-                    .ok_or_else(|| format!("{}: init() must be called before exec()", $name))?;
-
-                let requests = __PLUGIN_STATE.with(|cell| {
-                    let mut state = cell.borrow_mut();
-                    <$plugin_type as $crate::Plugin>::execute(config_ref, &mut *state)
-                })?;
-
-                borsh::to_vec(&requests).map_err(|err| err.to_string())
+                __PLUGIN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let (config, state) = &mut *slot;
+                    let requests =
+                        <$plugin_type as $crate::Plugin>::execute(config, state)?;
+                    borsh::to_vec(&requests).map_err(|err| err.to_string())
+                })
             }
         }
     };

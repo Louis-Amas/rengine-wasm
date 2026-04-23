@@ -109,6 +109,46 @@ mod test {
         assert_eq!(counters, vec!["1", "2", "3"]);
     }
 
+    /// Calling `init` again on the *same* instance must reset the guest's
+    /// State to default — the counter must restart at 1 even though the
+    /// component instance (and its linear memory) is reused. This is what
+    /// lets `update_config` hot-swap without re-instantiation.
+    #[test]
+    fn wasm_init_resets_state_on_same_instance() {
+        let state: Arc<RwLock<State>> = Default::default();
+        let mut runtime = Runtime::new(state.clone()).unwrap();
+        let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&strategy, "").unwrap();
+
+        state.write().indicators.insert("test".into(), dec!(1));
+        state
+            .write()
+            .balances
+            .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
+
+        // Advance to counter = 3.
+        for _ in 0..3 {
+            runtime.execute(&strategy, None).unwrap();
+        }
+
+        // Re-init the same instance (what update_config does).
+        runtime.subscriptions(&strategy, "").unwrap();
+
+        // Counter must be back to 1.
+        let ExecutionRequest::Orderbook(OrderActions::BulkPost((_, orders, _))) = runtime
+            .execute(&strategy, None)
+            .unwrap()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap()
+        else {
+            panic!("wrong result");
+        };
+        let (_, order) = orders.into_iter().next().unwrap();
+        assert_eq!("1", order.client_order_id.unwrap().to_string());
+    }
+
     /// Reinstantiating the same wasm resets the linear memory — the counter
     /// must start over from 1. This confirms that re-instantiation is the
     /// way to reset plugin state under the new model.
