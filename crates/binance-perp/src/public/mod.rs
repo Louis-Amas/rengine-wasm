@@ -54,6 +54,7 @@ impl BinancePerpPublic {
             venue: venue.clone(),
             changes_tx: changes_tx.clone(),
             mapping: mapping.clone(),
+            markets: config.markets.clone(),
         };
 
         let venue_clone = venue.clone();
@@ -244,6 +245,68 @@ mod tests {
         assert_eq!(btcusdt.base.as_str(), "btc");
         assert_eq!(btcusdt.quote.as_str(), "usdt");
         assert_eq!(btcusdt.market_type, MarketType::Perp);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_binance_perp_fetch_open_interest_http() {
+        let http = HttpClient::default();
+        let oi = http
+            .open_interest("BTCUSDT")
+            .await
+            .expect("binance perp open interest fetch");
+
+        println!("{} OI: {} @ {}", oi.symbol, oi.open_interest, oi.time);
+        assert_eq!(oi.symbol, "BTCUSDT");
+        assert!(oi.open_interest > rust_decimal::Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_binance_perp_reader_publishes_open_interest() {
+        use rengine_types::MappingInner;
+
+        let venue: Venue = "binance-perp".into();
+        let (changes_tx, mut changes_rx) = tokio::sync::mpsc::channel(100);
+
+        let toml_str = r#"
+[instrument_mapping."binance-perp".BTCUSDT]
+base = "btc"
+quote = "usdt"
+marketType = "perp"
+
+[token_mapping]
+"#;
+        let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
+        let mapping = Mapping::new(mapping_inner);
+
+        let reader = BinancePerpPublicReader {
+            client: HttpClient::default(),
+            venue: venue.clone(),
+            changes_tx,
+            mapping,
+            markets: Some(vec!["BTCUSDT".into()]),
+        };
+
+        reader.fetch_open_interest().await.expect("fetch OI");
+
+        // Drain actions and check we got an OI indicator
+        let mut found = false;
+        while let Ok(action) =
+            tokio::time::timeout(Duration::from_millis(200), changes_rx.recv()).await
+        {
+            let Some(actions) = action else { break };
+            for act in actions {
+                if let rengine_types::Action::SetIndicator(key, val) = act {
+                    println!("indicator {key} = {val}");
+                    if key.as_str() == "binance-perp-open_interest-btc/usdt-perp" {
+                        assert!(val > rust_decimal::Decimal::ZERO);
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found, "expected open_interest indicator for btcusdt-perp");
     }
 
     #[tokio::test]

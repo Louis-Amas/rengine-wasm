@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{Action, Level, Mapping, MarketType, TopBookUpdate, Venue, VenueBookKey};
+use rengine_types::{
+    Action, Level, Mapping, MarketType, Symbol, TopBookUpdate, Venue, VenueBookKey,
+};
+use std::collections::HashSet;
 use tokio::sync::broadcast::Receiver;
 use tracing::error;
 
@@ -42,9 +45,64 @@ impl HyperLiquidPublicReader {
             let _ = self.fetch_book().await;
 
             let _ = self.fetch_funding().await;
+
+            let _ = self.fetch_open_interest().await;
         }
 
         #[allow(unreachable_code)]
+        Ok(())
+    }
+
+    /// Fetch open interest from the `metaAndAssetCtxs` endpoint for canonical
+    /// perps and each configured HIP-3 dex, and publish it as an indicator
+    /// keyed `{venue}-open_interest-{symbol}`.
+    ///
+    /// One request per dex (canonical + each HIP-3) returns all assets at
+    /// once, so we filter down to `self.markets` afterwards. HIP-3 asset
+    /// names in config are in `dex:coin` form; the response reports the same
+    /// qualified form in `entry.name`.
+    pub(crate) async fn fetch_open_interest(&self) -> Result<()> {
+        let perp_symbols: HashSet<Symbol> = self
+            .markets
+            .iter()
+            .filter(|m| m.market_type == MarketType::Perp)
+            .map(|m| m.symbol.clone())
+            .collect();
+
+        if perp_symbols.is_empty() {
+            return Ok(());
+        }
+
+        let mut actions = Vec::new();
+
+        let mut dexes: Vec<Option<&str>> = vec![None];
+        dexes.extend(self.hip3_dexes.iter().map(|d| Some(d.as_str())));
+
+        for dex in dexes {
+            match self.client.perp_meta_and_asset_ctxs(dex).await {
+                Ok(meta_and_ctxs) => {
+                    let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
+                    for (entry, ctx) in meta.universe.iter().zip(ctxs.iter()) {
+                        if !perp_symbols.contains(&entry.name) {
+                            continue;
+                        }
+                        let Ok(mapped) = self.mapping.map_symbol(&self.venue, &entry.name) else {
+                            continue;
+                        };
+                        let key = format!("{}-open_interest-{}", self.venue, mapped)
+                            .as_str()
+                            .into();
+                        actions.push(Action::SetIndicator(key, ctx.open_interest));
+                    }
+                }
+                Err(err) => {
+                    error!(?dex, "couldn't fetch open interest: {err:?}");
+                }
+            }
+        }
+
+        send_changes(&self.changes_tx, actions);
+
         Ok(())
     }
 }
@@ -191,6 +249,11 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             .collect();
 
         send_changes(&self.changes_tx, actions);
+
+        // Piggyback on the funding poll interval to refresh open interest —
+        // OI is a slow-moving market-wide indicator, no need for a separate
+        // polling knob.
+        let _ = self.fetch_open_interest().await;
 
         Ok(())
     }
