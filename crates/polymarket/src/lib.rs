@@ -18,6 +18,7 @@ pub mod execution;
 pub mod gamma;
 pub mod private;
 pub mod public;
+pub mod ws;
 
 pub use config::{PolymarketPrivateConfig, PolymarketPublicConfig};
 pub use private::PolymarketPrivate;

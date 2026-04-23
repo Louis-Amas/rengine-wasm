@@ -374,6 +374,7 @@ impl Engine {
                 }
             }
             ReaderExchangeConfig::Polymarket(config) => {
+                let polling = config.effective_public_polling_config();
                 let exchange = polymarket::PolymarketPublic::new(
                     venue.clone(),
                     config.clone(),
@@ -388,7 +389,7 @@ impl Engine {
                     .register_public_exchange(
                         venue.clone(),
                         exchange.http,
-                        config.public_exchange_polling_config,
+                        polling,
                         Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
                     )
                     .await;

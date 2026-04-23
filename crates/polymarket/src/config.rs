@@ -14,6 +14,14 @@ pub const DEFAULT_GAMMA_BASE_URL: &str = "https://gamma-api.polymarket.com";
 /// Default CLOB endpoint. Serves orderbook + accepts signed orders.
 pub const DEFAULT_CLOB_BASE_URL: &str = "https://clob.polymarket.com";
 
+/// Default public market-data websocket endpoint. Serves book snapshots
+/// and price-change deltas for every outcome token.
+pub const DEFAULT_WS_BASE_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+/// How long the WS streamer will wait without any inbound frame before
+/// giving up and reconnecting.
+pub const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How many outcomes we pull from Gamma at discovery-time. Polymarket has
 /// tens of thousands of resolved markets; capping here keeps startup fast
 /// and spares downstream structures from a cardinality explosion.
@@ -40,6 +48,21 @@ pub struct PolymarketPublicConfig {
     pub markets: Option<Vec<rengine_types::Instrument>>,
     #[serde(default = "default_public_polling_config")]
     pub public_exchange_polling_config: PublicExchangePollingConfig,
+    /// Public websocket endpoint for CLOB market-data streaming. Defaults
+    /// to [`DEFAULT_WS_BASE_URL`]. Set via toml to point at a staging
+    /// environment without touching HTTP config.
+    #[serde(default = "default_ws_base_url")]
+    pub ws_base_url: String,
+    /// Set to `true` to fall back to HTTP-only polling. Defaults to false
+    /// (streaming enabled) — when enabled the streamer publishes books via
+    /// the same `MarketDataRegistry` / `ChangesTx` path as the poller and
+    /// the HTTP poller remains as a slower safety-net.
+    #[serde(default)]
+    pub ws_disabled: bool,
+    /// Idle timeout: if no message has arrived within this window the
+    /// socket is reconnected. Defaults to [`DEFAULT_WS_IDLE_TIMEOUT`].
+    #[serde(default = "default_ws_idle_timeout", with = "duration_serde_inline")]
+    pub ws_idle_timeout: Duration,
 }
 
 impl Default for PolymarketPublicConfig {
@@ -50,7 +73,27 @@ impl Default for PolymarketPublicConfig {
             max_markets: DEFAULT_MAX_MARKETS,
             markets: None,
             public_exchange_polling_config: default_public_polling_config(),
+            ws_base_url: default_ws_base_url(),
+            ws_disabled: false,
+            ws_idle_timeout: default_ws_idle_timeout(),
         }
+    }
+}
+
+impl PolymarketPublicConfig {
+    /// Polling config the engine should actually use. When the WS streamer
+    /// is enabled the CLOB book arrives in real-time — plus a fresh
+    /// snapshot on every subscribe/reconnect — so periodic HTTP book
+    /// polling is dropped to avoid duplicate work and stale overwrites.
+    /// Metadata / spec polls are left alone so the catalogue still
+    /// refreshes on its own cadence.
+    #[must_use]
+    pub fn effective_public_polling_config(&self) -> PublicExchangePollingConfig {
+        let mut cfg = self.public_exchange_polling_config.clone();
+        if !self.ws_disabled {
+            cfg.fetch_book_interval = None;
+        }
+        cfg
     }
 }
 
@@ -60,6 +103,14 @@ fn default_gamma_base_url() -> String {
 
 fn default_clob_base_url() -> String {
     DEFAULT_CLOB_BASE_URL.into()
+}
+
+fn default_ws_base_url() -> String {
+    DEFAULT_WS_BASE_URL.into()
+}
+
+const fn default_ws_idle_timeout() -> Duration {
+    DEFAULT_WS_IDLE_TIMEOUT
 }
 
 const fn default_max_markets() -> usize {
