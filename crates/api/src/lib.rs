@@ -675,6 +675,103 @@ struct EnabledMarketInput {
     market_type: MarketType,
 }
 
+/// GET /`venues/{venue}/market_metadata`
+///
+/// Every persisted [`MarketMetadataDb`] row for `venue`. Intended for
+/// auto-enable/disable policies (MCP agents, dashboards) that want volume
+/// / liquidity / expiry before making a decision. `instrument` is
+/// translated to the canonical `base/quote-market_type` form so it lines
+/// up with `/venues/{venue}/instruments` and the UI can fuse by the same
+/// key — `/enabled_markets` uses the same convention.
+async fn list_market_metadata(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    match state.venue_configurator.market_metadata(venue.clone()).await {
+        Ok(rows) => {
+            let out: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|mut r| {
+                    if let Some(canonical) =
+                        state.venue_configurator.to_canonical(&venue, &r.instrument)
+                    {
+                        r.instrument = canonical;
+                    }
+                    serde_json::to_value(r).unwrap()
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::Value::Array(out)))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+/// GET /`venues/{venue}/market_metadata/{instrument}`
+///
+/// Single-row lookup. `instrument` can be either a canonical or
+/// venue-native key; we try canonical→native translation first and fall
+/// back to the raw input so hand-typed URLs work.
+async fn get_market_metadata(
+    AxumState(state): AxumState<AppState>,
+    Path((venue, instrument)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    let inst: Instrument = instrument.into();
+    let native = state
+        .venue_configurator
+        .to_native(&venue, &inst)
+        .unwrap_or_else(|| inst.clone());
+    match state
+        .venue_configurator
+        .market_metadata_for(venue.clone(), native)
+        .await
+    {
+        Ok(Some(mut row)) => {
+            if let Some(canonical) =
+                state.venue_configurator.to_canonical(&venue, &row.instrument)
+            {
+                row.instrument = canonical;
+            }
+            (StatusCode::OK, Json(serde_json::to_value(row).unwrap()))
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no metadata for instrument" })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+/// POST /`venues/{venue}/market_metadata/refresh`
+///
+/// Ask the venue's public reader to refresh metadata right now. Returns
+/// `{ refreshed: <row_count> }`. Only useful for venues that override
+/// `fetch_market_metadata` — others return 0.
+async fn refresh_market_metadata(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    match state
+        .venue_configurator
+        .refresh_market_metadata(venue)
+        .await
+    {
+        Ok(n) => (StatusCode::OK, Json(serde_json::json!({ "refreshed": n }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 /// PUT /`venues/{venue}/enabled_markets`
 /// Body: { markets: [{ instrument, `market_type` }] }
 ///
@@ -998,6 +1095,15 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/venues/{venue}/enabled_markets",
             get(list_enabled_markets).put(set_enabled_markets),
+        )
+        .route("/venues/{venue}/market_metadata", get(list_market_metadata))
+        .route(
+            "/venues/{venue}/market_metadata/{instrument}",
+            get(get_market_metadata),
+        )
+        .route(
+            "/venues/{venue}/market_metadata/refresh",
+            post(refresh_market_metadata),
         )
         // Source-driven component management for the UI. The `/source`
         // endpoints build the provided Rust sources via the wasm-builder

@@ -101,6 +101,44 @@ pub struct MarketSelectionDb {
     pub market_type: MarketType,
 }
 
+/// Extended, mostly venue-reported metadata about a single market. Persisted
+/// in `DuckDB`'s `market_metadata` table and refreshed by venue readers
+/// (CEX adapters for volume/OI, prediction-market adapters for liquidity/
+/// expiry/resolution source). Meant as the data an external policy (e.g.
+/// an MCP agent) can use to auto-enable/disable markets without having to
+/// reach into each venue's native API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketMetadataDb {
+    pub venue: Venue,
+    /// Venue-native instrument key (same shape as in `market_selection`).
+    pub instrument: Instrument,
+    pub market_type: MarketType,
+    /// 24h base-volume in the instrument's base unit. `None` if not reported.
+    pub base_volume_24h: Option<Decimal>,
+    /// 24h quote-volume (usually USD-ish). `None` if not reported.
+    pub quote_volume_24h: Option<Decimal>,
+    /// Open interest in base units (perp / prediction markets).
+    pub open_interest: Option<Decimal>,
+    /// Market expiry / resolution time, if any (prediction markets, dated
+    /// futures). `None` for open-ended markets.
+    pub expiry: Option<DateTime<Utc>>,
+    /// Free-form tag describing the source the market resolves against
+    /// (e.g. `"uma"`, `"chainlink-price-feed"`, `"manual"`). `None` for
+    /// CEX markets.
+    pub resolution_source: Option<String>,
+    /// Escape-hatch JSON blob: anything venue-specific that doesn't fit the
+    /// columns above. Agents can inspect it when the typed columns aren't
+    /// enough. Empty string when nothing to store.
+    pub extra_json: String,
+    /// Last time this row was refreshed.
+    pub updated_at: DateTime<Utc>,
+}
+
+// `Eq` is safe to derive here because all `Option<Decimal>` variants use
+// `rust_decimal`'s bitwise equality, and `DateTime<Utc>` / `String` are
+// structural. We don't rely on approximate equality anywhere.
+impl Eq for MarketMetadataDb {}
+
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TopBookDb {
     #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]

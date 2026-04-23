@@ -1,5 +1,6 @@
 mod analytics;
 mod evm_logs;
+mod market_metadata;
 mod market_selection;
 mod multicalls;
 mod strategies;
@@ -12,6 +13,11 @@ use self::{
         handle_delete_analytics, handle_fetch_analytics, handle_queue_size, handle_record_analytics,
     },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
+    market_metadata::{
+        handle_get as handle_get_market_metadata, handle_list as handle_list_market_metadata,
+        handle_purge as handle_purge_market_metadata,
+        handle_upsert as handle_upsert_market_metadata,
+    },
     market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
     multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
@@ -27,18 +33,18 @@ use self::{
 use anyhow::Result;
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
-    StrategyRepository, TradesRepository, TransformerRepository,
+    AnalyticRepository, EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository,
+    MultiCallRepository, StrategyRepository, TradesRepository, TransformerRepository,
 };
 
 /// Result of fetching analytic records: last seen seq + records, if any.
 pub(super) type FetchAnalyticsResult = Result<Option<(i64, Vec<Record>)>>;
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, InitialCexBalance, MarketSelectionDb, MultiCallDb, Record, StrategyDb,
-        TradeDb, TransformerDb,
+        EvmLogsDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb, MultiCallDb,
+        Record, StrategyDb, TradeDb, TransformerDb,
     },
-    Account, MultiCallId, Symbol, Venue,
+    Account, Instrument, MultiCallId, Symbol, Venue,
 };
 use rust_decimal::Decimal;
 use tokio::{
@@ -159,6 +165,24 @@ enum DuckDbMessage {
     ListAllMarketSelection {
         resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
     },
+    UpsertMarketMetadata {
+        rows: Vec<MarketMetadataDb>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    ListMarketMetadata {
+        venue: Venue,
+        resp: oneshot::Sender<Result<Vec<MarketMetadataDb>>>,
+    },
+    GetMarketMetadata {
+        venue: Venue,
+        instrument: Instrument,
+        resp: oneshot::Sender<Result<Option<MarketMetadataDb>>>,
+    },
+    PurgeMarketMetadata {
+        venue: Venue,
+        keep: Vec<Instrument>,
+        resp: oneshot::Sender<Result<()>>,
+    },
 }
 
 async fn run_duckdb_actor(
@@ -260,6 +284,8 @@ async fn run_duckdb_actor(
         "#,
         [],
     )?;
+
+    conn.execute(market_metadata::CREATE_SQL, [])?;
 
     // Manual deposits that should NOT count as trade-driven exposure.
     // Loaded at engine startup and subtracted from the exposure seed.
@@ -385,6 +411,22 @@ async fn run_duckdb_actor(
                 }
                 DuckDbMessage::ListAllMarketSelection { resp } => {
                     handle_list_all_markets(&conn, resp);
+                }
+                DuckDbMessage::UpsertMarketMetadata { rows, resp } => {
+                    handle_upsert_market_metadata(&mut conn, rows, resp);
+                }
+                DuckDbMessage::ListMarketMetadata { venue, resp } => {
+                    handle_list_market_metadata(&conn, venue, resp);
+                }
+                DuckDbMessage::GetMarketMetadata {
+                    venue,
+                    instrument,
+                    resp,
+                } => {
+                    handle_get_market_metadata(&conn, venue, instrument, resp);
+                }
+                DuckDbMessage::PurgeMarketMetadata { venue, keep, resp } => {
+                    handle_purge_market_metadata(&mut conn, venue, keep, resp);
                 }
             }
         }
@@ -648,6 +690,51 @@ impl MarketSelectionRepository for DuckDb {
 }
 
 #[async_trait::async_trait]
+impl MarketMetadataRepository for DuckDb {
+    async fn upsert_market_metadata(&self, rows: Vec<MarketMetadataDb>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpsertMarketMetadata {
+            rows,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn list_market_metadata(&self, venue: Venue) -> Result<Vec<MarketMetadataDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::ListMarketMetadata {
+            venue,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn get_market_metadata(
+        &self,
+        venue: Venue,
+        instrument: Instrument,
+    ) -> Result<Option<MarketMetadataDb>> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::GetMarketMetadata {
+            venue,
+            instrument,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn purge_market_metadata(&self, venue: Venue, keep: Vec<Instrument>) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::PurgeMarketMetadata {
+            venue,
+            keep,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+}
+
+#[async_trait::async_trait]
 impl EvmLogsRepository for DuckDb {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -736,6 +823,68 @@ mod tests {
         // Clearing (empty set) wipes the venue.
         db.set_markets(venue.clone(), Vec::new()).await.unwrap();
         assert!(db.list_markets(venue).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn market_metadata_upsert_list_and_purge() {
+        use rengine_interfaces::db::MarketMetadataRepository;
+        use rengine_types::db::MarketMetadataDb;
+
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "polymarket".into();
+        let now = Utc::now();
+        let rows = vec![
+            MarketMetadataDb {
+                venue: venue.clone(),
+                instrument: "yes-abc".into(),
+                market_type: MarketType::Prediction,
+                base_volume_24h: None,
+                quote_volume_24h: Some(dec!(12345.67)),
+                open_interest: None,
+                expiry: Some(now),
+                resolution_source: Some("uma".into()),
+                extra_json: r#"{"question":"x"}"#.to_string(),
+                updated_at: now,
+            },
+            MarketMetadataDb {
+                venue: venue.clone(),
+                instrument: "no-abc".into(),
+                market_type: MarketType::Prediction,
+                base_volume_24h: None,
+                quote_volume_24h: None,
+                open_interest: None,
+                expiry: None,
+                resolution_source: None,
+                extra_json: String::new(),
+                updated_at: now,
+            },
+        ];
+        db.upsert_market_metadata(rows.clone()).await.unwrap();
+
+        let listed = db.list_market_metadata(venue.clone()).await.unwrap();
+        assert_eq!(listed.len(), 2);
+
+        let one = db
+            .get_market_metadata(venue.clone(), "yes-abc".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.quote_volume_24h, Some(dec!(12345.67)));
+        assert_eq!(one.resolution_source.as_deref(), Some("uma"));
+
+        // Purge keeps only "yes-abc".
+        db.purge_market_metadata(venue.clone(), vec!["yes-abc".into()])
+            .await
+            .unwrap();
+        let after = db.list_market_metadata(venue.clone()).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].instrument.as_str(), "yes-abc");
+
+        // Clearing with empty keep wipes the venue.
+        db.purge_market_metadata(venue.clone(), Vec::new())
+            .await
+            .unwrap();
+        assert!(db.list_market_metadata(venue).await.unwrap().is_empty());
     }
 
     #[tokio::test]

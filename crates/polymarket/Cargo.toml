@@ -1,0 +1,37 @@
+[package]
+name = "polymarket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prediction-markets.workspace = true
+rengine-interfaces.workspace = true
+rengine-non-wasm-types.workspace = true
+rengine-types = { workspace = true, features = ["clickhouse"] }
+
+alloy = { workspace = true, features = [
+    "eip712",
+    "signer-local",
+    "signers",
+    "sol-types",
+] }
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+humantime.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+tokio.workspace = true
+tracing.workspace = true

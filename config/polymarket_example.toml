@@ -1,0 +1,37 @@
+# Example Polymarket configuration.
+#
+# Usage:
+#   1. Set PRIVATE_KEY (Polygon EOA) + PROXY_WALLET (Polymarket-created gnosis
+#      safe) env vars, or hardcode below.
+#   2. Start the trader: `RENGINE_CONFIG=config/polymarket_example.toml cargo run -p trader`
+#   3. On first boot the engine calls Gamma to discover active markets and
+#      seeds `market_metadata`. You can then inspect / down-select via:
+#        - GET  /venues/polymarket/market_metadata
+#        - POST /venues/polymarket/market_metadata/refresh
+#        - PUT  /venues/polymarket/enabled_markets  (same shape as CEX venues)
+#      or via the matching MCP tools.
+
+http_api_port = 3000
+
+[db]
+duckDbPath = ":memory:"
+
+# Public-reader side: pulls the Polymarket catalogue and orderbooks.
+[readers.polymarket]
+type = "polymarket"
+# Defaults are baked in; uncomment to override.
+# gamma_base_url = "https://gamma-api.polymarket.com"
+# clob_base_url  = "https://clob.polymarket.com"
+max_markets = 200
+
+# Polling cadence.
+[readers.polymarket.public_exchange_polling_config]
+fetch_book_interval            = "30s"
+fetch_market_metadata_interval = "60s"
+
+# Execution-side: CLOB order signing. Skip this section to run read-only.
+[exchanges."polymarket|prediction|main"]
+type = "polymarket"
+signer_private_key = "0xYOUR_POLYGON_EOA_PRIVKEY"
+proxy_wallet       = "0xYOUR_POLYMARKET_PROXY_WALLET"
+max_response_duration = "5s"

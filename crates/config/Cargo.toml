@@ -16,6 +16,7 @@ hyperliquid.workspace = true
 binance-perp.workspace = true
 binance-spot.workspace = true
 mock-exchange-adapter.workspace = true
+polymarket.workspace = true
 rengine-types.workspace = true
 rengine-utils.workspace = true
 

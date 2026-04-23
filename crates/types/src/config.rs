@@ -320,6 +320,11 @@ pub struct PublicExchangePollingConfig {
     pub fetch_book_interval: Option<Duration>,
     #[serde(default, with = "option_duration_serde")]
     pub fetch_funding_interval: Option<Duration>,
+    /// How often the engine asks the reader for fresh
+    /// [`MarketMetadataDb`] rows. `None` disables the poll; the venue can
+    /// still refresh metadata ad-hoc via the MCP/HTTP surface.
+    #[serde(default, with = "option_duration_serde")]
+    pub fetch_market_metadata_interval: Option<Duration>,
 }
 
 impl Default for PublicExchangePollingConfig {
@@ -327,6 +332,10 @@ impl Default for PublicExchangePollingConfig {
         Self {
             fetch_book_interval: Default::default(),
             fetch_funding_interval: Some(Duration::from_secs(60 * 5)),
+            // Default every 5 minutes. Prediction-market adapters override
+            // through their own config; CEX adapters currently return
+            // empty metadata so the tick is cheap.
+            fetch_market_metadata_interval: Some(Duration::from_secs(60 * 5)),
         }
     }
 }

@@ -19,8 +19,8 @@ use rengine_config::{
 };
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, MarketSelectionRepository, MultiCallRepository,
-    TradesRepository,
+    AnalyticRepository, EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository,
+    MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
@@ -256,6 +256,24 @@ impl Engine {
                         .or_default()
                         .push(account);
                 }
+                ExchangeConfig::Polymarket(config) => {
+                    let exchange = polymarket::PolymarketPrivate::new(
+                        account.clone(),
+                        config,
+                        self.mappings.clone(),
+                        self.changes_tx.clone(),
+                    )
+                    .await?;
+
+                    self.reader_exchanges.register_private_exchange(
+                        account.clone(),
+                        exchange.http.clone(),
+                        Default::default(),
+                    );
+                    self.execution_exchanges
+                        .register(account, exchange.exchange.clone());
+                    self.handles.extend(exchange.handles);
+                }
             }
         }
 
@@ -292,6 +310,7 @@ impl Engine {
                         venue.clone(),
                         Arc::new(exchange.http),
                         config.public_exchange_polling_config,
+                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
                     )
                     .await;
 
@@ -317,6 +336,7 @@ impl Engine {
                         venue.clone(),
                         Arc::new(exchange.http),
                         config.public_exchange_polling_config,
+                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
                     )
                     .await;
 
@@ -342,6 +362,7 @@ impl Engine {
                         venue.clone(),
                         Arc::new(exchange.http),
                         config.public_exchange_polling_config,
+                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
                     )
                     .await;
 
@@ -351,6 +372,27 @@ impl Engine {
                 if let Err(err) = self.spawn_mock_reader(venue.clone(), &config).await {
                     error!(%venue, ?err, "failed to spawn mock-exchange reader");
                 }
+            }
+            ReaderExchangeConfig::Polymarket(config) => {
+                let exchange = polymarket::PolymarketPublic::new(
+                    venue.clone(),
+                    config.clone(),
+                    self.changes_tx.clone(),
+                    self.mappings.clone(),
+                    md,
+                );
+                for h in &exchange.handles {
+                    self.reader_exchanges
+                        .track_public_handle(venue.clone(), h.abort_handle());
+                }
+                self.reader_exchanges
+                    .register_public_exchange(
+                        venue.clone(),
+                        exchange.http,
+                        config.public_exchange_polling_config,
+                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                    )
+                    .await;
             }
         }
 
@@ -424,6 +466,7 @@ impl Engine {
                 venue.clone(),
                 adapter.public_reader.clone(),
                 config.public_exchange_polling_config.clone(),
+                Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
             )
             .await;
 
@@ -494,6 +537,24 @@ impl Engine {
     /// Read the current persisted selection for `venue` straight from the DB.
     pub async fn enabled_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
         self.db.duckdb.list_markets(venue).await
+    }
+
+    /// Force an on-demand metadata refresh for `venue`. Asks the registered
+    /// public reader for the freshest [`MarketMetadataDb`] rows and
+    /// persists them. Returns how many rows landed in the table. Idempotent:
+    /// the metadata table key is `(venue, instrument)` so repeated calls
+    /// just overwrite.
+    pub async fn refresh_market_metadata(&self, venue: Venue) -> Result<usize> {
+        let reader = self
+            .reader_exchanges
+            .public_reader(&venue)
+            .ok_or_else(|| anyhow!("no public reader for venue {venue}"))?;
+        let rows = reader.fetch_market_metadata().await?;
+        let count = rows.len();
+        if !rows.is_empty() {
+            self.db.duckdb.upsert_market_metadata(rows).await?;
+        }
+        Ok(count)
     }
 
     /// Configured reader kind by venue. Used by the API/MCP layer so the
@@ -1357,6 +1418,12 @@ impl Engine {
                     match cmd {
                         VenueCommand::SetEnabledMarkets { venue, markets, resp } => {
                             let result = self.set_enabled_markets(venue, markets).await;
+                            if let Err(err) = resp.send(result) {
+                                warn!(?err, "venue command response channel closed");
+                            }
+                        }
+                        VenueCommand::RefreshMarketMetadata { venue, resp } => {
+                            let result = self.refresh_market_metadata(venue).await;
                             if let Err(err) = resp.send(result) {
                                 warn!(?err, "venue command response channel closed");
                             }

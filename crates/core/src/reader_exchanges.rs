@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rengine_interfaces::{
-    handle_balances, handle_trades, ExchangePrivateReader, PublicExchangeReader,
+    db::MarketMetadataRepository, handle_balances, handle_trades, ExchangePrivateReader,
+    PublicExchangeReader,
 };
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{Account, PrivateExchangePollingConfig, PublicExchangePollingConfig, Venue};
@@ -31,6 +32,15 @@ impl Exchanges {
             private_handles: Default::default(),
             public_venue_handles: Default::default(),
         }
+    }
+
+    /// Return the public reader for `venue` if one is currently registered.
+    /// Used by the engine to drive on-demand `fetch_market_metadata` calls.
+    pub(crate) fn public_reader(
+        &self,
+        venue: &Venue,
+    ) -> Option<Arc<dyn PublicExchangeReader + Send + Sync + 'static>> {
+        self.public_readers.get(venue).cloned()
     }
 
     pub(crate) fn stop(&self) {
@@ -71,6 +81,7 @@ impl Exchanges {
         venue: Venue,
         reader: Arc<E>,
         config: PublicExchangePollingConfig,
+        metadata_repo: Option<Arc<dyn MarketMetadataRepository>>,
     ) where
         E: PublicExchangeReader + Send + Sync + 'static,
     {
@@ -81,7 +92,7 @@ impl Exchanges {
             error!("failed to fetch market specs on init: {:?}", err);
         }
 
-        let bucket = self.public_venue_handles.entry(venue).or_default();
+        let bucket = self.public_venue_handles.entry(venue.clone()).or_default();
 
         if let Some(interval) = config.fetch_book_interval {
             let h = Self::spawn_polling_task(label_key.clone(), "fetch_book", interval, {
@@ -99,8 +110,8 @@ impl Exchanges {
         }
 
         if let Some(interval) = config.fetch_funding_interval {
-            let h = Self::spawn_polling_task(label_key, "fetch_funding", interval, {
-                let reader = reader;
+            let h = Self::spawn_polling_task(label_key.clone(), "fetch_funding", interval, {
+                let reader = reader.clone();
                 move || {
                     let reader = reader.clone();
                     async move { reader.fetch_funding().await }
@@ -109,6 +120,80 @@ impl Exchanges {
             bucket.push(h.abort_handle());
             self.private_handles.push(h);
         }
+
+        if let Some(repo) = metadata_repo {
+            // Always do a one-shot fetch at registration so the DB is
+            // populated well before the first scheduled tick fires (the
+            // default interval is several minutes). `fetch_market_specs`
+            // above already follows the same pattern.
+            match reader.fetch_market_metadata().await {
+                Ok(rows) if rows.is_empty() => {}
+                Ok(rows) => {
+                    let count = rows.len();
+                    if let Err(err) = repo.upsert_market_metadata(rows).await {
+                        error!(venue = %venue, ?err, "initial market_metadata upsert failed");
+                    } else {
+                        info!(venue = %venue, count, "market_metadata seeded");
+                    }
+                }
+                Err(err) => error!(venue = %venue, ?err, "initial fetch_market_metadata failed"),
+            }
+
+            if let Some(interval) = config.fetch_market_metadata_interval {
+                let h = Self::spawn_metadata_polling_task(
+                    label_key,
+                    venue.clone(),
+                    interval,
+                    reader.clone(),
+                    repo,
+                );
+                bucket.push(h.abort_handle());
+                self.private_handles.push(h);
+            }
+        }
+    }
+
+    fn spawn_metadata_polling_task<E>(
+        label_key: String,
+        venue: Venue,
+        interval: Duration,
+        reader: Arc<E>,
+        repo: Arc<dyn MarketMetadataRepository>,
+    ) -> JoinHandle<()>
+    where
+        E: PublicExchangeReader + Send + Sync + 'static,
+    {
+        info!("[{label_key}] fetch_market_metadata initialized with interval {interval:?}");
+        tokio::spawn(async move {
+            let mut ticker = time::interval(interval);
+            // We already did the initial fetch synchronously in
+            // `register_public_exchange`, so skip the first immediate
+            // tick (tokio::time::interval fires one right away).
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match reader.fetch_market_metadata().await {
+                    Ok(rows) if rows.is_empty() => {}
+                    Ok(rows) => {
+                        let count = rows.len();
+                        if let Err(err) = repo.upsert_market_metadata(rows).await {
+                            error!(
+                                venue = %venue,
+                                ?err,
+                                "failed to upsert market_metadata"
+                            );
+                        } else {
+                            info!(venue = %venue, count, "market_metadata refreshed");
+                        }
+                    }
+                    Err(err) => error!(
+                        venue = %venue,
+                        ?err,
+                        "fetch_market_metadata failed"
+                    ),
+                }
+            }
+        })
     }
 
     pub(crate) fn register_private_exchange<E>(
