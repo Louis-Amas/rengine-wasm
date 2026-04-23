@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rengine_api::{events as api_events, spawn_http_api, AppState};
 use rengine_config::Config;
-use rengine_core::{Engine, TransformersHandler};
+use rengine_core::{Engine, StrategiesHandler, TransformersHandler};
 use rengine_mcp::{spawn_mcp_server, McpState};
 use std::{collections::HashSet, env};
 use tokio::{signal, sync::oneshot};
@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
     let (mut engine, external_requests_tx) = Engine::new(config, events_tx.clone()).await?;
 
     seed_builtin_transformers(&engine.transformers_handler).await;
+    seed_builtin_strategies(&engine.strategies_handler).await;
 
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
@@ -121,8 +122,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Seed the built-in `market_features` / `market_features_ema` transformers
-/// on first boot. Both the compiled `.cwasm` and the on-disk Rust source are
+/// Seed the built-in `market_features` / `market_features_ema` /
+/// `momentum_regime` / `price_tape` / `ta_classic` transformers on first boot. Both the compiled `.cwasm` and the on-disk Rust source are
 /// embedded at compile time so the UI editor can open the real code for
 /// inspection (instead of falling back to the generic transformer template).
 ///
@@ -140,12 +141,18 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
         include_bytes!("../../../transformers-wasm/market_features_ema.cwasm");
     const MOMENTUM_REGIME_WASM: &[u8] =
         include_bytes!("../../../transformers-wasm/momentum_regime.cwasm");
+    const PRICE_TAPE_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/price_tape.cwasm");
+    const TA_CLASSIC_WASM: &[u8] =
+        include_bytes!("../../../transformers-wasm/ta_classic.cwasm");
     const MARKET_FEATURES_SRC: &str =
         include_str!("../../../transformers/market_features/src/lib.rs");
     const MARKET_FEATURES_EMA_SRC: &str =
         include_str!("../../../transformers/market_features_ema/src/lib.rs");
     const MOMENTUM_REGIME_SRC: &str =
         include_str!("../../../transformers/momentum_regime/src/lib.rs");
+    const PRICE_TAPE_SRC: &str = include_str!("../../../transformers/price_tape/src/lib.rs");
+    const TA_CLASSIC_SRC: &str = include_str!("../../../transformers/ta_classic/src/lib.rs");
 
     const MARKET_FEATURES_CONFIG: &str = "\
 # Markets to compute microstructure features on. Uncomment and edit, then
@@ -177,6 +184,26 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
 # ]
 ";
 
+    const PRICE_TAPE_CONFIG: &str = "\
+# Minimal tick-level price/volume tape. Uncomment and edit, then restart the
+# trader (or push a config update from the UI) to activate. Pair with the
+# `ta_classic` transformer to compute RSI/MACD/Bollinger/ATR.
+#
+# markets = [
+#     \"hyperliquid|eth/usd-perp\",
+# ]
+";
+
+    const TA_CLASSIC_CONFIG: &str = "\
+# Downstream of `price_tape` — the market list must match the producer or the
+# indicator reads fall back to zero. Uncomment and edit to activate.
+#
+# markets = [
+#     \"hyperliquid|eth/usd-perp\",
+# ]
+# interval_secs = 60
+";
+
     let builtins = [
         (
             "market_features",
@@ -195,6 +222,18 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
             MOMENTUM_REGIME_WASM,
             MOMENTUM_REGIME_SRC,
             MOMENTUM_REGIME_CONFIG,
+        ),
+        (
+            "price_tape",
+            PRICE_TAPE_WASM,
+            PRICE_TAPE_SRC,
+            PRICE_TAPE_CONFIG,
+        ),
+        (
+            "ta_classic",
+            TA_CLASSIC_WASM,
+            TA_CLASSIC_SRC,
+            TA_CLASSIC_CONFIG,
         ),
     ];
 
@@ -217,6 +256,113 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
             .await
         {
             error!(?err, "failed to seed {name} transformer");
+        }
+    }
+}
+
+/// Seed the built-in strategies on first boot, mirroring
+/// [`seed_builtin_transformers`]. Every strategy is inserted **disabled** with a
+/// commented-out TOML template so operators can review and enable it from the
+/// UI without a rebuild. Existing rows are left alone so operator-tuned state
+/// survives restarts.
+async fn seed_builtin_strategies(handler: &StrategiesHandler) {
+    const FARB_WASM: &[u8] = include_bytes!("../../../strategies-wasm/farb.cwasm");
+    const ONE_ASK_ONE_BID_WASM: &[u8] =
+        include_bytes!("../../../strategies-wasm/one_ask_one_bid_with_spread.cwasm");
+    const TWAP_WASM: &[u8] = include_bytes!("../../../strategies-wasm/twap.cwasm");
+    const EXPOSURE_BAND_WASM: &[u8] =
+        include_bytes!("../../../strategies-wasm/exposure_band.cwasm");
+
+    const FARB_SRC: &str = include_str!("../../../strategies/farb/src/lib.rs");
+    const ONE_ASK_ONE_BID_SRC: &str =
+        include_str!("../../../strategies/one_ask_one_bid_with_spread/src/lib.rs");
+    const TWAP_SRC: &str = include_str!("../../../strategies/twap/src/lib.rs");
+    const EXPOSURE_BAND_SRC: &str = include_str!("../../../strategies/exposure_band/src/lib.rs");
+
+    const FARB_CONFIG: &str = "\
+# Funding-rate arbitrage: long spot / short perp when funding is positive
+# above threshold. Uncomment and edit, then enable from the UI.
+#
+# spot_account       = \"hyperliquid|spot|hotwallet\"
+# perp_account       = \"hyperliquid|perp|hotwallet\"
+# base               = \"eth\"
+# quote              = \"usdc\"
+# funding_indicator  = \"hyperliquid-funding-eth\"
+# funding_rate_threshold = \"0.0000115\"
+# clip_size_base         = \"0.0044\"
+";
+
+    const ONE_ASK_ONE_BID_CONFIG: &str = "\
+# Quote one ask + one bid on a single market, each offset from top-of-book
+# by `spread_in_usd`. Uncomment and edit, then enable from the UI.
+#
+# account       = \"hyperliquid|spot|hotwallet\"
+# instrument    = \"eth/usdc-spot\"
+# usd_size      = \"20\"
+# spread_in_usd = \"1000\"
+";
+
+    const TWAP_CONFIG: &str = "\
+# TWAP accumulation via a single `PostOnly` clip at top-of-book. The clip is
+# re-priced whenever the book moves (reconcile); `total_size` is reached when
+# cumulative spot exposure advances by that many base units from the baseline
+# captured on the plugin's first run. Uncomment and edit, then enable from the UI.
+#
+# account    = \"hyperliquid|spot|hotwallet\"
+# instrument = \"eth/usdc-spot\"
+# base       = \"eth\"
+# side       = \"buy\"           # \"buy\" or \"sell\"
+# total_size = \"1.0\"
+# clip_size  = \"0.1\"
+";
+
+    const EXPOSURE_BAND_CONFIG: &str = "\
+# Exposure-band controller: keep base exposure within [lower_bound, upper_bound].
+# Buys at top_bid when below the band, sells at top_ask when above. Uncomment
+# and edit, then enable from the UI.
+#
+# account      = \"hyperliquid|spot|hotwallet\"
+# instrument   = \"eth/usdc-spot\"
+# base         = \"eth\"
+# lower_bound  = \"0.5\"
+# upper_bound  = \"1.5\"
+# target       = \"1.0\"
+";
+
+    let builtins = [
+        ("farb", FARB_WASM, FARB_SRC, FARB_CONFIG),
+        (
+            "one_ask_one_bid_with_spread",
+            ONE_ASK_ONE_BID_WASM,
+            ONE_ASK_ONE_BID_SRC,
+            ONE_ASK_ONE_BID_CONFIG,
+        ),
+        ("twap", TWAP_WASM, TWAP_SRC, TWAP_CONFIG),
+        (
+            "exposure_band",
+            EXPOSURE_BAND_WASM,
+            EXPOSURE_BAND_SRC,
+            EXPOSURE_BAND_CONFIG,
+        ),
+    ];
+
+    let existing: HashSet<_> = handler.list().await.into_iter().map(|t| t.id).collect();
+
+    for (name, wasm, src, config) in builtins {
+        let id = name.into();
+        if existing.contains(&id) {
+            continue;
+        }
+        let source = serde_json::json!({
+            "files": { "src/lib.rs": src },
+            "dependencies": ["serde"],
+        })
+        .to_string();
+        if let Err(err) = handler
+            .add(id, wasm, false, Some(source), config.to_string())
+            .await
+        {
+            error!(?err, "failed to seed {name} strategy");
         }
     }
 }
