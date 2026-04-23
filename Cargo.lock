@@ -5460,6 +5460,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 

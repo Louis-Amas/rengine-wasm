@@ -1,4 +1,4 @@
-use crate::{config::PolymarketPublicConfig, gamma::GammaClient};
+use crate::{config::PolymarketPublicConfig, gamma::GammaClient, ws::PolymarketPublicStreamer};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -22,8 +22,9 @@ use tracing::warn;
 pub struct PolymarketPublic {
     pub venue: Venue,
     pub http: Arc<PolymarketPublicHttp>,
-    /// No WS handles today — we poll the CLOB over HTTP. Kept for symmetry
-    /// with the other venue adapters (engine tracks these for teardown).
+    /// One handle per spawned background task. Currently the CLOB market-data
+    /// websocket; the vec keeps its shape so the engine can abort all
+    /// adapter-owned tasks uniformly on shutdown.
     pub handles: Vec<JoinHandle<()>>,
 }
 
@@ -35,6 +36,9 @@ impl PolymarketPublic {
         mappings: Mapping,
         md_registry: MarketDataRegistry,
     ) -> Self {
+        let ws_disabled = config.ws_disabled;
+        let ws_url = config.ws_base_url.clone();
+        let ws_idle = config.ws_idle_timeout;
         let http = Arc::new(PolymarketPublicHttp::new(
             venue.clone(),
             config,
@@ -42,10 +46,16 @@ impl PolymarketPublic {
             changes_tx,
             md_registry,
         ));
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        if !ws_disabled {
+            let streamer =
+                PolymarketPublicStreamer::new(venue.clone(), http.clone(), ws_url, ws_idle);
+            handles.push(tokio::spawn(streamer.run()));
+        }
         Self {
             venue,
             http,
-            handles: Vec::new(),
+            handles,
         }
     }
 }
@@ -111,7 +121,7 @@ impl PolymarketPublicHttp {
         }
     }
 
-    async fn refresh_token_index(&self) -> Result<()> {
+    pub(crate) async fn refresh_token_index(&self) -> Result<()> {
         let outcomes = self
             .gamma
             .discover_outcomes(self.config.max_markets)
@@ -132,6 +142,25 @@ impl PolymarketPublicHttp {
             warn!(?err, "polymarket: token index refresh failed");
         }
         self.token_index.read().get(instrument).cloned()
+    }
+
+    /// Snapshot of the `asset_id → Instrument` map rebuilt from the
+    /// current [`token_index`]. Used by the WS streamer to resolve the
+    /// asset ids that Polymarket echoes on every frame.
+    pub(crate) fn asset_to_instrument_snapshot(&self) -> HashMap<String, Instrument> {
+        self.token_index
+            .read()
+            .iter()
+            .map(|(instrument, token)| (token.clone(), instrument.clone()))
+            .collect()
+    }
+
+    pub(crate) const fn md_registry(&self) -> &MarketDataRegistry {
+        &self.md_registry
+    }
+
+    pub(crate) const fn changes_tx(&self) -> &ChangesTx {
+        &self.changes_tx
     }
 
     fn publish_book(&self, instrument: Instrument, book: OrderBook) {
