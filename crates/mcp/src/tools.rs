@@ -1,5 +1,8 @@
 use crate::McpState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use polymarket::{
+    config::DEFAULT_GAMMA_BASE_URL as POLYMARKET_DEFAULT_GAMMA_BASE_URL, gamma::GammaClient,
+};
 use rengine_core::{EvmLogInfo, MultiCallInfo, StrategyInfo, TransformerInfo};
 use rengine_types::{
     db::MarketSelectionDb, Account, BalanceKey, Decimal, ExecutionRequest, ExecutionType,
@@ -163,6 +166,24 @@ struct FilterByVenueInstrument {
     /// appears as a full `/`- or `-`-delimited segment of the instrument.
     /// So "eth" matches "ETH/USDC-perp" but not "WETH/USDC-perp".
     instrument: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiscoverAndEnableParams {
+    /// Polymarket condition_ids (the 0x-prefixed bytes32 from
+    /// `search_polymarket_markets` results) to add to the engine and
+    /// enable for trading. All markets are added on the same call.
+    condition_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PolymarketSearchParams {
+    /// Free-text query against Polymarket event/market titles, e.g. "trump
+    /// 2028", "fed rate cut march", "champions league winner". English /
+    /// natural language is fine.
+    q: String,
+    /// Max outcomes to return. Defaults to 25; capped server-side at 500.
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1651,6 +1672,61 @@ impl McpState {
             .await
             .map_err(|e| e.to_string())?;
         Ok(json_text(serde_json::json!(row)))
+    }
+
+    #[tool(
+        description = "Discover Polymarket markets by condition_id and add them to the live engine in one call: extends the in-memory venue mapping (atomic, lock-free), persists their metadata, and appends them to the enabled-market selection so the public reader streams books for them immediately. Use this after `search_polymarket_markets` finds a market that isn't yet in `list_venue_instruments`. Restart-survives — at next engine boot the persisted metadata's condition_ids are pinned back into the polymarket reader config so the markets re-enter the mapping automatically."
+    )]
+    async fn discover_and_enable_polymarket_markets(
+        &self,
+        Parameters(params): Parameters<DiscoverAndEnableParams>,
+    ) -> Result<String, String> {
+        if params.condition_ids.is_empty() {
+            return Err("condition_ids must not be empty".to_string());
+        }
+        let client = GammaClient::new(POLYMARKET_DEFAULT_GAMMA_BASE_URL.to_string());
+        let outcomes = client
+            .fetch_by_condition_ids(&params.condition_ids)
+            .await
+            .map_err(|e| format!("gamma: {e}"))?;
+        if outcomes.is_empty() {
+            return Err("no markets returned for those condition_ids".to_string());
+        }
+        let venue: Venue = "polymarket".into();
+        let (fragment, metadata) =
+            prediction_markets::mapping_and_metadata_from_outcomes(venue.clone(), &outcomes);
+        let added = outcomes.len();
+        let markets_to_enable: Vec<rengine_types::db::MarketSelectionDb> = outcomes
+            .iter()
+            .map(|o| rengine_types::db::MarketSelectionDb {
+                venue: venue.clone(),
+                instrument: o.instrument.clone(),
+                market_type: rengine_types::MarketType::Prediction,
+            })
+            .collect();
+        self.venue_configurator
+            .extend_and_enable(venue, fragment, metadata, markets_to_enable)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(
+            serde_json::json!({ "status": "ok", "added": added }),
+        ))
+    }
+
+    #[tool(
+        description = "Search Polymarket's full Gamma catalogue by free-text question / event title (English). Use this when the market you want isn't in `list_venue_instruments` because the engine's startup mapping is capped at `max_markets`. Returns matching outcomes (one entry per token id) with question, outcome label, expiry, 24h volume. Read-only; pair with `discover_and_enable_polymarket_markets` to actually trade them."
+    )]
+    async fn search_polymarket_markets(
+        &self,
+        Parameters(params): Parameters<PolymarketSearchParams>,
+    ) -> Result<String, String> {
+        let client = GammaClient::new(POLYMARKET_DEFAULT_GAMMA_BASE_URL.to_string());
+        let limit = params.limit.unwrap_or(25);
+        let outcomes = client
+            .search_outcomes(&params.q, limit)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json_text(serde_json::json!(outcomes)))
     }
 
     #[tool(

@@ -142,6 +142,7 @@ prediction-markets = { path = "crates/prediction-markets" }
 polymarket = { path = "crates/polymarket" }
 
 alloy = { version = "1.0.9", features = ["eip712"], default-features = false }
+arc-swap = "1.7"
 async-trait = "0.1.88"
 anyhow = "1.0.89"
 mockall = "0.13.1"

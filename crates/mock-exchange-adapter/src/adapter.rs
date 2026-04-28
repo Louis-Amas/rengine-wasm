@@ -27,9 +27,9 @@ use rengine_non_wasm_types::{send_changes, ChangesTx, DEFAULT_L2_MAX_DEPTH};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
     BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
-    InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo,
-    OrderReference, OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade,
-    Venue, VenueBookKey,
+    InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo, OrderReference,
+    OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade, Venue,
+    VenueBookKey,
 };
 use std::{
     collections::{HashMap, HashSet},

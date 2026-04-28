@@ -4,6 +4,7 @@ use crate::{
     state::StateUpdateKey,
 };
 use anyhow::{anyhow, Result};
+use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
 use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
@@ -248,9 +249,22 @@ impl MappingInner {
     }
 }
 
+/// Clone-able handle to the venue ↔ instrument mapping.
+///
+/// The inner [`MappingInner`] is wrapped in an [`ArcSwap`] so the engine
+/// crank can atomically publish a new mapping at runtime — for instance when
+/// a user discovers an extra Polymarket market via search and asks the
+/// engine to add it. Reads are a single atomic load (no locks, no
+/// contention with the trading hot path); the writer rebuilds the inner
+/// `MappingInner` once and swaps the pointer.
+///
+/// Cloning a `Mapping` shares the same underlying `ArcSwap`, so an update
+/// performed via [`Mapping::extend`] becomes visible to every clone. This is
+/// the property that lets the engine push new instruments to readers /
+/// VenueConfigurator handles already in flight without restarting them.
 #[derive(Clone, Debug, Default)]
 pub struct Mapping {
-    inner: Arc<MappingInner>,
+    inner: Arc<ArcSwap<MappingInner>>,
 }
 
 impl Mapping {
@@ -258,12 +272,16 @@ impl Mapping {
         mapping.reverse_instrument_mapping =
             MappingInner::build_reverse_mapping(&mapping.instrument_mapping);
         Self {
-            inner: Arc::new(mapping),
+            inner: Arc::new(ArcSwap::from_pointee(mapping)),
         }
     }
 
-    pub fn instruments(&self, venue: &Venue) -> Option<&HashMap<Instrument, InstrumentDetails>> {
-        self.inner.instrument_mapping.get(venue)
+    /// Snapshot of the instrument map for `venue`. Returns an owned
+    /// `HashMap` because we can't hand out references that outlive the
+    /// `arc-swap` guard. Callers were already cloning entries out so this
+    /// matches the existing access pattern.
+    pub fn instruments(&self, venue: &Venue) -> Option<HashMap<Instrument, InstrumentDetails>> {
+        self.inner.load().instrument_mapping.get(venue).cloned()
     }
 
     pub fn map_instrument(
@@ -272,6 +290,7 @@ impl Mapping {
         instrument: &Instrument,
     ) -> Result<InstrumentDetails> {
         self.inner
+            .load()
             .instrument_mapping
             .get(venue)
             .ok_or_else(|| anyhow!("missing venue {venue:?}"))?
@@ -280,12 +299,17 @@ impl Mapping {
             .cloned()
     }
 
-    pub fn map_symbol(&self, venue: &Venue, symbol: &Symbol) -> Result<&Symbol> {
+    /// Snapshot lookup of a venue-scoped symbol alias. Returns owned
+    /// `Symbol` (cheap — `SmolStr` underneath) for the same arc-swap reason
+    /// as [`Self::instruments`].
+    pub fn map_symbol(&self, venue: &Venue, symbol: &Symbol) -> Result<Symbol> {
         self.inner
+            .load()
             .token_mapping
             .get(venue)
             .ok_or_else(|| anyhow!("map_symbol: no mapping found for venue {venue}"))?
             .get(symbol)
+            .cloned()
             .ok_or_else(|| {
                 anyhow!("map_symbol: no mapping found for symbol {symbol} in venue {venue}")
             })
@@ -293,12 +317,37 @@ impl Mapping {
 
     pub fn reverse_map_instrument(&self, venue: &Venue, key: &Instrument) -> Result<Instrument> {
         self.inner
+            .load()
             .reverse_instrument_mapping
             .get(venue)
             .ok_or_else(|| anyhow!("missing venue {venue:?}"))?
             .get(key)
             .ok_or_else(|| anyhow!("missing reverse key {key:?}"))
             .cloned()
+    }
+
+    /// Atomically publish an extended mapping.
+    ///
+    /// Reads the current `MappingInner`, merges `extra` into a fresh copy
+    /// (existing entries win, same semantics as [`MappingInner::merge`]),
+    /// rebuilds the reverse-instrument index, and swaps the pointer. Hot
+    /// paths see either the old or the new mapping — never a torn state —
+    /// and never block.
+    ///
+    /// Used by the engine crank when handling a runtime "add this market"
+    /// command. Not intended for high-frequency calls (every invocation
+    /// clones the whole `MappingInner`); the expected cadence is a handful
+    /// of times per session, driven by user clicks.
+    pub fn extend(&self, extra: MappingInner) {
+        let current = self.inner.load_full();
+        let mut next = (*current).clone();
+        next.merge(extra);
+        // `merge` rebuilds the reverse map already, but be explicit for the
+        // case where `extra` had no instrument entries (merge skips the
+        // rebuild then).
+        next.reverse_instrument_mapping =
+            MappingInner::build_reverse_mapping(&next.instrument_mapping);
+        self.inner.store(Arc::new(next));
     }
 }
 

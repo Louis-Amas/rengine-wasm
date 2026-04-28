@@ -60,10 +60,12 @@ enum MarketEvent {
     Book(BookEvent),
     #[serde(rename = "price_change")]
     PriceChange(PriceChangeEvent),
+    // Events with no book impact — consumed so parsing succeeds, payload
+    // ignored.
     #[serde(rename = "tick_size_change")]
-    TickSizeChange { asset_id: String },
+    TickSizeChange {},
     #[serde(rename = "last_trade_price")]
-    LastTradePrice { asset_id: String },
+    LastTradePrice {},
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,9 +79,8 @@ struct BookEvent {
 
 #[derive(Debug, Clone, Deserialize)]
 struct PriceChangeEvent {
-    asset_id: String,
     #[serde(default)]
-    changes: Vec<ClobChange>,
+    price_changes: Vec<ClobChange>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +91,7 @@ struct ClobLevel {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ClobChange {
+    asset_id: String,
     price: String,
     size: String,
     #[serde(deserialize_with = "deserialize_side")]
@@ -264,33 +266,42 @@ impl PolymarketPublicStreamer {
         books: &mut HashMap<String, BookState>,
         map: &HashMap<String, Instrument>,
     ) {
-        let asset_id = match &ev {
-            MarketEvent::Book(e) => e.asset_id.clone(),
-            MarketEvent::PriceChange(e) => e.asset_id.clone(),
-            MarketEvent::TickSizeChange { asset_id }
-            | MarketEvent::LastTradePrice { asset_id } => asset_id.clone(),
-        };
-        let Some(instrument) = map.get(&asset_id).cloned() else {
-            debug!("[polymarket-ws] event for unknown asset_id {asset_id}");
-            return;
-        };
         match ev {
             MarketEvent::Book(e) => {
+                let Some(instrument) = map.get(&e.asset_id).cloned() else {
+                    debug!("[polymarket-ws] event for unknown asset_id {}", e.asset_id);
+                    return;
+                };
                 let state = BookState::from_snapshot(&e.bids, &e.asks);
-                books.insert(asset_id.clone(), state);
+                books.insert(e.asset_id.clone(), state);
+                if let Some(state) = books.get(&e.asset_id) {
+                    let book = state.to_orderbook(self.next_sequence());
+                    self.publish(instrument, book);
+                }
             }
             MarketEvent::PriceChange(e) => {
-                let state = books.entry(asset_id.clone()).or_default();
-                state.apply_changes(&e.changes);
+                // A single frame can carry changes for multiple asset_ids
+                // (the two outcome tokens of a market typically travel
+                // together). Group by asset_id, apply, then publish each
+                // affected book once.
+                let mut grouped: HashMap<String, Vec<ClobChange>> = HashMap::new();
+                for c in e.price_changes {
+                    grouped.entry(c.asset_id.clone()).or_default().push(c);
+                }
+                for (asset_id, changes) in grouped {
+                    let Some(instrument) = map.get(&asset_id).cloned() else {
+                        debug!("[polymarket-ws] event for unknown asset_id {asset_id}");
+                        continue;
+                    };
+                    let state = books.entry(asset_id.clone()).or_default();
+                    state.apply_changes(&changes);
+                    let book = state.to_orderbook(self.next_sequence());
+                    self.publish(instrument, book);
+                }
             }
-            MarketEvent::TickSizeChange { .. } | MarketEvent::LastTradePrice { .. } => {
-                // No book impact; fall through without republishing.
-                return;
+            MarketEvent::TickSizeChange {} | MarketEvent::LastTradePrice {} => {
+                // No book impact.
             }
-        }
-        if let Some(state) = books.get(&asset_id) {
-            let book = state.to_orderbook(self.next_sequence());
-            self.publish(instrument, book);
         }
     }
 
@@ -430,22 +441,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_price_change_uppercase_side() {
-        let raw = r#"[{
-            "event_type":"price_change",
-            "asset_id":"tok1",
+    fn parse_price_change_multi_asset() {
+        // The wire shape: a single `price_change` frame can carry entries
+        // for multiple asset_ids (both outcome tokens of a market tend to
+        // travel together).
+        let raw = r#"{
             "market":"m1",
-            "changes":[{"price":"0.4","size":"0","side":"BUY"},
-                       {"price":"0.41","size":"100","side":"SELL"}],
+            "price_changes":[
+                {"asset_id":"tok1","price":"0.4","size":"0","side":"BUY","hash":"h1","best_bid":"0.3","best_ask":"0.41"},
+                {"asset_id":"tok2","price":"0.59","size":"100","side":"SELL","hash":"h2","best_bid":"0.58","best_ask":"0.6"}
+            ],
             "timestamp":"1700000000000",
-            "hash":"abc"
-        }]"#;
-        let events: Vec<MarketEvent> = serde_json::from_str(raw).expect("parse");
-        match &events[0] {
+            "event_type":"price_change"
+        }"#;
+        let ev: MarketEvent = serde_json::from_str(raw).expect("parse");
+        match ev {
             MarketEvent::PriceChange(p) => {
-                assert_eq!(p.changes.len(), 2);
-                assert_eq!(p.changes[0].side, ClobSide::Buy);
-                assert_eq!(p.changes[1].side, ClobSide::Sell);
+                assert_eq!(p.price_changes.len(), 2);
+                assert_eq!(p.price_changes[0].asset_id, "tok1");
+                assert_eq!(p.price_changes[0].side, ClobSide::Buy);
+                assert_eq!(p.price_changes[1].asset_id, "tok2");
+                assert_eq!(p.price_changes[1].side, ClobSide::Sell);
             }
             _ => panic!("expected price_change"),
         }
@@ -466,12 +482,14 @@ mod tests {
         state.apply_changes(&[
             // Zero size removes the level.
             ClobChange {
+                asset_id: "tok1".into(),
                 price: "0.4".into(),
                 size: "0".into(),
                 side: ClobSide::Buy,
             },
             // New level inserts.
             ClobChange {
+                asset_id: "tok1".into(),
                 price: "0.39".into(),
                 size: "500".into(),
                 side: ClobSide::Buy,
@@ -479,10 +497,7 @@ mod tests {
         ]);
         let book = state.to_orderbook(1);
         assert_eq!(book.bids.len(), 1);
-        assert_eq!(
-            book.bids[0].price,
-            Decimal::from_str("0.39").unwrap()
-        );
+        assert_eq!(book.bids[0].price, Decimal::from_str("0.39").unwrap());
         assert_eq!(book.asks.len(), 1);
         assert_eq!(book.sequence, 1);
     }
@@ -543,25 +558,30 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_ws_streams_book() {
-        use crate::{config::PolymarketPublicConfig, public::PolymarketPublic};
+        use crate::{config::PolymarketPublicConfig, gamma::GammaClient, public::PolymarketPublic};
         use rengine_non_wasm_types::MarketDataRegistry;
-        use rengine_types::{Mapping, MappingInner};
         use std::time::Duration;
         use tokio::{sync::mpsc, time::timeout};
 
         let (changes_tx, _changes_rx) = mpsc::channel(1024);
         let (md, mut receivers) = MarketDataRegistry::new();
-        let mapping = Mapping::new(MappingInner::default());
         let venue: rengine_types::Venue = "polymarket".into();
 
-        // Cap the subscription set so we don't hammer the server or pull
-        // the whole Gamma catalogue during a smoke test.
+        // The WS subscription respects the config allow-list, so first
+        // discover a handful of live outcomes via Gamma and pin them as
+        // `markets`. Cap small so we don't hammer the server.
+        let gamma = GammaClient::new(crate::config::DEFAULT_GAMMA_BASE_URL.into());
+        let outcomes = gamma.discover_outcomes(25).await.expect("gamma discovery");
+        let markets: Vec<_> = outcomes.iter().map(|o| o.instrument.clone()).collect();
+        assert!(!markets.is_empty(), "gamma returned no outcomes");
+
         let config = PolymarketPublicConfig {
             max_markets: 25,
+            markets: Some(markets),
             ..PolymarketPublicConfig::default()
         };
 
-        let public = PolymarketPublic::new(venue.clone(), config, changes_tx, mapping, md.clone());
+        let public = PolymarketPublic::new(venue.clone(), config, changes_tx, md.clone());
         assert!(
             !public.handles.is_empty(),
             "expected at least one background handle for the WS streamer"

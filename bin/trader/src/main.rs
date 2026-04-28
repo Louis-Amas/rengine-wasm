@@ -141,10 +141,8 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
         include_bytes!("../../../transformers-wasm/market_features_ema.cwasm");
     const MOMENTUM_REGIME_WASM: &[u8] =
         include_bytes!("../../../transformers-wasm/momentum_regime.cwasm");
-    const PRICE_TAPE_WASM: &[u8] =
-        include_bytes!("../../../transformers-wasm/price_tape.cwasm");
-    const TA_CLASSIC_WASM: &[u8] =
-        include_bytes!("../../../transformers-wasm/ta_classic.cwasm");
+    const PRICE_TAPE_WASM: &[u8] = include_bytes!("../../../transformers-wasm/price_tape.cwasm");
+    const TA_CLASSIC_WASM: &[u8] = include_bytes!("../../../transformers-wasm/ta_classic.cwasm");
     const MARKET_FEATURES_SRC: &str =
         include_str!("../../../transformers/market_features/src/lib.rs");
     const MARKET_FEATURES_EMA_SRC: &str =

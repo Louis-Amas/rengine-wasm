@@ -63,6 +63,14 @@ pub struct PolymarketPublicConfig {
     /// socket is reconnected. Defaults to [`DEFAULT_WS_IDLE_TIMEOUT`].
     #[serde(default = "default_ws_idle_timeout", with = "duration_serde_inline")]
     pub ws_idle_timeout: Duration,
+    /// Condition ids that must be included in the mapping / token_index
+    /// regardless of where they fall in Gamma's volume ranking. Populated
+    /// at engine startup from persisted `market_metadata` rows so a market
+    /// the user added at runtime survives restart even if it's outside the
+    /// `max_markets` top-N. Not normally set in the TOML — the engine
+    /// reconciles it from DuckDB before spawning the reader.
+    #[serde(default)]
+    pub pinned_condition_ids: Vec<String>,
 }
 
 impl Default for PolymarketPublicConfig {
@@ -76,6 +84,7 @@ impl Default for PolymarketPublicConfig {
             ws_base_url: default_ws_base_url(),
             ws_disabled: false,
             ws_idle_timeout: default_ws_idle_timeout(),
+            pinned_condition_ids: Vec::new(),
         }
     }
 }

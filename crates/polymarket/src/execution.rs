@@ -17,8 +17,7 @@ use alloy::{
     sol_types::{eip712_domain, Eip712Domain, SolStruct},
 };
 use anyhow::{anyhow, Result};
-use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use serde::{Deserialize, Serialize};
 
 /// Polygon mainnet Exchange contract that verifies order signatures. The

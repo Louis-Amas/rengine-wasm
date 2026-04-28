@@ -300,13 +300,12 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                     } else {
                         None
                     };
-                    let market_cap = if ctx.circulating_supply > Decimal::ZERO
-                        && ctx.mark_px > Decimal::ZERO
-                    {
-                        Some(ctx.circulating_supply * ctx.mark_px)
-                    } else {
-                        None
-                    };
+                    let market_cap =
+                        if ctx.circulating_supply > Decimal::ZERO && ctx.mark_px > Decimal::ZERO {
+                            Some(ctx.circulating_supply * ctx.mark_px)
+                        } else {
+                            None
+                        };
                     let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
                     // Market cap lives in `extra_json` only — it's not
                     // a liquidity/depth figure.
@@ -383,7 +382,10 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
 /// Simple 24h price change in percent: `(mark - prev) / prev * 100`.
 /// `None` when `prev` is zero/negative so we don't explode on new
 /// listings.
-fn pct_change(prev: rust_decimal::Decimal, mark: rust_decimal::Decimal) -> Option<rust_decimal::Decimal> {
+fn pct_change(
+    prev: rust_decimal::Decimal,
+    mark: rust_decimal::Decimal,
+) -> Option<rust_decimal::Decimal> {
     if prev <= rust_decimal::Decimal::ZERO {
         return None;
     }

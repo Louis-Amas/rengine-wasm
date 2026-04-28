@@ -81,7 +81,7 @@ impl BinancePerpPublic {
                         let allow: Option<HashSet<_>> = subscription_filter
                             .as_ref()
                             .map(|v| v.iter().cloned().collect());
-                        for (instrument, details) in instruments {
+                        for (instrument, details) in &instruments {
                             if let Some(allow) = allow.as_ref() {
                                 if !allow.contains(instrument) {
                                     continue;

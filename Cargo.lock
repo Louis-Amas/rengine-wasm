@@ -877,6 +877,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a3a1fd6f75306b68087b831f025c712524bcb19aad54e557b1129cfa0a2b207"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ark-ff"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6142,6 +6151,8 @@ dependencies = [
  "evm",
  "futures",
  "parking_lot",
+ "polymarket",
+ "prediction-markets",
  "rengine-config",
  "rengine-core",
  "rengine-interfaces",
@@ -6197,6 +6208,7 @@ dependencies = [
  "mockall",
  "parking_lot",
  "polymarket",
+ "prediction-markets",
  "rengine-config",
  "rengine-db",
  "rengine-interfaces",
@@ -6206,6 +6218,7 @@ dependencies = [
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
@@ -6272,6 +6285,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "parking_lot",
+ "polymarket",
+ "prediction-markets",
  "rengine-core",
  "rengine-interfaces",
  "rengine-types",
@@ -6312,6 +6327,7 @@ name = "rengine-types"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "borsh",
  "chrono",
  "clickhouse",

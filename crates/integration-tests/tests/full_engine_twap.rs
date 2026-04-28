@@ -16,9 +16,7 @@ use integration_tests::{
 };
 use mock_exchange::{client::ExchangeClient, place_limit};
 use mock_exchange_adapter::SubscriptionSpec;
-use rengine_types::{
-    Action, BookKey, MarketType, Side, Symbol, TimeInForce, Timestamp, Trade,
-};
+use rengine_types::{Action, BookKey, MarketType, Side, Symbol, TimeInForce, Timestamp, Trade};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
@@ -38,10 +36,7 @@ fn strategy_config() -> String {
     .to_string()
 }
 
-async fn boot_with_twap(
-    seed_bid: Decimal,
-    seed_ask: Decimal,
-) -> Result<(EngineHarness, u64, u64)> {
+async fn boot_with_twap(seed_bid: Decimal, seed_ask: Decimal) -> Result<(EngineHarness, u64, u64)> {
     let pre = PreEngineHarness::boot(integration_tests::eth_usdc_mapping_inner()).await?;
     let (bid_id, ask_id) = seed_two_sided_book(
         &pre.client,
@@ -69,11 +64,7 @@ async fn boot_with_twap(
 
 /// Re-seat the maker's bid at a new level while keeping the book two-sided —
 /// mirror of the helper in `full_engine_farb.rs`, but moving only one side.
-async fn move_maker_bid(
-    client: &ExchangeClient,
-    old_bid_id: u64,
-    new_bid: Decimal,
-) -> Result<u64> {
+async fn move_maker_bid(client: &ExchangeClient, old_bid_id: u64, new_bid: Decimal) -> Result<u64> {
     let new_id = place_limit!(
         client,
         hl_eth_usdc_spot_market(),

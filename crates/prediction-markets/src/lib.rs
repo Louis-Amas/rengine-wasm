@@ -299,7 +299,10 @@ mod tests {
 
     #[test]
     fn slugify_drops_punctuation_and_collapses_dashes() {
-        assert_eq!(slugify("Will Trump win the 2028 election?", 40), "will-trump-win-the-2028-election");
+        assert_eq!(
+            slugify("Will Trump win the 2028 election?", 40),
+            "will-trump-win-the-2028-election"
+        );
         assert_eq!(slugify("  spaces   everywhere   ", 40), "spaces-everywhere");
         assert_eq!(slugify("", 40), "");
         assert_eq!(slugify("---", 40), "");

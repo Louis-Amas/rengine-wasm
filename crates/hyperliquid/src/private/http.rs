@@ -149,7 +149,6 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             let canonical_symbol = self
                 .mapping
                 .map_symbol(&self.account.venue, &usdc)
-                .cloned()
                 .unwrap_or_else(|_| "usdc".into());
 
             let mut balances: Vec<(BalanceKey, Decimal)> = Vec::new();

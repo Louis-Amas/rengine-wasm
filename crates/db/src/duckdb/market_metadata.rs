@@ -1,7 +1,11 @@
 use super::utils::{value_to_datetime, value_to_decimal};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use duckdb::{params, types::Type as DuckDbType, types::Value, Connection};
+use duckdb::{
+    params,
+    types::{Type as DuckDbType, Value},
+    Connection,
+};
 use rengine_types::{db::MarketMetadataDb, Instrument, MarketType, Venue};
 use rust_decimal::Decimal;
 use std::result::Result as StdResult;

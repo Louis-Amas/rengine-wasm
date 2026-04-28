@@ -7,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use parking_lot::RwLock;
+use polymarket::{config::DEFAULT_GAMMA_BASE_URL, gamma::GammaClient};
 use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_interfaces::db::TradesRepository;
 use rengine_types::{
@@ -688,7 +689,11 @@ async fn list_market_metadata(
     Path(venue): Path<String>,
 ) -> impl IntoResponse {
     let venue: Venue = venue.into();
-    match state.venue_configurator.market_metadata(venue.clone()).await {
+    match state
+        .venue_configurator
+        .market_metadata(venue.clone())
+        .await
+    {
         Ok(rows) => {
             let out: Vec<serde_json::Value> = rows
                 .into_iter()
@@ -731,8 +736,9 @@ async fn get_market_metadata(
         .await
     {
         Ok(Some(mut row)) => {
-            if let Some(canonical) =
-                state.venue_configurator.to_canonical(&venue, &row.instrument)
+            if let Some(canonical) = state
+                .venue_configurator
+                .to_canonical(&venue, &row.instrument)
             {
                 row.instrument = canonical;
             }
@@ -1053,6 +1059,133 @@ async fn delete_exposure_override_handler(
     }
 }
 
+/// GET /`venues/polymarket/search?q=...&limit=...`
+///
+/// Free-text search against Polymarket's Gamma `/public-search` endpoint.
+/// Returns matching outcomes (one row per token id) so an agent or the UI
+/// can find a market by question text without depending on whatever subset
+/// of markets is currently materialised in the in-memory mapping (capped by
+/// `max_markets`). Results are not persisted and don't affect enabled
+/// markets — call `PUT /venues/polymarket/enabled_markets` after raising
+/// `max_markets` to actually trade them.
+#[derive(Debug, Deserialize)]
+struct PolymarketSearchParams {
+    q: String,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+const fn default_search_limit() -> usize {
+    25
+}
+
+async fn polymarket_search(
+    AxumState(_state): AxumState<AppState>,
+    Path(venue): Path<String>,
+    Query(params): Query<PolymarketSearchParams>,
+) -> impl IntoResponse {
+    if !venue.eq_ignore_ascii_case("polymarket") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "search only supported on polymarket" })),
+        );
+    }
+    let client = GammaClient::new(DEFAULT_GAMMA_BASE_URL.to_string());
+    match client.search_outcomes(&params.q, params.limit).await {
+        Ok(outcomes) => (StatusCode::OK, Json(serde_json::json!(outcomes))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+/// POST /`venues/polymarket/discover_and_enable`
+///
+/// Body: `{ "condition_ids": ["0x...", ...] }`
+///
+/// Fetches the named markets fresh from Gamma, extends the live mapping
+/// atomically (no locks; the engine crank serialises the swap), persists
+/// metadata, and adds the resulting outcomes to the persisted enabled-market
+/// list. The venue's public reader respawns to pick up the new
+/// subscriptions. Use this to enable Polymarket markets that aren't in the
+/// startup catalogue (because they fall outside the volume-sorted top-N
+/// configured via `max_markets`).
+///
+/// Restart-survival is handled by the engine: at next boot the
+/// reconciliation pass reads the freshly-persisted `market_metadata`
+/// rows, extracts the condition_ids, and pins them into the polymarket
+/// reader's config so they re-enter the mapping automatically.
+#[derive(Debug, Deserialize)]
+struct DiscoverAndEnableBody {
+    condition_ids: Vec<String>,
+}
+
+async fn polymarket_discover_and_enable(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+    Json(body): Json<DiscoverAndEnableBody>,
+) -> impl IntoResponse {
+    if !venue.eq_ignore_ascii_case("polymarket") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(
+                serde_json::json!({ "error": "discover_and_enable only supported on polymarket" }),
+            ),
+        );
+    }
+    if body.condition_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "condition_ids must not be empty" })),
+        );
+    }
+    let venue_obj: Venue = venue.into();
+    let client = GammaClient::new(DEFAULT_GAMMA_BASE_URL.to_string());
+    let outcomes = match client.fetch_by_condition_ids(&body.condition_ids).await {
+        Ok(o) => o,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("gamma: {err}") })),
+            );
+        }
+    };
+    if outcomes.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no markets returned for those condition_ids" })),
+        );
+    }
+
+    let (fragment, metadata) =
+        prediction_markets::mapping_and_metadata_from_outcomes(venue_obj.clone(), &outcomes);
+    let markets_to_enable: Vec<MarketSelectionDb> = outcomes
+        .iter()
+        .map(|o| MarketSelectionDb {
+            venue: venue_obj.clone(),
+            instrument: o.instrument.clone(),
+            market_type: rengine_types::MarketType::Prediction,
+        })
+        .collect();
+    let added = markets_to_enable.len();
+
+    match state
+        .venue_configurator
+        .extend_and_enable(venue_obj, fragment, metadata, markets_to_enable)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "added": added })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 /// Build the router so you can test it directly if needed.
 ///
 /// The UI lives in a separate Bun/Next.js app under `ui/` and talks to this
@@ -1104,6 +1237,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/venues/{venue}/market_metadata/refresh",
             post(refresh_market_metadata),
+        )
+        .route("/venues/{venue}/search", get(polymarket_search))
+        .route(
+            "/venues/{venue}/discover_and_enable",
+            post(polymarket_discover_and_enable),
         )
         // Source-driven component management for the UI. The `/source`
         // endpoints build the provided Rust sources via the wasm-builder

@@ -539,6 +539,104 @@ impl Engine {
         self.db.duckdb.list_markets(venue).await
     }
 
+    /// Runtime equivalent of `set_enabled_markets` for adding instruments
+    /// that weren't in the venue's startup mapping. Atomic-swap mapping
+    /// extension + metadata upsert + enabled-markets append + reader
+    /// respawn — all serialised on the crank so trading state stays
+    /// consistent. Existing entries in any of these are preserved (the
+    /// mapping merge keeps the older details, the enabled-markets union
+    /// dedupes on `(venue, instrument, market_type)`).
+    ///
+    /// Restart-survival: the metadata rows persisted in step 2 carry the
+    /// market's `condition_id` in `extra_json`. On engine startup, the
+    /// reconciliation pass in [`Engine::new`] reads those rows back per
+    /// polymarket reader and feeds the condition_ids into the reader's
+    /// `pinned_condition_ids`, so `discover_mapping` and the public
+    /// reader's token-index refresh both pull them in alongside the top-N
+    /// by volume. The persisted enabled row therefore stays valid across
+    /// restarts without any extra plumbing.
+    pub async fn extend_mapping_and_enable(
+        &mut self,
+        venue: Venue,
+        mapping_fragment: rengine_types::MappingInner,
+        metadata: Vec<rengine_types::db::MarketMetadataDb>,
+        markets_to_enable: Vec<MarketSelectionDb>,
+    ) -> Result<()> {
+        // 1. Atomic mapping swap. Other readers (different venues) keep
+        // their old Arc; this venue's existing reader will be torn down in
+        // step 4 and respawned with the new mapping.
+        self.mappings.extend(mapping_fragment);
+
+        // 2. Persist metadata so the UI / list_market_metadata sees the new
+        // rows after the next refresh, and so the engine can rebuild the
+        // catalogue on a future restart.
+        if !metadata.is_empty() {
+            self.db.duckdb.upsert_market_metadata(metadata).await?;
+        }
+
+        // 3. Union the new markets with whatever the venue already has
+        // enabled, dedupe, and persist.
+        let mut existing = self.db.duckdb.list_markets(venue.clone()).await?;
+        let mut seen: std::collections::HashSet<(Instrument, rengine_types::MarketType)> = existing
+            .iter()
+            .map(|r| (r.instrument.clone(), r.market_type))
+            .collect();
+        for m in markets_to_enable {
+            if seen.insert((m.instrument.clone(), m.market_type)) {
+                existing.push(m);
+            }
+        }
+        let merged = existing;
+
+        // 4. Pin the new condition_ids on the in-memory reader config so
+        // the respawned reader's `refresh_token_index` knows to fetch them
+        // even though they're outside Gamma's top-N. The startup
+        // reconciliation pass already pinned everything from
+        // market_metadata; here we mirror that for the freshly-added rows
+        // before the respawn happens (one read of metadata is wasteful so
+        // we extract the ids straight from the upsert payload above).
+        let new_condition_ids: Vec<String> = self
+            .db
+            .duckdb
+            .list_market_metadata(venue.clone())
+            .await?
+            .iter()
+            .filter_map(|row| {
+                let v = serde_json::from_str::<serde_json::Value>(&row.extra_json).ok()?;
+                v.get("condition_id")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        if let Some(ReaderExchangeConfig::Polymarket(cfg)) = self.readers_config.get_mut(&venue) {
+            cfg.pinned_condition_ids = new_condition_ids;
+        }
+
+        // 5. Same restart dance as `set_enabled_markets` so the public
+        // reader picks up the extended mapping + new subscription set.
+        self.db
+            .duckdb
+            .set_markets(venue.clone(), merged.clone())
+            .await?;
+
+        let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
+            return Err(anyhow!("no reader configured for venue {venue}"));
+        };
+
+        let mut tmp = rengine_config::Config::default();
+        tmp.readers.insert(venue.clone(), reader.clone());
+        tmp.apply_market_selection(&merged);
+        if let Some(updated) = tmp.readers.remove(&venue) {
+            reader = updated;
+        }
+
+        self.reader_exchanges.stop_public_venue(&venue);
+        self.spawn_public_reader(venue.clone(), reader).await;
+        // Don't purge — every entry in `merged` is now subscribed and the
+        // mapping has all of them.
+        Ok(())
+    }
+
     /// Force an on-demand metadata refresh for `venue`. Asks the registered
     /// public reader for the freshest [`MarketMetadataDb`] rows and
     /// persists them. Returns how many rows landed in the table. Idempotent:
@@ -725,6 +823,73 @@ impl Engine {
                 "applying persisted market selection"
             );
             config.apply_market_selection(&persisted);
+        }
+
+        // Restart-survival for runtime-added Polymarket markets. The config
+        // loader's `discover_mapping` only pulled the top-N by volume; any
+        // condition_id that was added at runtime via `extend_and_enable`
+        // wouldn't be in there if it's outside that ranking. We:
+        //   1. Read every persisted `market_metadata` row for each polymarket
+        //      reader venue and pull the condition_id out of `extra_json`.
+        //   2. Stash those ids on the reader's `pinned_condition_ids` so
+        //      its own `refresh_token_index` knows to look them up too.
+        //   3. Fetch them from Gamma now and merge the resulting outcomes
+        //      into `config.mappings` so the Mapping built below already
+        //      contains them — no second pass needed.
+        // Failure here is non-fatal: a Gamma hiccup at startup shouldn't
+        // prevent the engine from booting; the user will just see the
+        // pinned markets disappear from the mapping until the next refresh
+        // succeeds.
+        for (venue, reader_cfg) in config.readers.iter_mut() {
+            let ReaderExchangeConfig::Polymarket(poly_cfg) = reader_cfg else {
+                continue;
+            };
+            let metadata_rows = match db.duckdb.list_market_metadata(venue.clone()).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    warn!(%venue, ?err, "failed to read polymarket metadata for restart reconciliation");
+                    continue;
+                }
+            };
+            let pinned: Vec<String> = metadata_rows
+                .iter()
+                .filter_map(|row| {
+                    let v = serde_json::from_str::<serde_json::Value>(&row.extra_json).ok()?;
+                    v.get("condition_id")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            if pinned.is_empty() {
+                continue;
+            }
+            poly_cfg.pinned_condition_ids = pinned.clone();
+
+            // Fetch + merge supplemental mapping fragment so the Mapping
+            // built right below already covers the pinned ids. The top-N
+            // fragment is already in `config.mappings` from config-loader
+            // discovery, so we use `fetch_by_condition_ids` (cheap, ~1
+            // request per 100 ids) instead of re-running `discover_mapping`.
+            let client = polymarket::gamma::GammaClient::new(poly_cfg.gamma_base_url.clone());
+            match client.fetch_by_condition_ids(&pinned).await {
+                Ok(outcomes) if !outcomes.is_empty() => {
+                    let (fragment, _meta) = prediction_markets::mapping_and_metadata_from_outcomes(
+                        venue.clone(),
+                        &outcomes,
+                    );
+                    config.mappings.merge(fragment);
+                    info!(
+                        %venue,
+                        pinned_count = pinned.len(),
+                        merged = outcomes.len(),
+                        "reconciled polymarket pinned markets"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(%venue, ?err, "polymarket pinned-market fetch failed at startup");
+                }
+            }
         }
 
         let multicall_repo = db.duckdb.clone();
@@ -1424,6 +1589,25 @@ impl Engine {
                         }
                         VenueCommand::RefreshMarketMetadata { venue, resp } => {
                             let result = self.refresh_market_metadata(venue).await;
+                            if let Err(err) = resp.send(result) {
+                                warn!(?err, "venue command response channel closed");
+                            }
+                        }
+                        VenueCommand::ExtendAndEnable {
+                            venue,
+                            mapping_fragment,
+                            metadata,
+                            markets_to_enable,
+                            resp,
+                        } => {
+                            let result = self
+                                .extend_mapping_and_enable(
+                                    venue,
+                                    mapping_fragment,
+                                    metadata,
+                                    markets_to_enable,
+                                )
+                                .await;
                             if let Err(err) = resp.send(result) {
                                 warn!(?err, "venue command response channel closed");
                             }

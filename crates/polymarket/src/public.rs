@@ -118,10 +118,34 @@ impl PolymarketPublicHttp {
     }
 
     pub(crate) async fn refresh_token_index(&self) -> Result<()> {
-        let outcomes = self
+        let mut outcomes = self
             .gamma
             .discover_outcomes(self.config.max_markets)
             .await?;
+
+        // Same supplemental-fetch as `discover_mapping`: pull pinned
+        // condition_ids (set by the engine from persisted metadata) so
+        // user-added markets keep streaming after restart.
+        if !self.config.pinned_condition_ids.is_empty() {
+            let already: std::collections::HashSet<&str> =
+                outcomes.iter().map(|o| o.condition_id.0.as_str()).collect();
+            let missing: Vec<String> = self
+                .config
+                .pinned_condition_ids
+                .iter()
+                .filter(|id| !already.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                match self.gamma.fetch_by_condition_ids(&missing).await {
+                    Ok(extra) => outcomes.extend(extra),
+                    Err(err) => {
+                        warn!(?err, "polymarket: pinned condition_ids fetch failed")
+                    }
+                }
+            }
+        }
+
         let mut guard = self.token_index.write();
         guard.clear();
         for outcome in &outcomes {
@@ -141,12 +165,25 @@ impl PolymarketPublicHttp {
     }
 
     /// Snapshot of the `asset_id → Instrument` map rebuilt from the
-    /// current [`token_index`]. Used by the WS streamer to resolve the
-    /// asset ids that Polymarket echoes on every frame.
+    /// current [`token_index`], filtered to the config's allow-list. Used
+    /// by the WS streamer to decide which assets to subscribe to and to
+    /// resolve asset ids back to instruments on every frame.
+    ///
+    /// A missing (or empty) allow-list returns an empty map — we must not
+    /// silently stream every Polymarket market. This mirrors
+    /// [`target_instruments`] on the HTTP side.
     pub(crate) fn asset_to_instrument_snapshot(&self) -> HashMap<String, Instrument> {
+        let Some(allow) = self.config.markets.as_deref() else {
+            return HashMap::new();
+        };
+        if allow.is_empty() {
+            return HashMap::new();
+        }
+        let allow: std::collections::HashSet<&Instrument> = allow.iter().collect();
         self.token_index
             .read()
             .iter()
+            .filter(|(instrument, _)| allow.contains(instrument))
             .map(|(instrument, token)| (token.clone(), instrument.clone()))
             .collect()
     }

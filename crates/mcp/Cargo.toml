@@ -14,6 +14,8 @@ workspace = true
 rengine-types.workspace = true
 rengine-core.workspace = true
 rengine-interfaces.workspace = true
+polymarket.workspace = true
+prediction-markets.workspace = true
 
 rmcp.workspace = true
 

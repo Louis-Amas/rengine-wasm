@@ -45,6 +45,23 @@ interface MarketMetadata {
   updated_at: string;
 }
 
+/// Shape returned by `/api/venues/{venue}/search` (proxies the Rust
+/// `PredictionOutcome`). Used only to surface markets that aren't yet in the
+/// engine's in-memory mapping — they show up as "discoverable, not enableable
+/// until you raise max_markets".
+interface RemoteOutcome {
+  condition_id: string;
+  token_id: string;
+  side: string;
+  instrument: string;
+  quote: string;
+  question: string;
+  outcome_label: string;
+  expiry: string | null;
+  resolution_source: string | null;
+  quote_volume_24h: number | string | null;
+}
+
 const MARKET_TYPE_ORDER: MarketType[] = ["perp", "spot", "prediction"];
 
 type SortKey =
@@ -163,6 +180,12 @@ function VenueMarkets({
   const [refreshing, setRefreshing] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("instrument");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  // Remote-search results from `/api/venues/{venue}/search` — only used on
+  // polymarket's prediction tab so users can find markets that aren't in the
+  // engine's startup mapping (capped by `max_markets`).
+  const [remoteResults, setRemoteResults] = useState<RemoteOutcome[]>([]);
+  const [remoteSearching, setRemoteSearching] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
 
   const fetchAll = useCallback(async () => {
     const [instrResp, enabledResp, metaResp] = await Promise.all([
@@ -235,6 +258,45 @@ function VenueMarkets({
       setSortDir("desc");
     }
   }, [marketTab]);
+
+  // Polymarket free-text search: debounce 300ms, only fires on the prediction
+  // tab when the venue is polymarket (the only venue with a `/search` route
+  // backed by Gamma's public-search endpoint).
+  useEffect(() => {
+    if (kind !== "polymarket" || marketTab !== "prediction") {
+      setRemoteResults([]);
+      setRemoteError(null);
+      return;
+    }
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setRemoteResults([]);
+      setRemoteError(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const handle = setTimeout(async () => {
+      setRemoteSearching(true);
+      setRemoteError(null);
+      try {
+        const url = `/api/venues/${encodeURIComponent(venue)}/search?q=${encodeURIComponent(trimmed)}&limit=50`;
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (!resp.ok) throw new Error(`search ${resp.status}`);
+        const rows = (await resp.json()) as RemoteOutcome[];
+        setRemoteResults(rows);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return;
+        setRemoteError(String(err));
+        setRemoteResults([]);
+      } finally {
+        setRemoteSearching(false);
+      }
+    }, 300);
+    return () => {
+      ctrl.abort();
+      clearTimeout(handle);
+    };
+  }, [query, venue, kind, marketTab]);
 
   const filtered = useMemo(() => {
     if (!instruments || !marketTab) return [];
@@ -436,6 +498,18 @@ function VenueMarkets({
           sortKey={sortKey}
           sortDir={sortDir}
           onSort={onSort}
+          remoteResults={remoteResults}
+          remoteSearching={remoteSearching}
+          remoteError={remoteError}
+          searchQuery={query}
+          venue={venue}
+          onAdded={() => {
+            // After server-side extend_and_enable succeeds the new
+            // markets land in the live mapping + enabled selection. Refetch
+            // both so the local grid renders them as enabled cards and the
+            // remote-only section drops them.
+            fetchAll().catch((err) => setSaveError(String(err)));
+          }}
         />
       ) : (
         <MarketsTable
@@ -540,6 +614,12 @@ function PredictionGrid({
   sortKey,
   sortDir,
   onSort,
+  remoteResults,
+  remoteSearching,
+  remoteError,
+  searchQuery,
+  venue,
+  onAdded,
 }: {
   entries: InstrumentEntry[];
   metadata: Map<string, MarketMetadata>;
@@ -549,19 +629,25 @@ function PredictionGrid({
   sortKey: SortKey;
   sortDir: "asc" | "desc";
   onSort: (k: SortKey) => void;
+  remoteResults: RemoteOutcome[];
+  remoteSearching: boolean;
+  remoteError: string | null;
+  searchQuery: string;
+  venue: string;
+  onAdded: () => void;
 }) {
   const groups = useMemo(
     () => groupPrediction(entries, metadata),
     [entries, metadata],
   );
 
-  if (groups.length === 0) {
-    return (
-      <div className="card-body text-center text-sm text-ink-muted">
-        no markets match
-      </div>
-    );
-  }
+  // Remote-only groups: condition ids returned by Polymarket's search that
+  // aren't already in our local mapping. Surfaced under a separate heading
+  // because they can't be enabled until `max_markets` is raised on the reader.
+  const remoteOnly = useMemo(
+    () => groupRemoteOutcomes(remoteResults, groups),
+    [remoteResults, groups],
+  );
 
   return (
     <div className="p-4">
@@ -571,17 +657,181 @@ function PredictionGrid({
         <SortChip label="expiry" active={sortKey === "expiry"} dir={sortDir} onClick={() => onSort("expiry")} />
         <span className="ml-auto">{groups.length} markets</span>
       </div>
-      <div className="grid max-h-[70vh] grid-cols-1 gap-3 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3">
-        {groups.map((g) => (
-          <PredictionCard
-            key={g.conditionId}
-            group={g}
-            enabled={enabled}
-            onToggle={onToggle}
-            onSetMany={onSetMany}
-          />
+      {groups.length === 0 && remoteOnly.length === 0 ? (
+        <div className="text-center text-sm text-ink-muted">
+          {remoteSearching ? "searching polymarket…" : "no markets match"}
+        </div>
+      ) : (
+        <div className="grid max-h-[70vh] grid-cols-1 gap-3 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3">
+          {groups.map((g) => (
+            <PredictionCard
+              key={g.conditionId}
+              group={g}
+              enabled={enabled}
+              onToggle={onToggle}
+              onSetMany={onSetMany}
+            />
+          ))}
+        </div>
+      )}
+
+      {(searchQuery.trim().length >= 2 || remoteSearching) && (
+        <div className="mt-6 border-t border-edge pt-4">
+          <div className="mb-2 flex items-center justify-between text-[11px] text-ink-muted">
+            <span>
+              {remoteSearching ? "searching polymarket…" : "more from polymarket"}
+              {!remoteSearching && remoteOnly.length > 0 && (
+                <span className="ml-2 text-ink-dim">
+                  (not in mapping — click Add to extend the engine and enable)
+                </span>
+              )}
+            </span>
+            {remoteError && (
+              <span className="text-bear">search failed: {remoteError}</span>
+            )}
+          </div>
+          {remoteOnly.length === 0 && !remoteSearching ? (
+            <div className="text-center text-xs text-ink-dim">
+              no extra polymarket matches
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {remoteOnly.map((g) => (
+                <RemotePredictionCard
+                  key={g.conditionId}
+                  group={g}
+                  venue={venue}
+                  onAdded={onAdded}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface RemoteGroup {
+  conditionId: string;
+  question: string;
+  expiry: string | null;
+  volume24h: number | null;
+  outcomes: Array<{ label: string; side: "yes" | "no" | "other" }>;
+}
+
+function groupRemoteOutcomes(
+  remote: RemoteOutcome[],
+  localGroups: PredictionGroup[],
+): RemoteGroup[] {
+  const seen = new Set(localGroups.map((g) => g.conditionId.toLowerCase()));
+  const groups = new Map<string, RemoteGroup>();
+  for (const o of remote) {
+    const key = o.condition_id.toLowerCase();
+    if (seen.has(key)) continue;
+    const side: "yes" | "no" | "other" =
+      o.side === "Yes" ? "yes" : o.side === "No" ? "no" : "other";
+    const vol = toNumber(o.quote_volume_24h);
+    const existing = groups.get(key);
+    if (existing) {
+      existing.outcomes.push({ label: o.outcome_label, side });
+      if (vol !== null && (existing.volume24h === null || vol > existing.volume24h)) {
+        existing.volume24h = vol;
+      }
+    } else {
+      groups.set(key, {
+        conditionId: o.condition_id,
+        question: o.question || o.instrument,
+        expiry: o.expiry,
+        volume24h: vol,
+        outcomes: [{ label: o.outcome_label, side }],
+      });
+    }
+  }
+  for (const g of groups.values()) {
+    g.outcomes.sort((a, b) => sideRank(a.side) - sideRank(b.side));
+  }
+  return Array.from(groups.values()).sort(
+    (a, b) => (b.volume24h ?? 0) - (a.volume24h ?? 0),
+  );
+}
+
+function RemotePredictionCard({
+  group,
+  venue,
+  onAdded,
+}: {
+  group: RemoteGroup;
+  venue: string;
+  onAdded: () => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const add = async () => {
+    setAdding(true);
+    setError(null);
+    try {
+      const resp = await fetch(
+        `/api/venues/${encodeURIComponent(venue)}/discover_and_enable`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ condition_ids: [group.conditionId] }),
+        },
+      );
+      if (!resp.ok) {
+        const body = await resp.text();
+        throw new Error(`add ${resp.status}: ${body}`);
+      }
+      onAdded();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-dashed border-edge bg-bg-sunk/20 p-4">
+      <div className="flex items-start justify-between gap-3">
+        <p
+          className="text-sm font-medium leading-snug text-ink-high"
+          title={group.question}
+        >
+          {group.question}
+        </p>
+        <button
+          onClick={add}
+          disabled={adding}
+          className="shrink-0 rounded-md border border-brand-500 bg-brand-500/10 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-brand-500 hover:bg-brand-500 hover:text-white disabled:opacity-50"
+          title="extend the live engine mapping with this market and enable it for trading"
+        >
+          {adding ? "adding…" : "add"}
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-2 text-[11px]">
+        {group.outcomes.map((o, i) => (
+          <span
+            key={i}
+            className={clsx(
+              "rounded-full border px-2 py-0.5",
+              o.side === "yes"
+                ? "border-bull/40 text-bull"
+                : o.side === "no"
+                  ? "border-bear/40 text-bear"
+                  : "border-edge text-ink-muted",
+            )}
+          >
+            {o.label}
+          </span>
         ))}
       </div>
+      <div className="flex justify-between text-[11px] text-ink-dim">
+        <span>24h vol {fmtMoney(group.volume24h)}</span>
+        <span>{fmtExpiry(group.expiry)}</span>
+      </div>
+      {error && <div className="text-[11px] text-bear">{error}</div>}
     </div>
   );
 }

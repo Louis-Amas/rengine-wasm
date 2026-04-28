@@ -237,11 +237,8 @@ impl Config {
                             // Mock exchange publishes its markets over HTTP. If
                             // it isn't up yet we just log and skip; the
                             // adapter's WS pump will retry on its own schedule.
-                            mock_exchange_adapter::discover_mapping(
-                                &cfg.http_url,
-                                venue.clone(),
-                            )
-                            .await
+                            mock_exchange_adapter::discover_mapping(&cfg.http_url, venue.clone())
+                                .await
                         }
                         ReaderExchangeConfig::Polymarket(cfg) => {
                             // Gamma serves the catalogue over HTTP. The

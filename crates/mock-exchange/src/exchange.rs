@@ -719,7 +719,7 @@ impl Exchange {
         &mut self,
         market: &Market,
         bids: &[BookLevel],
-        asks: &[BookLevel]
+        asks: &[BookLevel],
     ) -> Result<()> {
         self.with_suppressed_book_events(market, |exchange| {
             exchange.top_up_replay_balances(market);
@@ -783,10 +783,11 @@ impl Exchange {
                 .state
                 .engine
                 .available_liquidity_until_price(market, side, price);
-            let other_book_liquidity = exchange
-                .state
-                .engine
-                .available_liquidity_until_price(market, reversed_side, price);
+            let other_book_liquidity =
+                exchange
+                    .state
+                    .engine
+                    .available_liquidity_until_price(market, reversed_side, price);
 
             exchange.top_up_replay_balances(market);
 

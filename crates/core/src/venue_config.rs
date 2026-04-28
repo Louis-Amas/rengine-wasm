@@ -4,7 +4,7 @@ use rengine_db::DuckDb;
 use rengine_interfaces::db::{MarketMetadataRepository, MarketSelectionRepository};
 use rengine_types::{
     db::{MarketMetadataDb, MarketSelectionDb},
-    Instrument, InstrumentDetails, Mapping, Venue,
+    Instrument, InstrumentDetails, Mapping, MappingInner, Venue,
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
@@ -25,6 +25,23 @@ pub enum VenueCommand {
     RefreshMarketMetadata {
         venue: Venue,
         resp: oneshot::Sender<Result<usize>>,
+    },
+    /// Extend `venue`'s mapping with extra instruments at runtime, persist
+    /// the metadata rows, append to the persisted enabled-market selection,
+    /// and respawn the venue's public reader so it picks up the new
+    /// subscriptions. Used when the user picks a Polymarket market from
+    /// `/venues/polymarket/search` results that wasn't in the startup
+    /// catalogue (capped by `max_markets`).
+    ///
+    /// The `mapping_fragment` is merged atomically via [`Mapping::extend`]
+    /// so reads on the trading hot path see either the old or new mapping
+    /// without locks.
+    ExtendAndEnable {
+        venue: Venue,
+        mapping_fragment: MappingInner,
+        metadata: Vec<MarketMetadataDb>,
+        markets_to_enable: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -146,6 +163,35 @@ impl VenueConfigurator {
         instrument: Instrument,
     ) -> Result<Option<MarketMetadataDb>> {
         self.db.get_market_metadata(venue, instrument).await
+    }
+
+    /// Extend the live mapping for `venue` with extra instruments and add
+    /// them to the persisted enabled-market list in one shot. Used when a
+    /// user picks a market from a search result that the startup catalogue
+    /// didn't materialise (because `max_markets` was below it in the
+    /// volume-sorted Gamma list).
+    ///
+    /// The engine handles this on the crank, so the mapping update + DB
+    /// writes + reader restart all happen serialised against trading
+    /// activity for the venue. Returns once the new reader is up.
+    pub async fn extend_and_enable(
+        &self,
+        venue: Venue,
+        mapping_fragment: MappingInner,
+        metadata: Vec<MarketMetadataDb>,
+        markets_to_enable: Vec<MarketSelectionDb>,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::ExtendAndEnable {
+                venue,
+                mapping_fragment,
+                metadata,
+                markets_to_enable,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow!("engine venue-command channel closed"))?;
+        resp_rx.await?
     }
 
     /// Synchronously ask the engine to refresh metadata for `venue` right

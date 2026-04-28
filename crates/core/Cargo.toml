@@ -23,6 +23,7 @@ binance-perp.workspace = true
 binance-spot.workspace = true
 mock-exchange-adapter.workspace = true
 polymarket.workspace = true
+prediction-markets.workspace = true
 evm.workspace = true
 evm-types.workspace = true
 
@@ -34,6 +35,7 @@ futures.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
