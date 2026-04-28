@@ -1,6 +1,6 @@
-//! End-to-end integration test for the DuckDB -> ClickHouse offload pipeline.
+//! End-to-end integration test for the `DuckDB` -> `ClickHouse` offload pipeline.
 //!
-//! Runs against the real ClickHouse service from the repo's `docker-compose.yml`
+//! Runs against the real `ClickHouse` service from the repo's `docker-compose.yml`
 //! (host `localhost:8123`, db `rengine`, user `user`, password `password`).
 //!
 //! Bring it up with:
@@ -13,8 +13,8 @@
 //!
 //! The test spins up an in-process `mock-exchange`, drives two matching orders
 //! through its HTTP API, converts the resulting trades into `Record::Trade`, pushes
-//! them into the `Db`'s DuckDB analytic queue, then asserts that the queue drains
-//! and the rows appear in ClickHouse's `trade` table.
+//! them into the `Db`'s `DuckDB` analytic queue, then asserts that the queue drains
+//! and the rows appear in `ClickHouse`'s `trade` table.
 //!
 //! Gated behind `#[ignore]` so it never runs in a plain `cargo test` without Docker.
 

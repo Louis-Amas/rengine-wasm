@@ -1,4 +1,4 @@
-//! Full e2e: Rust source → wasm-builder → rengine HTTP API → MockExchange.
+//! Full e2e: Rust source → wasm-builder → rengine HTTP API → `MockExchange`.
 //!
 //! Every layer the operator's UI exercises runs for real:
 //!

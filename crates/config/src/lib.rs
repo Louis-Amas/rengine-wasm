@@ -6,6 +6,7 @@ use binance_perp::{
 use binance_spot::{
     public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
 };
+use futures::future::join_all;
 use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
 use polymarket::{PolymarketPrivateConfig, PolymarketPublicConfig};
 use rengine_types::{
@@ -255,7 +256,7 @@ impl Config {
                 }
             });
 
-        for (venue, discovered) in futures::future::join_all(discoveries).await {
+        for (venue, discovered) in join_all(discoveries).await {
             match discovered {
                 Ok(fragment) => self.mappings.merge(fragment),
                 Err(err) => {
@@ -518,20 +519,21 @@ mod test {
     use binance_perp::BinancePerpPublicConfig;
     use binance_spot::BinanceSpotPublicConfig;
     use hyperliquid::hyperliquid::{
-        HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig,
+        HyperLiquidAccountExecutionConfig, HyperLiquidPrivateConfig, HyperLiquidPublicConfig,
+        MarketConfig,
     };
     use rengine_types::{
         db::MarketSelectionDb, Account, Instrument, InstrumentDetails, MappingInner, MarketType,
         Symbol, Venue,
     };
-    use std::{collections::HashMap, str::FromStr, time::Duration};
+    use std::{collections::HashMap, path::Path, str::FromStr, time::Duration};
 
     #[test]
     fn parse_repo_mock_toml() {
         // Regression: the on-disk `config/mock.toml` must stay in sync with
         // the `Config` schema so `RENGINE_CONFIG=config/mock.toml` keeps
         // working out of the box.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("config/mock.toml");
         let config = Config::config_from_file(&path)
@@ -760,26 +762,25 @@ markets = ["BTC/USDC-spot", "BTC/USDC-perp", "ETH/USDC-perp"]
             market_type: MarketType::Spot,
         };
 
-        let reader =
-            ReaderExchangeConfig::Hyperliquid(hyperliquid::hyperliquid::HyperLiquidPublicConfig {
-                markets: vec![
-                    MarketConfig {
-                        symbol: "eth".into(),
-                        market_type: MarketType::Perp,
-                    },
-                    MarketConfig {
-                        symbol: "usdc".into(),
-                        market_type: MarketType::Perp,
-                    },
-                ],
-                hip3_dexes: Vec::new(),
-                public_exchange_polling_config: Default::default(),
-            });
+        let reader = ReaderExchangeConfig::Hyperliquid(HyperLiquidPublicConfig {
+            markets: vec![
+                MarketConfig {
+                    symbol: "eth".into(),
+                    market_type: MarketType::Perp,
+                },
+                MarketConfig {
+                    symbol: "usdc".into(),
+                    market_type: MarketType::Perp,
+                },
+            ],
+            hip3_dexes: Vec::new(),
+            public_exchange_polling_config: Default::default(),
+        });
 
         let writer = ExchangeConfig::Hyperliquid(HyperLiquidPrivateConfig {
             max_response_duration: Duration::from_secs(1),
             account_address: address!("0x0000000000000000000000000000000000000000"),
-            trading_account: hyperliquid::hyperliquid::HyperLiquidAccountExecutionConfig {
+            trading_account: HyperLiquidAccountExecutionConfig {
                 signer: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
                     .parse()
                     .unwrap(),

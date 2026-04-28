@@ -206,6 +206,7 @@ impl BinanceSpotPublic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     #[ignore]
@@ -258,7 +259,7 @@ mod tests {
     #[ignore]
     async fn test_book_ticker_stream() {
         let venue: Venue = "binance-spot".into();
-        let (changes_tx, _changes_rx) = tokio::sync::mpsc::channel(100);
+        let (changes_tx, _changes_rx) = mpsc::channel(100);
         let mapping = Mapping::default();
         let (md, mut receivers) = MarketDataRegistry::new();
 
@@ -301,7 +302,7 @@ mod tests {
         use rengine_types::MappingInner;
 
         let venue: Venue = "binance-spot".into();
-        let (changes_tx, mut changes_rx) = tokio::sync::mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::channel(100);
 
         let toml_str = r#"
 [instrument_mapping."binance-spot".BTCUSDT]

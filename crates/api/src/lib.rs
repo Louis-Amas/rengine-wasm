@@ -1114,7 +1114,7 @@ async fn polymarket_search(
 ///
 /// Restart-survival is handled by the engine: at next boot the
 /// reconciliation pass reads the freshly-persisted `market_metadata`
-/// rows, extracts the condition_ids, and pins them into the polymarket
+/// rows, extracts the `condition_ids`, and pins them into the polymarket
 /// reader's config so they re-enter the mapping automatically.
 #[derive(Debug, Deserialize)]
 struct DiscoverAndEnableBody {

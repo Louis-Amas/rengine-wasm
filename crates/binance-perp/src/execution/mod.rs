@@ -289,14 +289,16 @@ mod tests {
     use rengine_types::{Side, TimeInForce};
     use rengine_utils::init_logging;
     use rust_decimal_macros::dec;
+    use std::env;
+    use tokio::time::sleep;
 
     #[tokio::test]
     #[ignore]
     async fn test_binance_perp_cancel() {
         init_logging();
 
-        let api_key = std::env::var("BINANCE_PERP_API_KEY").unwrap_or_default();
-        let secret_key = std::env::var("BINANCE_PERP_SECRET_KEY").unwrap_or_default();
+        let api_key = env::var("BINANCE_PERP_API_KEY").unwrap_or_default();
+        let secret_key = env::var("BINANCE_PERP_SECRET_KEY").unwrap_or_default();
         let (changes_tx, _) = mpsc::channel(100);
         let executor = BinancePerpExecutor::new(api_key, secret_key, changes_tx).unwrap();
 
@@ -318,7 +320,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        sleep(Duration::from_secs(5)).await;
 
         executor
             .cancel_orders(vec![(
@@ -328,6 +330,6 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        sleep(Duration::from_secs(5)).await;
     }
 }

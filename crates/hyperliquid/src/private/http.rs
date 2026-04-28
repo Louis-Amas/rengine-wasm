@@ -136,7 +136,7 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                     };
 
                     let key = BalanceKey {
-                        symbol: symbol.clone(),
+                        symbol,
                         account: self.account.clone(),
                     };
                     Some((key, balance.total - balance.hold))

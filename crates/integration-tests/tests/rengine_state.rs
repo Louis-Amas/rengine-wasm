@@ -335,7 +335,7 @@ async fn engine_state_reflects_perp_position_from_adapter() -> Result<()> {
     Ok(())
 }
 
-/// Poll a `TradesRepository` until `predicate` is true or we time out. DuckDB
+/// Poll a `TradesRepository` until `predicate` is true or we time out. `DuckDB`
 /// writes are spawned off the engine's crank loop, so asserts need to wait for
 /// the write to commit instead of reading synchronously.
 async fn wait_for_db<F, Fut>(label: &str, timeout: Duration, mut predicate: F) -> Result<()>
@@ -442,7 +442,7 @@ async fn duckdb_persists_spot_trade_and_exposure_after_fill() -> Result<()> {
     let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
     let eth_usdc = exposures
         .iter()
-        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .find(|e| e.base == "BTC" && e.quote == "USD")
         .expect("BTC/USD exposure recorded");
     assert_eq!(eth_usdc.base_exposure, dec!(0.4), "+0.4 BTC");
     assert_eq!(
@@ -544,7 +544,7 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
     let exposures = harness.duckdb.load_exposures(spot_account).await?;
     let combined = exposures
         .iter()
-        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .find(|e| e.base == "BTC" && e.quote == "USD")
         .expect("BTC/USD exposure recorded");
     assert_eq!(combined.base_exposure, dec!(0.5), "0.2 + 0.3");
     assert_eq!(combined.quote_exposure, dec!(-15_000), "-6_000 + -9_000");
@@ -555,7 +555,7 @@ async fn duckdb_exposure_accumulates_across_multiple_fills() -> Result<()> {
 
 /// Stress test: drive 100 *mixed* fills (buys at the ask, sells at the bid)
 /// with varying sizes through the adapter. Verifies every row lands in
-/// DuckDB and the cumulative exposure matches the sum computed in-test.
+/// `DuckDB` and the cumulative exposure matches the sum computed in-test.
 ///
 /// Serialized on purpose (one fill at a time, each awaited). Parallel posts
 /// race trade-id assignment on the mock in ways that have nothing to do with
@@ -611,7 +611,11 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
     let plan: Vec<(Side, Decimal)> = (0..100)
         .map(|i: usize| {
             let size = dec!(0.01) + Decimal::from(i % 5) * dec!(0.001);
-            let side = if i % 3 == 0 { Side::Ask } else { Side::Bid };
+            let side = if i.is_multiple_of(3) {
+                Side::Ask
+            } else {
+                Side::Bid
+            };
             (side, size)
         })
         .collect();
@@ -692,7 +696,7 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
     let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
     let btc_usd = exposures
         .iter()
-        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .find(|e| e.base == "BTC" && e.quote == "USD")
         .expect("BTC/USD exposure recorded");
     assert_eq!(btc_usd.base_exposure, expected_base);
     assert_eq!(btc_usd.quote_exposure, expected_quote);
@@ -804,7 +808,7 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
     let exposures = harness.duckdb.load_exposures(spot_account.clone()).await?;
     let btc_usd = exposures
         .iter()
-        .find(|e| e.base == Symbol::from("BTC") && e.quote == Symbol::from("USD"))
+        .find(|e| e.base == "BTC" && e.quote == "USD")
         .expect("BTC/USD exposure recorded");
     assert_eq!(btc_usd.base_exposure, expected_base);
     assert_eq!(btc_usd.quote_exposure, expected_quote);

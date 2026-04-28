@@ -82,9 +82,9 @@ impl GammaClient {
         Ok(out)
     }
 
-    /// Fetch a specific set of markets by condition_id and convert to
+    /// Fetch a specific set of markets by `condition_id` and convert to
     /// outcomes. Used by the runtime "add this market to the engine"
-    /// endpoint — the UI sends just the condition_ids it wants and we
+    /// endpoint — the UI sends just the `condition_ids` it wants and we
     /// pull fresh data from Gamma rather than trusting stale fields the
     /// browser carried around.
     pub async fn fetch_by_condition_ids(

@@ -473,7 +473,7 @@ mod tests {
         assert!(after_dup.is_empty());
     }
 
-    /// An initial_cex_balance row for (account, symbol) is subtracted from the
+    /// An `initial_cex_balance` row for (account, symbol) is subtracted from the
     /// trade-driven exposure seed, so a manual deposit doesn't show up as
     /// strategy exposure.
     #[tokio::test]

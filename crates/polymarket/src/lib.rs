@@ -26,6 +26,7 @@ use prediction_markets::mapping_and_metadata_from_outcomes;
 pub use private::PolymarketPrivate;
 pub use public::PolymarketPublic;
 use rengine_types::{db::MarketMetadataDb, MappingInner, Venue};
+use std::collections::HashSet;
 
 /// Fetch every active Polymarket market from the Gamma API and convert it
 /// into a [`MappingInner`] fragment + the matching metadata rows. Called by
@@ -47,8 +48,7 @@ pub async fn discover_mapping(
     // engine restart. Dedupe against the top-N fetch (a pinned id might
     // already be in there if it's high-volume now).
     if !cfg.pinned_condition_ids.is_empty() {
-        let already: std::collections::HashSet<&str> =
-            outcomes.iter().map(|o| o.condition_id.0.as_str()).collect();
+        let already: HashSet<&str> = outcomes.iter().map(|o| o.condition_id.0.as_str()).collect();
         let missing: Vec<String> = cfg
             .pinned_condition_ids
             .iter()

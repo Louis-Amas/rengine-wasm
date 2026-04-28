@@ -558,7 +558,11 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_ws_streams_book() {
-        use crate::{config::PolymarketPublicConfig, gamma::GammaClient, public::PolymarketPublic};
+        use crate::{
+            config::{PolymarketPublicConfig, DEFAULT_GAMMA_BASE_URL},
+            gamma::GammaClient,
+            public::PolymarketPublic,
+        };
         use rengine_non_wasm_types::MarketDataRegistry;
         use std::time::Duration;
         use tokio::{sync::mpsc, time::timeout};
@@ -570,7 +574,7 @@ mod tests {
         // The WS subscription respects the config allow-list, so first
         // discover a handful of live outcomes via Gamma and pin them as
         // `markets`. Cap small so we don't hammer the server.
-        let gamma = GammaClient::new(crate::config::DEFAULT_GAMMA_BASE_URL.into());
+        let gamma = GammaClient::new(DEFAULT_GAMMA_BASE_URL.into());
         let outcomes = gamma.discover_outcomes(25).await.expect("gamma discovery");
         let markets: Vec<_> = outcomes.iter().map(|o| o.instrument.clone()).collect();
         assert!(!markets.is_empty(), "gamma returned no outcomes");

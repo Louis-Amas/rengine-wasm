@@ -240,11 +240,8 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                 Ok(meta_and_ctxs) => {
                     let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
                     for (entry, ctx) in meta.universe.iter().zip(ctxs.iter()) {
-                        let base_volume = if ctx.mark_px > Decimal::ZERO {
-                            Some(ctx.day_ntl_vlm / ctx.mark_px)
-                        } else {
-                            None
-                        };
+                        let base_volume =
+                            (ctx.mark_px > Decimal::ZERO).then(|| ctx.day_ntl_vlm / ctx.mark_px);
                         let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
                         // Hyperliquid reports `openInterest` in base
                         // units (contracts). To keep the column
@@ -252,11 +249,8 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                         // publish the notional form (base × mark). The
                         // raw base-unit figure stays in `extra_json` for
                         // anything that wants it.
-                        let open_interest_usd = if ctx.mark_px > Decimal::ZERO {
-                            Some(ctx.open_interest * ctx.mark_px)
-                        } else {
-                            None
-                        };
+                        let open_interest_usd =
+                            (ctx.mark_px > Decimal::ZERO).then(|| ctx.open_interest * ctx.mark_px);
                         let extra = serde_json::json!({
                             "mark_px": ctx.mark_px,
                             "oracle_px": ctx.oracle_px,
@@ -295,17 +289,11 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             Ok(meta_and_ctxs) => {
                 let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
                 for (entry, ctx) in meta.universe.iter().zip(ctxs.iter()) {
-                    let base_volume = if ctx.mark_px > Decimal::ZERO {
-                        Some(ctx.day_ntl_vlm / ctx.mark_px)
-                    } else {
-                        None
-                    };
-                    let market_cap =
-                        if ctx.circulating_supply > Decimal::ZERO && ctx.mark_px > Decimal::ZERO {
-                            Some(ctx.circulating_supply * ctx.mark_px)
-                        } else {
-                            None
-                        };
+                    let base_volume =
+                        (ctx.mark_px > Decimal::ZERO).then(|| ctx.day_ntl_vlm / ctx.mark_px);
+                    let market_cap = (ctx.circulating_supply > Decimal::ZERO
+                        && ctx.mark_px > Decimal::ZERO)
+                        .then(|| ctx.circulating_supply * ctx.mark_px);
                     let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
                     // Market cap lives in `extra_json` only — it's not
                     // a liquidity/depth figure.

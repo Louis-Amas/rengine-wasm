@@ -14,6 +14,7 @@ use evm::{executor::EvmExecutor, EvmReaderHandler};
 use futures::{future::join_all, FutureExt};
 use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
 use parking_lot::RwLock;
+use polymarket::gamma::GammaClient;
 use rengine_config::{
     Config, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig, ReaderExchangeConfig, ReaderKind,
 };
@@ -26,12 +27,13 @@ use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
-        BalanceDb, ExposureDb, IndicatorDb, MarketSelectionDb, PositionDb, PublicTradeDb, Record,
-        StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
+        BalanceDb, ExposureDb, IndicatorDb, MarketMetadataDb, MarketSelectionDb, PositionDb,
+        PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionRequest, ExecutionResult, Instrument, Mapping, OpenOrder, OrderBook, OrderbookResults,
-    PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
+    ExecutionRequest, ExecutionResult, Instrument, Mapping, MappingInner, MarketType, OpenOrder,
+    OrderBook, OrderbookResults, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate,
+    Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -40,6 +42,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use tokio::sync::broadcast;
 use tokio::{
     sync::{
         mpsc::{channel, unbounded_channel, Receiver, UnboundedReceiver, UnboundedSender},
@@ -54,9 +58,9 @@ use tracing::{error, info, warn};
 /// Best-effort extract of the `MarketType` encoded in an instrument key like
 /// `BTC/USDC-spot` or `ETH/USDC-perp`. Returns `None` if the key has no
 /// recognizable suffix.
-fn parse_market_type_from_instrument(instrument: &str) -> Option<rengine_types::MarketType> {
+fn parse_market_type_from_instrument(instrument: &str) -> Option<MarketType> {
     let suffix = instrument.rsplit('-').next()?;
-    suffix.parse::<rengine_types::MarketType>().ok()
+    suffix.parse::<MarketType>().ok()
 }
 
 pub type EvmReaders = Arc<HashMap<Venue, EvmReaderHandler>>;
@@ -117,7 +121,7 @@ impl Engine {
     #[cfg(test)]
     pub async fn new_test() -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let config = Config::default();
-        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (events_tx, _) = broadcast::channel(16);
         Self::new(config, events_tx).await
     }
     async fn setup_evm_executors(
@@ -425,7 +429,7 @@ impl Engine {
                 .markets
                 .first()
                 .and_then(|k| parse_market_type_from_instrument(k.as_str()))
-                .unwrap_or(rengine_types::MarketType::Spot);
+                .unwrap_or(MarketType::Spot);
             vec![SubscriptionSpec {
                 account: Account {
                     venue: venue.clone(),
@@ -550,7 +554,7 @@ impl Engine {
     /// Restart-survival: the metadata rows persisted in step 2 carry the
     /// market's `condition_id` in `extra_json`. On engine startup, the
     /// reconciliation pass in [`Engine::new`] reads those rows back per
-    /// polymarket reader and feeds the condition_ids into the reader's
+    /// polymarket reader and feeds the `condition_ids` into the reader's
     /// `pinned_condition_ids`, so `discover_mapping` and the public
     /// reader's token-index refresh both pull them in alongside the top-N
     /// by volume. The persisted enabled row therefore stays valid across
@@ -558,8 +562,8 @@ impl Engine {
     pub async fn extend_mapping_and_enable(
         &mut self,
         venue: Venue,
-        mapping_fragment: rengine_types::MappingInner,
-        metadata: Vec<rengine_types::db::MarketMetadataDb>,
+        mapping_fragment: MappingInner,
+        metadata: Vec<MarketMetadataDb>,
         markets_to_enable: Vec<MarketSelectionDb>,
     ) -> Result<()> {
         // 1. Atomic mapping swap. Other readers (different venues) keep
@@ -577,7 +581,7 @@ impl Engine {
         // 3. Union the new markets with whatever the venue already has
         // enabled, dedupe, and persist.
         let mut existing = self.db.duckdb.list_markets(venue.clone()).await?;
-        let mut seen: std::collections::HashSet<(Instrument, rengine_types::MarketType)> = existing
+        let mut seen: HashSet<(Instrument, MarketType)> = existing
             .iter()
             .map(|r| (r.instrument.clone(), r.market_type))
             .collect();
@@ -840,7 +844,7 @@ impl Engine {
         // prevent the engine from booting; the user will just see the
         // pinned markets disappear from the mapping until the next refresh
         // succeeds.
-        for (venue, reader_cfg) in config.readers.iter_mut() {
+        for (venue, reader_cfg) in &mut config.readers {
             let ReaderExchangeConfig::Polymarket(poly_cfg) = reader_cfg else {
                 continue;
             };
@@ -870,7 +874,7 @@ impl Engine {
             // fragment is already in `config.mappings` from config-loader
             // discovery, so we use `fetch_by_condition_ids` (cheap, ~1
             // request per 100 ids) instead of re-running `discover_mapping`.
-            let client = polymarket::gamma::GammaClient::new(poly_cfg.gamma_base_url.clone());
+            let client = GammaClient::new(poly_cfg.gamma_base_url.clone());
             match client.fetch_by_condition_ids(&pinned).await {
                 Ok(outcomes) if !outcomes.is_empty() => {
                     let (fragment, _meta) = prediction_markets::mapping_and_metadata_from_outcomes(

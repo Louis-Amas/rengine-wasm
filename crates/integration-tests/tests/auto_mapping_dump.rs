@@ -58,7 +58,7 @@ async fn dump_hyperliquid_discovery() -> Result<()> {
     }
 
     println!("\n--- Spot pairs containing 'eth' ---");
-    for (native, details) in spot.iter() {
+    for (native, details) in &spot {
         if details.base.as_str().contains("eth") || details.quote.as_str().contains("eth") {
             println!(
                 "  {:<20} -> base={:<10} quote={:<8} id={:?}",

@@ -170,7 +170,7 @@ struct FilterByVenueInstrument {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DiscoverAndEnableParams {
-    /// Polymarket condition_ids (the 0x-prefixed bytes32 from
+    /// Polymarket `condition_ids` (the 0x-prefixed bytes32 from
     /// `search_polymarket_markets` results) to add to the engine and
     /// enable for trading. All markets are added on the same call.
     condition_ids: Vec<String>,
@@ -1696,12 +1696,12 @@ impl McpState {
         let (fragment, metadata) =
             prediction_markets::mapping_and_metadata_from_outcomes(venue.clone(), &outcomes);
         let added = outcomes.len();
-        let markets_to_enable: Vec<rengine_types::db::MarketSelectionDb> = outcomes
+        let markets_to_enable: Vec<MarketSelectionDb> = outcomes
             .iter()
-            .map(|o| rengine_types::db::MarketSelectionDb {
+            .map(|o| MarketSelectionDb {
                 venue: venue.clone(),
                 instrument: o.instrument.clone(),
-                market_type: rengine_types::MarketType::Prediction,
+                market_type: MarketType::Prediction,
             })
             .collect();
         self.venue_configurator

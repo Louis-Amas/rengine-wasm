@@ -31,7 +31,7 @@ pub(super) const CREATE_SQL: &str = r#"
     );
 "#;
 
-/// Round to the column scale (2dp) and stringify. DuckDB parses the TEXT
+/// Round to the column scale (2dp) and stringify. `DuckDB` parses the TEXT
 /// into `DECIMAL(28, 2)`; anything deeper than 2 decimals would be
 /// rejected with a narrow-scale conversion error.
 fn decimal_as_text(d: Option<Decimal>) -> Option<String> {

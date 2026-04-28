@@ -261,7 +261,7 @@ impl MappingInner {
 /// Cloning a `Mapping` shares the same underlying `ArcSwap`, so an update
 /// performed via [`Mapping::extend`] becomes visible to every clone. This is
 /// the property that lets the engine push new instruments to readers /
-/// VenueConfigurator handles already in flight without restarting them.
+/// `VenueConfigurator` handles already in flight without restarting them.
 #[derive(Clone, Debug, Default)]
 pub struct Mapping {
     inner: Arc<ArcSwap<MappingInner>>,

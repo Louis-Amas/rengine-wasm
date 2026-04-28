@@ -200,6 +200,7 @@ impl BinancePerpPublic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{sync::mpsc, time::timeout};
 
     #[tokio::test]
     #[ignore]
@@ -263,7 +264,7 @@ mod tests {
         use rengine_types::MappingInner;
 
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, mut changes_rx) = tokio::sync::mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::channel(100);
 
         let toml_str = r#"
 [instrument_mapping."binance-perp".BTCUSDT]
@@ -288,9 +289,7 @@ marketType = "perp"
 
         // Drain actions and check we got an OI indicator
         let mut found = false;
-        while let Ok(action) =
-            tokio::time::timeout(Duration::from_millis(200), changes_rx.recv()).await
-        {
+        while let Ok(action) = timeout(Duration::from_millis(200), changes_rx.recv()).await {
             let Some(actions) = action else { break };
             for act in actions {
                 if let rengine_types::Action::SetIndicator(key, val) = act {
@@ -329,7 +328,7 @@ marketType = "perp"
     #[ignore]
     async fn test_book_ticker_stream() {
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, _changes_rx) = tokio::sync::mpsc::channel(100);
+        let (changes_tx, _changes_rx) = mpsc::channel(100);
         let mapping = Mapping::default();
         let (md, mut receivers) = MarketDataRegistry::new();
 
@@ -343,16 +342,15 @@ marketType = "perp"
         .await;
 
         // Wait for registration
-        let (key, mut receiver) =
-            tokio::time::timeout(Duration::from_secs(10), receivers.top_rx.recv())
-                .await
-                .expect("timeout waiting for registration")
-                .expect("register_rx closed");
+        let (key, mut receiver) = timeout(Duration::from_secs(10), receivers.top_rx.recv())
+            .await
+            .expect("timeout waiting for registration")
+            .expect("register_rx closed");
 
         println!("Registered key: {:?}", key);
 
         // Wait for update
-        tokio::time::timeout(Duration::from_secs(10), receiver.changed())
+        timeout(Duration::from_secs(10), receiver.changed())
             .await
             .expect("timeout waiting for update")
             .expect("receiver closed");
@@ -372,7 +370,7 @@ marketType = "perp"
         use rengine_types::MappingInner;
 
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, mut changes_rx) = tokio::sync::mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::channel(100);
 
         let toml_str = r#"
 [instrument_mapping."binance-perp".BTCUSDT]
@@ -397,7 +395,7 @@ marketType = "perp"
         .await;
 
         // Wait for trade flow action
-        let action = tokio::time::timeout(Duration::from_secs(10), changes_rx.recv())
+        let action = timeout(Duration::from_secs(10), changes_rx.recv())
             .await
             .expect("timeout waiting for trade flow")
             .expect("changes_rx closed");

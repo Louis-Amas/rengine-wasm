@@ -12,7 +12,12 @@ use rengine_types::{
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -127,7 +132,7 @@ impl PolymarketPublicHttp {
         // condition_ids (set by the engine from persisted metadata) so
         // user-added markets keep streaming after restart.
         if !self.config.pinned_condition_ids.is_empty() {
-            let already: std::collections::HashSet<&str> =
+            let already: HashSet<&str> =
                 outcomes.iter().map(|o| o.condition_id.0.as_str()).collect();
             let missing: Vec<String> = self
                 .config
@@ -179,7 +184,7 @@ impl PolymarketPublicHttp {
         if allow.is_empty() {
             return HashMap::new();
         }
-        let allow: std::collections::HashSet<&Instrument> = allow.iter().collect();
+        let allow: HashSet<&Instrument> = allow.iter().collect();
         self.token_index
             .read()
             .iter()
