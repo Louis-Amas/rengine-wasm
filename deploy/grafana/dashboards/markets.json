@@ -22,7 +22,7 @@
   "panels": [
     {
       "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
-      "description": "One line per (venue, base/quote, market_type). The ClickHouse plugin pivots the `market` column into separate series.",
+      "description": "Top-of-book bid, ask, and mid for every (venue, base/quote, market_type). Three series per market — toggle off any of them in the legend.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -71,11 +71,11 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type) AS market, toFloat64((bid_price + ask_price) / 2) AS mid FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) ORDER BY received_at",
+          "rawSql": "SELECT time, series, value FROM (SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · bid') AS series, toFloat64(bid_price) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) UNION ALL SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · ask') AS series, toFloat64(ask_price) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) UNION ALL SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · mid') AS series, toFloat64((bid_price + ask_price) / 2) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type)) ORDER BY time",
           "refId": "A"
         }
       ],
-      "title": "Top-book mid price — all markets",
+      "title": "Top-of-book — bid / ask / mid (all markets)",
       "type": "timeseries"
     },
     {
