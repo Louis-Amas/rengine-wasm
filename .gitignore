@@ -1,6 +1,5 @@
 /target
 services/wasm-builder/target/
-config/config.toml
 .env
 /db
 strategies-wasm/
