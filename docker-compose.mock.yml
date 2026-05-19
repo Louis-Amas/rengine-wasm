@@ -164,6 +164,30 @@ services:
       - CLICKHOUSE_PASSWORD=password
     restart: unless-stopped
 
+  # Grafana on :9019 with auto-provisioned ClickHouse datasource and
+  # five dashboards (Markets, Trades, Indicators, Latencies, Counters)
+  # loaded from `deploy/grafana/`. Log in with admin / rengine
+  # (override via `GRAFANA_USER` / `GRAFANA_PASSWORD` env).
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      - "9019:3000"
+    environment:
+      - GF_INSTALL_PLUGINS=grafana-clickhouse-datasource
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-rengine}
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      clickhouse:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   wasm-cache:
   clickhouse_data:
+  grafana_data:
