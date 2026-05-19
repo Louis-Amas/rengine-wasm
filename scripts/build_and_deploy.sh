@@ -34,10 +34,14 @@ ARG2="${2:-}"
 BRANCH="${ARG1:-${BRANCH:-master}}"
 STACK="${ARG2:-${STACK:-mock}}"
 
-case "$STACK" in
-  obs|mock|prod|all) ;;
-  *) echo "unknown STACK '$STACK' — expected one of: obs, mock, prod, all" >&2; exit 2 ;;
-esac
+# Validate STACK — supports compound `obs+mock`, `obs+mock+prod`, etc.
+IFS=+ read -ra STACK_PARTS <<<"$STACK"
+for s in "${STACK_PARTS[@]}"; do
+  case "$s" in
+    obs|mock|prod|all) ;;
+    *) echo "unknown stack '$s' in STACK='${STACK}' — parts must be obs|mock|prod|all" >&2; exit 2 ;;
+  esac
+done
 
 echo "==> ${SSH_TARGET}: deploying stack=${STACK} from branch=${BRANCH}"
 
@@ -82,17 +86,15 @@ deploy_one() {
 
 # Always bring obs up first when it's part of the request, so app-stack
 # logs land in Loki from the moment those containers start.
-case "$STACK" in
-  obs)
-    deploy_one rengine-obs deploy/compose.observability.yml ;;
-  mock)
-    deploy_one rengine-mock deploy/compose.mock.yml ;;
-  prod)
-    deploy_one rengine      deploy/compose.prod.yml ;;
-  all)
-    deploy_one rengine-obs  deploy/compose.observability.yml
-    deploy_one rengine-mock deploy/compose.mock.yml
-    deploy_one rengine      deploy/compose.prod.yml
-    ;;
-esac
+IFS=+ read -ra STACK_PARTS <<<"$STACK"
+for s in "${STACK_PARTS[@]}"; do
+  case "$s" in
+    obs)  deploy_one rengine-obs  deploy/compose.observability.yml ;;
+    mock) deploy_one rengine-mock deploy/compose.mock.yml ;;
+    prod) deploy_one rengine      deploy/compose.prod.yml ;;
+    all)  deploy_one rengine-obs  deploy/compose.observability.yml
+          deploy_one rengine-mock deploy/compose.mock.yml
+          deploy_one rengine      deploy/compose.prod.yml ;;
+  esac
+done
 REMOTE
