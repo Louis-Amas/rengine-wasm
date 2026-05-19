@@ -54,6 +54,41 @@ once (Settings → Deploy keys → Add).
 
 ---
 
+## Running locally
+
+Same compose files work on your laptop — the scripts are just SSH
+wrappers. Each stack is its own project, all attached to the external
+`rengine-net` bridge.
+
+```sh
+# 1. Create the shared network once (idempotent).
+docker network create rengine-net 2>/dev/null || true
+
+# 2a. Just the mock stack (covers most strategy work — no obs).
+docker compose -p rengine-mock -f deploy/compose.mock.yml up -d --build
+# UIs at: http://localhost:9012 (mock UI), http://localhost:9015 (rengine UI)
+
+# 2b. Mock + Grafana/Loki/Promtail (recommended — get the dashboards).
+docker compose -p rengine-obs  -f deploy/compose.observability.yml up -d
+docker compose -p rengine-mock -f deploy/compose.mock.yml         up -d --build
+# Add: http://localhost:9019 (grafana, admin / rengine)
+
+# 2c. Mock + prod side by side (prod expects you've supplied
+#     `config/config.toml` and any keys/secrets it points to).
+docker compose -p rengine-obs  -f deploy/compose.observability.yml up -d
+docker compose -p rengine-mock -f deploy/compose.mock.yml         up -d --build
+docker compose -p rengine      -f deploy/compose.prod.yml         up -d --build
+# Prod UI at http://localhost:9025; mock + obs URLs as above.
+```
+
+Stop a stack: `docker compose -p <project> -f <file> down`
+(append `-v` to drop the project's volumes too).
+
+Tail logs for one service across the host:
+`docker compose -p rengine-mock -f deploy/compose.mock.yml logs -f trader`.
+
+---
+
 ## First-time setup (per host)
 
 ```sh
