@@ -93,7 +93,11 @@ services:
       - "9014:9521" # MCP
     volumes:
       - ../config:/config:ro
-      - ../db:/db
+      # Per-project named volume so the mock and prod traders don't
+      # fight for the same DuckDB lock — compose names this
+      # `rengine-mock_trader_db` (and `rengine_trader_db` in the prod
+      # stack), keeping them isolated on disk.
+      - trader_db:/db
     environment:
       - RUST_LOG=info
       - RENGINE_CONFIG=/config/mock.toml
@@ -193,3 +197,4 @@ networks:
 volumes:
   wasm-cache:
   clickhouse_data:
+  trader_db:

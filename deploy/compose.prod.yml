@@ -31,7 +31,10 @@ services:
       - "9024:9521" # MCP     (was 9014)
     volumes:
       - ../config:/config:ro
-      - ../db:/db
+      # Per-project named volume so the prod and mock traders don't
+      # fight for the same DuckDB lock — compose names this
+      # `rengine_trader_db`, isolated from `rengine-mock_trader_db`.
+      - trader_db:/db
     environment:
       - RUST_LOG=info
       - RENGINE_CONFIG=${RENGINE_CONFIG:-/config/config.toml}
@@ -107,3 +110,4 @@ networks:
 volumes:
   clickhouse_data:
   wasm-cache:
+  trader_db:
