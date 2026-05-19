@@ -25,6 +25,20 @@ pub(super) fn handle_add_multicall(
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
 
+pub(super) fn handle_update_multicall_config(
+    conn: &Connection,
+    venue: Venue,
+    name: MultiCallId,
+    config_toml: String,
+    resp: oneshot::Sender<Result<()>>,
+) {
+    let result = conn.execute(
+        "UPDATE multicall SET config_toml = ?1 WHERE venue = ?2 AND name = ?3;",
+        params![config_toml, venue.to_string(), name.to_string()],
+    );
+    let _ = resp.send(result.map(|_| ()).map_err(Into::into));
+}
+
 pub(super) fn handle_remove_multicall(
     conn: &Connection,
     venue: Venue,

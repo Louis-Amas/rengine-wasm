@@ -36,6 +36,10 @@ export interface MultiCallInfo {
   id: string;
   venue: string;
   source: string | null;
+  /// TOML config the multicall was last `init`-ed with. Empty string when the
+  /// operator hasn't set one yet. Surfaced in the editor as a `config.toml`
+  /// tab so it can be hot-reloaded without rebuilding the wasm.
+  config_toml?: string;
 }
 
 export interface EvmLogInfo {

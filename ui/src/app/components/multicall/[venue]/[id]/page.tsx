@@ -33,8 +33,10 @@ export default async function Page({
       id={id}
       venue={venue}
       initialSource={initialSource}
+      initialConfigToml={info?.config_toml ?? ""}
       testable={false}
       deployPath={`/api/components/evm/${encodeURIComponent(venue)}/multicalls/${encodeURIComponent(id)}/source`}
+      configPath={`/api/components/evm/${encodeURIComponent(venue)}/multicalls/${encodeURIComponent(id)}/config`}
     />
   );
 }

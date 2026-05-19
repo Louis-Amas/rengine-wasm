@@ -149,6 +149,7 @@ pub struct MultiCallInfo {
     pub venue: String,
     pub id: String,
     pub source: Option<String>,
+    pub config_toml: String,
 }
 
 /// Control-plane descriptor for a persisted EVM log reader.
@@ -331,6 +332,57 @@ impl EvmReaderHandler {
         Ok(())
     }
 
+    /// Hot-reload the per-instance TOML config of an existing multicall
+    /// without rebuilding its wasm. The persisted row keeps its wasm/source;
+    /// only the `config_toml` column is rewritten and the wasm is
+    /// re-instantiated so the new config takes effect on the next block tick.
+    pub async fn update_multicall_config(
+        &self,
+        id: MultiCallId,
+        config_toml: String,
+    ) -> Result<()> {
+        info!(%id, "updating multicall config");
+
+        // Pull the persisted row so we can re-instantiate from the existing
+        // wasm + new config. Going through the repo (instead of cloning out
+        // of the in-memory wrapper) keeps the DB as the source of truth.
+        let rows = self
+            .multicall_repo
+            .list_multicall(self.venue.clone())
+            .await?;
+        let row = rows
+            .into_iter()
+            .find(|m| m.name == id.to_string())
+            .ok_or_else(|| anyhow!("multicall {id} not found for venue {}", self.venue))?;
+
+        let mut guard = self.reader.wasm_runtime.write().await;
+        let multicall = guard.instantiate_multicall_reader(&row.wasm)?;
+        let state = guard.execute_multicall_reader_init(&multicall, &config_toml)?;
+        let config = guard.execute_multicall_reader_config(&multicall)?;
+        let calls = guard.execute_multicall_reader_requests(&multicall)?;
+        drop(guard);
+
+        let wrapper = MulticallReaderWrapper {
+            config,
+            calls,
+            reader: multicall,
+            last_triggerd_block: None,
+            state,
+        };
+
+        self.reader
+            .multicall_readers
+            .write()
+            .await
+            .insert(id.clone(), wrapper);
+
+        self.multicall_repo
+            .set_multicall_config(self.venue.clone(), id, &config_toml)
+            .await?;
+
+        Ok(())
+    }
+
     pub async fn add_log_reader(
         &self,
         id: String,
@@ -404,6 +456,7 @@ impl EvmReaderHandler {
                 venue: m.venue,
                 id: m.name,
                 source: m.source,
+                config_toml: m.config_toml,
             })
             .collect())
     }

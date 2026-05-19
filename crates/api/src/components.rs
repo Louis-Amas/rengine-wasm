@@ -415,6 +415,36 @@ pub(crate) async fn deploy_transformer_source(
     }
 }
 
+/// Hot-swap just the TOML config of a running multicall. Mirrors the
+/// transformer endpoint — the persisted wasm stays untouched and the
+/// existing instance is re-`init`ed with the new TOML.
+pub(crate) async fn update_multicall_config(
+    AxumState(state): AxumState<AppState>,
+    Path((venue, id)): Path<(String, String)>,
+    Json(payload): Json<ConfigPayload>,
+) -> impl IntoResponse {
+    let venue_key: Venue = venue.into();
+    let Some(reader) = state.evm_readers.get(&venue_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "evm reader not found" })),
+        );
+    };
+    match reader
+        .update_multicall_config(id.into(), payload.config_toml)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "success": false,
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
 pub(crate) async fn deploy_multicall_source(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,

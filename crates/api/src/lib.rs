@@ -1273,6 +1273,10 @@ pub fn build_router(state: AppState) -> Router {
             post(components::deploy_multicall_source),
         )
         .route(
+            "/components/evm/{venue}/multicalls/{id}/config",
+            post(components::update_multicall_config),
+        )
+        .route(
             "/components/evm/{venue}/logs",
             get(components::list_evm_logs),
         )

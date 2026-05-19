@@ -32,6 +32,14 @@ pub trait MultiCallRepository: Send + Sync {
     async fn add_multicall_reader(&self, multicall: MultiCallDb) -> Result<()>;
     async fn remove_multicall_reader(&self, venue: Venue, name: MultiCallId) -> Result<()>;
     async fn list_multicall(&self, venue: Venue) -> Result<Vec<MultiCallDb>>;
+    /// Partial update — only `config_toml` is rewritten so the persisted
+    /// wasm/source stay untouched during a hot reload.
+    async fn set_multicall_config(
+        &self,
+        venue: Venue,
+        name: MultiCallId,
+        config_toml: &str,
+    ) -> Result<()>;
 }
 
 #[async_trait::async_trait]

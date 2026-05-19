@@ -15,7 +15,10 @@ use self::{
         handle_upsert as handle_upsert_market_metadata,
     },
     market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
-    multicalls::{handle_add_multicall, handle_list_multicalls, handle_remove_multicall},
+    multicalls::{
+        handle_add_multicall, handle_list_multicalls, handle_remove_multicall,
+        handle_update_multicall_config,
+    },
     strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
     trades::{
         handle_add_trades, handle_delete_initial_cex_balance, handle_list_trades,
@@ -65,6 +68,12 @@ enum DuckDbMessage {
     RemoveMultiCall {
         venue: Venue,
         name: MultiCallId,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    UpdateMulticallConfig {
+        venue: Venue,
+        name: MultiCallId,
+        config_toml: String,
         resp: oneshot::Sender<Result<()>>,
     },
     ListMulticall {
@@ -313,6 +322,14 @@ fn dispatch_message(conn: &mut Connection, msg: DuckDbMessage) {
         }
         DuckDbMessage::RemoveMultiCall { venue, name, resp } => {
             handle_remove_multicall(conn, venue, name, resp);
+        }
+        DuckDbMessage::UpdateMulticallConfig {
+            venue,
+            name,
+            config_toml,
+            resp,
+        } => {
+            handle_update_multicall_config(conn, venue, name, config_toml, resp);
         }
         DuckDbMessage::ListMulticall { venue, resp } => {
             handle_list_multicalls(conn, venue, resp);
@@ -587,6 +604,22 @@ impl MultiCallRepository for DuckDb {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx.send(DuckDbMessage::ListMulticall {
             venue,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn set_multicall_config(
+        &self,
+        venue: Venue,
+        name: MultiCallId,
+        config_toml: &str,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpdateMulticallConfig {
+            venue,
+            name,
+            config_toml: config_toml.to_string(),
             resp: resp_tx,
         })?;
         resp_rx.await?
