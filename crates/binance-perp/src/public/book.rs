@@ -131,21 +131,22 @@ pub async fn run_book_tracker(
             }
         }
 
-        // Drop anything strictly older than the snapshot.
-        while let Some(front) = buffer.front() {
-            if front.last_update_id < s {
-                buffer.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        let first = match buffer.pop_front() {
-            Some(d) => d,
-            None => match diffs.recv().await {
+        // Skip diffs entirely older than the snapshot, pulling from the
+        // buffer first and then from the live channel. The WS stream often
+        // trails the REST snapshot by a handful of updates, so the bridging
+        // diff may still be queued behind stale ones.
+        let first = loop {
+            let candidate = match buffer.pop_front() {
                 Some(d) => d,
-                None => return Ok(()),
-            },
+                None => match diffs.recv().await {
+                    Some(d) => d,
+                    None => return Ok(()),
+                },
+            };
+            if candidate.last_update_id < s {
+                continue;
+            }
+            break candidate;
         };
 
         // Perp rule: U <= S <= u.
