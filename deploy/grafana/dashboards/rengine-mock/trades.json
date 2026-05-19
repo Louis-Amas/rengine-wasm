@@ -465,8 +465,8 @@
   "time": { "from": "now-24h", "to": "now" },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Trades",
-  "uid": "rengine-trades",
+  "title": "Trades (mock)",
+  "uid": "rengine-trades-mock",
   "version": 1,
   "weekStart": ""
 }

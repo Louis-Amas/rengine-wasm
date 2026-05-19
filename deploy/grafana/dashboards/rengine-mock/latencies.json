@@ -108,8 +108,8 @@
   "time": { "from": "now-1h", "to": "now" },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Latencies",
-  "uid": "rengine-latencies",
+  "title": "Latencies (mock)",
+  "uid": "rengine-latencies-mock",
   "version": 1,
   "weekStart": ""
 }

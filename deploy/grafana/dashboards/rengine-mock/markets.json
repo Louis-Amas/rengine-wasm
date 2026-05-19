@@ -187,8 +187,8 @@
   "time": { "from": "now-1h", "to": "now" },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Markets",
-  "uid": "rengine-markets",
+  "title": "Markets (mock)",
+  "uid": "rengine-markets-mock",
   "version": 1,
   "weekStart": ""
 }
