@@ -1,0 +1,109 @@
+# Production stack — connects to real venues (configured via
+# `config/config.toml`, which you supply). Designed to be deployable
+# side-by-side with `docker-compose.mock.yml` on a single host:
+#   - host ports sit in 9020-9029 so they don't collide with mock's
+#     9010-9019;
+#   - compose project name should be `rengine` (default for /opt/rengine)
+#     so promtail labels logs with `compose_project="rengine"` (the value
+#     the production Logs dashboard filters on);
+#   - clickhouse joins the shared `rengine-net` external network with
+#     alias `clickhouse-prod`, the name the observability Grafana's
+#     `ClickHouse (prod)` datasource resolves.
+#
+# Deploy via:
+#   docker network create rengine-net 2>/dev/null || true
+#   docker compose -p rengine -f deploy/compose.prod.yml up -d
+# Observability (grafana/loki/promtail) is in a separate compose file
+# — see `deploy/compose.observability.yml`.
+#
+# Build context is the repo root (one dir up from this compose file).
+# Volume mounts are relative to this compose file, so `../config`, etc.
+
+services:
+  trader:
+    image: rengine:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["/usr/local/bin/trader"]
+    ports:
+      - "9023:8080" # HTTP API (was 9013 — moved off mock's range)
+      - "9024:9521" # MCP     (was 9014)
+    volumes:
+      - ../config:/config:ro
+      - ../db:/db
+    environment:
+      - RUST_LOG=info
+      - RENGINE_CONFIG=${RENGINE_CONFIG:-/config/config.toml}
+    depends_on:
+      wasm-builder:
+        condition: service_started
+      clickhouse:
+        condition: service_started
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: ../ui
+      args:
+        NEXT_PUBLIC_AGENTIC_URL: http://localhost:9500/api
+    ports:
+      - "9025:3101" # was 9015
+    environment:
+      - RENGINE_API_URL=http://trader:8080
+      - AGENTIC_API_URL=${AGENTIC_API_URL:-http://host.docker.internal:9500}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - trader
+    restart: unless-stopped
+
+  wasm-builder:
+    build:
+      context: ..
+      dockerfile: services/wasm-builder/Dockerfile
+    ports:
+      - "9026:3001" # was 9016
+    environment:
+      - WASM_BUILDER_DEPS_DIR=/deps
+      - WASM_BUILDER_TARGET_DIR=/cache/target
+      - WASM_BUILDER_ADDR=0.0.0.0:3001
+      - RUST_LOG=wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    # `container_name` left unset — the auto-name `rengine-clickhouse-1`
+    # doesn't collide with mock's `rengine-mock-clickhouse-1` since the
+    # compose project prefixes differ.
+    ports:
+      - "9027:8123" # HTTP       (was 9017)
+      - "9028:9000" # native TCP (was 9018)
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      - CLICKHOUSE_DB=rengine
+      - CLICKHOUSE_USER=user
+      - CLICKHOUSE_PASSWORD=password
+    networks:
+      default: {}
+      rengine-net:
+        aliases:
+          - clickhouse-prod
+    restart: unless-stopped
+
+networks:
+  default: {}
+  rengine-net:
+    name: rengine-net
+    external: true
+
+volumes:
+  clickhouse_data:
+  wasm-cache:

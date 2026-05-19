@@ -23,7 +23,10 @@ set -euo pipefail
 
 SSH_TARGET="${SSH_TARGET:?set SSH_TARGET=user@host}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/rengine}"
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.mock.yml}"
+# Stack to bring up on first boot — `obs+mock` is the safe default
+# (observability + the seeded mock venue). Use `STACK=all` to also bring
+# prod up, or `STACK=obs` if you just want Grafana + Loki for now.
+STACK="${STACK:-obs+mock}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -39,7 +42,7 @@ ssh "$SSH_TARGET" \
   REMOTE_DIR="$REMOTE_DIR" \
   GIT_URL="$GIT_URL" \
   BRANCH="$BRANCH" \
-  COMPOSE_FILE="$COMPOSE_FILE" \
+  STACK="$STACK" \
   bash -s <<'REMOTE'
 set -euo pipefail
 
@@ -140,14 +143,39 @@ else
   rm -rf "$tmp"
 fi
 
-# --- 5. Build + start the stack -------------------------------------------
+# --- 5. Build + start the requested stacks --------------------------------
 cd "$REMOTE_DIR"
 export DOCKER_BUILDKIT=1
 export COMPOSE_DOCKER_CLI_BUILD=1
 
-echo "    building + starting (~15-20 min on first build)"
-"${DOCKER[@]}" compose -f "$COMPOSE_FILE" up -d --build
-"${DOCKER[@]}" compose -f "$COMPOSE_FILE" ps
+# Shared bridge network used by obs ↔ mock ↔ prod. Idempotent.
+"${DOCKER[@]}" network create rengine-net >/dev/null 2>&1 || true
+
+deploy_one() {
+  local project="$1" file="$2"
+  echo "    >>> ${project}: docker compose -f ${file} up -d --build"
+  "${DOCKER[@]}" compose -p "$project" -f "$file" up -d --build
+}
+
+echo "    building + starting stack='${STACK}' (~15-20 min on first build)"
+# Support compound forms with `+` so a single bootstrap brings up
+# multiple stacks. The expected combinations are `obs+mock` (default),
+# `obs+prod`, `obs+mock+prod`, plus the bare forms.
+IFS=+ read -ra STACKS <<<"$STACK"
+for s in "${STACKS[@]}"; do
+  case "$s" in
+    obs)  deploy_one rengine-obs  deploy/compose.observability.yml ;;
+    mock) deploy_one rengine-mock deploy/compose.mock.yml ;;
+    prod) deploy_one rengine      deploy/compose.prod.yml ;;
+    all)  deploy_one rengine-obs  deploy/compose.observability.yml
+          deploy_one rengine-mock deploy/compose.mock.yml
+          deploy_one rengine      deploy/compose.prod.yml ;;
+    *)    echo "unknown stack '$s' (expected obs, mock, prod, all)" >&2; exit 2 ;;
+  esac
+done
+
+echo "    --- container status ---"
+"${DOCKER[@]}" ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 
 # --- 6. Print Tailscale URLs ----------------------------------------------
 TSIP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
@@ -163,14 +191,42 @@ if command -v tailscale >/dev/null 2>&1; then
     | sed -E 's/.*"([^"]+)"$/\1/; s/\.$//' || true)"
 fi
 HOSTREF="${TSDNS:-${TSIP:-$(hostname)}}"
-cat <<EOF
+
+print_section() {
+  local name="$1"; shift
+  echo "  --- ${name} ---"
+  for line in "$@"; do echo "    $line"; done
+}
+
+cat <<HEAD
 
 ==> Tailscale URLs:
-  Mock exchange UI : http://${HOSTREF}:9012
-  Mock exchange API: http://${HOSTREF}:9010   (WS ws://${HOSTREF}:9011)
-  Rengine UI       : http://${HOSTREF}:9015
-  Trader HTTP API  : http://${HOSTREF}:9013
-  Trader MCP       : http://${HOSTREF}:9014
-  Grafana          : http://${HOSTREF}:9019   (admin / rengine)
-EOF
+HEAD
+
+for s in "${STACKS[@]}"; do
+  case "$s" in
+    obs|all)
+      print_section "Observability (project rengine-obs)" \
+        "Grafana            : http://${HOSTREF}:9019   (admin / rengine)"
+      ;;
+  esac
+  case "$s" in
+    mock|all)
+      print_section "Mock stack (project rengine-mock)" \
+        "Mock exchange UI   : http://${HOSTREF}:9012" \
+        "Mock exchange API  : http://${HOSTREF}:9010   (WS ws://${HOSTREF}:9011)" \
+        "Rengine UI (mock)  : http://${HOSTREF}:9015" \
+        "Trader HTTP API    : http://${HOSTREF}:9013" \
+        "Trader MCP         : http://${HOSTREF}:9014"
+      ;;
+  esac
+  case "$s" in
+    prod|all)
+      print_section "Prod stack (project rengine)" \
+        "Rengine UI (prod)  : http://${HOSTREF}:9025" \
+        "Trader HTTP API    : http://${HOSTREF}:9023" \
+        "Trader MCP         : http://${HOSTREF}:9024"
+      ;;
+  esac
+done
 REMOTE

@@ -1,0 +1,76 @@
+# Shared observability stack — one Grafana, one Loki, one Promtail
+# serving both `deploy/compose.mock.yml` (project `rengine-mock`) and
+# `deploy/compose.prod.yml` (project `rengine`).
+#
+# All three services join the external `rengine-net` bridge network.
+# Mock and prod stacks must also join `rengine-net` and expose their
+# clickhouse under the aliases `clickhouse-mock` / `clickhouse-prod`
+# respectively (the names Grafana's datasources resolve).
+#
+# Promtail uses the host docker socket for service discovery, so it
+# sees every container on the box automatically — no per-stack wiring.
+#
+# Bring up:
+#   docker network create rengine-net 2>/dev/null || true
+#   docker compose -p rengine-obs -f deploy/compose.observability.yml up -d
+#
+# Volume / config paths are resolved relative to this compose file
+# (i.e. relative to `deploy/`), so the grafana/loki/promtail config
+# trees are reached as `./grafana`, `./loki`, `./promtail`.
+services:
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: rengine-grafana
+    ports:
+      - "9019:3000"
+    environment:
+      - GF_INSTALL_PLUGINS=grafana-clickhouse-datasource
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-rengine}
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks:
+      - rengine-net
+    depends_on:
+      loki:
+        condition: service_started
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.3.0
+    container_name: rengine-loki
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./loki/config.yml:/etc/loki/config.yml:ro
+      - loki_data:/loki
+    networks:
+      - rengine-net
+    restart: unless-stopped
+
+  promtail:
+    image: grafana/promtail:3.3.0
+    container_name: rengine-promtail
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./promtail/config.yml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    networks:
+      - rengine-net
+    depends_on:
+      loki:
+        condition: service_started
+    restart: unless-stopped
+
+networks:
+  rengine-net:
+    name: rengine-net
+    external: true
+
+volumes:
+  grafana_data:
+  loki_data:
