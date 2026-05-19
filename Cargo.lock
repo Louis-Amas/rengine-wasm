@@ -3192,6 +3192,7 @@ dependencies = [
  "borsh",
  "rengine-types",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
 ]
 

@@ -10,7 +10,8 @@ mod utils;
 
 use self::{
     analytics::{
-        handle_delete_analytics, handle_fetch_analytics, handle_queue_size, handle_record_analytics,
+        handle_delete_analytics, handle_fetch_analytics, handle_purge_old_analytics,
+        handle_queue_size, handle_record_analytics,
     },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
     market_metadata::{
@@ -54,6 +55,7 @@ use tokio::{
     },
     task::JoinHandle,
 };
+use tracing::error;
 
 enum DuckDbMessage {
     AddStrategy {
@@ -151,6 +153,10 @@ enum DuckDbMessage {
         resp: oneshot::Sender<Result<()>>,
     },
     AnalyticsQueueSize {
+        resp: oneshot::Sender<Result<u64>>,
+    },
+    PurgeOldAnalytics {
+        retention_seconds: i64,
         resp: oneshot::Sender<Result<u64>>,
     },
     SetMarketSelection {
@@ -306,133 +312,142 @@ async fn run_duckdb_actor(
 
     let handle = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            match msg {
-                DuckDbMessage::AddStrategy { strategy, resp } => {
-                    handle_add_strategy(&conn, strategy, resp);
-                }
-                DuckDbMessage::AddTransformer { transformer, resp } => {
-                    handle_add_transformer(&conn, transformer, resp);
-                }
-                DuckDbMessage::AddMultiCall { multicall, resp } => {
-                    handle_add_multicall(&conn, multicall, resp);
-                }
-                DuckDbMessage::RemoveMultiCall { venue, name, resp } => {
-                    handle_remove_multicall(&conn, venue, name, resp);
-                }
-                DuckDbMessage::ListMulticall { venue, resp } => {
-                    handle_list_multicalls(&conn, venue, resp);
-                }
-                DuckDbMessage::ToggleStrategy {
-                    name,
-                    enabled,
-                    resp,
-                } => {
-                    handle_toggle_strategy(&conn, name, enabled, resp);
-                }
-                DuckDbMessage::ToggleTransformer {
-                    name,
-                    enabled,
-                    resp,
-                } => {
-                    handle_toggle_transformer(&conn, name, enabled, resp);
-                }
-                DuckDbMessage::UpdateTransformerConfig {
-                    name,
-                    config_toml,
-                    resp,
-                } => {
-                    handle_update_transformer_config(&conn, name, config_toml, resp);
-                }
-
-                DuckDbMessage::ListStrategies { resp } => {
-                    handle_list_strategies(&conn, resp);
-                }
-                DuckDbMessage::ListTransformers { resp } => {
-                    handle_list_transformers(&conn, resp);
-                }
-                DuckDbMessage::AddTrades { trades, resp } => {
-                    handle_add_trades(&mut conn, trades, resp);
-                }
-
-                DuckDbMessage::ListTrades { account, resp } => {
-                    handle_list_trades(&conn, account, resp);
-                }
-                DuckDbMessage::LoadExposures { account, resp } => {
-                    handle_load_exposures(&conn, account, resp);
-                }
-                DuckDbMessage::UpsertInitialCexBalance {
-                    account,
-                    symbol,
-                    amount,
-                    resp,
-                } => {
-                    handle_upsert_initial_cex_balance(&conn, account, symbol, amount, resp);
-                }
-                DuckDbMessage::LoadInitialCexBalances { account, resp } => {
-                    handle_load_initial_cex_balances(&conn, account, resp);
-                }
-                DuckDbMessage::DeleteInitialCexBalance {
-                    account,
-                    symbol,
-                    resp,
-                } => {
-                    handle_delete_initial_cex_balance(&conn, account, symbol, resp);
-                }
-                DuckDbMessage::AddEvmLogs { evm_logs, resp } => {
-                    handle_add_evm_logs(&conn, evm_logs, resp);
-                }
-                DuckDbMessage::RemoveEvmLogs { venue, name, resp } => {
-                    handle_remove_evm_logs(&conn, venue, name, resp);
-                }
-                DuckDbMessage::ListEvmLogs { venue, resp } => {
-                    handle_list_evm_logs(&conn, venue, resp);
-                }
-                DuckDbMessage::RecordAnalytics { records, resp } => {
-                    handle_record_analytics(&mut conn, records, resp);
-                }
-                DuckDbMessage::FetchAnalytics { limit, resp } => {
-                    handle_fetch_analytics(&conn, limit, resp);
-                }
-                DuckDbMessage::DeleteAnalytics { up_to_seq, resp } => {
-                    handle_delete_analytics(&conn, up_to_seq, resp);
-                }
-                DuckDbMessage::AnalyticsQueueSize { resp } => {
-                    handle_queue_size(&conn, resp);
-                }
-                DuckDbMessage::SetMarketSelection {
-                    venue,
-                    markets,
-                    resp,
-                } => {
-                    handle_set_markets(&mut conn, venue, markets, resp);
-                }
-                DuckDbMessage::ListMarketSelection { venue, resp } => {
-                    handle_list_markets(&conn, venue, resp);
-                }
-                DuckDbMessage::ListAllMarketSelection { resp } => {
-                    handle_list_all_markets(&conn, resp);
-                }
-                DuckDbMessage::UpsertMarketMetadata { rows, resp } => {
-                    handle_upsert_market_metadata(&mut conn, rows, resp);
-                }
-                DuckDbMessage::ListMarketMetadata { venue, resp } => {
-                    handle_list_market_metadata(&conn, venue, resp);
-                }
-                DuckDbMessage::GetMarketMetadata {
-                    venue,
-                    instrument,
-                    resp,
-                } => {
-                    handle_get_market_metadata(&conn, venue, instrument, resp);
-                }
-                DuckDbMessage::PurgeMarketMetadata { venue, keep, resp } => {
-                    handle_purge_market_metadata(&mut conn, venue, keep, resp);
-                }
-            }
+            dispatch_message(&mut conn, msg);
         }
+        error!("duckdb actor exited: message channel closed (all senders dropped)");
     });
 
     Ok(handle)
+}
+
+fn dispatch_message(conn: &mut Connection, msg: DuckDbMessage) {
+    match msg {
+        DuckDbMessage::AddStrategy { strategy, resp } => {
+            handle_add_strategy(conn, strategy, resp);
+        }
+        DuckDbMessage::AddTransformer { transformer, resp } => {
+            handle_add_transformer(conn, transformer, resp);
+        }
+        DuckDbMessage::AddMultiCall { multicall, resp } => {
+            handle_add_multicall(conn, multicall, resp);
+        }
+        DuckDbMessage::RemoveMultiCall { venue, name, resp } => {
+            handle_remove_multicall(conn, venue, name, resp);
+        }
+        DuckDbMessage::ListMulticall { venue, resp } => {
+            handle_list_multicalls(conn, venue, resp);
+        }
+        DuckDbMessage::ToggleStrategy {
+            name,
+            enabled,
+            resp,
+        } => {
+            handle_toggle_strategy(conn, name, enabled, resp);
+        }
+        DuckDbMessage::ToggleTransformer {
+            name,
+            enabled,
+            resp,
+        } => {
+            handle_toggle_transformer(conn, name, enabled, resp);
+        }
+        DuckDbMessage::UpdateTransformerConfig {
+            name,
+            config_toml,
+            resp,
+        } => {
+            handle_update_transformer_config(conn, name, config_toml, resp);
+        }
+        DuckDbMessage::ListStrategies { resp } => {
+            handle_list_strategies(conn, resp);
+        }
+        DuckDbMessage::ListTransformers { resp } => {
+            handle_list_transformers(conn, resp);
+        }
+        DuckDbMessage::AddTrades { trades, resp } => {
+            handle_add_trades(conn, trades, resp);
+        }
+        DuckDbMessage::ListTrades { account, resp } => {
+            handle_list_trades(conn, account, resp);
+        }
+        DuckDbMessage::LoadExposures { account, resp } => {
+            handle_load_exposures(conn, account, resp);
+        }
+        DuckDbMessage::UpsertInitialCexBalance {
+            account,
+            symbol,
+            amount,
+            resp,
+        } => {
+            handle_upsert_initial_cex_balance(conn, account, symbol, amount, resp);
+        }
+        DuckDbMessage::LoadInitialCexBalances { account, resp } => {
+            handle_load_initial_cex_balances(conn, account, resp);
+        }
+        DuckDbMessage::DeleteInitialCexBalance {
+            account,
+            symbol,
+            resp,
+        } => {
+            handle_delete_initial_cex_balance(conn, account, symbol, resp);
+        }
+        DuckDbMessage::AddEvmLogs { evm_logs, resp } => {
+            handle_add_evm_logs(conn, evm_logs, resp);
+        }
+        DuckDbMessage::RemoveEvmLogs { venue, name, resp } => {
+            handle_remove_evm_logs(conn, venue, name, resp);
+        }
+        DuckDbMessage::ListEvmLogs { venue, resp } => {
+            handle_list_evm_logs(conn, venue, resp);
+        }
+        DuckDbMessage::RecordAnalytics { records, resp } => {
+            handle_record_analytics(conn, records, resp);
+        }
+        DuckDbMessage::FetchAnalytics { limit, resp } => {
+            handle_fetch_analytics(conn, limit, resp);
+        }
+        DuckDbMessage::DeleteAnalytics { up_to_seq, resp } => {
+            handle_delete_analytics(conn, up_to_seq, resp);
+        }
+        DuckDbMessage::AnalyticsQueueSize { resp } => {
+            handle_queue_size(conn, resp);
+        }
+        DuckDbMessage::PurgeOldAnalytics {
+            retention_seconds,
+            resp,
+        } => {
+            handle_purge_old_analytics(conn, retention_seconds, resp);
+        }
+        DuckDbMessage::SetMarketSelection {
+            venue,
+            markets,
+            resp,
+        } => {
+            handle_set_markets(conn, venue, markets, resp);
+        }
+        DuckDbMessage::ListMarketSelection { venue, resp } => {
+            handle_list_markets(conn, venue, resp);
+        }
+        DuckDbMessage::ListAllMarketSelection { resp } => {
+            handle_list_all_markets(conn, resp);
+        }
+        DuckDbMessage::UpsertMarketMetadata { rows, resp } => {
+            handle_upsert_market_metadata(conn, rows, resp);
+        }
+        DuckDbMessage::ListMarketMetadata { venue, resp } => {
+            handle_list_market_metadata(conn, venue, resp);
+        }
+        DuckDbMessage::GetMarketMetadata {
+            venue,
+            instrument,
+            resp,
+        } => {
+            handle_get_market_metadata(conn, venue, instrument, resp);
+        }
+        DuckDbMessage::PurgeMarketMetadata { venue, keep, resp } => {
+            handle_purge_market_metadata(conn, venue, keep, resp);
+        }
+    }
 }
 
 pub struct DuckDb {
@@ -486,6 +501,19 @@ impl DuckDb {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.tx
             .send(DuckDbMessage::AnalyticsQueueSize { resp: resp_tx })?;
+        resp_rx.await?
+    }
+
+    pub(crate) async fn purge_old_analytics(
+        &self,
+        retention: std::time::Duration,
+    ) -> Result<u64> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let retention_seconds = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+        self.tx.send(DuckDbMessage::PurgeOldAnalytics {
+            retention_seconds,
+            resp: resp_tx,
+        })?;
         resp_rx.await?
     }
 }

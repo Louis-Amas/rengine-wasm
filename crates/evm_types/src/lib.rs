@@ -8,20 +8,119 @@ pub fn u256_to_decimal(value: U256) -> Decimal {
     u256_to_decimal_with_scale(value, 18)
 }
 
+/// Convert a `U256` to a `Decimal`, never panicking.
+///
+/// `U256` ranges up to 2²⁵⁶-1; `Decimal` has a 96-bit mantissa (max ≈ 7.92 × 10²⁸)
+/// and supports up to 28 fractional digits. Two things can go wrong with the
+/// naive conversion and used to panic:
+///
+/// 1. `scale > Decimal::MAX_SCALE` (28). We clamp `scale` and divide `value`
+///    down accordingly so the surviving fractional digits all fit.
+/// 2. The integer part still exceeds `Decimal`'s 96-bit mantissa. We saturate
+///    at `Decimal::MAX` rather than panic.
+///
+/// Result is best-effort: precision beyond 28 significant digits is lost.
 pub fn u256_to_decimal_with_scale(value: U256, scale: u32) -> Decimal {
-    if let Ok(val) = i128::try_from(value) {
-        return Decimal::from_i128_with_scale(val, scale);
+    // Cap to Decimal's max fractional precision; drop excess low-order digits.
+    let target_scale = scale.min(Decimal::MAX_SCALE);
+    let truncated = if scale > target_scale {
+        let drop = scale - target_scale;
+        // 10^drop fits in U256 for any drop < 78 (≈ log10(2^256)).
+        value / U256::from(10u64).pow(U256::from(drop))
+    } else {
+        value
+    };
+
+    // Fast path: fits both i128 *and* Decimal's 96-bit mantissa.
+    if let Ok(val) = i128::try_from(truncated) {
+        if let Ok(d) = Decimal::try_from_i128_with_scale(val, target_scale) {
+            return d;
+        }
     }
 
-    let s = value.to_string();
-    let scale_usize = scale as usize;
-    if s.len() <= scale_usize {
+    // Slow path: build via string. Saturate at Decimal::MAX if it still doesn't fit.
+    let s = truncated.to_string();
+    let scale_usize = target_scale as usize;
+    let formatted = if s.len() <= scale_usize {
         let zeros = "0".repeat(scale_usize - s.len());
-        Decimal::from_str(&format!("0.{}{}", zeros, s)).unwrap_or_default()
+        format!("0.{}{}", zeros, s)
     } else {
         let split_idx = s.len() - scale_usize;
         let (int_part, frac_part) = s.split_at(split_idx);
-        Decimal::from_str(&format!("{}.{}", int_part, frac_part)).unwrap_or_default()
+        if frac_part.is_empty() {
+            int_part.to_string()
+        } else {
+            format!("{}.{}", int_part, frac_part)
+        }
+    };
+
+    Decimal::from_str(&formatted).unwrap_or(Decimal::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn zero_round_trips() {
+        assert_eq!(u256_to_decimal_with_scale(U256::ZERO, 18), Decimal::ZERO);
+        assert_eq!(u256_to_decimal_with_scale(U256::ZERO, 0), Decimal::ZERO);
+    }
+
+    #[test]
+    fn small_18_decimals() {
+        // 1.5 in 18-decimal fixed point = 1_500_000_000_000_000_000
+        let v = U256::from(1_500_000_000_000_000_000u128);
+        assert_eq!(u256_to_decimal_with_scale(v, 18), dec!(1.5));
+    }
+
+    #[test]
+    fn scale_zero_passes_through_integer() {
+        let v = U256::from(123_456_789u64);
+        assert_eq!(u256_to_decimal_with_scale(v, 0), dec!(123456789));
+    }
+
+    #[test]
+    fn i128_max_does_not_panic() {
+        // i128::MAX ≈ 1.7e38, well above Decimal's 96-bit mantissa (~7.92e28).
+        // Old code panicked here; new code must saturate.
+        let v = U256::from(i128::MAX as u128);
+        let d = u256_to_decimal_with_scale(v, 0);
+        assert_eq!(d, Decimal::MAX);
+    }
+
+    #[test]
+    fn just_above_decimal_96bit_limit_does_not_panic() {
+        // ~8e28, just past Decimal's 96-bit max (7.92e28).
+        let v = U256::from_str_radix("80000000000000000000000000000", 10).unwrap();
+        let _ = u256_to_decimal_with_scale(v, 0); // must not panic
+    }
+
+    #[test]
+    fn u256_max_does_not_panic() {
+        // The original panic case: a wei amount near U256::MAX got fed in,
+        // i128::try_from failed, but earlier code paths still panicked.
+        let d = u256_to_decimal_with_scale(U256::MAX, 18);
+        assert_eq!(d, Decimal::MAX);
+    }
+
+    #[test]
+    fn scale_above_max_truncates_fractional_precision() {
+        // scale=30 exceeds Decimal::MAX_SCALE (28). The two lowest digits of
+        // the fractional part should be dropped, not panic.
+        // Input represents 1.234567890123456789012345678901  at scale=30
+        // → after truncating 2 digits → 1.2345678901234567890123456789 at scale=28
+        let v = U256::from_str_radix("1234567890123456789012345678901", 10).unwrap();
+        let d = u256_to_decimal_with_scale(v, 30);
+        assert_eq!(d.scale(), 28);
+    }
+
+    #[test]
+    fn one_wei_at_18_decimals() {
+        // 1 wei = 1e-18
+        let d = u256_to_decimal_with_scale(U256::from(1u64), 18);
+        assert_eq!(d, dec!(0.000000000000000001));
     }
 }
 

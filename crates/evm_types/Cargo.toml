@@ -17,5 +17,8 @@ serde.workspace = true
 rengine-types.workspace = true
 rust_decimal.workspace = true
 
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+
 [features]
 providers = ["alloy/providers", "alloy/contract"]

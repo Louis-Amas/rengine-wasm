@@ -98,6 +98,30 @@ async fn drain_all(duckdb: &DuckDb, sink: &ClickHouseSink, batch_size: usize) ->
     Ok(())
 }
 
+/// Periodically delete analytic_queue rows older than `retention` so the local queue
+/// doesn't grow unbounded when offloading lags or the sink is unreachable.
+pub(crate) fn spawn_analytics_janitor(
+    duckdb: Arc<DuckDb>,
+    retention: Duration,
+    cleanup_interval: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval(cleanup_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The first tick fires immediately; skip it so startup isn't blocked on a purge.
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            match duckdb.purge_old_analytics(retention).await {
+                Ok(0) => {}
+                Ok(removed) => debug!(removed, "analytics janitor purged old rows"),
+                Err(err) => error!(?err, "analytics janitor purge failed"),
+            }
+        }
+    })
+}
+
 /// Periodically read local metrics counters and drop them into the `DuckDB` queue so they
 /// get offloaded by the same pipeline.
 pub(crate) fn spawn_metrics_drainer(duckdb: Arc<DuckDb>, period: Duration) -> JoinHandle<()> {

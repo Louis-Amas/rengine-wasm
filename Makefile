@@ -1,20 +1,7 @@
-# Detect host architecture for wasmtime compile --target
-UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
-
-ifeq ($(UNAME_S),Linux)
-  ifeq ($(UNAME_M),x86_64)
-    WASMTIME_TARGET := x86_64-unknown-linux-gnu
-  else ifeq ($(UNAME_M),aarch64)
-    WASMTIME_TARGET := aarch64-unknown-linux-gnu
-  endif
-else ifeq ($(UNAME_S),Darwin)
-  ifeq ($(UNAME_M),x86_64)
-    WASMTIME_TARGET := x86_64-apple-darwin
-  else ifeq ($(UNAME_M),arm64)
-    WASMTIME_TARGET := aarch64-apple-darwin
-  endif
-endif
+# wasmtime compile --target. Default to x86_64 Linux (the prod host arch on
+# rengine-finland-1). Override via the `arm` / `x86` phony targets below,
+# or by setting WASMTIME_TARGET=... explicitly on the command line.
+WASMTIME_TARGET ?= x86_64-unknown-linux-gnu
 
 # Directories
 STRATEGY_DIRS := $(wildcard strategies/*)
@@ -28,10 +15,18 @@ TRANSFORMER_WASM_OUT_DIR := transformers-wasm/
 MULTICALL_WASM_OUT_DIR := evm_multicalls_wasm/
 LOGS_WASM_OUT_DIR := evm_logs_wasm/
 
-.PHONY: all build compile build-strategies build-transformers build-multicalls build-logs compile-strategies compile-transformers compile-multicalls clean test
+.PHONY: all x86 arm build compile build-strategies build-transformers build-multicalls build-logs compile-strategies compile-transformers compile-multicalls clean test
 
-# Default target: build and compile everything
+# Default target: build and compile everything for x86_64-linux (prod host).
 all: build compile
+
+# Cross-compile shortcuts. Both rerun the full build+compile so the cwasm
+# matches the requested arch.
+x86:
+	$(MAKE) WASMTIME_TARGET=x86_64-unknown-linux-gnu all
+
+arm:
+	$(MAKE) WASMTIME_TARGET=aarch64-unknown-linux-gnu all
 
 test: compile
 	cargo test

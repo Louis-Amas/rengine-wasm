@@ -128,6 +128,22 @@ pub(super) fn handle_delete_analytics(
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
 
+pub(super) fn handle_purge_old_analytics(
+    conn: &Connection,
+    retention_seconds: i64,
+    resp: oneshot::Sender<Result<u64>>,
+) {
+    let result = conn
+        .execute(
+            "DELETE FROM analytic_queue \
+             WHERE created_at < CURRENT_TIMESTAMP - INTERVAL (?1) SECOND;",
+            params![retention_seconds],
+        )
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .map_err(Into::into);
+    let _ = resp.send(result);
+}
+
 pub(super) fn handle_queue_size(conn: &Connection, resp: oneshot::Sender<Result<u64>>) {
     let result = conn
         .query_row("SELECT COUNT(*) FROM analytic_queue;", [], |row| {
