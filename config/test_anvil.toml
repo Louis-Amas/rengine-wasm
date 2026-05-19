@@ -6,7 +6,6 @@ url = "http://clickhouse:8123"
 user = "user"
 password = "password"
 db_name = "rengine"
-offload_interval = "1s"
 metrics_interval = "1s"
 
 [evm_executors."anvil|default"]

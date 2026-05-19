@@ -56,36 +56,10 @@ pub struct ClickHouseConfig {
     pub db_name: String,
     pub user: String,
     pub password: String,
-    /// How often the `DuckDB` analytic queue is offloaded to `ClickHouse`.
-    #[serde(with = "duration_serde")]
-    pub offload_interval: Duration,
-    /// How many queued rows to read and ship per offload pass.
-    #[serde(default = "default_offload_batch_size")]
-    pub offload_batch_size: usize,
     #[serde(with = "duration_serde")]
     pub metrics_interval: Duration,
     #[serde(default)]
     pub save_public_trade: bool,
-    /// Rows in the `DuckDB` analytic queue older than this are deleted by the
-    /// janitor, even if they were never offloaded to `ClickHouse`. Prevents the
-    /// local queue from growing unbounded when the sink is unreachable.
-    #[serde(default = "default_analytics_retention", with = "duration_serde")]
-    pub analytics_retention: Duration,
-    /// How often the janitor runs.
-    #[serde(default = "default_analytics_cleanup_interval", with = "duration_serde")]
-    pub analytics_cleanup_interval: Duration,
-}
-
-const fn default_offload_batch_size() -> usize {
-    10_000
-}
-
-const fn default_analytics_retention() -> Duration {
-    Duration::from_secs(24 * 60 * 60)
-}
-
-const fn default_analytics_cleanup_interval() -> Duration {
-    Duration::from_secs(60 * 60)
 }
 
 #[derive(Deserialize, Debug, Serialize)]

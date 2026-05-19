@@ -26,7 +26,6 @@ url = "http://clickhouse:8123"
 user = "user"
 password = "password"
 db_name = "rengine"
-offload_interval = "5s"
 metrics_interval = "5s"
 
 # Trading accounts on the mock. Mock exchange accepts any `account_id` the

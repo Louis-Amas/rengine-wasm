@@ -2,6 +2,7 @@ use crate::migrate::Migration;
 use anyhow::{Context, Result};
 use clickhouse::{inserter::Inserter, Client};
 use rengine_config::ClickHouseConfig;
+use rengine_interfaces::db::AnalyticRepository;
 use rengine_types::db::{
     BalanceDb, CounterRow, EvmTxDb, ExposureDb, IndicatorDb, LatencySnapshotRow, OpenOrderDb,
     PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TradeDb,
@@ -50,6 +51,13 @@ impl ClickHouseSink {
 
         batch.commit().await?;
         Ok(n)
+    }
+}
+
+#[async_trait::async_trait]
+impl AnalyticRepository for ClickHouseSink {
+    async fn batch_insert(&self, records: Vec<Record>) -> Result<()> {
+        self.flush(records).await.map(|_| ())
     }
 }
 

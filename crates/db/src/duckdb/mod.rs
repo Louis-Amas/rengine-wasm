@@ -1,4 +1,3 @@
-mod analytics;
 mod evm_logs;
 mod market_metadata;
 mod market_selection;
@@ -9,10 +8,6 @@ mod transformers;
 mod utils;
 
 use self::{
-    analytics::{
-        handle_delete_analytics, handle_fetch_analytics, handle_purge_old_analytics,
-        handle_queue_size, handle_record_analytics,
-    },
     evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
     market_metadata::{
         handle_get as handle_get_market_metadata, handle_list as handle_list_market_metadata,
@@ -34,16 +29,13 @@ use self::{
 use anyhow::Result;
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository,
-    MultiCallRepository, StrategyRepository, TradesRepository, TransformerRepository,
+    EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository, MultiCallRepository,
+    StrategyRepository, TradesRepository, TransformerRepository,
 };
-
-/// Result of fetching analytic records: last seen seq + records, if any.
-pub(super) type FetchAnalyticsResult = Result<Option<(i64, Vec<Record>)>>;
 use rengine_types::{
     db::{
         EvmLogsDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb, MultiCallDb,
-        Record, StrategyDb, TradeDb, TransformerDb,
+        StrategyDb, TradeDb, TransformerDb,
     },
     Account, Instrument, MultiCallId, Symbol, Venue,
 };
@@ -139,25 +131,6 @@ enum DuckDbMessage {
     ListEvmLogs {
         venue: Venue,
         resp: oneshot::Sender<Result<Vec<EvmLogsDb>>>,
-    },
-    RecordAnalytics {
-        records: Vec<Record>,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    FetchAnalytics {
-        limit: usize,
-        resp: oneshot::Sender<FetchAnalyticsResult>,
-    },
-    DeleteAnalytics {
-        up_to_seq: i64,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    AnalyticsQueueSize {
-        resp: oneshot::Sender<Result<u64>>,
-    },
-    PurgeOldAnalytics {
-        retention_seconds: i64,
-        resp: oneshot::Sender<Result<u64>>,
     },
     SetMarketSelection {
         venue: Venue,
@@ -308,8 +281,6 @@ async fn run_duckdb_actor(
         [],
     )?;
 
-    conn.execute_batch(analytics::INIT_SQL)?;
-
     let handle = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             dispatch_message(&mut conn, msg);
@@ -400,24 +371,6 @@ fn dispatch_message(conn: &mut Connection, msg: DuckDbMessage) {
         DuckDbMessage::ListEvmLogs { venue, resp } => {
             handle_list_evm_logs(conn, venue, resp);
         }
-        DuckDbMessage::RecordAnalytics { records, resp } => {
-            handle_record_analytics(conn, records, resp);
-        }
-        DuckDbMessage::FetchAnalytics { limit, resp } => {
-            handle_fetch_analytics(conn, limit, resp);
-        }
-        DuckDbMessage::DeleteAnalytics { up_to_seq, resp } => {
-            handle_delete_analytics(conn, up_to_seq, resp);
-        }
-        DuckDbMessage::AnalyticsQueueSize { resp } => {
-            handle_queue_size(conn, resp);
-        }
-        DuckDbMessage::PurgeOldAnalytics {
-            retention_seconds,
-            resp,
-        } => {
-            handle_purge_old_analytics(conn, retention_seconds, resp);
-        }
         DuckDbMessage::SetMarketSelection {
             venue,
             markets,
@@ -465,63 +418,6 @@ impl DuckDb {
 
     pub fn stop(&self) {
         self.handle.abort();
-    }
-
-    pub(crate) async fn record_analytics(&self, records: Vec<Record>) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::RecordAnalytics {
-            records,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
-    }
-
-    pub(crate) async fn fetch_analytics_batch(
-        &self,
-        limit: usize,
-    ) -> Result<Option<(i64, Vec<Record>)>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::FetchAnalytics {
-            limit,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
-    }
-
-    pub(crate) async fn delete_analytics_up_to(&self, up_to_seq: i64) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::DeleteAnalytics {
-            up_to_seq,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
-    }
-
-    pub async fn analytics_queue_size(&self) -> Result<u64> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(DuckDbMessage::AnalyticsQueueSize { resp: resp_tx })?;
-        resp_rx.await?
-    }
-
-    pub(crate) async fn purge_old_analytics(
-        &self,
-        retention: std::time::Duration,
-    ) -> Result<u64> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let retention_seconds = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
-        self.tx.send(DuckDbMessage::PurgeOldAnalytics {
-            retention_seconds,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
-    }
-}
-
-#[async_trait::async_trait]
-impl AnalyticRepository for DuckDb {
-    async fn batch_insert(&self, records: Vec<Record>) -> Result<()> {
-        self.record_analytics(records).await
     }
 }
 
