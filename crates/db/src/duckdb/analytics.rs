@@ -1,9 +1,61 @@
 use super::FetchAnalyticsResult;
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use duckdb::{params, Connection};
-use rengine_types::db::Record;
+use rengine_types::{
+    db::{IndicatorDb, Record},
+    IndicatorKey,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::error;
+
+/// On-disk representation of `Record::Indicator` for the DuckDB analytic queue.
+/// `IndicatorDb` itself encodes `value` as a 1e18-scaled `i128` for ClickHouse —
+/// but indicators routinely overflow `Decimal`'s 96-bit mantissa once scaled,
+/// which panics on the read-back path. Stringifying the value sidesteps that
+/// without touching the ClickHouse wire format.
+#[derive(Serialize, Deserialize)]
+struct IndicatorDuckPayload {
+    set_at: DateTime<Utc>,
+    key: IndicatorKey,
+    value: Decimal,
+}
+
+fn record_to_json(record: &Record) -> Result<String> {
+    match record {
+        Record::Indicator(idb) => {
+            let payload = IndicatorDuckPayload {
+                set_at: idb.set_at,
+                key: idb.key.clone(),
+                value: idb.value,
+            };
+            Ok(serde_json::to_string(&serde_json::json!({
+                "kind": "indicator",
+                "payload": payload,
+            }))?)
+        }
+        _ => Ok(serde_json::to_string(record)?),
+    }
+}
+
+fn record_from_json(payload: &str) -> Result<Record> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    if value.get("kind").and_then(|k| k.as_str()) == Some("indicator") {
+        let p = value
+            .get("payload")
+            .ok_or_else(|| anyhow!("indicator record missing payload"))?;
+        let duck: IndicatorDuckPayload = serde_json::from_value(p.clone())?;
+        Ok(Record::Indicator(IndicatorDb {
+            set_at: duck.set_at,
+            key: duck.key,
+            value: duck.value,
+        }))
+    } else {
+        Ok(serde_json::from_value(value)?)
+    }
+}
 
 pub(super) const INIT_SQL: &str = r#"
 CREATE SEQUENCE IF NOT EXISTS seq_analytic_queue START 1;
@@ -31,7 +83,7 @@ pub(super) fn handle_record_analytics(
 
     for record in records {
         let kind = record.kind();
-        let payload = match serde_json::to_string(&record) {
+        let payload = match record_to_json(&record) {
             Ok(s) => s,
             Err(err) => {
                 if let Err(rollback) = tx.rollback() {
@@ -90,7 +142,7 @@ pub(super) fn handle_fetch_analytics(
 
     for row in rows {
         match row {
-            Ok((seq, payload)) => match serde_json::from_str::<Record>(&payload) {
+            Ok((seq, payload)) => match record_from_json(&payload) {
                 Ok(rec) => {
                     if seq > max_seq {
                         max_seq = seq;

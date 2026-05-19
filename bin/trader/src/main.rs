@@ -3,14 +3,27 @@ use rengine_api::{events as api_events, spawn_http_api, AppState};
 use rengine_config::Config;
 use rengine_core::{Engine, StrategiesHandler, TransformersHandler};
 use rengine_mcp::{spawn_mcp_server, McpState};
-use std::{collections::HashSet, env};
+use std::{collections::HashSet, env, panic, process};
 use tokio::{signal, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+/// Abort the whole process on any thread's panic — a panicking tokio worker
+/// must take the trader down with it instead of silently leaving the rest of
+/// the app to run in a half-broken state.
+fn install_panic_abort_hook() {
+    let default_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        process::abort();
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_panic_abort_hook();
+
     let filter_layer = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,wasmtime=warn,cranelift=warn,cranelift_codegen=warn")
     });
