@@ -1,0 +1,56 @@
+# Minimal single-binary Loki config — no auth, filesystem storage.
+# For a single-node trading box this is enough; switch to S3 / Cassandra
+# if you scale this out.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9095
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+# TSDB is the current Loki default index format (v13). Keeping a single
+# active period means we never have to migrate indexes.
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # Defaults are conservative — bump a bit so a busy `trader` boot log or
+  # a Docker pull spam can't get rate-limited.
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+  allow_structured_metadata: true
+
+# Retain 14d of logs; on a dev box that's plenty and caps disk usage.
+table_manager:
+  retention_deletes_enabled: true
+  retention_period: 336h
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+
+# Disable analytics ping to grafana.com.
+analytics:
+  reporting_enabled: false

@@ -164,8 +164,8 @@ services:
       - CLICKHOUSE_PASSWORD=password
     restart: unless-stopped
 
-  # Grafana on :9019 with auto-provisioned ClickHouse datasource and
-  # five dashboards (Markets, Trades, Indicators, Latencies, Counters)
+  # Grafana on :9019 with auto-provisioned ClickHouse + Loki datasources
+  # and dashboards (Markets, Trades, Indicators, Latencies, Counters, Logs)
   # loaded from `deploy/grafana/`. Log in with admin / rengine
   # (override via `GRAFANA_USER` / `GRAFANA_PASSWORD` env).
   grafana:
@@ -185,9 +185,39 @@ services:
     depends_on:
       clickhouse:
         condition: service_started
+      loki:
+        condition: service_started
+    restart: unless-stopped
+
+  # Loki — log aggregator. Receives container logs from promtail and is
+  # queried by Grafana's Loki datasource. Single-binary mode, filesystem
+  # storage. Not published on host: Grafana reaches it via compose DNS.
+  loki:
+    image: grafana/loki:3.3.0
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./deploy/loki/config.yml:/etc/loki/config.yml:ro
+      - loki_data:/loki
+    restart: unless-stopped
+
+  # Promtail — discovers every container on the Docker daemon, tails its
+  # json-file logs, and pushes them to Loki with compose-aware labels.
+  # Needs /var/run/docker.sock for SD and /var/lib/docker/containers for
+  # the actual log files (mounted read-only).
+  promtail:
+    image: grafana/promtail:3.3.0
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./deploy/promtail/config.yml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    depends_on:
+      loki:
+        condition: service_started
     restart: unless-stopped
 
 volumes:
   wasm-cache:
   clickhouse_data:
   grafana_data:
+  loki_data:
