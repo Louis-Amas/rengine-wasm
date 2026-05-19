@@ -90,13 +90,18 @@ remote get-url origin`), `COMPOSE_FILE` (default `docker-compose.mock.yml`).
 ## Day-to-day redeploy
 
 ```sh
-git push                                                # whatever branch
-SSH_TARGET=root@rengine-finland-1 scripts/redeploy.sh   # ~20-60s on cache hit
+git push                                                            # whatever branch
+SSH_TARGET=root@rengine-finland-1 scripts/build_and_deploy.sh       # → master, ~20-60s on cache hit
+SSH_TARGET=root@rengine-finland-1 scripts/build_and_deploy.sh feat/foo
 ```
 
-`redeploy.sh` is the same loop *without* setup. It fails fast with a
-clear message if the host hasn't been bootstrapped yet (`/opt/rengine/.git`
-missing, or docker not on `$PATH`).
+`build_and_deploy.sh` is the same loop *without* setup. It fails fast
+with a clear message if the host hasn't been bootstrapped yet
+(`/opt/rengine/.git` missing, or docker not on `$PATH`).
+
+Branch resolution: positional CLI arg > `$BRANCH` env > **`master`**.
+The default is hardcoded so this script never silently deploys whatever
+branch you happen to be on locally — you have to opt in to anything else.
 
 What it deploys: **exactly the commit at `origin/$BRANCH`** — never
 local uncommitted state. After `git reset --hard`, `docker compose up
@@ -213,7 +218,7 @@ scripts/
   build_and_push.sh                  # buildx → registry
   deploy_remote.sh                   # registry-pull-based remote deploy
   deploy_remote_build.sh             # git-clone-based remote deploy (bootstrap)
-  redeploy.sh                        # lean git-pull-based redeploy
+  build_and_deploy.sh                # lean git-pull-based redeploy (defaults to master)
 ```
 
 ---
@@ -233,5 +238,5 @@ scripts/
   json-file under `/var/lib/docker/containers/<id>/<id>-json.log`.
 - **Hard reset:** `cd /opt/rengine && docker compose -f
   docker-compose.mock.yml down -v && docker system prune -af` then
-  re-run `scripts/deploy_remote_build.sh` (or `redeploy.sh` — both will
-  rebuild from scratch since the cache is gone).
+  re-run `scripts/deploy_remote_build.sh` (or `scripts/build_and_deploy.sh`
+  — both will rebuild from scratch since the cache is gone).
