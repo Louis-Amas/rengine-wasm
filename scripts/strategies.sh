@@ -13,7 +13,9 @@ set -euo pipefail
 #   ./strategy.sh toggle farb false
 
 # API_BASE="http://10.0.0.2:3000/strategies"
-API_BASE="http://localhost:3000/strategies"
+# Override with `API_BASE=http://host:port/strategies scripts/strategies.sh ...`
+# when targeting a remote trader (e.g. rengine-finland-1:9023/strategies).
+API_BASE="${API_BASE:-http://localhost:3000/strategies}"
 
 if [ $# -lt 1 ]; then
   echo "Usage:"

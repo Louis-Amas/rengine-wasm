@@ -15,7 +15,9 @@ set -euo pipefail
 # the plugin's defaults are used.
 
 # API_BASE="http://10.0.0.2:3000/evm"
-API_BASE="http://localhost:3000/evm"
+# Override with `API_BASE=http://host:port/evm scripts/multicall.sh ...`
+# when targeting a remote trader (e.g. rengine-finland-1:9023/evm).
+API_BASE="${API_BASE:-http://localhost:3000/evm}"
 
 if [ $# -lt 1 ]; then
   echo "Usage:"

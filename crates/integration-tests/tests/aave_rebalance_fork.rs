@@ -220,7 +220,8 @@ every_x_block    = 1
     );
     let strategy_toml = format!(
         r#"
-account          = "anvil|{wallet_addr:?}"
+account          = "anvil|default"
+onchain_address  = "{wallet_addr:?}"
 indicator_prefix = "aave-rebalance"
 token            = "{USDC_ARB:?}"
 aave_pool        = "{AAVE_POOL_ARB:?}"

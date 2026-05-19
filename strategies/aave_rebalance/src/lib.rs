@@ -62,8 +62,13 @@ pub struct State;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// rengine `EvmAccount` — `venue|account_id` (e.g. `anvil|trader`).
+    /// rengine `EvmAccount` — `venue|account_id` (e.g. `arbitrum|default`).
+    /// Used for tx routing to the right executor; opaque to this strategy.
     pub account: String,
+    /// On-chain 20-byte address that holds the wallet balance and will
+    /// own the Aave position. `onBehalfOf` / `withdraw.to` are set to this.
+    /// Must match the address controlled by the executor's signer.
+    pub onchain_address: String,
     /// Indicator namespace shared with `aave_balance_multicall`.
     #[serde(default = "default_prefix")]
     pub indicator_prefix: String,
@@ -92,6 +97,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             account: String::new(),
+            onchain_address: String::new(),
             indicator_prefix: default_prefix(),
             token: String::new(),
             aave_pool: String::new(),
@@ -143,6 +149,7 @@ impl Plugin for AaveRebalance {
         }
 
         let account = EvmAccount::from_str(&config.account).map_err(|e| e.to_string())?;
+        let onchain_address = parse_address(&config.onchain_address, "onchain_address")?;
         let token = parse_address(&config.token, "token")?;
         let aave_pool = parse_address(&config.aave_pool, "aave_pool")?;
 
@@ -175,7 +182,7 @@ impl Plugin for AaveRebalance {
                     IPool::supplyCall {
                         asset: token,
                         amount: amount_wei,
-                        onBehalfOf: account_address(&account)?,
+                        onBehalfOf: onchain_address,
                         referralCode: 0,
                     }
                     .abi_encode(),
@@ -202,7 +209,7 @@ impl Plugin for AaveRebalance {
                     "aave_rebalance withdraw {amount} wallet={wallet} aave={aave} target={}",
                     config.target
                 );
-                let withdraw_to = account_address(&account)?;
+                let withdraw_to = onchain_address;
                 let withdraw = build_evm_tx(
                     aave_pool,
                     IPool::withdrawCall {
@@ -252,6 +259,7 @@ fn decide(
 
 fn config_is_valid(c: &Config) -> bool {
     !c.account.is_empty()
+        && !c.onchain_address.is_empty()
         && !c.token.is_empty()
         && !c.aave_pool.is_empty()
         && c.target > Decimal::ZERO
@@ -269,13 +277,6 @@ fn aave_key(prefix: &str) -> String {
 
 fn parse_address(s: &str, field: &str) -> Result<Address, String> {
     Address::from_str(s).map_err(|e| format!("invalid {field} address `{s}`: {e}"))
-}
-
-/// The `EvmAccount` in rengine is a `venue|account_id` string. For onchain
-/// `onBehalfOf` / `to` we need the actual 20-byte address. Convention here:
-/// the `account_id` portion is the hex address.
-fn account_address(account: &EvmAccount) -> Result<Address, String> {
-    parse_address(account.account_id.as_str(), "account_id")
 }
 
 fn build_evm_tx(to: Address, data: Vec<u8>) -> Vec<u8> {
