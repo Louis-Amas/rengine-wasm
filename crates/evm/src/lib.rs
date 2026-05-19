@@ -259,7 +259,7 @@ impl EvmReaderHandler {
             .await?;
 
         for call in multicalls {
-            self.add_multicall_reader(call.name.into(), call.wasm, call.source)
+            self.add_multicall_reader(call.name.into(), call.wasm, call.source, call.config_toml)
                 .await?;
         }
 
@@ -281,11 +281,12 @@ impl EvmReaderHandler {
         id: MultiCallId,
         wasm: Vec<u8>,
         source: Option<String>,
+        config_toml: String,
     ) -> Result<()> {
         info!("adding multicall reader with id {id}");
         let mut guard = self.reader.wasm_runtime.write().await;
         let multicall = guard.instantiate_multicall_reader(&wasm)?;
-        let state = guard.execute_multicall_reader_init(&multicall)?;
+        let state = guard.execute_multicall_reader_init(&multicall, &config_toml)?;
 
         let config = guard.execute_multicall_reader_config(&multicall)?;
         let calls = guard.execute_multicall_reader_requests(&multicall)?;
@@ -323,6 +324,7 @@ impl EvmReaderHandler {
                 name: id.to_string(),
                 wasm,
                 source,
+                config_toml,
             })
             .await?;
 
@@ -962,12 +964,22 @@ mod tests {
         assert!(agg.calls.is_empty(), "no multicall readers registered yet");
 
         handler
-            .add_multicall_reader("test-reader".into(), TEST_WASM_READER_BYTES.to_vec(), None)
+            .add_multicall_reader(
+                "test-reader".into(),
+                TEST_WASM_READER_BYTES.to_vec(),
+                None,
+                String::new(),
+            )
             .await
             .unwrap();
 
         handler
-            .add_multicall_reader("test-reader2".into(), TEST_WASM_READER_BYTES.to_vec(), None)
+            .add_multicall_reader(
+                "test-reader2".into(),
+                TEST_WASM_READER_BYTES.to_vec(),
+                None,
+                String::new(),
+            )
             .await
             .unwrap();
 

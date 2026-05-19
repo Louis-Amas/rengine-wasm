@@ -44,3 +44,19 @@ serde_json = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "process"] }
 tokio-util = { workspace = true }
+
+# Aave-fork integration test (gated behind `#[ignore]`)
+alloy = { workspace = true, features = [
+  "node-bindings",
+  "rpc",
+  "rpc-types-json",
+  "rpc-client",
+  "signers",
+  "signer-local",
+  "providers",
+  "network",
+  "sol-types",
+  "reqwest",
+] }
+evm-types = { workspace = true, features = ["providers"] }
+wasm-runtime.workspace = true

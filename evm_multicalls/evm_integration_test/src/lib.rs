@@ -17,13 +17,14 @@ struct TestMulticall;
 pub struct State {}
 
 impl MulticallPlugin for TestMulticall {
+    type Config = ();
     type State = State;
 
-    fn config() -> MulticallPluginConfig {
+    fn config(_: &()) -> MulticallPluginConfig {
         MulticallPluginConfig { every_x_block: 1 }
     }
 
-    fn requests() -> Vec<Call3> {
+    fn requests(_: &()) -> Vec<Call3> {
         let balance = balanceOfCall {
             account: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
         };
@@ -46,6 +47,7 @@ impl MulticallPlugin for TestMulticall {
     }
 
     fn handle(
+        _: &(),
         state: Self::State,
         results: Vec<MulticallResult>,
     ) -> Result<(Self::State, Vec<rengine_types::Action>), String> {

@@ -212,11 +212,16 @@ async fn run_duckdb_actor(
             name TEXT NOT NULL,
             wasm BLOB NOT NULL,
             source TEXT,
+            config_toml TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (venue, name)
         );
         "#,
         [],
     )?;
+    let _ = conn.execute(
+        "ALTER TABLE multicall ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        [],
+    );
 
     conn.execute(
         r#"

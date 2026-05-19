@@ -3,7 +3,7 @@ use anyhow::Result;
 use rengine_types::{
     MarketType, PrivateExchangePollingConfig, PublicExchangePollingConfig, Symbol,
 };
-use rengine_utils::duration_serde;
+use rengine_utils::{duration_serde, env_string};
 use serde::{de::Error as DeError, Deserialize, Serialize};
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let s: String = Deserialize::deserialize(deserializer)?;
-    let resolved = rengine_utils::env_string::resolve(&s).map_err(DeError::custom)?;
+    let resolved = env_string::resolve(&s).map_err(DeError::custom)?;
     resolved.parse().map_err(DeError::custom)
 }
 

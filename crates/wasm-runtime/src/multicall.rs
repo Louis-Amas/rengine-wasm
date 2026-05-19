@@ -9,7 +9,11 @@ bindgen!({world: "multicall", path: "../evm_multicall_api/multicall.wit",});
 
 pub trait MulticallRuntime {
     fn instantiate_multicall_reader(&mut self, wasm: &[u8]) -> Result<Multicall>;
-    fn execute_multicall_reader_init(&mut self, reader: &Multicall) -> Result<Vec<u8>>;
+    fn execute_multicall_reader_init(
+        &mut self,
+        reader: &Multicall,
+        config_toml: &str,
+    ) -> Result<Vec<u8>>;
     fn execute_multicall_reader_config(
         &mut self,
         reader: &Multicall,
@@ -31,8 +35,12 @@ impl MulticallRuntime for Runtime {
         })
     }
 
-    fn execute_multicall_reader_init(&mut self, reader: &Multicall) -> Result<Vec<u8>> {
-        in_wasm_context(|| reader.call_init(&mut self.store))
+    fn execute_multicall_reader_init(
+        &mut self,
+        reader: &Multicall,
+        config_toml: &str,
+    ) -> Result<Vec<u8>> {
+        in_wasm_context(|| reader.call_init(&mut self.store, config_toml))
     }
 
     fn execute_multicall_reader_config(

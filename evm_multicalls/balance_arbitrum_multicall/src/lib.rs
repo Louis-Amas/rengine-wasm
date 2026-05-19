@@ -19,13 +19,14 @@ struct BalanceUsdcArbitrumMulticall;
 pub struct State {}
 
 impl MulticallPlugin for BalanceUsdcArbitrumMulticall {
+    type Config = ();
     type State = State;
 
-    fn config() -> MulticallPluginConfig {
+    fn config(_: &()) -> MulticallPluginConfig {
         MulticallPluginConfig { every_x_block: 100 }
     }
 
-    fn requests() -> Vec<Call3> {
+    fn requests(_: &()) -> Vec<Call3> {
         let balance = balanceOfCall {
             account: address!("0x648Ff8f5699702d52Dae6b356EFAe7CA800e3327"),
         };
@@ -38,6 +39,7 @@ impl MulticallPlugin for BalanceUsdcArbitrumMulticall {
     }
 
     fn handle(
+        _: &(),
         state: Self::State,
         results: Vec<MulticallResult>,
     ) -> Result<(Self::State, Vec<rengine_types::Action>), String> {

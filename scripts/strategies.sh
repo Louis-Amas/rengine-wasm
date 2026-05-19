@@ -2,12 +2,13 @@
 set -euo pipefail
 
 # Usage:
-#   ./strategy.sh add <id> <wasm_file.cwasm>
+#   ./strategy.sh add <id> <wasm_file.cwasm> [config_toml_file]
 #   ./strategy.sh execute <wasm_file.cwasm>
 #   ./strategy.sh toggle <id> <true|false>
 #
 # Example:
 #   ./strategy.sh add farb ./farb.cwasm
+#   ./strategy.sh add aave_rebalance ./aave_rebalance.cwasm ./aave_rebalance.toml
 #   ./strategy.sh execute ./dummy.cwasm
 #   ./strategy.sh toggle farb false
 
@@ -33,17 +34,27 @@ add)
   fi
   STRATEGY_ID="$1"
   WASM_FILE="$2"
+  CONFIG_FILE="${3:-}"
 
   if [ ! -f "$WASM_FILE" ]; then
     echo "Error: File '$WASM_FILE' not found."
     exit 1
   fi
 
+  CONFIG_TOML=""
+  if [ -n "$CONFIG_FILE" ]; then
+    if [ ! -f "$CONFIG_FILE" ]; then
+      echo "Error: Config file '$CONFIG_FILE' not found."
+      exit 1
+    fi
+    CONFIG_TOML=$(cat "$CONFIG_FILE")
+  fi
+
   echo "Adding strategy '$STRATEGY_ID'..."
   RESPONSE=$(
     base64 -i "$WASM_FILE" |
       tr -d '\n' |
-      jq -Rs '{ wasm: . }' |
+      jq -Rs --arg config "$CONFIG_TOML" '{ wasm: ., config_toml: $config }' |
       curl -s -X POST "$API_BASE/$STRATEGY_ID" \
         -H "Content-Type: application/json" \
         -d @-

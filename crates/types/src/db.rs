@@ -92,6 +92,9 @@ pub struct MultiCallDb {
     pub venue: String,
     pub wasm: Vec<u8>,
     pub source: ComponentSource,
+    /// TOML blob interpreted by the multicall at init time. Empty string =
+    /// the plugin's `Config::default()`.
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

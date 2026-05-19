@@ -160,7 +160,7 @@ async fn add_multicall(
     };
 
     let result = reader
-        .add_multicall_reader(id.into(), payload.wasm, None)
+        .add_multicall_reader(id.into(), payload.wasm, None, payload.config_toml)
         .await;
 
     match result {

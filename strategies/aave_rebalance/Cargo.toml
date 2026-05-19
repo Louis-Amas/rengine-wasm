@@ -1,0 +1,19 @@
+[package]
+name = "aave_rebalance"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+strategy-api.workspace = true
+rengine-types.workspace = true
+alloy = { workspace = true, features = ["sol-types"] }
+evm-types = { workspace = true, features = ["providers"] }
+borsh = { workspace = true, features = ["derive"] }
+
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+serde.workspace = true

@@ -12,12 +12,14 @@ pub(super) fn handle_add_multicall(
     resp: oneshot::Sender<Result<()>>,
 ) {
     let result = conn.execute(
-        "INSERT OR REPLACE INTO multicall (venue, name, wasm, source) VALUES (?1, ?2, ?3, ?4);",
+        "INSERT OR REPLACE INTO multicall (venue, name, wasm, source, config_toml) \
+         VALUES (?1, ?2, ?3, ?4, ?5);",
         params![
             multicall.venue,
             multicall.name,
             multicall.wasm,
-            multicall.source
+            multicall.source,
+            multicall.config_toml,
         ],
     );
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
@@ -41,14 +43,15 @@ pub(super) fn handle_list_multicalls(
     venue: Venue,
     resp: oneshot::Sender<Result<Vec<MultiCallDb>>>,
 ) {
-    let mut stmt =
-        match conn.prepare("SELECT venue, name, wasm, source FROM multicall WHERE venue = ?1;") {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = resp.send(Err(e.into()));
-                return;
-            }
-        };
+    let mut stmt = match conn
+        .prepare("SELECT venue, name, wasm, source, config_toml FROM multicall WHERE venue = ?1;")
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = resp.send(Err(e.into()));
+            return;
+        }
+    };
 
     let rows = stmt.query_map(params![venue.to_string()], |row| {
         Ok(MultiCallDb {
@@ -56,6 +59,7 @@ pub(super) fn handle_list_multicalls(
             name: row.get(1)?,
             wasm: row.get(2)?,
             source: row.get(3)?,
+            config_toml: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         })
     });
 

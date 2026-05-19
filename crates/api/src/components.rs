@@ -443,7 +443,7 @@ pub(crate) async fn deploy_multicall_source(
     };
 
     match reader
-        .add_multicall_reader(id.into(), wasm, Some(source))
+        .add_multicall_reader(id.into(), wasm, Some(source), payload.config_toml.clone())
         .await
     {
         Ok(()) => (

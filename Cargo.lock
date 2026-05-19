@@ -3,6 +3,36 @@
 version = 4
 
 [[package]]
+name = "aave_balance_multicall"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "borsh",
+ "evm-multicall-api",
+ "evm-types",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+]
+
+[[package]]
+name = "aave_rebalance"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "borsh",
+ "evm-types",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "strategy-api",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3169,6 +3199,8 @@ dependencies = [
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "toml",
  "wit-bindgen 0.42.1",
 ]
 
@@ -4305,11 +4337,13 @@ dependencies = [
 name = "integration-tests"
 version = "0.0.1"
 dependencies = [
+ "alloy",
  "anyhow",
  "base64 0.22.1",
  "binance-perp",
  "binance-spot",
  "chrono",
+ "evm-types",
  "hyperliquid",
  "mock-exchange",
  "mock-exchange-adapter",
@@ -4333,6 +4367,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wasm-runtime",
 ]
 
 [[package]]

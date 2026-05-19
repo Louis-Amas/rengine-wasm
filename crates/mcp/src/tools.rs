@@ -276,6 +276,10 @@ struct EvmWasmParams {
     id: String,
     /// Base64-encoded WASM binary
     wasm_base64: String,
+    /// Optional TOML configuration consumed by the multicall at init time.
+    /// Empty string falls back to the plugin's `Config::default()`.
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -367,6 +371,9 @@ struct DeployEvmComponentSourceParams {
     /// Optional whitelisted dependencies
     #[serde(default)]
     dependencies: Vec<String>,
+    /// Optional TOML configuration consumed by the multicall/log at init time.
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1008,7 +1015,7 @@ impl McpState {
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
-            .add_multicall_reader(params.id.into(), wasm, None)
+            .add_multicall_reader(params.id.into(), wasm, None, params.config_toml)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1448,7 +1455,7 @@ impl McpState {
             };
 
         reader
-            .add_multicall_reader(params.id.into(), wasm, Some(source))
+            .add_multicall_reader(params.id.into(), wasm, Some(source), params.config_toml)
             .await
             .map_err(|e| e.to_string())?;
 

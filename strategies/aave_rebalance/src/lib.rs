@@ -1,0 +1,402 @@
+//! **Aave rebalance** — keep a wallet ERC20 balance close to a `target` by
+//! parking excess in Aave and pulling back from Aave when it dips.
+//!
+//! Drives off the indicators published by the `aave_balance_multicall`:
+//!
+//! - `{indicator_prefix}:wallet` — free wallet balance (token units)
+//! - `{indicator_prefix}:aave`   — supplied balance on Aave (token units)
+//!
+//! ## Decision rule
+//!
+//! * `wallet > target + dust` → deposit `wallet - target` into Aave
+//!   (emits `approve` then `supply`).
+//! * `wallet < target * (1 - buffer_pct/100) - dust` and Aave has balance
+//!   → withdraw `min(target - wallet, aave)` from Aave (emits `withdraw`).
+//! * Otherwise no-op.
+//!
+//! `dust` exists so we don't churn at every micro-drift across the boundary.
+//! `cooldown_secs` throttles re-firing while the previous deposit/withdraw
+//! is still being mined and the indicators haven't refreshed yet.
+//!
+//! ## Example config
+//!
+//! ```toml
+//! account          = "anvil|trader"
+//! indicator_prefix = "aave-rebalance"
+//! token            = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+//! aave_pool        = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
+//! token_decimals   = 6
+//! target           = "1000"
+//! buffer_pct       = "2.5"
+//! dust             = "1"
+//! cooldown_secs    = 30
+//! ```
+
+use alloy::{
+    primitives::{Address, U256},
+    sol,
+    sol_types::{SolCall, SolValue},
+};
+#[cfg(test)]
+use evm_types::u256_to_decimal_with_scale;
+use evm_types::{erc20::ERC20Mock::approveCall, EvmTxRequest};
+use rengine_types::{EvmAccount, ExecutionRequest, StateUpdateKey, StrategyConfiguration};
+use rust_decimal::{prelude::ToPrimitive, Decimal, MathematicalOps, RoundingStrategy};
+use rust_decimal_macros::dec;
+use serde::Deserialize;
+use std::{collections::HashSet, str::FromStr, time::Duration};
+use strategy_api::{bindings::export, get_indicator, impl_guest_from_plugin, trace, Plugin};
+
+sol! {
+    /// Aave V3 Pool — minimal subset.
+    interface IPool {
+        function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode);
+        function withdraw(address asset, uint256 amount, address to) returns (uint256);
+    }
+}
+
+struct AaveRebalance;
+
+#[derive(Default)]
+pub struct State;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Config {
+    /// rengine `EvmAccount` — `venue|account_id` (e.g. `anvil|trader`).
+    pub account: String,
+    /// Indicator namespace shared with `aave_balance_multicall`.
+    #[serde(default = "default_prefix")]
+    pub indicator_prefix: String,
+    /// Underlying ERC20 token address.
+    pub token: String,
+    /// Aave V3 Pool address.
+    pub aave_pool: String,
+    /// Decimals of `token`.
+    pub token_decimals: u32,
+    /// Target wallet balance to maintain (in token units).
+    pub target: Decimal,
+    /// Withdraw from Aave when `wallet < target * (1 - buffer_pct/100)`.
+    #[serde(default)]
+    pub buffer_pct: Decimal,
+    /// Ignore deltas smaller than this (in token units) — anti-churn.
+    #[serde(default = "default_dust")]
+    pub dust: Decimal,
+    /// Cooldown between executions (seconds). The strategy fires off two
+    /// txs (approve + supply) for a deposit, and the indicators may not
+    /// refresh before this strategy is re-triggered.
+    #[serde(default)]
+    pub cooldown_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            account: String::new(),
+            indicator_prefix: default_prefix(),
+            token: String::new(),
+            aave_pool: String::new(),
+            token_decimals: 18,
+            target: Decimal::ZERO,
+            buffer_pct: Decimal::ZERO,
+            dust: default_dust(),
+            cooldown_secs: 0,
+        }
+    }
+}
+
+fn default_prefix() -> String {
+    "aave-rebalance".to_string()
+}
+
+fn default_dust() -> Decimal {
+    dec!(0)
+}
+
+impl Plugin for AaveRebalance {
+    type Config = Config;
+    type State = State;
+
+    fn init(config: &Self::Config) -> StrategyConfiguration {
+        let mut triggers = HashSet::new();
+        triggers.insert(StateUpdateKey::SetIndicator(
+            wallet_key(&config.indicator_prefix).into(),
+        ));
+        triggers.insert(StateUpdateKey::SetIndicator(
+            aave_key(&config.indicator_prefix).into(),
+        ));
+        StrategyConfiguration {
+            triggers_keys: triggers,
+            cooldown: if config.cooldown_secs > 0 {
+                Some(Duration::from_secs(config.cooldown_secs))
+            } else {
+                None
+            },
+        }
+    }
+
+    fn execute(
+        config: &Self::Config,
+        _state: &mut Self::State,
+    ) -> Result<Vec<ExecutionRequest>, String> {
+        if !config_is_valid(config) {
+            return Ok(Vec::new());
+        }
+
+        let account = EvmAccount::from_str(&config.account).map_err(|e| e.to_string())?;
+        let token = parse_address(&config.token, "token")?;
+        let aave_pool = parse_address(&config.aave_pool, "aave_pool")?;
+
+        let wallet = get_indicator(&wallet_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
+        let aave = get_indicator(&aave_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
+
+        let decision = decide(wallet, aave, config.target, config.buffer_pct, config.dust);
+
+        match decision {
+            Decision::None => Ok(Vec::new()),
+            Decision::Deposit(amount) => {
+                let amount_wei = to_wei(amount, config.token_decimals)?;
+                if amount_wei.is_zero() {
+                    return Ok(Vec::new());
+                }
+                trace!(
+                    "aave_rebalance deposit {amount} wallet={wallet} aave={aave} target={}",
+                    config.target
+                );
+                let approve = build_evm_tx(
+                    token,
+                    approveCall {
+                        spender: aave_pool,
+                        amount: amount_wei,
+                    }
+                    .abi_encode(),
+                );
+                let supply = build_evm_tx(
+                    aave_pool,
+                    IPool::supplyCall {
+                        asset: token,
+                        amount: amount_wei,
+                        onBehalfOf: account_address(&account)?,
+                        referralCode: 0,
+                    }
+                    .abi_encode(),
+                );
+                Ok(vec![
+                    ExecutionRequest::EvmTx((
+                        "aave-rebalance:approve".into(),
+                        account.clone(),
+                        approve.into(),
+                    )),
+                    ExecutionRequest::EvmTx((
+                        "aave-rebalance:supply".into(),
+                        account,
+                        supply.into(),
+                    )),
+                ])
+            }
+            Decision::Withdraw(amount) => {
+                let amount_wei = to_wei(amount, config.token_decimals)?;
+                if amount_wei.is_zero() {
+                    return Ok(Vec::new());
+                }
+                trace!(
+                    "aave_rebalance withdraw {amount} wallet={wallet} aave={aave} target={}",
+                    config.target
+                );
+                let withdraw_to = account_address(&account)?;
+                let withdraw = build_evm_tx(
+                    aave_pool,
+                    IPool::withdrawCall {
+                        asset: token,
+                        amount: amount_wei,
+                        to: withdraw_to,
+                    }
+                    .abi_encode(),
+                );
+                Ok(vec![ExecutionRequest::EvmTx((
+                    "aave-rebalance:withdraw".into(),
+                    account,
+                    withdraw.into(),
+                ))])
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Decision {
+    None,
+    Deposit(Decimal),
+    Withdraw(Decimal),
+}
+
+fn decide(
+    wallet: Decimal,
+    aave: Decimal,
+    target: Decimal,
+    buffer_pct: Decimal,
+    dust: Decimal,
+) -> Decision {
+    if wallet > target + dust {
+        return Decision::Deposit(wallet - target);
+    }
+    let lower = target - target * buffer_pct / dec!(100);
+    if wallet + dust < lower && aave > dust {
+        let shortfall = target - wallet;
+        let amount = shortfall.min(aave);
+        if amount > dust {
+            return Decision::Withdraw(amount);
+        }
+    }
+    Decision::None
+}
+
+fn config_is_valid(c: &Config) -> bool {
+    !c.account.is_empty()
+        && !c.token.is_empty()
+        && !c.aave_pool.is_empty()
+        && c.target > Decimal::ZERO
+        && c.buffer_pct >= Decimal::ZERO
+        && c.token_decimals <= 36
+}
+
+fn wallet_key(prefix: &str) -> String {
+    format!("{prefix}:wallet")
+}
+
+fn aave_key(prefix: &str) -> String {
+    format!("{prefix}:aave")
+}
+
+fn parse_address(s: &str, field: &str) -> Result<Address, String> {
+    Address::from_str(s).map_err(|e| format!("invalid {field} address `{s}`: {e}"))
+}
+
+/// The `EvmAccount` in rengine is a `venue|account_id` string. For onchain
+/// `onBehalfOf` / `to` we need the actual 20-byte address. Convention here:
+/// the `account_id` portion is the hex address.
+fn account_address(account: &EvmAccount) -> Result<Address, String> {
+    parse_address(account.account_id.as_str(), "account_id")
+}
+
+fn build_evm_tx(to: Address, data: Vec<u8>) -> Vec<u8> {
+    EvmTxRequest {
+        to,
+        value: U256::ZERO,
+        data: data.into(),
+    }
+    .abi_encode()
+}
+
+/// Convert a token-units `Decimal` to a wei `U256` at `decimals` precision.
+/// Truncates anything beyond `decimals` digits (round toward zero) so we
+/// never deposit/withdraw more than we mean to.
+fn to_wei(amount: Decimal, decimals: u32) -> Result<U256, String> {
+    if amount <= Decimal::ZERO {
+        return Ok(U256::ZERO);
+    }
+    let scale = decimals.min(Decimal::MAX_SCALE);
+    let scaled = amount
+        .checked_mul(scale_factor(scale))
+        .ok_or_else(|| format!("amount {amount} overflows when scaling to {decimals} decimals"))?
+        .round_dp_with_strategy(0, RoundingStrategy::ToZero);
+
+    // Decimal up to ~7.92e28 — fits comfortably in u128.
+    let as_u128 = scaled
+        .to_u128()
+        .ok_or_else(|| format!("scaled amount {scaled} does not fit in u128"))?;
+    let mut value = U256::from(as_u128);
+    if decimals > scale {
+        value *= U256::from(10u64).pow(U256::from(decimals - scale));
+    }
+    Ok(value)
+}
+
+fn scale_factor(decimals: u32) -> Decimal {
+    // decimals is clamped to Decimal::MAX_SCALE (28) by the caller.
+    Decimal::from(10i64).powu(u64::from(decimals))
+}
+
+impl_guest_from_plugin!(AaveRebalance, "aave_rebalance");
+
+export!(AaveRebalance with_types_in strategy_api::bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deposit_when_wallet_above_target_plus_dust() {
+        let d = decide(dec!(1500), dec!(0), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::Deposit(dec!(500)));
+    }
+
+    #[test]
+    fn no_op_within_dust_of_target() {
+        // 1000.5 - 1000 = 0.5 < dust=1 → no deposit
+        let d = decide(dec!(1000.5), dec!(0), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::None);
+    }
+
+    #[test]
+    fn withdraw_when_wallet_below_lower_band() {
+        // lower = 1000 * (1 - 5/100) = 950. wallet=900 < 950-dust(1) → withdraw 100
+        let d = decide(dec!(900), dec!(500), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::Withdraw(dec!(100)));
+    }
+
+    #[test]
+    fn withdraw_capped_by_aave_balance() {
+        // shortfall = 200 but aave only has 50
+        let d = decide(dec!(800), dec!(50), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::Withdraw(dec!(50)));
+    }
+
+    #[test]
+    fn no_withdraw_when_aave_empty() {
+        let d = decide(dec!(800), dec!(0), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::None);
+    }
+
+    #[test]
+    fn no_action_inside_buffer_band() {
+        // lower = 950. wallet=960 > 950 and wallet < target+dust → nothing.
+        let d = decide(dec!(960), dec!(500), dec!(1000), dec!(5), dec!(1));
+        assert_eq!(d, Decision::None);
+    }
+
+    #[test]
+    fn to_wei_basic_6_decimals() {
+        assert_eq!(to_wei(dec!(1.5), 6).unwrap(), U256::from(1_500_000u64));
+    }
+
+    #[test]
+    fn to_wei_18_decimals() {
+        assert_eq!(
+            to_wei(dec!(2), 18).unwrap(),
+            U256::from(2_000_000_000_000_000_000u128),
+        );
+    }
+
+    #[test]
+    fn to_wei_truncates_excess_precision() {
+        // 6 decimals → 1.5000001 truncated to 1.500000 → 1_500_000
+        assert_eq!(
+            to_wei(dec!(1.5000001), 6).unwrap(),
+            U256::from(1_500_000u64),
+        );
+    }
+
+    #[test]
+    fn to_wei_handles_zero() {
+        assert_eq!(to_wei(Decimal::ZERO, 18).unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn to_wei_decimal_roundtrip() {
+        // u256_to_decimal_with_scale ∘ to_wei should round-trip for tame inputs.
+        let original = dec!(123.456789);
+        let wei = to_wei(original, 6).unwrap();
+        let back = u256_to_decimal_with_scale(wei, 6);
+        assert_eq!(back, original);
+    }
+}

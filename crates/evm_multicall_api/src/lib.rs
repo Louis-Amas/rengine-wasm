@@ -57,32 +57,71 @@ macro_rules! trace {
 }
 
 pub trait MulticallPlugin {
+    /// Per-instance configuration parsed from the TOML blob the host passes
+    /// to `init`. Use `()` for parameterless multicalls.
+    type Config: serde::de::DeserializeOwned + Default + Clone + 'static;
     type State: borsh::BorshSerialize + borsh::BorshDeserialize + Default;
 
-    fn init() -> Self::State {
+    fn init(_config: &Self::Config) -> Self::State {
         Self::State::default()
     }
-    fn config() -> MulticallPluginConfig;
-    fn requests() -> Vec<Call3>;
+    fn config(plugin_config: &Self::Config) -> MulticallPluginConfig;
+    fn requests(plugin_config: &Self::Config) -> Vec<Call3>;
     fn handle(
+        plugin_config: &Self::Config,
         state: Self::State,
         results: Vec<MulticallResult>,
     ) -> Result<(Self::State, Vec<Action>), String>;
 }
 
+/// Parse TOML config for a multicall plugin. A comment-only or whitespace-only
+/// TOML yields `Config::default()` — matching the strategy/transformer parse
+/// behavior so operators can seed multicalls with commented-out templates.
+pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
+    config_toml: &str,
+) -> Result<C, String> {
+    let has_directives = config_toml
+        .lines()
+        .any(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty());
+    if !has_directives {
+        Ok(C::default())
+    } else {
+        toml::from_str(config_toml).map_err(|err| format!("invalid config TOML: {err}"))
+    }
+}
+
 #[macro_export]
 macro_rules! impl_guest_from_multi_callplugin {
     ($plugin_type:ty) => {
+        std::thread_local! {
+            static __MULTICALL_PLUGIN: std::cell::RefCell<
+                <$plugin_type as $crate::MulticallPlugin>::Config,
+            > = std::cell::RefCell::new(
+                <<$plugin_type as $crate::MulticallPlugin>::Config as Default>::default(),
+            );
+        }
+
         impl $crate::bindings::Guest for $plugin_type {
-            fn init() -> Vec<u8> {
-                let state = <$plugin_type as $crate::MulticallPlugin>::init();
+            fn init(config_toml: String) -> Vec<u8> {
+                let config = match $crate::parse_config::<
+                    <$plugin_type as $crate::MulticallPlugin>::Config,
+                >(&config_toml)
+                {
+                    Ok(c) => c,
+                    Err(err) => panic!("multicall config parse error: {}", err),
+                };
+                let state = __MULTICALL_PLUGIN.with(|cell| {
+                    *cell.borrow_mut() = config.clone();
+                    <$plugin_type as $crate::MulticallPlugin>::init(&config)
+                });
                 borsh::to_vec(&state).unwrap()
             }
 
             fn config() -> Vec<u8> {
                 use rengine_types::evm::MulticallPluginConfig;
 
-                let config = <$plugin_type as $crate::MulticallPlugin>::config();
+                let plugin_cfg = __MULTICALL_PLUGIN.with(|cell| cell.borrow().clone());
+                let config = <$plugin_type as $crate::MulticallPlugin>::config(&plugin_cfg);
                 borsh::to_vec(&config).unwrap()
             }
 
@@ -90,8 +129,8 @@ macro_rules! impl_guest_from_multi_callplugin {
                 use alloy::sol_types::{sol_data::Array, SolType};
                 use evm_types::Call3;
 
-                // Encode Vec<Call3> into ABI
-                let calls = <$plugin_type as $crate::MulticallPlugin>::requests();
+                let plugin_cfg = __MULTICALL_PLUGIN.with(|cell| cell.borrow().clone());
+                let calls = <$plugin_type as $crate::MulticallPlugin>::requests(&plugin_cfg);
                 <Array<Call3> as SolType>::abi_encode(&calls)
             }
 
@@ -106,14 +145,13 @@ macro_rules! impl_guest_from_multi_callplugin {
                     borsh::from_slice(&state).unwrap_or_default()
                 };
 
-                // Decode Vec<MulticallResult> from ABI input
                 let decoded: Vec<MulticallResult> =
                     <Array<MulticallResult> as SolType>::abi_decode(&results)
                         .map_err(|err| err.to_string())?;
 
-                // Execute plugin logic
+                let plugin_cfg = __MULTICALL_PLUGIN.with(|cell| cell.borrow().clone());
                 let (new_state, actions) =
-                    <$plugin_type as $crate::MulticallPlugin>::handle(state, decoded)?;
+                    <$plugin_type as $crate::MulticallPlugin>::handle(&plugin_cfg, state, decoded)?;
 
                 let state_bytes = borsh::to_vec(&new_state).map_err(|err| err.to_string())?;
                 let actions_bytes = borsh::to_vec(&actions).map_err(|err| err.to_string())?;
