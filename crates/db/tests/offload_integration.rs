@@ -51,6 +51,8 @@ fn ch_config(offload_interval: Duration) -> ClickHouseConfig {
         // Pick a long interval so the metrics drainer doesn't inject rows during the test.
         metrics_interval: Duration::from_secs(3600),
         save_public_trade: false,
+        analytics_retention: Duration::from_secs(24 * 60 * 60),
+        analytics_cleanup_interval: Duration::from_secs(60 * 60),
     }
 }
 

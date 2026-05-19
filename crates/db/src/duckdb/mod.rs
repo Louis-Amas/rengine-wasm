@@ -48,6 +48,7 @@ use rengine_types::{
     Account, Instrument, MultiCallId, Symbol, Venue,
 };
 use rust_decimal::Decimal;
+use std::time::Duration;
 use tokio::{
     sync::{
         mpsc::{self, unbounded_channel},
@@ -504,10 +505,7 @@ impl DuckDb {
         resp_rx.await?
     }
 
-    pub(crate) async fn purge_old_analytics(
-        &self,
-        retention: std::time::Duration,
-    ) -> Result<u64> {
+    pub(crate) async fn purge_old_analytics(&self, retention: Duration) -> Result<u64> {
         let (resp_tx, resp_rx) = oneshot::channel();
         let retention_seconds = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         self.tx.send(DuckDbMessage::PurgeOldAnalytics {
@@ -800,6 +798,71 @@ mod tests {
     use rengine_interfaces::db::{MarketSelectionRepository, StrategyRepository};
     use rengine_types::{db::StrategyDb, MarketType, Side};
     use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn purge_old_analytics_respects_retention() {
+        use rengine_types::db::{CounterRow, Record};
+        use std::time::Duration;
+        use tokio::time::sleep;
+
+        let db = DuckDb::new(":memory:").await.unwrap();
+
+        let mk_record = |name: &str| {
+            Record::Counter(CounterRow {
+                recorded_at: Utc::now(),
+                name: name.to_string(),
+                count: 1,
+            })
+        };
+
+        // 1. Insert an "old" row, wait past the retention threshold.
+        db.record_analytics(vec![mk_record("old")]).await.unwrap();
+        sleep(Duration::from_millis(1_500)).await;
+
+        // 2. Insert a "fresh" row right before the purge.
+        db.record_analytics(vec![mk_record("fresh")]).await.unwrap();
+
+        assert_eq!(db.analytics_queue_size().await.unwrap(), 2);
+
+        // Purge anything older than 1 second — the "old" row qualifies, the "fresh" one doesn't.
+        let removed = db
+            .purge_old_analytics(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(removed, 1, "only the old row should be purged");
+
+        let remaining = db.analytics_queue_size().await.unwrap();
+        assert_eq!(remaining, 1);
+
+        // Sanity: the surviving row is the "fresh" one.
+        let (_, records) = db.fetch_analytics_batch(10).await.unwrap().unwrap();
+        match &records[0] {
+            Record::Counter(row) => assert_eq!(row.name, "fresh"),
+            other => panic!("unexpected record kind: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_old_analytics_noop_when_nothing_expired() {
+        use rengine_types::db::{CounterRow, Record};
+        use std::time::Duration;
+
+        let db = DuckDb::new(":memory:").await.unwrap();
+        db.record_analytics(vec![Record::Counter(CounterRow {
+            recorded_at: Utc::now(),
+            name: "k".into(),
+            count: 1,
+        })])
+        .await
+        .unwrap();
+
+        let removed = db
+            .purge_old_analytics(Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(db.analytics_queue_size().await.unwrap(), 1);
+    }
 
     #[tokio::test]
     async fn market_selection_roundtrip_and_replace() {

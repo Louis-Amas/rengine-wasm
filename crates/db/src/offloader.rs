@@ -98,7 +98,7 @@ async fn drain_all(duckdb: &DuckDb, sink: &ClickHouseSink, batch_size: usize) ->
     Ok(())
 }
 
-/// Periodically delete analytic_queue rows older than `retention` so the local queue
+/// Periodically delete `analytic_queue` rows older than `retention` so the local queue
 /// doesn't grow unbounded when offloading lags or the sink is unreachable.
 pub(crate) fn spawn_analytics_janitor(
     duckdb: Arc<DuckDb>,

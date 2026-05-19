@@ -72,7 +72,10 @@ pub struct ClickHouseConfig {
     #[serde(default = "default_analytics_retention", with = "duration_serde")]
     pub analytics_retention: Duration,
     /// How often the janitor runs.
-    #[serde(default = "default_analytics_cleanup_interval", with = "duration_serde")]
+    #[serde(
+        default = "default_analytics_cleanup_interval",
+        with = "duration_serde"
+    )]
     pub analytics_cleanup_interval: Duration,
 }
 
