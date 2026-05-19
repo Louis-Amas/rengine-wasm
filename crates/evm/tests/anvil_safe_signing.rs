@@ -13,8 +13,6 @@
 //! RPC_ENDPOINT_BASE=https://mainnet.base.org cargo test -p evm --test anvil_safe_signing
 //! ```
 
-use std::{env, sync::Arc, time::Duration};
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -36,6 +34,7 @@ use rengine_interfaces::db::{
 };
 use rengine_types::{Action, State};
 use safe_wallet::create_test_safe;
+use std::{env, sync::Arc, time::Duration};
 use tokio::sync::mpsc::channel;
 use wasm_runtime::RwLock;
 
@@ -87,18 +86,16 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
     let mint_amount = U256::from(1_000_000u64);
     let _ = provider
         .send_transaction(
-            TransactionRequest::default()
-                .to(token)
-                .input(
-                    Bytes::from(
-                        ERC20Mock::transferCall {
-                            to: safe_address,
-                            amount: mint_amount,
-                        }
-                        .abi_encode(),
-                    )
-                    .into(),
-                ),
+            TransactionRequest::default().to(token).input(
+                Bytes::from(
+                    ERC20Mock::transferCall {
+                        to: safe_address,
+                        amount: mint_amount,
+                    }
+                    .abi_encode(),
+                )
+                .into(),
+            ),
         )
         .await
         .unwrap()
@@ -114,6 +111,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         chain_id: BASE_CHAIN_ID,
         tx_timeout: Duration::from_secs(60),
         tx_poll_interval: Duration::from_millis(100),
+        use_default_tokens: false,
         tokens: vec![],
         monitored_accounts: vec![],
         monitored_spenders: vec![],
@@ -183,21 +181,22 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         .expect("safe execTransaction submission failed");
 
     // The receipt poller should emit a labeled EndExecution.
-    let (seen_label, chain_id, block_number) = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let actions = changes_rx
-                .recv()
-                .await
-                .expect("changes channel closed before EndExecution");
-            for action in actions {
-                if let Action::EndExecution(label, chain_id, block_number) = action {
-                    return (label, chain_id, block_number);
+    let (seen_label, chain_id, block_number) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let actions = changes_rx
+                    .recv()
+                    .await
+                    .expect("changes channel closed before EndExecution");
+                for action in actions {
+                    if let Action::EndExecution(label, chain_id, block_number) = action {
+                        return (label, chain_id, block_number);
+                    }
                 }
             }
-        }
-    })
-    .await
-    .expect("timed out waiting for EndExecution");
+        })
+        .await
+        .expect("timed out waiting for EndExecution");
 
     assert_eq!(seen_label.as_str(), label);
     assert_eq!(chain_id, BASE_CHAIN_ID);
@@ -217,5 +216,8 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         .await
         .unwrap();
     let allowance = ERC20Mock::allowanceCall::abi_decode_returns(&res).unwrap();
-    assert_eq!(allowance, amount, "Safe-routed approve did not land on-chain");
+    assert_eq!(
+        allowance, amount,
+        "Safe-routed approve did not land on-chain"
+    );
 }

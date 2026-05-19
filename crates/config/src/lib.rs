@@ -14,7 +14,12 @@ use rengine_types::{
 };
 use rengine_utils::duration_serde;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    time::Duration,
+};
 use tracing::{info, warn};
 
 /// Reader config for an in-process `mock-exchange`.
@@ -92,7 +97,9 @@ impl Default for DbConfig {
 #[serde(tag = "kind")]
 #[serde(rename_all = "snake_case")]
 pub enum EvmExecutionConfig {
-    Eoa { private_key: String },
+    Eoa {
+        private_key: String,
+    },
     Safe {
         private_key: String,
         safe_address: Address,
@@ -149,13 +156,62 @@ impl From<&ReaderExchangeConfig> for ReaderKind {
 
 /// ERC20 token entry the built-in generic balance / allowance multicalls
 /// scan against. `symbol` is informational; only the on-chain `address` and
-/// `decimals` are used when decoding values into rust_decimals.
+/// `decimals` are used when decoding values into `rust_decimal`s.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TokenConfig {
     pub address: Address,
     pub decimals: u8,
     #[serde(default)]
     pub symbol: Option<String>,
+}
+
+/// Chain → tokens registry built from `default_tokens.toml`. The file
+/// groups entries under arbitrary human names (`[ethereum]`, `[base]`, …);
+/// only the `chain_id` field on each group is load-bearing for lookup.
+#[derive(Debug, Deserialize)]
+struct DefaultTokensFile {
+    #[serde(flatten)]
+    chains: HashMap<String, DefaultTokensChain>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DefaultTokensChain {
+    chain_id: u64,
+    #[serde(default)]
+    tokens: Vec<TokenConfig>,
+}
+
+/// Curated list of ERC20 tokens shipped with the engine, keyed by chain id.
+/// Built once at config-load time and passed wherever it's needed — no
+/// global state. Construct with [`DefaultTokens::load`].
+#[derive(Debug, Clone, Default)]
+pub struct DefaultTokens {
+    by_chain: HashMap<u64, Vec<TokenConfig>>,
+}
+
+impl DefaultTokens {
+    /// Parse the curated `crates/config/default_tokens.toml` baked into the
+    /// binary. Panics if the embedded file fails to parse — the file is a
+    /// build-time invariant, not user input.
+    pub fn load() -> Self {
+        const FILE: &str = include_str!("../default_tokens.toml");
+        let parsed: DefaultTokensFile =
+            toml::from_str(FILE).expect("default_tokens.toml failed to parse");
+        Self {
+            by_chain: parsed
+                .chains
+                .into_values()
+                .map(|c| (c.chain_id, c.tokens))
+                .collect(),
+        }
+    }
+
+    pub fn for_chain(&self, chain_id: u64) -> &[TokenConfig] {
+        self.by_chain
+            .get(&chain_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,8 +226,15 @@ pub struct EvmReaderConfig {
     pub tx_timeout: Duration,
     #[serde(default = "default_tx_poll_interval", with = "duration_serde")]
     pub tx_poll_interval: Duration,
+    /// Extend the per-chain default token set (shipped in
+    /// `default_tokens.toml`) with engine-provided defaults at config-load
+    /// time. Set to `false` if you want full control over the token list.
+    #[serde(default = "default_true")]
+    pub use_default_tokens: bool,
     /// ERC20 tokens the built-in generic balance + allowance multicalls
     /// monitor. Native balances are always included automatically.
+    /// Defaults from `default_tokens.toml` are merged in unless
+    /// `use_default_tokens = false`.
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
     /// Extra holder addresses to monitor on top of the configured
@@ -196,6 +259,10 @@ pub struct EvmReaderConfig {
 
 const fn default_every_x_block() -> u64 {
     1
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Default, Debug, Deserialize, Serialize)]
@@ -249,8 +316,36 @@ impl Config {
     /// declarations — discovery isn't re-run in that case.
     pub async fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut config = Self::config_from_file(path)?;
+        config.merge_default_tokens(&DefaultTokens::load());
         config.resolve_mappings().await;
         Ok(config)
+    }
+
+    /// Extend each `EvmReaderConfig.tokens` with the curated defaults for
+    /// its chain. User-supplied entries win on address collisions; defaults
+    /// only fill gaps. Skipped per-venue when `use_default_tokens = false`.
+    pub fn merge_default_tokens(&mut self, defaults: &DefaultTokens) {
+        for (venue, reader) in &mut self.evm_readers {
+            if !reader.use_default_tokens {
+                continue;
+            }
+            let known: HashSet<Address> = reader.tokens.iter().map(|t| t.address).collect();
+            let added: Vec<TokenConfig> = defaults
+                .for_chain(reader.chain_id)
+                .iter()
+                .filter(|t| !known.contains(&t.address))
+                .cloned()
+                .collect();
+            if !added.is_empty() {
+                info!(
+                    %venue,
+                    chain_id = reader.chain_id,
+                    count = added.len(),
+                    "merged default tokens"
+                );
+                reader.tokens.extend(added);
+            }
+        }
     }
 
     /// Run auto-discovery against each configured reader that doesn't
@@ -561,7 +656,10 @@ impl Config {
 
 #[cfg(test)]
 mod test {
-    use super::{Config, ExchangeConfig};
+    use super::{
+        default_every_x_block, default_tx_poll_interval, default_tx_timeout, Config, DefaultTokens,
+        EvmReaderConfig, ExchangeConfig, TokenConfig,
+    };
     use crate::ReaderExchangeConfig;
     use alloy::primitives::address;
     use binance_perp::BinancePerpPublicConfig;
@@ -899,5 +997,102 @@ marketType = "perp"
             }
             _ => panic!("Unexpected config type"),
         }
+    }
+
+    fn dummy_reader_cfg(chain_id: u64) -> EvmReaderConfig {
+        EvmReaderConfig {
+            ws_url: "ws://dummy".into(),
+            http_url: "http://dummy".into(),
+            idle_timeout: Duration::from_secs(10),
+            multicall_address: address!("cA11bde05977b3631167028862bE2a173976CA11"),
+            chain_id,
+            tx_timeout: default_tx_timeout(),
+            tx_poll_interval: default_tx_poll_interval(),
+            use_default_tokens: true,
+            tokens: vec![],
+            monitored_accounts: vec![],
+            monitored_spenders: vec![],
+            generic_balance_every_x_block: default_every_x_block(),
+            generic_allowance_every_x_block: default_every_x_block(),
+        }
+    }
+
+    #[test]
+    fn default_tokens_loads_curated_chains() {
+        let registry = DefaultTokens::load();
+        // Spot-check a couple of major chains.
+        assert!(
+            registry
+                .for_chain(1)
+                .iter()
+                .any(|t| t.symbol.as_deref() == Some("USDC")),
+            "mainnet defaults should include USDC"
+        );
+        assert!(
+            registry
+                .for_chain(8453)
+                .iter()
+                .any(|t| t.symbol.as_deref() == Some("WETH")),
+            "Base defaults should include WETH"
+        );
+        // Unknown chain ids return an empty slice rather than panicking.
+        assert!(registry.for_chain(424242).is_empty());
+    }
+
+    #[test]
+    fn merge_default_tokens_extends_empty_tokens_list() {
+        let mut config = Config::default();
+        let venue: Venue = "base".into();
+        config
+            .evm_readers
+            .insert(venue.clone(), dummy_reader_cfg(8453));
+
+        config.merge_default_tokens(&DefaultTokens::load());
+
+        let merged = &config.evm_readers[&venue].tokens;
+        assert!(!merged.is_empty(), "Base tokens should be filled in");
+        assert!(merged.iter().any(|t| t.symbol.as_deref() == Some("USDC")));
+    }
+
+    #[test]
+    fn merge_default_tokens_user_address_wins_on_collision() {
+        // Pre-seed with a custom entry at the same address as Base USDC,
+        // but with bogus decimals; the merge must preserve the user entry.
+        let mut config = Config::default();
+        let venue: Venue = "base".into();
+        let mut cfg = dummy_reader_cfg(8453);
+        cfg.tokens.push(TokenConfig {
+            address: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            decimals: 99,
+            symbol: Some("CUSTOM".into()),
+        });
+        config.evm_readers.insert(venue.clone(), cfg);
+
+        config.merge_default_tokens(&DefaultTokens::load());
+
+        let usdc_addr = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let entries: Vec<&TokenConfig> = config.evm_readers[&venue]
+            .tokens
+            .iter()
+            .filter(|t| t.address == usdc_addr)
+            .collect();
+        assert_eq!(entries.len(), 1, "merge should not duplicate addresses");
+        assert_eq!(entries[0].decimals, 99, "user entry must win on collision");
+    }
+
+    #[test]
+    fn merge_default_tokens_skipped_when_disabled() {
+        let mut config = Config::default();
+        let venue: Venue = "base".into();
+        let mut cfg = dummy_reader_cfg(8453);
+        cfg.use_default_tokens = false;
+        config.evm_readers.insert(venue.clone(), cfg);
+
+        config.merge_default_tokens(&DefaultTokens::load());
+
+        assert!(
+            config.evm_readers[&venue].tokens.is_empty(),
+            "use_default_tokens = false must leave tokens untouched"
+        );
     }
 }

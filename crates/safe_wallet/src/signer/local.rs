@@ -1,13 +1,12 @@
 //! Local private-key signer.
 
+use super::traits::TransactionSigner;
 use alloy::{
     primitives::{Address, Bytes, FixedBytes},
     signers::{local::PrivateKeySigner, Signer},
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-
-use super::traits::TransactionSigner;
 
 /// Wraps alloy's `PrivateKeySigner` and adapts it to [`TransactionSigner`].
 pub struct LocalSigner {

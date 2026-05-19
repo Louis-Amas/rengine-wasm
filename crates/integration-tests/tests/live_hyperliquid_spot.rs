@@ -20,7 +20,10 @@ use rengine_config::Config;
 use rengine_core::Engine;
 use rengine_types::{Instrument, MappingInner, Venue, VenueBookKey};
 use std::time::{Duration, Instant};
-use tokio::{sync::oneshot, time::sleep};
+use tokio::{
+    sync::{broadcast, oneshot},
+    time::sleep,
+};
 use tracing::info;
 
 const HL_VENUE: &str = "hyperliquid";
@@ -75,7 +78,7 @@ async fn live_hyperliquid_spot_eth_book_updates() -> Result<()> {
     assert_eq!(details.quote.as_str(), "usdc");
 
     // Boot the engine with the resolved config and crank it.
-    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let (events_tx, _) = broadcast::channel(16);
     let (mut engine, _external_requests_tx) = Engine::new(config, events_tx).await?;
     let state = engine.state();
 

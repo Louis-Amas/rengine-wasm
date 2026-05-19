@@ -1,5 +1,14 @@
 //! Safe deployer — used for tests and one-off Safe creation.
 
+use crate::contracts::{v130, Safe, SafeProxyFactory};
+#[cfg(feature = "testing")]
+use crate::{SAFE_L2_SINGLETON_V130, SAFE_PROXY_FACTORY_V130, SAFE_SINGLETON_V130};
+#[cfg(feature = "testing")]
+use alloy::{
+    network::EthereumWallet,
+    providers::{ext::AnvilApi, ProviderBuilder},
+    signers::local::PrivateKeySigner,
+};
 use alloy::{
     network::{AnyNetwork, ReceiptResponse, TransactionBuilder},
     primitives::{keccak256, Address, Bytes, U256},
@@ -8,8 +17,7 @@ use alloy::{
     sol_types::SolCall,
 };
 use anyhow::{anyhow, bail, Context, Result};
-
-use crate::contracts::{v130, Safe, SafeProxyFactory};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SafeDeployer<P> {
     provider: P,
@@ -233,16 +241,12 @@ fn validate_owners_and_threshold(owners: &[Address], threshold: u64) -> Result<(
         bail!("at least one owner is required");
     }
     if threshold == 0 || threshold > owners.len() as u64 {
-        bail!(
-            "invalid threshold: {threshold} (owners: {})",
-            owners.len()
-        );
+        bail!("invalid threshold: {threshold} (owners: {})", owners.len());
     }
     Ok(())
 }
 
 fn timestamp_salt() -> U256 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     U256::from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -301,10 +305,6 @@ const DEFAULT_ANVIL_PRIVATE_KEY: &str =
 /// Funds the resulting Safe with 10 ETH.
 #[cfg(feature = "testing")]
 pub async fn create_test_safe(rpc_url: &str, chain_id: u32, owner: Address) -> Result<Address> {
-    use alloy::{
-        network::EthereumWallet, providers::ProviderBuilder, signers::local::PrivateKeySigner,
-    };
-
     let deploy_signer: PrivateKeySigner = DEFAULT_ANVIL_PRIVATE_KEY
         .parse()
         .context("failed to parse default Anvil private key")?;
@@ -321,7 +321,6 @@ pub async fn create_test_safe(rpc_url: &str, chain_id: u32, owner: Address) -> R
         .create_single_owner_safe(safe_addrs.proxy_factory, safe_addrs.safe_singleton, owner)
         .await?;
 
-    use alloy::providers::ext::AnvilApi;
     let ten_eth = U256::from(10_000_000_000_000_000_000u128);
     provider.anvil_set_balance(safe_address, ten_eth).await?;
 
@@ -335,12 +334,6 @@ pub async fn create_test_safe_v130(
     chain_id: u32,
     owner: Address,
 ) -> Result<Address> {
-    use alloy::{
-        network::EthereumWallet, providers::ProviderBuilder, signers::local::PrivateKeySigner,
-    };
-
-    use crate::{SAFE_L2_SINGLETON_V130, SAFE_PROXY_FACTORY_V130, SAFE_SINGLETON_V130};
-
     let deploy_signer: PrivateKeySigner = DEFAULT_ANVIL_PRIVATE_KEY
         .parse()
         .context("failed to parse default Anvil private key")?;
@@ -363,7 +356,6 @@ pub async fn create_test_safe_v130(
         .create_single_owner_safe_v130(SAFE_PROXY_FACTORY_V130, singleton, owner)
         .await?;
 
-    use alloy::providers::ext::AnvilApi;
     let ten_eth = U256::from(10_000_000_000_000_000_000u128);
     provider.anvil_set_balance(safe_address, ten_eth).await?;
 

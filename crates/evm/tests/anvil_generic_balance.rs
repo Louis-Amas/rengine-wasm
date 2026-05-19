@@ -13,9 +13,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use evm::{
-    multicalls::{
-        generic_balance::NATIVE_ADDRESS, GenericBalanceConfig, GenericBalanceMulticall,
-    },
+    multicalls::{generic_balance::NATIVE_ADDRESS, GenericBalanceConfig, GenericBalanceMulticall},
     test_utils::{deploy_erc20_mock, deploy_multicall3},
     EvmReaderHandler,
 };
@@ -49,6 +47,7 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
         chain_id: 31337,
         tx_timeout: Duration::from_secs(30),
         tx_poll_interval: Duration::from_millis(100),
+        use_default_tokens: false,
         tokens: vec![],
         monitored_accounts: vec![],
         monitored_spenders: vec![],
@@ -117,7 +116,9 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
     let mut saw_token = false;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !(saw_native && saw_token) {
-            let Some(actions) = changes_rx.recv().await else { break };
+            let Some(actions) = changes_rx.recv().await else {
+                break;
+            };
             for action in actions {
                 if let Action::SetIndicator(key, value) = action {
                     if key.as_str() == native_key {

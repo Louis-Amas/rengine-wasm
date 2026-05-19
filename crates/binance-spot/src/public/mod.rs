@@ -206,7 +206,7 @@ impl BinanceSpotPublic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
+    use tokio::{sync::mpsc, time};
 
     #[tokio::test]
     #[ignore]
@@ -273,16 +273,15 @@ mod tests {
         .await;
 
         // Wait for registration
-        let (key, mut receiver) =
-            tokio::time::timeout(Duration::from_secs(10), receivers.top_rx.recv())
-                .await
-                .expect("timeout waiting for registration")
-                .expect("register_rx closed");
+        let (key, mut receiver) = time::timeout(Duration::from_secs(10), receivers.top_rx.recv())
+            .await
+            .expect("timeout waiting for registration")
+            .expect("register_rx closed");
 
         println!("Registered key: {:?}", key);
 
         // Wait for update
-        tokio::time::timeout(Duration::from_secs(10), receiver.changed())
+        time::timeout(Duration::from_secs(10), receiver.changed())
             .await
             .expect("timeout waiting for update")
             .expect("receiver closed");
@@ -327,7 +326,7 @@ marketType = "spot"
         .await;
 
         // Wait for trade flow action
-        let action = tokio::time::timeout(Duration::from_secs(10), changes_rx.recv())
+        let action = time::timeout(Duration::from_secs(10), changes_rx.recv())
             .await
             .expect("timeout waiting for trade flow")
             .expect("changes_rx closed");

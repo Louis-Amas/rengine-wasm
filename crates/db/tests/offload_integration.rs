@@ -29,7 +29,11 @@ use rengine_db::Db;
 use rengine_types::db::{Record, TradeDb};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::time::Duration;
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
 
 const CH_URL: &str = "http://localhost:8123";
 const CH_USER: &str = "user";
@@ -102,14 +106,14 @@ async fn count_ch_trades(account: &str) -> u64 {
 async fn wait_until<F, Fut>(timeout: Duration, mut check: F) -> bool
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: Future<Output = bool>,
 {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while start.elapsed() < timeout {
         if check().await {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
     }
     false
 }
@@ -136,7 +140,7 @@ async fn offload_pipeline_end_to_end_with_mock_exchange() {
         .expect("mock exchange up");
 
     // HTTP server binds a moment later; give it a brief moment to start accepting.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    sleep(Duration::from_millis(200)).await;
 
     let client = ExchangeClient::new(format!("http://127.0.0.1:{http_port}"));
 

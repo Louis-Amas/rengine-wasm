@@ -39,19 +39,23 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::process::{Child, Command};
+use tokio::{
+    process::{Child, Command},
+    time::{sleep, Instant as TokioInstant},
+};
 
 /// The Rust source shipped to the builder — read from disk at test time so
 /// future edits to the strategy keep the test honest instead of baking in a
 /// stale copy.
 fn strategy_source() -> Result<String> {
     let path = workspace_root().join("strategies/one_ask_one_bid_with_spread/src/lib.rs");
-    std::fs::read_to_string(&path)
+    fs::read_to_string(&path)
         .with_context(|| format!("reading strategy source from {}", path.display()))
 }
 
@@ -119,8 +123,8 @@ proc-macro2 = "1"
 "#;
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst).with_context(|| format!("mkdir {}", dst.display()))?;
-    for entry in std::fs::read_dir(src).with_context(|| format!("readdir {}", src.display()))? {
+    fs::create_dir_all(dst).with_context(|| format!("mkdir {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("readdir {}", src.display()))? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let src_path = entry.path();
@@ -128,7 +132,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         if ty.is_dir() {
             copy_dir(&src_path, &dst_path)?;
         } else if ty.is_file() {
-            std::fs::copy(&src_path, &dst_path)
+            fs::copy(&src_path, &dst_path)
                 .with_context(|| format!("copy {} → {}", src_path.display(), dst_path.display()))?;
         }
     }
@@ -140,16 +144,16 @@ fn prepare_deps_dir(deps_dir: &Path) -> Result<()> {
 
     let strategy_api_dst = deps_dir.join("strategy-api");
     copy_dir(&ws.join("crates/strategy_api"), &strategy_api_dst)?;
-    std::fs::write(strategy_api_dst.join("Cargo.toml"), STRATEGY_API_TOML)?;
+    fs::write(strategy_api_dst.join("Cargo.toml"), STRATEGY_API_TOML)?;
 
     copy_dir(&ws.join("crates/types"), &deps_dir.join("rengine-types"))?;
-    std::fs::write(
+    fs::write(
         deps_dir.join("rengine-types/Cargo.toml"),
         RENGINE_TYPES_TOML,
     )?;
 
     copy_dir(&ws.join("crates/macros"), &deps_dir.join("rengine-macros"))?;
-    std::fs::write(
+    fs::write(
         deps_dir.join("rengine-macros/Cargo.toml"),
         RENGINE_MACROS_TOML,
     )?;
@@ -197,9 +201,9 @@ impl WasmBuilder {
             .with_context(|| format!("spawning {}", binary.display()))?;
 
         let http = reqwest::Client::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = TokioInstant::now() + Duration::from_secs(10);
         loop {
-            if tokio::time::Instant::now() >= deadline {
+            if TokioInstant::now() >= deadline {
                 bail!("wasm-builder did not become healthy within 10s");
             }
             if http
@@ -211,7 +215,7 @@ impl WasmBuilder {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
         }
 
         Ok(Self {

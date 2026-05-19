@@ -16,7 +16,12 @@ use rengine_interfaces::{db::TradesRepository, ExchangeExecution};
 use rengine_types::{BalanceKey, MarketType, OrderInfo, OrderReference, Side, Symbol, TimeInForce};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    future::Future,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
 
 async fn start_harness() -> Result<EngineHarness> {
     let pre = PreEngineHarness::boot(mock_mapping_inner()).await?;
@@ -341,7 +346,7 @@ async fn engine_state_reflects_perp_position_from_adapter() -> Result<()> {
 async fn wait_for_db<F, Fut>(label: &str, timeout: Duration, mut predicate: F) -> Result<()>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<bool>>,
+    Fut: Future<Output = Result<bool>>,
 {
     let deadline = Instant::now() + timeout;
     loop {
@@ -353,7 +358,7 @@ where
                 "timed out after {timeout:?} waiting for: {label}"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -660,7 +665,7 @@ async fn duckdb_persists_100_mixed_fills_with_correct_cumulative_exposure() -> R
     assert_eq!(trades.len(), n);
 
     // Distinct trade ids — the dedup filter must not have swallowed anything.
-    let unique_ids: std::collections::HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
+    let unique_ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
     assert_eq!(unique_ids.len(), n, "every fill has a distinct trade id");
 
     // Per-row: each fill's side/price must line up with what the mock quotes
@@ -801,7 +806,7 @@ async fn duckdb_persists_100_fills_with_correct_cumulative_exposure() -> Result<
     );
     // Trade IDs must be unique — duplicates would mean the exposure dedup
     // filter (`seen_trade`) silently dropped fills.
-    let unique_ids: std::collections::HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
+    let unique_ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
     assert_eq!(unique_ids.len(), N, "every fill has a distinct trade id");
 
     // Exposure sum must match the in-memory and persisted views.

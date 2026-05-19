@@ -8,8 +8,7 @@
 //! `checkSignatures`. Requires Safe v1.3+
 //! (`EIP712Domain(uint256 chainId,address verifyingContract)`).
 
-use std::sync::Arc;
-
+use super::traits::TransactionSigner;
 use alloy::{
     primitives::{Address, Bytes, FixedBytes},
     sol,
@@ -17,8 +16,7 @@ use alloy::{
 };
 use anyhow::{ensure, Result};
 use async_trait::async_trait;
-
-use super::traits::TransactionSigner;
+use std::sync::Arc;
 
 sol! {
     /// `SafeMessage(bytes message)` from Safe's `CompatibilityFallbackHandler`.

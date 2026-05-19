@@ -4,10 +4,9 @@
 //! infrastructure — they get translated into a [`SafeTransaction`] plus a
 //! `MultiSend` payload at execution time.
 
+use crate::safe::{encode_multi_send_data, MultiSendTx, Operation};
 use alloy::primitives::{Address, Bytes, U256};
 use serde::{Deserialize, Serialize};
-
-use crate::safe::{encode_multi_send_data, MultiSendTx, Operation};
 
 /// Batched intent: execute one or more calls atomically through a Safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]

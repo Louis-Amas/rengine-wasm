@@ -336,6 +336,7 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            use_default_tokens: false,
             tokens: vec![],
             monitored_accounts: vec![],
             monitored_spenders: vec![],
@@ -393,7 +394,9 @@ mod tests {
         let encoded_req = req.abi_encode();
 
         // Execute and expect error
-        let _ = executor.execute_evm_tx("test-label".into(), encoded_req).await;
+        let _ = executor
+            .execute_evm_tx("test-label".into(), encoded_req)
+            .await;
 
         // Wait a bit for the spawned task to reset nonce
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -431,6 +434,7 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            use_default_tokens: false,
             tokens: vec![],
             monitored_accounts: vec![],
             monitored_spenders: vec![],
@@ -536,6 +540,7 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            use_default_tokens: false,
             tokens: vec![],
             monitored_accounts: vec![],
             monitored_spenders: vec![],

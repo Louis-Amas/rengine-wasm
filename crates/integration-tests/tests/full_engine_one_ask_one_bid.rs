@@ -19,6 +19,7 @@ use mock_exchange_adapter::SubscriptionSpec;
 use rengine_types::Side;
 use rust_decimal_macros::dec;
 use std::time::Duration;
+use tokio::time::sleep;
 
 async fn seed_eth_spot_book(
     client: &ExchangeClient,
@@ -132,7 +133,7 @@ async fn full_engine_one_ask_one_bid_posts_both_sides() -> Result<()> {
     )
     .await?;
     harness.client.cancel_order("maker", old_ask_id).await?;
-    tokio::time::sleep(settle).await;
+    sleep(settle).await;
     place_limit!(
         harness.client,
         hl_eth_usdc_spot_market(),

@@ -8,6 +8,7 @@
 //! `evm-balance-{chain_id}-{account}-{token_address}` where `token_address`
 //! is `0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE` for the native asset.
 
+use crate::native_multicall::NativeMulticallReader;
 use alloy::{
     primitives::{Address, U256},
     providers::bindings::IMulticall3::{getEthBalanceCall, Call3, Result as MulticallResult},
@@ -19,8 +20,6 @@ use evm_types::u256_to_decimal_with_scale;
 use rengine_config::TokenConfig;
 use rengine_types::{evm::MulticallPluginConfig, Action};
 
-use crate::native_multicall::NativeMulticallReader;
-
 sol! {
     function balanceOf(address account) external view returns (uint256);
 }
@@ -28,9 +27,8 @@ sol! {
 /// Canonical "this is the native asset" pseudo-address. Matches
 /// `rebalancer_v2`'s convention so downstream consumers can treat native and
 /// ERC20 balances uniformly.
-pub const NATIVE_ADDRESS: Address = alloy::primitives::address!(
-    "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
-);
+pub const NATIVE_ADDRESS: Address =
+    alloy::primitives::address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
 
 #[derive(Debug, Clone)]
 pub struct GenericBalanceConfig {
@@ -63,9 +61,8 @@ impl NativeMulticallReader for GenericBalanceMulticall {
     }
 
     fn requests(&self) -> Vec<Call3> {
-        let mut calls = Vec::with_capacity(
-            self.config.accounts.len() * (1 + self.config.tokens.len()),
-        );
+        let mut calls =
+            Vec::with_capacity(self.config.accounts.len() * (1 + self.config.tokens.len()));
 
         for account in &self.config.accounts {
             // Native balance via Multicall3's helper.
@@ -142,9 +139,7 @@ mod tests {
                 "0x1111111111111111111111111111111111111111"
             )],
             tokens: vec![TokenConfig {
-                address: alloy::primitives::address!(
-                    "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-                ),
+                address: alloy::primitives::address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
                 decimals: 6,
                 symbol: Some("USDC".into()),
             }],
@@ -156,7 +151,8 @@ mod tests {
     fn requests_count_is_one_native_plus_one_per_token_per_account() {
         let reader = GenericBalanceMulticall::new(cfg());
         let calls = reader.requests();
-        assert_eq!(calls.len(), 1 * (1 + 1));
+        // 1 account × (1 native + 1 token).
+        assert_eq!(calls.len(), 2);
     }
 
     #[test]

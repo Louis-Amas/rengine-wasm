@@ -6,7 +6,8 @@ use crate::{
     transformers::TransformersHandler,
     venue_config::{VenueCommand, VenueConfigurator},
 };
-use anyhow::{anyhow, Result};
+use alloy::primitives::Address as EvmAddress;
+use anyhow::{anyhow, bail, Result};
 use binance_perp::{BinancePerpPrivate, BinancePerpPublic};
 use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
@@ -21,6 +22,7 @@ use evm::{
 };
 use futures::{future::join_all, FutureExt};
 use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
+use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
 use rengine_config::{
@@ -144,18 +146,16 @@ impl Engine {
             };
 
             let executor = match config {
-                EvmExecutionConfig::Eoa { private_key } => {
-                    AnyEvmExecutor::Eoa(
-                        EvmExecutor::new_with_provider(
-                            handler.reader.provider.clone(),
-                            private_key,
-                            handler.pending_tx_tx.clone(),
-                            handler.reader.chain_id,
-                            account.venue.clone(),
-                        )
-                        .await?,
+                EvmExecutionConfig::Eoa { private_key } => AnyEvmExecutor::Eoa(
+                    EvmExecutor::new_with_provider(
+                        handler.reader.provider.clone(),
+                        private_key,
+                        handler.pending_tx_tx.clone(),
+                        handler.reader.chain_id,
+                        account.venue.clone(),
                     )
-                }
+                    .await?,
+                ),
                 EvmExecutionConfig::Safe {
                     private_key,
                     safe_address,
@@ -194,9 +194,8 @@ impl Engine {
     /// The allowance reader is skipped on venues with no configured
     /// `monitored_spenders` to avoid issuing empty multicalls.
     async fn register_generic_evm_multicalls(&self) {
-        for (venue, handler) in self.evm_readers.iter() {
-            let mut accounts: Vec<alloy::primitives::Address> =
-                handler.reader.monitored_accounts.clone();
+        for (venue, handler) in self.evm_readers.as_ref() {
+            let mut accounts: Vec<EvmAddress> = handler.reader.monitored_accounts.clone();
             for (account, executor) in &self.evm_executors {
                 if &account.venue == venue {
                     accounts.push(executor.monitored_address());
@@ -500,10 +499,6 @@ impl Engine {
         venue: Venue,
         config: &rengine_config::MockExchangePublicConfig,
     ) -> Result<()> {
-        use mock_exchange_adapter::{
-            MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec,
-        };
-
         // Accounts registered in the exchanges loop with `type = "mock"`
         // pool into `self.mock_accounts`. The reader + adapter get a
         // SubscriptionSpec for each (account × instruments) pair. When
@@ -588,7 +583,7 @@ impl Engine {
             .await?;
 
         let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
-            return Err(anyhow!("no reader configured for venue {venue}"));
+            bail!("no reader configured for venue {venue}");
         };
 
         // Build a Config-shaped wrapper so we can reuse apply_market_selection.
@@ -716,7 +711,7 @@ impl Engine {
             .await?;
 
         let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
-            return Err(anyhow!("no reader configured for venue {venue}"));
+            bail!("no reader configured for venue {venue}");
         };
 
         let mut tmp = rengine_config::Config::default();

@@ -47,9 +47,9 @@ async fn generic_allowance_multicall_emits_indicator() {
     let amount = U256::from(1234u64);
     let _ = alloy::providers::Provider::send_transaction(
         &provider,
-        TransactionRequest::default().to(token).input(
-            Bytes::from(ERC20Mock::approveCall { spender, amount }.abi_encode()).into(),
-        ),
+        TransactionRequest::default()
+            .to(token)
+            .input(Bytes::from(ERC20Mock::approveCall { spender, amount }.abi_encode()).into()),
     )
     .await
     .unwrap()
@@ -65,6 +65,7 @@ async fn generic_allowance_multicall_emits_indicator() {
         chain_id: 31337,
         tx_timeout: Duration::from_secs(30),
         tx_poll_interval: Duration::from_millis(100),
+        use_default_tokens: false,
         tokens: vec![],
         monitored_accounts: vec![],
         monitored_spenders: vec![],
@@ -128,9 +129,7 @@ async fn generic_allowance_multicall_emits_indicator() {
 
     let observed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let Some(actions) = changes_rx.recv().await else {
-                return None;
-            };
+            let actions = changes_rx.recv().await?;
             for action in actions {
                 if let Action::SetIndicator(key, value) = action {
                     if key.as_str() == expected_key {

@@ -11,11 +11,7 @@
 //! nonce). We cache it locally and re-fetch from chain on failure, mirroring
 //! the engine's approach.
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
-};
-
+use crate::{executor::PendingTx, revert};
 use alloy::{
     network::EthereumWallet,
     primitives::{Address, Bytes, U256},
@@ -24,19 +20,22 @@ use alloy::{
     signers::local::PrivateKeySigner,
     sol_types::{SolCall, SolType},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use evm_types::EvmTxRequest;
 use rengine_types::ExecutionLabel;
 use safe_wallet::{
-    contracts::v130::Safe as SafeV130, encode_multi_send_data, get_multi_send_call_only_address,
+    contracts::v130::Safe as SafeV130,
+    encode_multi_send_data, get_multi_send_call_only_address,
     safe::{SafeSignature, SafeTransaction},
-    LocalSigner, MultiSendTx, SafeClient, SafeCallData, SafeTxRequest, TransactionSigner,
+    LocalSigner, MultiSendTx, SafeCallData, SafeClient, SafeTxRequest, TransactionSigner,
     COMPATIBILITY_FALLBACK_HANDLER_V130, FALLBACK_HANDLER_STORAGE_SLOT,
+};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
 };
 use tokio::sync::{mpsc::Sender, oneshot};
 use tracing::{info, warn};
-
-use crate::{executor::PendingTx, revert};
 
 /// Cached Safe nonce. Safe transactions consume a contract-internal nonce
 /// (`Safe.nonce()`) that is independent of the owner EOA's nonce.
@@ -182,10 +181,10 @@ impl SafeExecutor {
         let client = self.safe_client();
         let is_owner = client.is_owner(owner).await?;
         if !is_owner {
-            return Err(anyhow!(
+            bail!(
                 "signer {owner} is not an owner of Safe {}",
                 self.safe_address
-            ));
+            );
         }
         Ok(())
     }

@@ -7,10 +7,11 @@
 //!
 //! Progress is inferred from the account's spot exposure. On its first `exec`,
 //! the plugin latches the current exposure as the baseline; from then on
-//! `filled = (current - baseline)` (signed by `side`), `remaining = total_size
-//! - filled`. This means the completion state survives host re-instantiation
-//! *only* if the operator also sets `start_exposure` in config (otherwise the
-//! baseline re-captures on the next init and the counter effectively resets).
+//! `filled = (current - baseline)` (signed by `side`), and
+//! `remaining = total_size - filled`. This means the completion state survives
+//! host re-instantiation *only* if the operator also sets `start_exposure` in
+//! config (otherwise the baseline re-captures on the next init and the counter
+//! effectively resets).
 //!
 //! # Example config
 //!

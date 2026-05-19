@@ -49,7 +49,7 @@ impl Plugin for ClientOrderIdStrategy {
 
         let mut cancels = Vec::new();
 
-        for (_id, info) in &open_orders {
+        for info in open_orders.values() {
             if info.client_order_id.as_ref() == Some(&client_order_id_ask) {
                 cancels.push((
                     book_key.instrument.clone(),

@@ -6,6 +6,7 @@
 //! Indicator key format:
 //! `evm-allowance-{chain_id}-{account}-{spender}-{token_address}`.
 
+use crate::native_multicall::NativeMulticallReader;
 use alloy::{
     primitives::{Address, U256},
     providers::bindings::IMulticall3::{Call3, Result as MulticallResult},
@@ -16,8 +17,6 @@ use anyhow::Result;
 use evm_types::u256_to_decimal_with_scale;
 use rengine_config::TokenConfig;
 use rengine_types::{evm::MulticallPluginConfig, Action};
-
-use crate::native_multicall::NativeMulticallReader;
 
 sol! {
     function allowance(address owner, address spender) external view returns (uint256);
@@ -123,9 +122,7 @@ mod tests {
                 "0x2222222222222222222222222222222222222222"
             )],
             tokens: vec![TokenConfig {
-                address: alloy::primitives::address!(
-                    "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-                ),
+                address: alloy::primitives::address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
                 decimals: 6,
                 symbol: None,
             }],

@@ -25,10 +25,10 @@ pub use addresses::{
 };
 pub use contracts::{MultiSend, Safe, SafeProxyFactory};
 pub use request::{SafeCallData, SafeOperation, SafeTxRequest};
+#[cfg(feature = "testing")]
+pub use safe::{create_test_safe, create_test_safe_v130};
 pub use safe::{
     encode_create_safe_v130, encode_multi_send_data, MultiSendTx, Operation, SafeClient,
     SafeDeployer, SafeSignature, SafeTransaction,
 };
-#[cfg(feature = "testing")]
-pub use safe::{create_test_safe, create_test_safe_v130};
 pub use signer::{LocalSigner, SafeSigner, TransactionSigner};

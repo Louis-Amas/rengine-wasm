@@ -18,6 +18,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::time::sleep;
 
 const TARGET: Decimal = dec!(1.0);
 
@@ -123,7 +124,7 @@ async fn exposure_band_buys_when_below_lower() -> Result<()> {
         .await?;
 
     // Stable inside the band: nothing else posts.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    sleep(Duration::from_millis(500)).await;
     assert!(
         harness.read_open_orders(&hl_spot_book_key()).is_empty(),
         "no resting orders expected once exposure is inside the band"
@@ -210,7 +211,7 @@ async fn exposure_band_sells_when_above_upper() -> Result<()> {
         )
         .await?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    sleep(Duration::from_millis(500)).await;
     assert!(
         harness.read_open_orders(&hl_spot_book_key()).is_empty(),
         "no resting orders expected once exposure is inside the band"
@@ -267,7 +268,7 @@ async fn exposure_band_stays_quiet_inside_band() -> Result<()> {
         .await?;
 
     // Give the strategy a generous window to (not) trade.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    sleep(Duration::from_secs(1)).await;
 
     let eth_key = eth_balance_key();
     {

@@ -1,8 +1,8 @@
 //! On-chain Safe client — read methods (`nonce`, `owners`, `threshold`,
 //! `getTransactionHash`) and calldata builders (`execTransaction`, `MultiSend`).
 
-use std::marker::PhantomData;
-
+use super::types::{Operation, SafeSignature, SafeTransaction};
+use crate::contracts::{MultiSend, Safe};
 use alloy::{
     network::Network,
     primitives::{Address, Bytes, FixedBytes, U256},
@@ -10,9 +10,7 @@ use alloy::{
     sol_types::SolCall,
 };
 use anyhow::Result;
-
-use super::types::{Operation, SafeSignature, SafeTransaction};
-use crate::contracts::{MultiSend, Safe};
+use std::marker::PhantomData;
 
 /// Client for interacting with a Gnosis Safe.
 pub struct SafeClient<P, N: Network> {

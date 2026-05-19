@@ -50,6 +50,7 @@ async fn evm_executor_emits_end_execution_with_label() {
         chain_id: 31337,
         tx_timeout: Duration::from_secs(30),
         tx_poll_interval: Duration::from_millis(100),
+        use_default_tokens: false,
         tokens: vec![],
         monitored_accounts: vec![],
         monitored_spenders: vec![],
@@ -147,7 +148,9 @@ async fn evm_executor_emits_end_execution_with_label() {
     let tx = alloy::rpc::types::TransactionRequest::default()
         .to(token)
         .input(Bytes::from(allowance_call.abi_encode()).into());
-    let res = alloy::providers::Provider::call(&provider, tx).await.unwrap();
+    let res = alloy::providers::Provider::call(&provider, tx)
+        .await
+        .unwrap();
     let allowance = ERC20Mock::allowanceCall::abi_decode_returns(&res).unwrap();
     assert_eq!(allowance, amount);
 }

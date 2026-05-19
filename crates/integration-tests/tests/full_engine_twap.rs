@@ -20,6 +20,7 @@ use rengine_types::{Action, BookKey, MarketType, Side, Symbol, TimeInForce, Time
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
+use tokio::time::sleep;
 
 const TOTAL_SIZE: Decimal = dec!(0.3);
 const CLIP_SIZE: Decimal = dec!(0.1);
@@ -281,7 +282,7 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
         )])
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    sleep(Duration::from_millis(300)).await;
     assert!(
         harness.read_open_orders(&book_key).is_empty(),
         "twap must stay quiet once it's done"

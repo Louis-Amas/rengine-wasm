@@ -22,7 +22,10 @@ use rengine_core::Engine;
 use rengine_types::{Instrument, Side, Venue, VenueBookKey};
 use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
-use tokio::{sync::oneshot, time::sleep};
+use tokio::{
+    sync::{broadcast, oneshot},
+    time::sleep,
+};
 use tracing::info;
 
 const CONFIG_TOML: &str = r#"
@@ -85,7 +88,7 @@ async fn live_l2_orderbook_three_venues() -> Result<()> {
     let mut config: Config = toml::from_str(CONFIG_TOML)?;
     config.resolve_mappings().await;
 
-    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let (events_tx, _) = broadcast::channel(16);
     let (mut engine, _external_requests_tx) = Engine::new(config, events_tx).await?;
     let state = engine.state();
 

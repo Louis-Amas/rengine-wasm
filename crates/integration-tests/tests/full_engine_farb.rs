@@ -16,12 +16,13 @@ use integration_tests::{
     hl_spot_instrument, hl_spot_venue_book_key, init_tracing, seed::seed_two_sided_book,
     EngineHarness, PreEngineHarness, StrategySpec, HL_ACCOUNT_ID,
 };
-use mock_exchange::{client::ExchangeClient, place_limit};
+use mock_exchange::{client::ExchangeClient, place_limit, types::Market};
 use mock_exchange_adapter::SubscriptionSpec;
 use rengine_types::{Action, Side, TopBookUpdate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::{collections::HashSet, time::Duration};
+use tokio::time::sleep;
 
 const FUNDING_INDICATOR_KEY: &str = "hyperliquid-funding-eth";
 
@@ -114,7 +115,7 @@ async fn start_with_farb(funding_rate: Decimal) -> Result<(EngineHarness, SeedId
 /// ones. Pauses between cancel waves let the engine's TTL cancel-cache drain.
 async fn shift_book_on_mock(
     client: &ExchangeClient,
-    market: mock_exchange::types::Market,
+    market: Market,
     old_bid_id: u64,
     old_ask_id: u64,
     new_bid: Decimal,
@@ -123,7 +124,7 @@ async fn shift_book_on_mock(
     let settle = Duration::from_millis(300);
     place_limit!(client, market.clone(), Sell, "maker", new_ask, dec!(1)).await?;
     client.cancel_order("maker", old_ask_id).await?;
-    tokio::time::sleep(settle).await;
+    sleep(settle).await;
     place_limit!(client, market.clone(), Buy, "maker", new_bid, dec!(1)).await?;
     client.cancel_order("maker", old_bid_id).await?;
     Ok(())
@@ -209,7 +210,7 @@ async fn full_engine_farb_stays_flat_when_funding_below_threshold() -> Result<()
 
     // Give the strategy a generous window to (not) post. Any order on either
     // side fails the test.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    sleep(Duration::from_millis(500)).await;
 
     let spot_orders = harness.read_open_orders(&hl_spot_book_key());
     let perp_orders = harness.read_open_orders(&hl_perp_book_key());
@@ -296,7 +297,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     // Give the engine plenty of time to (not) react.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    sleep(Duration::from_millis(600)).await;
 
     let spot_ids_after: HashSet<String> = harness
         .read_open_orders(&spot_book_key)

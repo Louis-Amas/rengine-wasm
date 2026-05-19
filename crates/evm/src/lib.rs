@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use evm_types::{erc20::ERC20Mock::Transfer, Call3};
 use executor::{EvmExecutor, PendingTx};
+use native_multicall::NativeMulticallReader;
 use rengine_config::{EvmReaderConfig, TokenConfig};
 use rengine_interfaces::db::{AnalyticRepository, EvmLogsRepository, MultiCallRepository};
 use rengine_metrics::counters::increment_counter;
@@ -29,7 +30,6 @@ use rengine_types::{
     evm::MulticallPluginConfig,
     Action, ExecutionLabel, MultiCallId, State, Venue,
 };
-use native_multicall::NativeMulticallReader;
 use safe_executor::SafeExecutor;
 use serde_json::json;
 use std::{
@@ -62,11 +62,7 @@ pub enum AnyEvmExecutor {
 }
 
 impl AnyEvmExecutor {
-    pub async fn execute(
-        &self,
-        label: ExecutionLabel,
-        tx: Vec<u8>,
-    ) -> Result<Option<Record>> {
+    pub async fn execute(&self, label: ExecutionLabel, tx: Vec<u8>) -> Result<Option<Record>> {
         match self {
             Self::Eoa(executor) => executor.execute_evm_tx(label, tx).await,
             Self::Safe(executor) => {
@@ -912,6 +908,7 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_secs(1),
+            use_default_tokens: false,
             tokens: vec![],
             monitored_accounts: vec![],
             monitored_spenders: vec![],
