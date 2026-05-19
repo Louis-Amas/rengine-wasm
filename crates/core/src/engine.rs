@@ -12,6 +12,10 @@ use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
 use evm::{
     executor::EvmExecutor,
+    multicalls::{
+        GenericAllowanceConfig, GenericAllowanceMulticall, GenericBalanceConfig,
+        GenericBalanceMulticall,
+    },
     safe_executor::{SafeExecutor, SafeNonceCache},
     AnyEvmExecutor, EvmReaderHandler,
 };
@@ -175,6 +179,66 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    /// Register the built-in `generic_balance` / `generic_allowance`
+    /// multicall readers on every EVM venue.
+    ///
+    /// The monitored account set is the union of:
+    /// - addresses listed under `monitored_accounts` in the venue's
+    ///   `EvmReaderConfig`, and
+    /// - every configured `EvmExecutor`'s monitored address (signer EOA or
+    ///   Safe address) — so just configuring an executor is enough to start
+    ///   tracking its on-chain balances and approvals.
+    ///
+    /// The allowance reader is skipped on venues with no configured
+    /// `monitored_spenders` to avoid issuing empty multicalls.
+    async fn register_generic_evm_multicalls(&self) {
+        for (venue, handler) in self.evm_readers.iter() {
+            let mut accounts: Vec<alloy::primitives::Address> =
+                handler.reader.monitored_accounts.clone();
+            for (account, executor) in &self.evm_executors {
+                if &account.venue == venue {
+                    accounts.push(executor.monitored_address());
+                }
+            }
+            accounts.sort();
+            accounts.dedup();
+
+            if accounts.is_empty() {
+                info!(%venue, "no accounts to monitor; skipping generic evm multicalls");
+                continue;
+            }
+
+            let balance_reader = GenericBalanceMulticall::new(GenericBalanceConfig {
+                chain_id: handler.reader.chain_id,
+                multicall_address: handler.reader.multicall_address,
+                accounts: accounts.clone(),
+                tokens: handler.reader.tokens.clone(),
+                every_x_block: handler.reader.generic_balance_every_x_block,
+            });
+            handler
+                .add_native_multicall_reader("generic_balance", Box::new(balance_reader))
+                .await;
+            info!(%venue, ?accounts, "registered generic balance multicall");
+
+            if handler.reader.monitored_spenders.is_empty() {
+                info!(%venue, "no monitored_spenders configured; skipping generic allowance reader");
+                continue;
+            }
+
+            let allowance_reader = GenericAllowanceMulticall::new(GenericAllowanceConfig {
+                chain_id: handler.reader.chain_id,
+                accounts,
+                spenders: handler.reader.monitored_spenders.clone(),
+                tokens: handler.reader.tokens.clone(),
+                every_x_block: handler.reader.generic_allowance_every_x_block,
+            });
+            handler
+                .add_native_multicall_reader("generic_allowance", Box::new(allowance_reader))
+                .await;
+            info!(%venue, "registered generic allowance multicall");
+        }
     }
 
     async fn setup_exchanges(
@@ -971,6 +1035,7 @@ impl Engine {
         };
 
         engine.setup_evm_executors(config.evm_executors).await?;
+        engine.register_generic_evm_multicalls().await;
         engine
             .setup_exchanges(config.exchanges, config.readers)
             .await?;

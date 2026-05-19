@@ -147,6 +147,17 @@ impl From<&ReaderExchangeConfig> for ReaderKind {
     }
 }
 
+/// ERC20 token entry the built-in generic balance / allowance multicalls
+/// scan against. `symbol` is informational; only the on-chain `address` and
+/// `decimals` are used when decoding values into rust_decimals.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TokenConfig {
+    pub address: Address,
+    pub decimals: u8,
+    #[serde(default)]
+    pub symbol: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EvmReaderConfig {
     pub ws_url: String,
@@ -159,6 +170,32 @@ pub struct EvmReaderConfig {
     pub tx_timeout: Duration,
     #[serde(default = "default_tx_poll_interval", with = "duration_serde")]
     pub tx_poll_interval: Duration,
+    /// ERC20 tokens the built-in generic balance + allowance multicalls
+    /// monitor. Native balances are always included automatically.
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+    /// Extra holder addresses to monitor on top of the configured
+    /// `EvmExecutors`. Empty by default — the engine wires executor signer
+    /// addresses (or the Safe address for Safe executors) in automatically.
+    #[serde(default)]
+    pub monitored_accounts: Vec<Address>,
+    /// Spender addresses the built-in generic allowance multicall reads
+    /// `IERC20.allowance(account, spender)` against. No allowance calls are
+    /// emitted if this is empty.
+    #[serde(default)]
+    pub monitored_spenders: Vec<Address>,
+    /// `every_x_block` cadence for the auto-registered generic balance
+    /// multicall. Defaults to 1 (every block).
+    #[serde(default = "default_every_x_block")]
+    pub generic_balance_every_x_block: u64,
+    /// `every_x_block` cadence for the auto-registered generic allowance
+    /// multicall. Defaults to 1 (every block).
+    #[serde(default = "default_every_x_block")]
+    pub generic_allowance_every_x_block: u64,
+}
+
+const fn default_every_x_block() -> u64 {
+    1
 }
 
 #[derive(Default, Debug, Deserialize, Serialize)]

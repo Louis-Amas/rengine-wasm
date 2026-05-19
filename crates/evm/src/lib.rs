@@ -1,4 +1,6 @@
 pub mod executor;
+pub mod multicalls;
+pub mod native_multicall;
 pub mod revert;
 pub mod safe_executor;
 use crate::{types::NewHead, ws::EvmWebsocketClient};
@@ -18,7 +20,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use evm_types::{erc20::ERC20Mock::Transfer, Call3};
 use executor::{EvmExecutor, PendingTx};
-use rengine_config::EvmReaderConfig;
+use rengine_config::{EvmReaderConfig, TokenConfig};
 use rengine_interfaces::db::{AnalyticRepository, EvmLogsRepository, MultiCallRepository};
 use rengine_metrics::counters::increment_counter;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
@@ -27,6 +29,7 @@ use rengine_types::{
     evm::MulticallPluginConfig,
     Action, ExecutionLabel, MultiCallId, State, Venue,
 };
+use native_multicall::NativeMulticallReader;
 use safe_executor::SafeExecutor;
 use serde_json::json;
 use std::{
@@ -72,6 +75,16 @@ impl AnyEvmExecutor {
             }
         }
     }
+
+    /// On-chain address whose balance should be monitored for this account.
+    /// For an EOA executor that's the signer address; for a Safe executor
+    /// that's the Safe contract itself (the EOA only forwards signatures).
+    pub const fn monitored_address(&self) -> Address {
+        match self {
+            Self::Eoa(executor) => executor.from,
+            Self::Safe(executor) => executor.safe_address,
+        }
+    }
 }
 pub mod test_utils;
 mod types;
@@ -87,6 +100,13 @@ struct MulticallReaderWrapper {
 
 type Readers = Arc<TokioRwLock<HashMap<MultiCallId, MulticallReaderWrapper>>>;
 
+struct NativeReaderWrapper {
+    reader: Box<dyn NativeMulticallReader>,
+    last_triggerd_block: Option<u64>,
+}
+
+type NativeReaders = Arc<TokioRwLock<HashMap<String, NativeReaderWrapper>>>;
+
 #[derive(Clone)]
 pub struct EvmReader {
     pub provider: RootProvider,
@@ -95,15 +115,27 @@ pub struct EvmReader {
     pub chain_id: u64,
     pub venue: String,
     multicall_readers: Readers,
+    native_multicall_readers: NativeReaders,
     log_readers: Arc<TokioRwLock<HashMap<String, JoinHandle<()>>>>,
     wasm_runtime: Arc<TokioRwLock<Runtime>>,
 
-    multicall_address: Address,
+    pub multicall_address: Address,
     changes_tx: ChangesTx,
 
     tx_timeout: Duration,
     tx_poll_interval: Duration,
     pub analytic_repo: Option<Arc<dyn AnalyticRepository>>,
+
+    /// Tokens the built-in generic balance + allowance readers monitor.
+    /// Surfaced so the engine can build per-venue generic readers after the
+    /// executor wiring is finalized.
+    pub tokens: Vec<TokenConfig>,
+    /// Extra holder addresses to monitor on top of any configured executor.
+    pub monitored_accounts: Vec<Address>,
+    /// Spenders for the generic allowance reader.
+    pub monitored_spenders: Vec<Address>,
+    pub generic_balance_every_x_block: u64,
+    pub generic_allowance_every_x_block: u64,
 }
 
 pub struct EvmReaderHandler {
@@ -133,8 +165,14 @@ pub struct EvmLogInfo {
 
 // --- tiny plan entry to remember which results belong to which reader ---
 #[derive(Debug, Clone)]
+enum PlanTarget {
+    Wasm(MultiCallId),
+    Native(String),
+}
+
+#[derive(Debug, Clone)]
 struct PlanEntry {
-    id: MultiCallId,
+    target: PlanTarget,
     start: usize,
     len: usize,
 }
@@ -181,6 +219,7 @@ impl EvmReaderHandler {
             chain_id: config.chain_id,
             venue: venue.to_string(),
             multicall_readers: Default::default(),
+            native_multicall_readers: Default::default(),
             log_readers: Default::default(),
             wasm_runtime: Arc::new(TokioRwLock::new(Runtime::new(state)?)),
             multicall_address: config.multicall_address,
@@ -188,6 +227,11 @@ impl EvmReaderHandler {
             tx_timeout: config.tx_timeout,
             tx_poll_interval: config.tx_poll_interval,
             analytic_repo,
+            tokens: config.tokens,
+            monitored_accounts: config.monitored_accounts,
+            monitored_spenders: config.monitored_spenders,
+            generic_balance_every_x_block: config.generic_balance_every_x_block,
+            generic_allowance_every_x_block: config.generic_allowance_every_x_block,
         };
 
         let reader_clone = reader.clone();
@@ -412,9 +456,45 @@ impl EvmReaderHandler {
         Ok(())
     }
 
+    /// Register an in-process multicall reader. Native readers are not
+    /// persisted in `MultiCallRepository` — they're rebuilt every time the
+    /// engine boots from configuration / the executor wiring.
+    pub async fn add_native_multicall_reader(
+        &self,
+        id: impl Into<String>,
+        reader: Box<dyn NativeMulticallReader>,
+    ) {
+        let id = id.into();
+        info!("adding native multicall reader with id {id}");
+        self.reader.native_multicall_readers.write().await.insert(
+            id,
+            NativeReaderWrapper {
+                reader,
+                last_triggerd_block: None,
+            },
+        );
+    }
+
     pub fn stop(&self) {
         for h in &self.handles {
             h.abort();
+        }
+    }
+}
+
+/// Should a reader with the given `every_x_block` cadence fire at this block?
+///
+/// `every_x_block <= 1` means "fire on every new head". Otherwise we require
+/// at least that many blocks to have passed since the last trigger.
+fn should_trigger_reader(every_x_block: u64, last_block: Option<u64>, now: u64) -> bool {
+    match last_block {
+        None => true,
+        Some(last) => {
+            if every_x_block <= 1 {
+                true
+            } else {
+                now.saturating_sub(last) >= every_x_block
+            }
         }
     }
 }
@@ -439,49 +519,66 @@ impl EvmReader {
         &self,
         trigger_block_number: u64,
     ) -> (aggregate3Call, DispatchPlan) {
-        let mut readers = self.multicall_readers.write().await;
-
         let mut calls: Vec<Call3> = Vec::new();
         let mut plan: DispatchPlan = Vec::new();
 
-        for (id, wrapper) in readers.iter_mut() {
-            // skip empty readers
-            if wrapper.calls.is_empty() {
-                continue;
-            }
-
-            // Respect the reader's configured "every" interval: only trigger if enough blocks
-            // have passed since the last time this reader was triggered.
-            //
-            // If `every_x_block` is zero (or 1) we treat it as "every block" (always trigger).
-            // Only update last_triggerd_block when we actually schedule the reader.
-            let every = wrapper.config.every_x_block;
-            let should_trigger = match wrapper.last_triggerd_block {
-                None => true,
-                Some(last) => {
-                    if every <= 1 {
-                        true
-                    } else {
-                        trigger_block_number.saturating_sub(last) >= every
-                    }
+        // WASM-backed readers
+        {
+            let mut readers = self.multicall_readers.write().await;
+            for (id, wrapper) in readers.iter_mut() {
+                if wrapper.calls.is_empty() {
+                    continue;
                 }
-            };
+                if !should_trigger_reader(
+                    wrapper.config.every_x_block,
+                    wrapper.last_triggerd_block,
+                    trigger_block_number,
+                ) {
+                    continue;
+                }
 
-            if !should_trigger {
-                continue;
+                let start = calls.len();
+                calls.extend(wrapper.calls.iter().cloned());
+                let len = calls.len() - start;
+                wrapper.last_triggerd_block = Some(trigger_block_number);
+
+                plan.push(PlanEntry {
+                    target: PlanTarget::Wasm(id.clone()),
+                    start,
+                    len,
+                });
             }
+        }
 
-            let start = calls.len();
-            calls.extend(wrapper.calls.iter().cloned());
-            let len = calls.len() - start;
+        // Native (in-process) readers
+        {
+            let mut readers = self.native_multicall_readers.write().await;
+            for (id, wrapper) in readers.iter_mut() {
+                let config = wrapper.reader.config();
+                if !should_trigger_reader(
+                    config.every_x_block,
+                    wrapper.last_triggerd_block,
+                    trigger_block_number,
+                ) {
+                    continue;
+                }
 
-            wrapper.last_triggerd_block = Some(trigger_block_number);
+                let reader_calls = wrapper.reader.requests();
+                if reader_calls.is_empty() {
+                    continue;
+                }
 
-            plan.push(PlanEntry {
-                id: id.clone(),
-                start,
-                len,
-            });
+                let start = calls.len();
+                calls.extend(reader_calls);
+                let len = calls.len() - start;
+                wrapper.last_triggerd_block = Some(trigger_block_number);
+
+                plan.push(PlanEntry {
+                    target: PlanTarget::Native(id.clone()),
+                    start,
+                    len,
+                });
+            }
         }
 
         (aggregate3Call { calls }, plan)
@@ -497,7 +594,8 @@ impl EvmReader {
         <Array<MultiCallResult> as SolType>::abi_decode(&res).map_err(Into::into)
     }
 
-    // Map results back to each reader using the plan, and let the WASM reader handle its slice.
+    // Map results back to each reader using the plan, routing to either the
+    // WASM runtime or the in-process `NativeMulticallReader` impl as needed.
     async fn dispatch_results(
         &self,
         results: Vec<MultiCallResult>,
@@ -512,25 +610,39 @@ impl EvmReader {
             );
         }
 
-        // We’ll need both the runtime (to execute the reader) and the wrappers (to get the reader instances)
         let mut runtime = self.wasm_runtime.write().await;
-        let mut readers = self.multicall_readers.write().await;
+        let mut wasm_readers = self.multicall_readers.write().await;
+        let native_readers = self.native_multicall_readers.read().await;
 
         let mut changes = vec![];
         for entry in plan {
-            if let Some(wrapper) = readers.get_mut(&entry.id) {
-                let slice = &results[entry.start..entry.start + entry.len];
-
-                let (new_state, result) = runtime.execute_multicall_reader_handle(
-                    &wrapper.reader,
-                    &wrapper.state,
-                    slice,
-                )?;
-                wrapper.state = new_state;
-                changes.extend(result);
-            } else {
-                // Reader disappeared between aggregate and dispatch: just log.
-                tracing::warn!(reader_id = ?entry.id, "multicall reader missing during dispatch");
+            let slice = &results[entry.start..entry.start + entry.len];
+            match &entry.target {
+                PlanTarget::Wasm(id) => {
+                    if let Some(wrapper) = wasm_readers.get_mut(id) {
+                        let (new_state, result) = runtime.execute_multicall_reader_handle(
+                            &wrapper.reader,
+                            &wrapper.state,
+                            slice,
+                        )?;
+                        wrapper.state = new_state;
+                        changes.extend(result);
+                    } else {
+                        tracing::warn!(reader_id = ?id, "wasm multicall reader missing during dispatch");
+                    }
+                }
+                PlanTarget::Native(id) => {
+                    if let Some(wrapper) = native_readers.get(id) {
+                        match wrapper.reader.handle(slice) {
+                            Ok(actions) => changes.extend(actions),
+                            Err(err) => {
+                                tracing::error!(reader_id = ?id, ?err, "native multicall reader failed");
+                            }
+                        }
+                    } else {
+                        tracing::warn!(reader_id = ?id, "native multicall reader missing during dispatch");
+                    }
+                }
             }
         }
 
@@ -800,6 +912,11 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_secs(1),
+            tokens: vec![],
+            monitored_accounts: vec![],
+            monitored_spenders: vec![],
+            generic_balance_every_x_block: 1,
+            generic_allowance_every_x_block: 1,
         };
 
         // State for WASM runtime (assumes Default)

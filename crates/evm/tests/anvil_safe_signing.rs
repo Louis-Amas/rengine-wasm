@@ -114,6 +114,11 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         chain_id: BASE_CHAIN_ID,
         tx_timeout: Duration::from_secs(60),
         tx_poll_interval: Duration::from_millis(100),
+        tokens: vec![],
+        monitored_accounts: vec![],
+        monitored_spenders: vec![],
+        generic_balance_every_x_block: 1,
+        generic_allowance_every_x_block: 1,
     };
 
     let state = Arc::new(RwLock::new(State::default()));

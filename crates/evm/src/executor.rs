@@ -336,6 +336,11 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            tokens: vec![],
+            monitored_accounts: vec![],
+            monitored_spenders: vec![],
+            generic_balance_every_x_block: 1,
+            generic_allowance_every_x_block: 1,
         };
 
         let state = Arc::new(RwLock::new(State::default()));
@@ -426,6 +431,11 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            tokens: vec![],
+            monitored_accounts: vec![],
+            monitored_spenders: vec![],
+            generic_balance_every_x_block: 1,
+            generic_allowance_every_x_block: 1,
         };
 
         let state = Arc::new(RwLock::new(State::default()));
@@ -526,6 +536,11 @@ mod tests {
             chain_id: 31337,
             tx_timeout: Duration::from_secs(60),
             tx_poll_interval: Duration::from_millis(100),
+            tokens: vec![],
+            monitored_accounts: vec![],
+            monitored_spenders: vec![],
+            generic_balance_every_x_block: 1,
+            generic_allowance_every_x_block: 1,
         };
 
         let state = Arc::new(RwLock::new(State::default()));
