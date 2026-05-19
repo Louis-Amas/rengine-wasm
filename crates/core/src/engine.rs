@@ -1297,7 +1297,7 @@ impl Engine {
         let mut records = Vec::new();
         let mut aggregated_trades: HashMap<VenueBookKey, Vec<PublicTrade>> = HashMap::new();
 
-        let mut updated_keys = <_>::default();
+        let mut updated_keys: HashSet<StateUpdateKey> = <_>::default();
 
         let now = Utc::now();
 
@@ -1309,6 +1309,8 @@ impl Engine {
                 }
                 Action::SetIndicator(key, indicator) => {
                     state.indicators.insert(key.clone(), indicator);
+
+                    updated_keys.insert(StateUpdateKey::SetIndicator(key.clone()));
 
                     records.push(Record::Indicator(IndicatorDb {
                         set_at: Utc::now(),
