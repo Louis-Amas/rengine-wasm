@@ -350,6 +350,8 @@ impl EvmReaderHandler {
         let (tx, mut rx) = channel(100);
 
         let changes_tx = self.reader.changes_tx.clone();
+        let venue = self.reader.venue.clone();
+        let chain_id = self.reader.chain_id;
 
         let handle = tokio::spawn(async move {
             let reader_task = logs::run_log_reader(ws_url, log_reader, tx);
@@ -363,7 +365,7 @@ impl EvmReaderHandler {
             tokio::select! {
                 res = reader_task => {
                     if let Err(e) = res {
-                        tracing::error!("log reader error: {e:?}");
+                        tracing::error!(%venue, chain_id, "log reader error: {e:?}");
                     }
                 }
                 _ = forwarder_task => {}
@@ -624,7 +626,7 @@ impl EvmReader {
                         wrapper.state = new_state;
                         changes.extend(result);
                     } else {
-                        tracing::warn!(reader_id = ?id, "wasm multicall reader missing during dispatch");
+                        tracing::warn!(venue = %self.venue, chain_id = self.chain_id, reader_id = ?id, "wasm multicall reader missing during dispatch");
                     }
                 }
                 PlanTarget::Native(id) => {
@@ -632,11 +634,11 @@ impl EvmReader {
                         match wrapper.reader.handle(slice) {
                             Ok(actions) => changes.extend(actions),
                             Err(err) => {
-                                tracing::error!(reader_id = ?id, ?err, "native multicall reader failed");
+                                tracing::error!(venue = %self.venue, chain_id = self.chain_id, reader_id = ?id, ?err, "native multicall reader failed");
                             }
                         }
                     } else {
-                        tracing::warn!(reader_id = ?id, "native multicall reader missing during dispatch");
+                        tracing::warn!(venue = %self.venue, chain_id = self.chain_id, reader_id = ?id, "native multicall reader missing during dispatch");
                     }
                 }
             }
@@ -667,19 +669,19 @@ impl EvmReader {
                     Ok(results) => {
                         increment_counter(format!("{}|evm", self.venue));
                         if let Err(err) = self.dispatch_results(results, &plan).await {
-                            tracing::error!(?err, "error dispatching multicall results");
+                            tracing::error!(venue = %self.venue, chain_id = self.chain_id, ?err, "error dispatching multicall results");
                         }
                     }
                     Err(err) => {
                         increment_counter(format!("{}|evm", self.venue));
-                        tracing::error!(?err, "error when doing rpc calls");
+                        tracing::error!(venue = %self.venue, chain_id = self.chain_id, ?err, "error when doing rpc calls");
                     }
                 }
 
                 true
             }
             Err(_) => {
-                tracing::error!("latest block watch channel failed");
+                tracing::error!(venue = %self.venue, chain_id = self.chain_id, "latest block watch channel failed");
                 false
             }
         }

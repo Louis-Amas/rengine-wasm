@@ -181,7 +181,7 @@ impl EvmExecutor {
         let gas_limit = match self.provider.estimate_gas(tx_req.clone()).await {
             Ok(gas) => gas,
             Err(e) => {
-                tracing::error!("failed to estimate gas: {e}");
+                tracing::error!(venue = %self.venue, chain_id = self.chain_id, "failed to estimate gas: {e}");
                 return Ok(Some(Record::EvmTx(EvmTxDb {
                     tx_hash: String::new(),
                     block_number: 0,
@@ -214,7 +214,7 @@ impl EvmExecutor {
             }
             Err(e) => {
                 increment_counter(format!("{}|evm", self.venue));
-                tracing::error!("failed to send transaction: {e}");
+                tracing::error!(venue = %self.venue, chain_id = self.chain_id, "failed to send transaction: {e}");
                 // If transaction fails, we should reset the nonce to the current on-chain value
                 // This handles cases like "Nonce too high" or other submission errors
                 if let Ok(current_nonce) = self.provider.get_transaction_count(self.from).await {
