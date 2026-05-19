@@ -65,7 +65,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "SELECT set_at AS time, key AS series, toFloat64(value) AS value FROM indicator WHERE key IN ($key) AND $__timeFilter(set_at) ORDER BY set_at",
+          "rawSql": "SELECT $__timeInterval(set_at) AS time, key AS series, avg(toFloat64(value)) AS value FROM indicator WHERE key IN ($key) AND $__timeFilter(set_at) GROUP BY series, time ORDER BY series, time",
           "refId": "A"
         }
       ],
