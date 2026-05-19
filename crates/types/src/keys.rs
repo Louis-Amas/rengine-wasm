@@ -8,6 +8,7 @@ pub type Instrument = SharedStr;
 pub type StrategyId = SharedStr;
 pub type TransformerId = SharedStr;
 pub type MultiCallId = SharedStr;
+pub type ExecutionLabel = SharedStr;
 pub type Symbol = SharedStr;
 pub type Venue = SharedStr;
 pub type AccountId = SharedStr;

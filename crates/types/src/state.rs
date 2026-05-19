@@ -3,7 +3,7 @@ use crate::{
     config::MarketSpec,
     execution::ExecutionResult,
     identifiers::{BalanceKey, BookKey, VenueBookKey},
-    keys::{IndicatorKey, StorageKey},
+    keys::{ExecutionLabel, IndicatorKey, StorageKey},
     order::{OpenOrder, OrderInfo},
     trade::Trade,
     PublicTrades,
@@ -29,6 +29,13 @@ pub struct State {
     pub market_specs: HashMap<VenueBookKey, MarketSpec>,
     /// Arbitrary storage for strategies, keyed by `StorageKey`
     pub storage: HashMap<StorageKey, Vec<u8>>,
+    /// Count of in-flight EVM transactions per execution label. Bumped when
+    /// the engine dispatches an `ExecutionRequest::EvmTx` and decremented
+    /// when the receipt poller emits `Action::EndExecution`. The entry is
+    /// dropped when the count hits zero so strategies can use
+    /// `pending_transactions.contains_key(&label)` as a guard against
+    /// double-firing.
+    pub pending_transactions: HashMap<ExecutionLabel, u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
@@ -49,6 +56,11 @@ pub enum Action {
     SetMarketSpec(VenueBookKey, MarketSpec),
     /// Set arbitrary storage data
     SetStorage(StorageKey, Vec<u8>),
+    /// Emitted by the EVM receipt poller when a labeled transaction settles
+    /// (success, revert, or timeout). The engine uses this to clear the
+    /// matching entry in `State.pending_transactions`. Carries the chain id
+    /// and last observed block number for telemetry.
+    EndExecution(ExecutionLabel, u64, u64),
 }
 
 #[derive(
@@ -107,7 +119,9 @@ impl From<&Action> for StateUpdateKey {
             Action::SetTradeFlow(key, _) => Self::SetTradeFlow(key.clone()),
             Action::SetMarketSpec(key, _) => Self::SetMarketSpec(key.clone()),
             Action::SetStorage(key, _) => Self::SetStorage(key.clone()),
-            Action::RecordTrades(_) | Action::HandleExecutionResult(_) => Self::None,
+            Action::RecordTrades(_)
+            | Action::HandleExecutionResult(_)
+            | Action::EndExecution(..) => Self::None,
         }
     }
 }

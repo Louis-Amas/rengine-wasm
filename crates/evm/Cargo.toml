@@ -14,8 +14,10 @@ rengine-non-wasm-types.workspace = true
 rengine-config.workspace = true
 rengine-interfaces.workspace = true
 rengine-metrics.workspace = true
+safe-wallet = { workspace = true, features = ["testing"] }
 
 anyhow.workspace = true
+url.workspace = true
 alloy = { workspace = true, features = [
   "rpc",
   "rpc-types-json",

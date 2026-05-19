@@ -22,9 +22,11 @@ use alloy::{
     providers::{Provider, ProviderBuilder, RootProvider},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
-    sol_types::SolCall,
+    sol_types::{SolCall, SolType},
 };
 use anyhow::{anyhow, Context, Result};
+use evm_types::EvmTxRequest;
+use rengine_types::ExecutionLabel;
 use safe_wallet::{
     contracts::v130::Safe as SafeV130, encode_multi_send_data, get_multi_send_call_only_address,
     safe::{SafeSignature, SafeTransaction},
@@ -242,6 +244,7 @@ impl SafeExecutor {
     /// surfaced via the returned `oneshot::Receiver` once mined.
     pub async fn execute_safe_tx(
         &self,
+        label: ExecutionLabel,
         safe_tx: SafeTransaction,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let client = self.safe_client();
@@ -319,6 +322,8 @@ impl SafeExecutor {
                 max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas),
                 data: calldata,
                 result_sender: tx_sender,
+                label,
+                chain_id: self.chain_id,
             })
             .await
             .map_err(|_| anyhow!("failed to enqueue pending Safe tx for monitoring"))?;
@@ -345,6 +350,7 @@ impl SafeExecutor {
     /// nonce, and execute it.
     pub async fn execute_call(
         &self,
+        label: ExecutionLabel,
         to: Address,
         value: U256,
         data: Bytes,
@@ -352,12 +358,25 @@ impl SafeExecutor {
         self.initialize_safe_nonce().await?;
         let nonce = U256::from(self.safe_nonce.get_and_increment());
         let safe_tx = self.build_single_call_tx(to, value, data, nonce);
-        self.execute_safe_tx(safe_tx).await
+        self.execute_safe_tx(label, safe_tx).await
+    }
+
+    /// Decode an ABI-encoded [`EvmTxRequest`] (the same payload the regular
+    /// `EvmExecutor` accepts) and route it through this Safe.
+    pub async fn execute_evm_tx(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        let req = EvmTxRequest::abi_decode(&tx)
+            .map_err(|e| anyhow!("failed to decode evm tx request: {e}"))?;
+        self.execute_call(label, req.to, req.value, req.data).await
     }
 
     /// Convenience: execute a [`SafeTxRequest`] (possibly batched via `MultiSend`).
     pub async fn execute_request(
         &self,
+        label: ExecutionLabel,
         req: &SafeTxRequest,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         self.initialize_safe_nonce().await?;
@@ -384,7 +403,7 @@ impl SafeExecutor {
             self.build_multi_send_tx(&req.transactions, nonce)
         };
 
-        self.execute_safe_tx(safe_tx).await
+        self.execute_safe_tx(label, safe_tx).await
     }
 
     /// Ensure the Safe's fallback handler is the canonical v1.3.0
@@ -416,7 +435,12 @@ impl SafeExecutor {
 
         let calldata = SafeV130::setFallbackHandlerCall { handler: desired }.abi_encode();
         let _rx = self
-            .execute_call(self.safe_address, U256::ZERO, Bytes::from(calldata))
+            .execute_call(
+                "set-fallback-handler".into(),
+                self.safe_address,
+                U256::ZERO,
+                Bytes::from(calldata),
+            )
             .await?;
         Ok(())
     }

@@ -13,7 +13,7 @@ use evm_types::EvmTxRequest;
 use rengine_metrics::counters::increment_counter;
 use rengine_types::{
     db::{EvmTxDb, Record},
-    Venue,
+    ExecutionLabel, Venue,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,6 +34,11 @@ pub struct PendingTx {
     pub max_priority_fee_per_gas: Option<u128>,
     pub data: Bytes,
     pub result_sender: oneshot::Sender<Result<()>>,
+    /// Label that the strategy used to correlate this tx with its own
+    /// pending-tx tracking. Forwarded to `Action::EndExecution` once the
+    /// receipt poller settles the transaction.
+    pub label: ExecutionLabel,
+    pub chain_id: u64,
 }
 
 #[derive(Debug, Default)]
@@ -148,7 +153,11 @@ impl EvmExecutor {
         })
     }
 
-    pub async fn execute_evm_tx(&self, tx: Vec<u8>) -> Result<Option<Record>> {
+    pub async fn execute_evm_tx(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<Option<Record>> {
         let req = EvmTxRequest::abi_decode(&tx)
             .map_err(|e| anyhow!("failed to decode evm tx request: {e}"))?;
 
@@ -246,6 +255,8 @@ impl EvmExecutor {
                 max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas),
                 data: req.data.clone(),
                 result_sender: tx_sender,
+                label,
+                chain_id: self.chain_id,
             })
             .await
             .map_err(|_| anyhow!("failed to send pending tx to monitor"))?;
@@ -377,7 +388,7 @@ mod tests {
         let encoded_req = req.abi_encode();
 
         // Execute and expect error
-        let _ = executor.execute_evm_tx(encoded_req).await;
+        let _ = executor.execute_evm_tx("test-label".into(), encoded_req).await;
 
         // Wait a bit for the spawned task to reset nonce
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -471,7 +482,10 @@ mod tests {
         };
         let encoded_req = req.abi_encode();
 
-        executor.execute_evm_tx(encoded_req).await.unwrap();
+        executor
+            .execute_evm_tx("approve".into(), encoded_req)
+            .await
+            .unwrap();
 
         // Verify allowance
         let allowance_call = ERC20Mock::allowanceCall {
@@ -580,7 +594,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
 
         let (account, data) = match &requests[0] {
-            ExecutionRequest::EvmTx((acc, data)) => (acc, &data.0),
+            ExecutionRequest::EvmTx((_label, acc, data)) => (acc, &data.0),
             _ => panic!("expected EvmTx"),
         };
 
@@ -594,7 +608,10 @@ mod tests {
 
         let encoded_req = req.abi_encode();
 
-        let res = executor.execute_evm_tx(encoded_req).await.unwrap();
+        let res = executor
+            .execute_evm_tx("strategy".into(), encoded_req)
+            .await
+            .unwrap();
         if let Some(record) = res {
             panic!("Execution failed: {:?}", record);
         }

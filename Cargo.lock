@@ -3132,12 +3132,14 @@ dependencies = [
  "rengine-non-wasm-types",
  "rengine-types",
  "rengine-utils",
+ "safe-wallet",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
  "tracing",
+ "url",
  "wasm-runtime",
 ]
 

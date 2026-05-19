@@ -69,8 +69,8 @@ impl Plugin for MyPlugin {
         let transfer_data = transfer_tx_request.abi_encode();
 
         Ok(vec![
-            ExecutionRequest::EvmTx((account.clone(), data.into())),
-            ExecutionRequest::EvmTx((account, transfer_data.into())),
+            ExecutionRequest::EvmTx(("approve".into(), account.clone(), data.into())),
+            ExecutionRequest::EvmTx(("transfer".into(), account, transfer_data.into())),
         ])
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     identifiers::EvmAccount,
-    keys::{IndicatorKey, StrategyId, TransformerId},
+    keys::{ExecutionLabel, IndicatorKey, StrategyId, TransformerId},
     order::{OrderActions, OrderbookResults},
     primitive::{HexBytes, Timestamp},
 };
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub enum ExecutionRequest {
     Orderbook(OrderActions),
-    EvmTx((EvmAccount, HexBytes)),
+    EvmTx((ExecutionLabel, EvmAccount, HexBytes)),
     SetIndicator(IndicatorKey, Decimal),
     Nothing,
 }

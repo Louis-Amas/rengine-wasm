@@ -43,7 +43,11 @@ impl Plugin for MyPlugin {
         };
         let data = tx_request.abi_encode();
 
-        Ok(vec![ExecutionRequest::EvmTx((account, data.into()))])
+        Ok(vec![ExecutionRequest::EvmTx((
+            "test-evm-strategy".into(),
+            account,
+            data.into(),
+        ))])
     }
 }
 

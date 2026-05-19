@@ -10,7 +10,11 @@ use anyhow::{anyhow, Result};
 use binance_perp::{BinancePerpPrivate, BinancePerpPublic};
 use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
-use evm::{executor::EvmExecutor, EvmReaderHandler};
+use evm::{
+    executor::EvmExecutor,
+    safe_executor::{SafeExecutor, SafeNonceCache},
+    AnyEvmExecutor, EvmReaderHandler,
+};
 use futures::{future::join_all, FutureExt};
 use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
 use parking_lot::RwLock;
@@ -95,7 +99,7 @@ pub struct Engine {
     /// `l2_register_rx`.
     md_registry: MarketDataRegistry,
     pub evm_readers: EvmReaders,
-    pub evm_executors: HashMap<EvmAccount, Arc<EvmExecutor>>,
+    pub evm_executors: HashMap<EvmAccount, Arc<AnyEvmExecutor>>,
     /// Current reader configuration per venue. Kept in sync with whatever
     /// the live WS/polling tasks were spawned against so that
     /// `set_enabled_markets` can rebuild a venue off its latest config.
@@ -130,20 +134,44 @@ impl Engine {
     ) -> Result<()> {
         for (account, config) in evm_executors_config {
             info!("setup evm executor {account}");
-            if let Some(handler) = self.evm_readers.get(&account.venue) {
-                let executor = EvmExecutor::new_with_provider(
-                    handler.reader.provider.clone(),
-                    config.private_key,
-                    handler.pending_tx_tx.clone(),
-                    handler.reader.chain_id,
-                    account.venue.clone(),
-                )
-                .await?;
-
-                self.evm_executors.insert(account, Arc::new(executor));
-            } else {
+            let Some(handler) = self.evm_readers.get(&account.venue) else {
                 error!("no evm reader for venue {}", account.venue);
-            }
+                continue;
+            };
+
+            let executor = match config {
+                EvmExecutionConfig::Eoa { private_key } => {
+                    AnyEvmExecutor::Eoa(
+                        EvmExecutor::new_with_provider(
+                            handler.reader.provider.clone(),
+                            private_key,
+                            handler.pending_tx_tx.clone(),
+                            handler.reader.chain_id,
+                            account.venue.clone(),
+                        )
+                        .await?,
+                    )
+                }
+                EvmExecutionConfig::Safe {
+                    private_key,
+                    safe_address,
+                } => {
+                    let safe_nonce = Arc::new(SafeNonceCache::new());
+                    AnyEvmExecutor::Safe(
+                        SafeExecutor::new(
+                            handler.reader.http_url.clone(),
+                            private_key,
+                            safe_address,
+                            handler.reader.chain_id,
+                            safe_nonce,
+                            handler.pending_tx_tx.clone(),
+                        )
+                        .await?,
+                    )
+                }
+            };
+
+            self.evm_executors.insert(account, Arc::new(executor));
         }
 
         Ok(())
@@ -1356,6 +1384,15 @@ impl Engine {
                         value,
                     }));
                 }
+                Action::EndExecution(label, chain_id, block_number) => {
+                    info!(?label, chain_id, block_number, "execution ended");
+                    if let Some(count) = state.pending_transactions.get_mut(&label) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            state.pending_transactions.remove(&label);
+                        }
+                    }
+                }
             }
         }
 
@@ -1369,12 +1406,20 @@ impl Engine {
         let futures_and_requests: Vec<_> = requests
             .map(|request| {
                 let fut = match &request {
-                    ExecutionRequest::EvmTx((account, tx)) => {
+                    ExecutionRequest::EvmTx((label, account, tx)) => {
+                        let label = label.clone();
                         if let Some(executor) = self.evm_executors.get(account) {
+                            *self
+                                .state
+                                .write()
+                                .pending_transactions
+                                .entry(label.clone())
+                                .or_insert(0) += 1;
+
                             let executor = executor.clone();
                             let tx = tx.clone();
                             async move {
-                                match executor.execute_evm_tx(tx.0.clone()).await {
+                                match executor.execute(label, tx.0.clone()).await {
                                     Ok(record) => Ok(record),
                                     Err(e) => {
                                         error!(?e, "failed to execute evm tx");

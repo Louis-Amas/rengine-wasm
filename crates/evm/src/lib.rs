@@ -1,4 +1,6 @@
 pub mod executor;
+pub mod revert;
+pub mod safe_executor;
 use crate::{types::NewHead, ws::EvmWebsocketClient};
 use alloy::{
     dyn_abi::SolType,
@@ -15,7 +17,7 @@ use alloy::{
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use evm_types::{erc20::ERC20Mock::Transfer, Call3};
-use executor::PendingTx;
+use executor::{EvmExecutor, PendingTx};
 use rengine_config::EvmReaderConfig;
 use rengine_interfaces::db::{AnalyticRepository, EvmLogsRepository, MultiCallRepository};
 use rengine_metrics::counters::increment_counter;
@@ -23,8 +25,9 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     db::{EvmLogsDb, EvmTxDb, MultiCallDb, Record},
     evm::MulticallPluginConfig,
-    MultiCallId, State, Venue,
+    Action, ExecutionLabel, MultiCallId, State, Venue,
 };
+use safe_executor::SafeExecutor;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -46,6 +49,30 @@ use wasm_runtime::{
 };
 
 pub mod logs;
+
+/// Uniform handle over the two EVM execution backends so the engine can route
+/// `ExecutionRequest::EvmTx` without caring whether the account signs directly
+/// (`Eoa`) or relays through a Gnosis Safe.
+pub enum AnyEvmExecutor {
+    Eoa(EvmExecutor),
+    Safe(SafeExecutor),
+}
+
+impl AnyEvmExecutor {
+    pub async fn execute(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<Option<Record>> {
+        match self {
+            Self::Eoa(executor) => executor.execute_evm_tx(label, tx).await,
+            Self::Safe(executor) => {
+                executor.execute_evm_tx(label, tx).await?;
+                Ok(None)
+            }
+        }
+    }
+}
 pub mod test_utils;
 mod types;
 mod ws;
@@ -64,6 +91,7 @@ type Readers = Arc<TokioRwLock<HashMap<MultiCallId, MulticallReaderWrapper>>>;
 pub struct EvmReader {
     pub provider: RootProvider,
     pub ws_url: String,
+    pub http_url: String,
     pub chain_id: u64,
     pub venue: String,
     multicall_readers: Readers,
@@ -127,7 +155,8 @@ impl EvmReaderHandler {
 
         let (reconnect_tx, reconnect_rx) = broadcast::channel(MAX_CAPACITY_BROADCAST);
 
-        let provider = RootProvider::new_http(config.http_url.parse()?);
+        let http_url = config.http_url.clone();
+        let provider = RootProvider::new_http(http_url.parse()?);
 
         let latest_block: alloy::rpc::types::Block =
             provider
@@ -148,6 +177,7 @@ impl EvmReaderHandler {
         let reader = EvmReader {
             provider,
             ws_url: config.ws_url,
+            http_url,
             chain_id: config.chain_id,
             venue: venue.to_string(),
             multicall_readers: Default::default(),
@@ -579,10 +609,13 @@ impl EvmReader {
                     let timeout = self.tx_timeout;
                     let poll_interval = self.tx_poll_interval;
                     let analytic_repo = self.analytic_repo.clone();
-                    let _chain_id = self.chain_id;
+                    let changes_tx = self.changes_tx.clone();
                     tokio::spawn(async move {
                         let start = Instant::now();
                         let mut interval = interval(poll_interval);
+                        let label = tx.label.clone();
+                        let chain_id = tx.chain_id;
+                        let mut last_block: u64 = 0;
 
                         loop {
                             interval.tick().await;
@@ -613,10 +646,12 @@ impl EvmReader {
                                         Some(serde_json::json!({ "data": transfers }).to_string())
                                     };
 
+                                    last_block = receipt.block_number.unwrap_or_default();
+
                                     let record = EvmTxDb {
                                         created_at: Utc::now(),
                                         tx_hash: tx.hash.to_string(),
-                                        block_number: receipt.block_number.unwrap_or_default(),
+                                        block_number: last_block,
                                         nonce: tx.nonce,
                                         from: tx.from.to_string(),
                                         to: tx.to.map(|t| t.to_string()).unwrap_or_default(),
@@ -647,6 +682,14 @@ impl EvmReader {
                                 }
                             }
                         }
+
+                        // Notify the engine that this labeled execution is done
+                        // (regardless of success / revert / timeout) so it can
+                        // clear `State.pending_transactions`.
+                        send_changes(
+                            &changes_tx,
+                            vec![Action::EndExecution(label, chain_id, last_block)],
+                        );
                     });
                 }
             }

@@ -83,9 +83,20 @@ impl Default for DbConfig {
     }
 }
 
+/// Execution-side config for an [`EvmAccount`].
+///
+/// The `kind` tag picks between submitting transactions directly with the
+/// signer's EOA (`eoa`) or relaying them through a Gnosis Safe via
+/// `execTransaction` (`safe`).
 #[derive(Deserialize, Debug, Serialize, Clone)]
-pub struct EvmExecutionConfig {
-    pub private_key: String,
+#[serde(tag = "kind")]
+#[serde(rename_all = "snake_case")]
+pub enum EvmExecutionConfig {
+    Eoa { private_key: String },
+    Safe {
+        private_key: String,
+        safe_address: Address,
+    },
 }
 
 #[derive(Deserialize, Debug, Serialize)]
