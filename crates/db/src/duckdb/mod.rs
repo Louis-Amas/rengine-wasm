@@ -218,8 +218,12 @@ async fn run_duckdb_actor(
         "#,
         [],
     )?;
+    // Nullable + permissive default: DuckDB refuses `NOT NULL` on ALTER ADD
+    // COLUMN when the table already has rows. The reader treats the column
+    // as `Option<String>` (with `unwrap_or_default`) so a NULL is harmless.
+    let _ = conn.execute("ALTER TABLE multicall ADD COLUMN config_toml TEXT;", []);
     let _ = conn.execute(
-        "ALTER TABLE multicall ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+        "UPDATE multicall SET config_toml = '' WHERE config_toml IS NULL;",
         [],
     );
 
