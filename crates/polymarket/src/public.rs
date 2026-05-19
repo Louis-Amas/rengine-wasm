@@ -193,6 +193,18 @@ impl PolymarketPublicHttp {
             .collect()
     }
 
+    /// Whether the reader is configured with a non-empty markets allow-list.
+    /// The WS streamer uses this to short-circuit on startup: with no
+    /// markets configured there is nothing to subscribe to, and the engine
+    /// respawns the reader on `set_enabled_markets`, so the streamer
+    /// doesn't need to keep retrying.
+    pub(crate) fn has_configured_markets(&self) -> bool {
+        self.config
+            .markets
+            .as_deref()
+            .is_some_and(|m| !m.is_empty())
+    }
+
     pub(crate) const fn md_registry(&self) -> &MarketDataRegistry {
         &self.md_registry
     }

@@ -147,6 +147,14 @@ impl PolymarketPublicStreamer {
     }
 
     pub(crate) async fn run(self) {
+        // Nothing to do when no markets are configured. The engine respawns
+        // the reader on `set_enabled_markets`, so the streamer doesn't need
+        // to spin in a retry loop waiting for config to appear.
+        if !self.http.has_configured_markets() {
+            info!("[polymarket-ws] no markets configured, streamer idle");
+            return;
+        }
+
         loop {
             // Refresh at the top of every connect attempt so a reconnect
             // after a long drop picks up any markets that rotated in.
@@ -158,6 +166,8 @@ impl PolymarketPublicStreamer {
 
             let asset_to_instrument = self.http.asset_to_instrument_snapshot();
             if asset_to_instrument.is_empty() {
+                // Configured markets aren't in the catalogue yet — could be
+                // a transient Gamma hiccup or a pinned id rotating back in.
                 warn!("[polymarket-ws] no markets to subscribe, retrying");
                 sleep(EMPTY_RETRY_DELAY).await;
                 continue;
