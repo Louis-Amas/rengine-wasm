@@ -49,7 +49,8 @@ where
     D: serde::Deserializer<'de>,
 {
     let s: String = Deserialize::deserialize(deserializer)?;
-    s.parse().map_err(DeError::custom)
+    let resolved = rengine_utils::env_string::resolve(&s).map_err(DeError::custom)?;
+    resolved.parse().map_err(DeError::custom)
 }
 
 #[cfg(test)]

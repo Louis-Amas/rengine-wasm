@@ -38,6 +38,13 @@ services:
     environment:
       - RUST_LOG=info
       - RENGINE_CONFIG=${RENGINE_CONFIG:-/config/config.toml}
+    # Forward secrets (private keys, RPC URLs, API creds) from a `.env`
+    # file sitting next to this compose file. Any `$VAR` placeholder in
+    # `config/config.toml` is resolved against this set at startup. The
+    # file is optional — leave it out for fully-literal configs.
+    env_file:
+      - path: ../.env
+        required: false
     depends_on:
       wasm-builder:
         condition: service_started

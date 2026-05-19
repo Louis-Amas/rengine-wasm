@@ -5465,6 +5465,7 @@ dependencies = [
  "rengine-interfaces",
  "rengine-non-wasm-types",
  "rengine-types",
+ "rengine-utils",
  "reqwest",
  "rust_decimal",
  "rust_decimal_macros",

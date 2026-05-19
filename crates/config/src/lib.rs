@@ -52,9 +52,13 @@ pub struct MockExchangePrivateConfig {}
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct ClickHouseConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub url: String,
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub db_name: String,
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub user: String,
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub password: String,
     #[serde(with = "duration_serde")]
     pub metrics_interval: Duration,
@@ -88,9 +92,11 @@ impl Default for DbConfig {
 #[serde(rename_all = "snake_case")]
 pub enum EvmExecutionConfig {
     Eoa {
+        #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
         private_key: String,
     },
     Safe {
+        #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
         private_key: String,
         safe_address: Address,
     },
@@ -206,7 +212,9 @@ impl DefaultTokens {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EvmReaderConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub ws_url: String,
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub http_url: String,
     #[serde(with = "duration_serde")]
     pub idle_timeout: Duration,

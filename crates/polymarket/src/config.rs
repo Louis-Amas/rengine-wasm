@@ -141,7 +141,9 @@ pub struct PolymarketPrivateConfig {
     /// Hex-encoded Polygon private key for the EOA that holds the proxy
     /// wallet approvals. We keep it a plain string (not an `alloy::Signer`)
     /// so secrets stay in one place — the private adapter will parse it
-    /// when it constructs the signer.
+    /// when it constructs the signer. Resolves `$ENV_VAR` references at
+    /// load time so the key can live in the environment instead of TOML.
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub signer_private_key: String,
     /// The Polymarket proxy wallet address that actually holds the USDC
     /// collateral and outcome tokens. For the "email" signup flow this is

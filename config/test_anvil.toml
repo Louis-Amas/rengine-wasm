@@ -9,6 +9,8 @@ db_name = "rengine"
 metrics_interval = "1s"
 
 [evm_executors."anvil|default"]
+# Hex literal or `$ENV_VAR` — strings starting with `$` are resolved
+# against the process environment at config-load time.
 private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 
 [evm_readers.anvil]

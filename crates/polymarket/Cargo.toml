@@ -13,6 +13,7 @@ prediction-markets.workspace = true
 rengine-interfaces.workspace = true
 rengine-non-wasm-types.workspace = true
 rengine-types = { workspace = true, features = ["clickhouse"] }
+rengine-utils.workspace = true
 
 alloy = { workspace = true, features = [
     "eip712",

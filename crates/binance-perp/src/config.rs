@@ -1,12 +1,13 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use rengine_types::{Instrument, PublicExchangePollingConfig};
 use serde::{Deserialize, Serialize};
-use std::env;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BinancePerpConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub api_key: String,
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub secret_key: String,
 }
 
@@ -22,20 +23,9 @@ pub struct BinancePerpPublicConfig {
 }
 
 impl BinancePerpConfig {
+    /// `$ENV_VAR` references in `api_key` / `secret_key` are resolved at
+    /// deserialize time, so this just clones the already-resolved values.
     pub fn get_credentials(&self) -> Result<(String, String)> {
-        let api_key = if self.api_key.starts_with('$') {
-            env::var(&self.api_key[1..]).map_err(|_| anyhow!("missing env var {}", self.api_key))?
-        } else {
-            self.api_key.clone()
-        };
-
-        let secret_key = if self.secret_key.starts_with('$') {
-            env::var(&self.secret_key[1..])
-                .map_err(|_| anyhow!("missing env var {}", self.secret_key))?
-        } else {
-            self.secret_key.clone()
-        };
-
-        Ok((api_key, secret_key))
+        Ok((self.api_key.clone(), self.secret_key.clone()))
     }
 }
