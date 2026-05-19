@@ -1,0 +1,4 @@
+markets = [
+    "hyperliquid|eth/usdc-perp",
+    "hyperliquid|brentoil/usdc-perp",
+]

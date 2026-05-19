@@ -1,0 +1,5 @@
+markets = [
+    "hyperliquid|eth/usdc-perp",
+    "hyperliquid|brentoil/usdc-perp",
+]
+interval_secs = 60
