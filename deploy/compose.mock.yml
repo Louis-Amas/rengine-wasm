@@ -20,9 +20,13 @@
 # `AGENTIC_API_URL` below).
 #
 # Usage:
-#   docker compose -f docker-compose.mock.yml up --build
+#   docker compose -p rengine-mock -f deploy/compose.mock.yml up -d --build
 #
 # Open http://localhost:9015 (rengine UI) or http://localhost:9012 (mock UI).
+#
+# Build context for the Rust services is the repo root (`..`); the
+# Dockerfile lives in `deploy/Dockerfile`. Volume mounts use paths
+# relative to this compose file (so `../config`, `../db`).
 services:
   mock-exchange:
     # Shares the main `rengine:latest` image — the Dockerfile's single
@@ -32,7 +36,8 @@ services:
     # parallel CPU load) instead of twice.
     image: rengine:latest
     build:
-      context: .
+      context: ..
+      dockerfile: deploy/Dockerfile
     command: ["/usr/local/bin/mock-exchange"]
     ports:
       - "9010:9000" # HTTP (container :9000, host :9010 to avoid local conflict)
@@ -56,7 +61,7 @@ services:
 
   mock-exchange-ui:
     build:
-      context: ./crates/mock-exchange/ui
+      context: ../crates/mock-exchange/ui
       # NEXT_PUBLIC_* are inlined into the Next.js bundle at build time, so
       # the WS URL (and the HTTP URL shown in the header) must be passed as
       # build args, not runtime env. Override via `--build-arg` if publishing
@@ -80,14 +85,19 @@ services:
   trader:
     image: rengine:latest
     build:
-      context: .
+      context: ..
+      dockerfile: deploy/Dockerfile
     command: ["/usr/local/bin/trader"]
     ports:
       - "9013:8080" # HTTP API
       - "9014:9521" # MCP
     volumes:
-      - ./config:/config:ro
-      - ./db:/db
+      - ../config:/config:ro
+      # Per-project named volume so the mock and prod traders don't
+      # fight for the same DuckDB lock — compose names this
+      # `rengine-mock_trader_db` (and `rengine_trader_db` in the prod
+      # stack), keeping them isolated on disk.
+      - trader_db:/db
     environment:
       - RUST_LOG=info
       - RENGINE_CONFIG=/config/mock.toml
@@ -102,7 +112,7 @@ services:
 
   rengine-ui:
     build:
-      context: ./ui
+      context: ../ui
       args:
         # Inlined into the Next.js bundle — browser calls agentic-web on the
         # host directly (CORS is permissive on that service). Override or
@@ -130,7 +140,7 @@ services:
   # invoke `cargo build` against arbitrary user source.
   wasm-builder:
     build:
-      context: .
+      context: ..
       dockerfile: services/wasm-builder/Dockerfile
     ports:
       - "9016:3001"
@@ -162,32 +172,29 @@ services:
       - CLICKHOUSE_DB=rengine
       - CLICKHOUSE_USER=user
       - CLICKHOUSE_PASSWORD=password
+    # Joins the shared `rengine-net` bridge as `clickhouse-mock` so the
+    # observability Grafana resolves it under that name (datasource UID
+    # `clickhouse-mock`). Other services in this stack continue to use
+    # the default `clickhouse` DNS name via the project's own network.
+    networks:
+      default: {}
+      rengine-net:
+        aliases:
+          - clickhouse-mock
     restart: unless-stopped
 
-  # Grafana on :9019 with auto-provisioned ClickHouse datasource and
-  # five dashboards (Markets, Trades, Indicators, Latencies, Counters)
-  # loaded from `deploy/grafana/`. Log in with admin / rengine
-  # (override via `GRAFANA_USER` / `GRAFANA_PASSWORD` env).
-  grafana:
-    image: grafana/grafana:11.3.0
-    ports:
-      - "9019:3000"
-    environment:
-      - GF_INSTALL_PLUGINS=grafana-clickhouse-datasource
-      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-rengine}
-      - GF_AUTH_ANONYMOUS_ENABLED=false
-      - GF_USERS_ALLOW_SIGN_UP=false
-    volumes:
-      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
-      - grafana_data:/var/lib/grafana
-    depends_on:
-      clickhouse:
-        condition: service_started
-    restart: unless-stopped
+# Observability (grafana/loki/promtail) now lives in
+# `deploy/compose.observability.yml` — one shared stack serves both mock
+# and prod. Deploy mock as project `rengine-mock`:
+#   docker compose -p rengine-mock -f deploy/compose.mock.yml up -d
+
+networks:
+  default: {}
+  rengine-net:
+    name: rengine-net
+    external: true
 
 volumes:
   wasm-cache:
   clickhouse_data:
-  grafana_data:
+  trader_db:

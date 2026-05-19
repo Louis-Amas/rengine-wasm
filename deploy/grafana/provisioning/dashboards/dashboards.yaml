@@ -1,12 +1,16 @@
 apiVersion: 1
 
+# Folder structure mirrors `/var/lib/grafana/dashboards/` — the
+# `rengine/` and `rengine-mock/` subdirs become separate folders in
+# the Grafana sidebar. Same set of dashboards in each, but each set
+# targets a different ClickHouse datasource (`clickhouse` vs
+# `clickhouse-mock`).
 providers:
   - name: rengine
-    folder: rengine
     type: file
     disableDeletion: false
     allowUiUpdates: true
     updateIntervalSeconds: 10
     options:
       path: /var/lib/grafana/dashboards
-      foldersFromFilesStructure: false
+      foldersFromFilesStructure: true

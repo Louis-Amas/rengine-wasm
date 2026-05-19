@@ -1,0 +1,194 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Top-book mid price and bid/ask spread for every (venue, base/quote, market_type) found in the top_book table. Series are discovered from the data — new markets appear automatically.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+      "description": "Top-of-book bid, ask, and mid for every (venue, base/quote, market_type). Three series per market — toggle off any of them in the legend.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisPlacement": "auto",
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 4,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "legend": {
+          "calcs": ["last", "min", "max"],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT time, series, value FROM (SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · bid') AS series, toFloat64(bid_price) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) UNION ALL SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · ask') AS series, toFloat64(ask_price) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) UNION ALL SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type, ' · mid') AS series, toFloat64((bid_price + ask_price) / 2) AS value FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type)) ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Top-of-book — bid / ask / mid (all markets)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+      "description": "Ask minus bid in quote units, per market. Useful for spotting illiquid books or stale feeds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisPlacement": "auto",
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 4,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 12 },
+      "id": 2,
+      "options": {
+        "legend": {
+          "calcs": ["last", "mean", "max"],
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "sortBy": "Mean",
+          "sortDesc": true
+        },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT received_at AS time, concat(venue, ':', base, '/', quote, ':', market_type) AS market, toFloat64(ask_price - bid_price) AS spread FROM top_book WHERE $__timeFilter(received_at) AND venue IN ($venue) AND market_type IN ($market_type) ORDER BY received_at",
+          "refId": "A"
+        }
+      ],
+      "title": "Bid / ask spread",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["rengine", "markets", "top-book", "auto-discovered"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+        "definition": "SELECT DISTINCT venue FROM top_book ORDER BY venue",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Venue",
+        "multi": true,
+        "name": "venue",
+        "options": [],
+        "query": {
+          "refId": "ClickHouseVariableQueryEditor-VariableQuery",
+          "rawSql": "SELECT DISTINCT venue FROM top_book ORDER BY venue"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse" },
+        "definition": "SELECT DISTINCT market_type FROM top_book ORDER BY market_type",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Market type",
+        "multi": true,
+        "name": "market_type",
+        "options": [],
+        "query": {
+          "refId": "ClickHouseVariableQueryEditor-VariableQuery",
+          "rawSql": "SELECT DISTINCT market_type FROM top_book ORDER BY market_type"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-1h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Markets",
+  "uid": "rengine-markets",
+  "version": 1,
+  "weekStart": ""
+}

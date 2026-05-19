@@ -1,14 +1,37 @@
 apiVersion: 1
 
+# Two ClickHouse datasources — one per app stack. Each app stack joins
+# the shared `rengine-net` external network with an alias that matches
+# the `host:` field below, so Grafana resolves the right instance.
+#
+# Dashboard JSON files reference the UID (`clickhouse` for prod,
+# `clickhouse-mock` for mock); see `deploy/grafana/dashboards/{rengine,
+# rengine-mock}/`.
 datasources:
-  - name: ClickHouse
+  - name: ClickHouse (prod)
     type: grafana-clickhouse-datasource
     uid: clickhouse
     access: proxy
     isDefault: true
     editable: true
     jsonData:
-      host: clickhouse
+      host: clickhouse-prod
+      port: 9000
+      protocol: native
+      defaultDatabase: rengine
+      username: user
+      tlsSkipVerify: false
+    secureJsonData:
+      password: password
+
+  - name: ClickHouse (mock)
+    type: grafana-clickhouse-datasource
+    uid: clickhouse-mock
+    access: proxy
+    isDefault: false
+    editable: true
+    jsonData:
+      host: clickhouse-mock
       port: 9000
       protocol: native
       defaultDatabase: rengine
