@@ -243,20 +243,37 @@ dust             = "0.5"
     assert_indicator(&state, "aave-rebalance:wallet", "100");
     assert_indicator(&state, "aave-rebalance:aave", "0");
 
-    // 5) Strategy → should emit approve + supply for 70 USDC
+    // 5) Strategy tick #1 → emits approve only (supply is staged for next
+    // tick, after the approve receipt would normally clear the pending
+    // counter on the host side).
     let strategy = runtime.instantiate_strategy(&strategy_wasm).unwrap();
     runtime.subscriptions(&strategy, &strategy_toml).unwrap();
-    let deposit_reqs = runtime.execute(&strategy, None).unwrap();
+    let approve_reqs = runtime.execute(&strategy, None).unwrap();
     assert_eq!(
-        deposit_reqs.requests.len(),
-        2,
-        "expected approve + supply, got {:?}",
-        deposit_reqs.requests
+        approve_reqs.requests.len(),
+        1,
+        "expected just approve, got {:?}",
+        approve_reqs.requests
     );
+    submit_evm_tx(&provider, &approve_reqs.requests[0])
+        .await
+        .unwrap();
 
-    for req in &deposit_reqs.requests {
-        submit_evm_tx(&provider, req).await.unwrap();
-    }
+    // 5b) Strategy tick #2 → now that approve has landed and (in a real
+    // engine) `pending_transactions[approve] == 0`, emit supply. This
+    // test doesn't run the full engine loop so the pending counter was
+    // never bumped; the gate is exercised more thoroughly in the
+    // strategy unit tests.
+    let supply_reqs = runtime.execute(&strategy, None).unwrap();
+    assert_eq!(
+        supply_reqs.requests.len(),
+        1,
+        "expected supply on second tick, got {:?}",
+        supply_reqs.requests
+    );
+    submit_evm_tx(&provider, &supply_reqs.requests[0])
+        .await
+        .unwrap();
 
     // 6) Re-read: wallet ~30, aave ~70
     let actions = run_aave_multicall(&mut runtime, &multicall_wasm, &multicall_toml, &provider)

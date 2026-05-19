@@ -10,6 +10,10 @@ world strategy {
   import spot-exposure: func(key: string) -> result<list<u8>, string>;
   import trade-flow: func() -> result<list<u8>, string>;
   import market-spec: func(key: string) -> result<list<u8>, string>;
+  /// Count of in-flight EVM transactions for an execution label.
+  /// Returns 0 when nothing is pending. Used to chain dependent txs
+  /// (e.g. wait for an `approve` to mine before submitting `supply`).
+  import pending-transactions: func(key: string) -> u32;
   import trace: func(value: string);
   import record-latency: func(key: string, value: u64);
 

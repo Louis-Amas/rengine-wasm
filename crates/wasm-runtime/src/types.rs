@@ -127,6 +127,15 @@ macro_rules! impl_imports_for {
             fn record_latency(&mut self, key: String, value: u64) {
                 rengine_metrics::latencies::record_latency_nanos(key, value);
             }
+
+            fn pending_transactions(&mut self, key: String) -> u32 {
+                let state = self.inner.state.read();
+                state
+                    .pending_transactions
+                    .get(key.as_str())
+                    .copied()
+                    .unwrap_or(0)
+            }
         }
     };
 }

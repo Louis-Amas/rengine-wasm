@@ -45,7 +45,16 @@ use rust_decimal::{prelude::ToPrimitive, Decimal, MathematicalOps, RoundingStrat
 use rust_decimal_macros::dec;
 use serde::Deserialize;
 use std::{collections::HashSet, str::FromStr, time::Duration};
-use strategy_api::{bindings::export, get_indicator, impl_guest_from_plugin, trace, Plugin};
+use strategy_api::{
+    bindings::export, get_indicator, get_pending_transactions, impl_guest_from_plugin, trace,
+    Plugin,
+};
+
+// Execution labels — the engine tracks `pending_transactions` per label so
+// the strategy can see whether the previous tx is still in flight.
+const LABEL_APPROVE: &str = "aave-rebalance:approve";
+const LABEL_SUPPLY: &str = "aave-rebalance:supply";
+const LABEL_WITHDRAW: &str = "aave-rebalance:withdraw";
 
 sol! {
     /// Aave V3 Pool — minimal subset.
@@ -57,8 +66,14 @@ sol! {
 
 struct AaveRebalance;
 
+/// In-process bookkeeping. We submit `approve` first, then on a later
+/// tick — once the engine reports the approve receipt — emit the
+/// `supply`. The amount is captured at approve-time so a stale wallet
+/// reading between ticks can't shift the deposit size.
 #[derive(Default)]
-pub struct State;
+pub struct State {
+    pending_supply_amount_wei: Option<U256>,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
@@ -142,9 +157,22 @@ impl Plugin for AaveRebalance {
 
     fn execute(
         config: &Self::Config,
-        _state: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
         if !config_is_valid(config) {
+            return Ok(Vec::new());
+        }
+
+        // ----- Gate on in-flight txs -----------------------------------
+        // The engine increments `pending_transactions[label]` when it
+        // dispatches an `EvmTx` and decrements it via `EndExecution` when
+        // the receipt lands. Any non-zero count means "still pending" —
+        // emitting another tx for the same label (or a dependent op)
+        // would race the network state.
+        let approve_pending = get_pending_transactions(LABEL_APPROVE) > 0;
+        let supply_pending = get_pending_transactions(LABEL_SUPPLY) > 0;
+        let withdraw_pending = get_pending_transactions(LABEL_WITHDRAW) > 0;
+        if approve_pending || supply_pending || withdraw_pending {
             return Ok(Vec::new());
         }
 
@@ -152,6 +180,29 @@ impl Plugin for AaveRebalance {
         let onchain_address = parse_address(&config.onchain_address, "onchain_address")?;
         let token = parse_address(&config.token, "token")?;
         let aave_pool = parse_address(&config.aave_pool, "aave_pool")?;
+
+        // ----- Stage 2 of a deposit: approve has mined, emit supply -----
+        // Captured the amount at approve-time so an indicator refresh
+        // between ticks can't drift the deposit size away from the
+        // already-approved allowance.
+        if let Some(amount_wei) = state.pending_supply_amount_wei.take() {
+            trace!("aave_rebalance supply amount_wei={amount_wei} (post-approve)");
+            let supply = build_evm_tx(
+                aave_pool,
+                IPool::supplyCall {
+                    asset: token,
+                    amount: amount_wei,
+                    onBehalfOf: onchain_address,
+                    referralCode: 0,
+                }
+                .abi_encode(),
+            );
+            return Ok(vec![ExecutionRequest::EvmTx((
+                LABEL_SUPPLY.into(),
+                account,
+                supply.into(),
+            ))]);
+        }
 
         let wallet = get_indicator(&wallet_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
         let aave = get_indicator(&aave_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
@@ -166,9 +217,13 @@ impl Plugin for AaveRebalance {
                     return Ok(Vec::new());
                 }
                 trace!(
-                    "aave_rebalance deposit {amount} wallet={wallet} aave={aave} target={}",
+                    "aave_rebalance deposit {amount} wallet={wallet} aave={aave} target={} (emitting approve)",
                     config.target
                 );
+                // Stage the supply: the next tick — after the approve
+                // receipt fires `EndExecution` and lifts `approve_pending`
+                // — will emit the supply with this exact amount.
+                state.pending_supply_amount_wei = Some(amount_wei);
                 let approve = build_evm_tx(
                     token,
                     approveCall {
@@ -177,28 +232,11 @@ impl Plugin for AaveRebalance {
                     }
                     .abi_encode(),
                 );
-                let supply = build_evm_tx(
-                    aave_pool,
-                    IPool::supplyCall {
-                        asset: token,
-                        amount: amount_wei,
-                        onBehalfOf: onchain_address,
-                        referralCode: 0,
-                    }
-                    .abi_encode(),
-                );
-                Ok(vec![
-                    ExecutionRequest::EvmTx((
-                        "aave-rebalance:approve".into(),
-                        account.clone(),
-                        approve.into(),
-                    )),
-                    ExecutionRequest::EvmTx((
-                        "aave-rebalance:supply".into(),
-                        account,
-                        supply.into(),
-                    )),
-                ])
+                Ok(vec![ExecutionRequest::EvmTx((
+                    LABEL_APPROVE.into(),
+                    account,
+                    approve.into(),
+                ))])
             }
             Decision::Withdraw(amount) => {
                 let amount_wei = to_wei(amount, config.token_decimals)?;
@@ -209,18 +247,17 @@ impl Plugin for AaveRebalance {
                     "aave_rebalance withdraw {amount} wallet={wallet} aave={aave} target={}",
                     config.target
                 );
-                let withdraw_to = onchain_address;
                 let withdraw = build_evm_tx(
                     aave_pool,
                     IPool::withdrawCall {
                         asset: token,
                         amount: amount_wei,
-                        to: withdraw_to,
+                        to: onchain_address,
                     }
                     .abi_encode(),
                 );
                 Ok(vec![ExecutionRequest::EvmTx((
-                    "aave-rebalance:withdraw".into(),
+                    LABEL_WITHDRAW.into(),
                     account,
                     withdraw.into(),
                 ))])

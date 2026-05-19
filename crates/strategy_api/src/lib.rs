@@ -80,6 +80,14 @@ pub fn get_market_spec(key: &str) -> Result<MarketSpec, String> {
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
+/// Count of in-flight EVM transactions for an execution label. Returns 0
+/// when nothing is pending. Use this to chain dependent txs across
+/// strategy ticks (e.g. wait for an `approve` to mine before emitting
+/// `supply`).
+pub fn get_pending_transactions(key: &str) -> u32 {
+    bindings::pending_transactions(key)
+}
+
 pub fn trace(args: Arguments<'_>) {
     bindings::trace(&args.to_string());
 }
