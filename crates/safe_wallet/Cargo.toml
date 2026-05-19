@@ -1,0 +1,42 @@
+[package]
+name = "safe-wallet"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+alloy = { workspace = true, features = [
+  "rpc",
+  "rpc-types-json",
+  "rpc-client",
+  "signers",
+  "signer-local",
+  "providers",
+  "reqwest",
+  "contract",
+  "sol-types",
+  "json",
+  "node-bindings",
+] }
+anyhow.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+alloy = { workspace = true, features = [
+  "node-bindings",
+  "rpc-types-trace",
+  "json-rpc",
+  "rpc-client",
+  "signers",
+  "signer-local",
+  "network",
+] }
+
+[features]
+testing = []
+
+[lints]
+workspace = true
