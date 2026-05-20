@@ -13,6 +13,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use alloy::hex;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use evm::{EvmLogInfo, MultiCallInfo};
 use parking_lot::RwLock;
@@ -260,7 +261,7 @@ fn multicall_test_run(wasm: &[u8], config_toml: &str) -> Result<serde_json::Valu
             serde_json::json!({
                 "target": c.target.to_string(),
                 "allowFailure": c.allowFailure,
-                "callData": format!("0x{}", alloy::hex::encode(&c.callData)),
+                "callData": format!("0x{}", hex::encode(&c.callData)),
             })
         })
         .collect();

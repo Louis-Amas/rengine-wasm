@@ -352,7 +352,7 @@ impl EvmReaderHandler {
             .await?;
         let row = rows
             .into_iter()
-            .find(|m| m.name == id.to_string())
+            .find(|m| id == m.name)
             .ok_or_else(|| anyhow!("multicall {id} not found for venue {}", self.venue))?;
 
         let mut guard = self.reader.wasm_runtime.write().await;
