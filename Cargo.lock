@@ -6183,6 +6183,7 @@ dependencies = [
 name = "rengine-api"
 version = "0.0.1"
 dependencies = [
+ "alloy",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -6205,6 +6206,7 @@ dependencies = [
  "tokio-stream",
  "tower-http",
  "tracing",
+ "wasm-runtime",
 ]
 
 [[package]]

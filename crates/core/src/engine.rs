@@ -1308,6 +1308,20 @@ impl Engine {
                     records.push(record);
                 }
                 Action::SetIndicator(key, indicator) => {
+                    // Multicalls fire every block and re-emit the same value
+                    // most of the time; without a dedup we'd hammer ClickHouse
+                    // with identical rows and re-trigger any subscribed
+                    // strategy on every tick. Only persist + announce when
+                    // the value actually moves.
+                    let changed = state
+                        .indicators
+                        .get(&key)
+                        .map(|prev| prev != &indicator)
+                        .unwrap_or(true);
+                    if !changed {
+                        continue;
+                    }
+
                     state.indicators.insert(key.clone(), indicator);
 
                     updated_keys.insert(StateUpdateKey::SetIndicator(key.clone()));

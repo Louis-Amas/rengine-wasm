@@ -86,6 +86,7 @@ export default function ComponentEditor({
     name: id,
     files,
     dependencies: parseDeps(),
+    config_toml: configToml,
   });
 
   const run = async <T,>(

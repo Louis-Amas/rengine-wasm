@@ -207,7 +207,7 @@ async fn execute_strategy(
     info!("received execute strategy");
     match state
         .strategies_handler
-        .instantiate_and_execute(&payload.wasm)
+        .instantiate_and_execute(&payload.wasm, &payload.config_toml)
         .await
     {
         Ok(res) => {
@@ -230,7 +230,7 @@ async fn execute_transformer(
     info!("received execute transformer");
     match state
         .transformers_handler
-        .instantiate_and_execute(&payload.wasm)
+        .instantiate_and_execute(&payload.wasm, &payload.config_toml)
         .await
     {
         Ok(res) => {

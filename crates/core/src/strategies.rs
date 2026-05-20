@@ -344,8 +344,16 @@ impl StrategiesHandler {
         results
     }
 
-    pub async fn instantiate_and_execute(&self, wasm: &[u8]) -> Result<ExecutionRequestsWithLogs> {
-        self.inner.write().await.runtime.instantiate_and_run(wasm)
+    pub async fn instantiate_and_execute(
+        &self,
+        wasm: &[u8],
+        config_toml: &str,
+    ) -> Result<ExecutionRequestsWithLogs> {
+        self.inner
+            .write()
+            .await
+            .runtime
+            .instantiate_and_run(wasm, config_toml)
     }
 }
 

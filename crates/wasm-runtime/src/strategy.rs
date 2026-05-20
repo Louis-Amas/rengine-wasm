@@ -20,7 +20,11 @@ pub trait StrategyRuntime {
         strategy: &Strategy,
         latency_ids: Option<&LatencyIds>,
     ) -> Result<ExecutionRequestsWithLogs>;
-    fn instantiate_and_run(&mut self, wasm: &[u8]) -> Result<ExecutionRequestsWithLogs>;
+    fn instantiate_and_run(
+        &mut self,
+        wasm: &[u8],
+        config_toml: &str,
+    ) -> Result<ExecutionRequestsWithLogs>;
 }
 
 /// Precomputed latency IDs for a strategy/transformer to avoid allocations on the hot path
@@ -87,10 +91,16 @@ impl StrategyRuntime for Runtime {
         })
     }
 
-    fn instantiate_and_run(&mut self, wasm: &[u8]) -> Result<ExecutionRequestsWithLogs> {
+    fn instantiate_and_run(
+        &mut self,
+        wasm: &[u8],
+        config_toml: &str,
+    ) -> Result<ExecutionRequestsWithLogs> {
         let strategy = self.instantiate_strategy(wasm)?;
-        // Fire init with empty config so defaults are used.
-        let _ = self.subscriptions(&strategy, "")?;
+        // Init with the caller-supplied TOML so test runs honour the
+        // operator's config; empty string falls back to `Config::default`
+        // inside the guest macro.
+        let _ = self.subscriptions(&strategy, config_toml)?;
         self.execute(&strategy, None)
     }
 }

@@ -6,6 +6,7 @@
 //! source, and return build diagnostics to the caller.
 
 use crate::AppState;
+use anyhow::Result;
 use axum::{
     extract::{Path, State as AxumState},
     http::StatusCode,
@@ -14,11 +15,13 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use evm::{EvmLogInfo, MultiCallInfo};
+use parking_lot::RwLock;
 use rengine_core::{StrategyInfo, TransformerInfo};
-use rengine_types::{StrategyId, TransformerId, Venue};
+use rengine_types::{State, StrategyId, TransformerId, Venue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use tracing::info;
+use wasm_runtime::{multicall::MulticallRuntime, Runtime};
 
 /// JSON payload persisted in the `source` column for every component.
 ///
@@ -42,6 +45,10 @@ pub(crate) struct BuildOnlyPayload {
     pub files: HashMap<String, String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    /// Inline TOML the component is `init`-ed with for the test run.
+    /// Empty string falls back to `Config::default()`.
+    #[serde(default)]
+    pub config_toml: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +241,36 @@ pub(crate) async fn proxy_check(
 /// Build from source and execute once without persisting. Useful for the UI
 /// debug tab — the result includes logs the strategy/transformer emitted so
 /// the author can iterate before deploying.
+/// Synthetic test run for a multicall: instantiate the wasm, init it with
+/// the operator's TOML, and surface the on-chain `Call3` set it would
+/// dispatch on the next block tick. We don't actually hit any RPC — the
+/// goal is just to let the operator iterate on `requests()` + `config()`
+/// in the editor before deploying.
+fn multicall_test_run(wasm: &[u8], config_toml: &str) -> Result<serde_json::Value> {
+    let state: Arc<RwLock<State>> = Default::default();
+    let mut runtime = Runtime::new(state)?;
+    let reader = runtime.instantiate_multicall_reader(wasm)?;
+    let _state_bytes = runtime.execute_multicall_reader_init(&reader, config_toml)?;
+    let cfg = runtime.execute_multicall_reader_config(&reader)?;
+    let calls = runtime.execute_multicall_reader_requests(&reader)?;
+
+    let requests: Vec<serde_json::Value> = calls
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "target": c.target.to_string(),
+                "allowFailure": c.allowFailure,
+                "callData": format!("0x{}", alloy::hex::encode(&c.callData)),
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "logs": [format!("every_x_block = {}", cfg.every_x_block)],
+        "requests": requests,
+    }))
+}
+
 pub(crate) async fn test_component(
     AxumState(state): AxumState<AppState>,
     Json(payload): Json<BuildOnlyPayload>,
@@ -264,15 +301,24 @@ pub(crate) async fn test_component(
         "strategy" => {
             state
                 .strategies_handler
-                .instantiate_and_execute(&wasm)
+                .instantiate_and_execute(&wasm, &payload.config_toml)
                 .await
         }
         "transformer" => {
             state
                 .transformers_handler
-                .instantiate_and_execute(&wasm)
+                .instantiate_and_execute(&wasm, &payload.config_toml)
                 .await
         }
+        "multicall" => match multicall_test_run(&wasm, &payload.config_toml) {
+            Ok(value) => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "result": value })),
+                );
+            }
+            Err(e) => Err(e),
+        },
         other => {
             return (
                 StatusCode::BAD_REQUEST,

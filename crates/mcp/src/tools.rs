@@ -260,12 +260,20 @@ struct ToggleTransformerParams {
 struct ExecuteStrategyParams {
     /// Base64-encoded WASM binary
     wasm_base64: String,
+    /// Optional TOML config the strategy is `init`-ed with for the run.
+    /// Empty / absent falls back to `Config::default()`.
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ExecuteTransformerParams {
     /// Base64-encoded WASM binary
     wasm_base64: String,
+    /// Optional TOML config the transformer is `init`-ed with for the run.
+    /// Empty / absent falls back to `Config::default()`.
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -318,7 +326,7 @@ struct CheckComponentParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TestComponentParams {
-    /// Component type: "strategy" or "transformer" (other types not testable)
+    /// Component type: "strategy", "transformer" or "multicall"
     component_type: String,
     /// Component name
     name: String,
@@ -327,6 +335,10 @@ struct TestComponentParams {
     /// Optional whitelisted dependencies
     #[serde(default)]
     dependencies: Vec<String>,
+    /// Optional TOML config the component is `init`-ed with for the test
+    /// run. Empty / absent falls back to `Config::default()`.
+    #[serde(default)]
+    config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -822,7 +834,7 @@ impl McpState {
 
         let res = self
             .strategies_handler
-            .instantiate_and_execute(&wasm)
+            .instantiate_and_execute(&wasm, &params.config_toml)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -920,7 +932,7 @@ impl McpState {
 
         let res = self
             .transformers_handler
-            .instantiate_and_execute(&wasm)
+            .instantiate_and_execute(&wasm, &params.config_toml)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1319,10 +1331,14 @@ impl McpState {
         };
 
         let result = match params.component_type.as_str() {
-            "strategy" => self.strategies_handler.instantiate_and_execute(&wasm).await,
+            "strategy" => {
+                self.strategies_handler
+                    .instantiate_and_execute(&wasm, &params.config_toml)
+                    .await
+            }
             "transformer" => {
                 self.transformers_handler
-                    .instantiate_and_execute(&wasm)
+                    .instantiate_and_execute(&wasm, &params.config_toml)
                     .await
             }
             other => {

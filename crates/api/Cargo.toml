@@ -17,6 +17,8 @@ rengine-core.workspace = true
 rengine-interfaces.workspace = true
 rengine-utils.workspace = true
 evm = { path = "../evm" }
+wasm-runtime.workspace = true
+alloy = { workspace = true, features = ["sol-types"] }
 polymarket.workspace = true
 prediction-markets.workspace = true
 
