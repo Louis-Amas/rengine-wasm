@@ -20,9 +20,12 @@ pub struct ComponentMeta {
 
 pub fn component_meta(component_type: &str) -> Option<ComponentMeta> {
     match component_type {
+        // evm-types is included for every component type so strategies that
+        // emit `EvmTx` requests (e.g. an Aave rebalancer) can reach for its
+        // `EvmTxRequest` / ERC20 sol bindings without re-declaring them.
         "transformer" | "strategy" => Some(ComponentMeta {
             api_crate: "strategy-api",
-            extra_deps: &[],
+            extra_deps: &["evm-types"],
         }),
         "multicall" => Some(ComponentMeta {
             api_crate: "evm-multicall-api",
@@ -33,6 +36,19 @@ pub fn component_meta(component_type: &str) -> Option<ComponentMeta> {
             extra_deps: &["evm-types"],
         }),
         _ => None,
+    }
+}
+
+/// Features to enable on an `extra_deps` path crate. Auto-wired path deps
+/// don't go through the user-requested allowlist, but some of them (notably
+/// `evm-types`) have feature gates the components depend on.
+fn extra_dep_features(name: &str) -> &'static [&'static str] {
+    match name {
+        // Without `providers`, `evm-types::Call3` / `Result` / `erc20` are
+        // not exported and any multicall (or evm-tx-emitting strategy)
+        // fails to compile.
+        "evm-types" => &["providers"],
+        _ => &[],
     }
 }
 
@@ -128,11 +144,21 @@ crate-type = ["cdylib"]
         deps_dir
     ));
 
-    // Extra deps (e.g. evm-types)
+    // Extra deps (e.g. evm-types). Honour any per-dep feature gates so
+    // that path-dep callers see the same API surface as workspace builds.
     for extra in meta.extra_deps {
-        deps_section.push_str(&format!(
-            "{extra} = {{ path = \"{deps_dir}/{extra}\" }}\n",
-        ));
+        let feats = extra_dep_features(extra);
+        if feats.is_empty() {
+            deps_section.push_str(&format!(
+                "{extra} = {{ path = \"{deps_dir}/{extra}\" }}\n",
+            ));
+        } else {
+            let features_str: Vec<String> = feats.iter().map(|f| format!("\"{f}\"")).collect();
+            deps_section.push_str(&format!(
+                "{extra} = {{ path = \"{deps_dir}/{extra}\", features = [{}] }}\n",
+                features_str.join(", "),
+            ));
+        }
     }
 
     // Whitelisted user-requested deps
