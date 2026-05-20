@@ -60,6 +60,13 @@ services:
       # Mirrors the prod `[readers.hyperliquid] hip3_dexes` setting so the
       # mock can resolve `dex:COIN` instruments end-to-end.
       - MOCK_REPLICATE_HIP3_DEXES=xyz
+      # On graceful shutdown, dump the full ExchangeState (accounts,
+      # balances, orders, positions) to JSON at this path; on next boot,
+      # reload from it. Lets positions / balances survive container
+      # restarts. The path is on the `mock_exchange_data` volume below.
+      - MOCK_PERSIST_PATH=/data/mock-exchange.json
+    volumes:
+      - mock_exchange_data:/data
     restart: unless-stopped
     # No in-container healthcheck — the distroless image has no shell or
     # network probe. Dependents use `service_started` and the HTTP clients
@@ -204,3 +211,4 @@ volumes:
   wasm-cache:
   clickhouse_data:
   trader_db:
+  mock_exchange_data:

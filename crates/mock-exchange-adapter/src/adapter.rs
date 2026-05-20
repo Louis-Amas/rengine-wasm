@@ -777,6 +777,41 @@ fn send_execution_result(changes_tx: &ChangesTx, result: OrderbookResults) {
 // ---------- WS pump ----------
 //
 
+/// Connect to mock-exchange WS with bounded exponential backoff. Returns
+/// the live socket once the handshake succeeds, or `None` if every retry
+/// in the window failed.
+///
+/// Previously a single failed `connect_async` on boot would return early
+/// and never reconnect — the trader stayed silent until manually
+/// restarted. This is the boot-race the mock-exchange + trader compose
+/// stack hit reliably, so wrap it in a retry loop instead.
+async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
+    // 8 attempts roughly 0.5 + 1 + 2 + 4 + 8 + 16 + 30 + 30 = ~91s total.
+    // Plenty for a compose stack to come up; bail out before forever.
+    let delays_ms: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+    for (attempt, delay_ms) in delays_ms.iter().enumerate() {
+        match connect_async(ws_url).await {
+            Ok((ws, _)) => {
+                if attempt > 0 {
+                    info!(attempt = attempt + 1, "mock-exchange WS connected");
+                }
+                return Some(ws);
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    attempt = attempt + 1,
+                    delay_ms,
+                    "mock-exchange WS connect failed; retrying"
+                );
+                sleep(Duration::from_millis(*delay_ms)).await;
+            }
+        }
+    }
+    error!("mock-exchange WS connect gave up after retries");
+    None
+}
+
 async fn run_ws_pump(
     ws_url: String,
     mapping: Mapping,
@@ -784,38 +819,45 @@ async fn run_ws_pump(
     registry: Arc<OrderRegistry>,
     changes_tx: ChangesTx,
 ) {
-    let (mut ws, _) = match connect_async(&ws_url).await {
-        Ok(ok) => ok,
-        Err(err) => {
-            error!(?err, "mock-exchange WS connect failed");
+    // Outer reconnect loop: if the WS drops mid-stream, retry the
+    // initial connect + subscribe rather than going silent.
+    loop {
+        let Some(mut ws) = connect_with_backoff(&ws_url).await else {
             return;
-        }
-    };
-
-    // Give the server a beat to finish handshake before firing subscriptions.
-    sleep(HANDSHAKE_SETTLE).await;
-
-    if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions).await {
-        error!(?err, "mock-exchange WS subscribe failed");
-        return;
-    }
-
-    while let Some(msg) = ws.next().await {
-        let text = match msg {
-            Ok(Message::Text(t)) => t,
-            Ok(Message::Close(_)) => break,
-            Err(err) => {
-                error!(?err, "mock-exchange WS error");
-                break;
-            }
-            _ => continue,
         };
-        if let Err(err) = dispatch_frame(&mapping, &subscriptions, &registry, &changes_tx, &text) {
-            debug!(?err, "dispatch failed (likely an unknown frame): {text}");
-        }
-    }
 
-    info!("mock-exchange WS pump stopped");
+        // Give the server a beat to finish handshake before firing subscriptions.
+        sleep(HANDSHAKE_SETTLE).await;
+
+        if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions).await {
+            error!(?err, "mock-exchange WS subscribe failed; reconnecting");
+            sleep(Duration::from_millis(1_000)).await;
+            continue;
+        }
+
+        while let Some(msg) = ws.next().await {
+            let text = match msg {
+                Ok(Message::Text(t)) => t,
+                Ok(Message::Close(_)) => break,
+                Err(err) => {
+                    error!(?err, "mock-exchange WS error; reconnecting");
+                    break;
+                }
+                _ => continue,
+            };
+            if let Err(err) =
+                dispatch_frame(&mapping, &subscriptions, &registry, &changes_tx, &text)
+            {
+                debug!(?err, "dispatch failed (likely an unknown frame): {text}");
+            }
+        }
+
+        // Loop body fell out of the message loop (close / error) — back
+        // off briefly before trying to reconnect to avoid hot-spinning
+        // against a still-broken upstream.
+        warn!("mock-exchange WS stream closed; reconnecting");
+        sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn subscribe_all(
