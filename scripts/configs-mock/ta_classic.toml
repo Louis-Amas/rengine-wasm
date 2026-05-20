@@ -1,0 +1,2 @@
+markets = ["mock-exchange|brentoil/usdc-perp"]
+interval_secs = 60

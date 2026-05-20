@@ -21,6 +21,7 @@ use mock_exchange::{
         PositionMetrics as MockPositionMetrics, Trade as MockTrade,
     },
     ws::AccountMessage,
+    PUBLIC_TRADE_ACCOUNT,
 };
 use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, PublicExchangeReader};
 use rengine_non_wasm_types::{send_changes, ChangesTx, DEFAULT_L2_MAX_DEPTH};
@@ -838,6 +839,12 @@ async fn subscribe_all(
             }
         }
     }
+    // Always subscribe to the public-tape sentinel so we receive
+    // mock-exchange's mirrored trade flow regardless of account scope.
+    // The frame dispatcher routes these into `Action::SetTradeFlow` rather
+    // than `Action::RecordTrades` so they don't get attributed to any
+    // real account.
+    send_sub(ws, "trades", "accountId", PUBLIC_TRADE_ACCOUNT).await?;
     Ok(())
 }
 
@@ -864,7 +871,11 @@ fn dispatch_frame(
         return Ok(());
     }
     if let Ok(msg) = serde_json::from_str::<AccountMessage<MockTrade>>(text) {
-        handle_trade_frame(mapping, subscriptions, registry, changes_tx, msg)?;
+        if msg.account == PUBLIC_TRADE_ACCOUNT {
+            handle_public_trade_frame(mapping, subscriptions, changes_tx, msg)?;
+        } else {
+            handle_trade_frame(mapping, subscriptions, registry, changes_tx, msg)?;
+        }
         return Ok(());
     }
     if let Ok(msg) = serde_json::from_str::<AccountMessage<Vec<MockBalance>>>(text) {
@@ -1020,6 +1031,60 @@ fn handle_trade_frame(
     };
 
     send_changes(changes_tx, vec![Action::RecordTrades(vec![(book_key, t)])]);
+    Ok(())
+}
+
+/// Handle a public-tape trade frame — the mock broadcasts these via the
+/// `PUBLIC_TRADE_ACCOUNT` sentinel with no real account attribution. We
+/// turn each one into a single-element `Action::SetTradeFlow` per
+/// matching subscription so transformers' `get_trade_flow()` host import
+/// sees real flow on the mock the same way it does on prod.
+fn handle_public_trade_frame(
+    mapping: &Mapping,
+    subscriptions: &[SubscriptionSpec],
+    changes_tx: &ChangesTx,
+    msg: AccountMessage<MockTrade>,
+) -> Result<()> {
+    let trade = msg.message;
+    // Map the mock-side coin (`base/quote-market_type`) back to a venue
+    // instrument. We forward the tape on every venue that has the same
+    // instrument subscribed — typically a single one in the brent case.
+    let mut emitted = false;
+    for spec in subscriptions {
+        let venue = spec.account.venue.clone();
+        let Some((details, instrument)) = instrument_from_coin(mapping, &venue, &trade.coin) else {
+            continue;
+        };
+        // Skip if this venue/account didn't list this instrument.
+        if !spec
+            .instruments
+            .iter()
+            .any(|i| i.as_str() == instrument.as_str())
+        {
+            continue;
+        }
+        let key = VenueBookKey {
+            venue: venue.clone(),
+            instrument: details.key(),
+        };
+        let public_trade = rengine_types::PublicTrade {
+            price: trade.price,
+            size: trade.size,
+            side: side_from_mock(trade.side),
+            time: trade.time.timestamp_millis() as u64,
+            trade_id: trade.tid.to_string(),
+            book_key: key.clone(),
+        };
+        let trades = rengine_types::PublicTrades {
+            data: vec![public_trade],
+        };
+        send_changes(changes_tx, vec![Action::SetTradeFlow(key, trades)]);
+        emitted = true;
+    }
+    if !emitted {
+        // Silent: a public-tape frame for an instrument we don't subscribe
+        // to is fine.
+    }
     Ok(())
 }
 

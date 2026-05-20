@@ -12,10 +12,10 @@ use hyperliquid::{
 };
 use mock_exchange::{
     live_replay::{LiveBookEvent, LiveBookFeed, LiveBookSource, LiveSourceConnection},
-    types::{BookLevel, Market, MarketType},
+    types::{BookLevel, Market, MarketType, Side as MockSide},
 };
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
-use rengine_types::{Instrument, Mapping, Venue, VenueBookKey};
+use rengine_types::{Action, Instrument, Mapping, Venue, VenueBookKey};
 use std::collections::HashMap;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{info, warn};
@@ -58,7 +58,7 @@ impl LiveBookSource for HyperliquidLiveSource {
         let Self {
             venue,
             markets,
-            changes_tx,
+            changes_tx: _user_changes_tx,
             mapping,
             md,
         } = *self;
@@ -88,6 +88,13 @@ impl LiveBookSource for HyperliquidLiveSource {
         }
 
         let (depth_tx, depth_rx) = mpsc::unbounded_channel::<BookDepthUpdate>();
+        // We don't share an Action channel with any caller — `HyperLiquidPublic`
+        // wants somewhere to push `Action::SetTradeFlow` etc. We grab those
+        // ourselves so we can fan trade events into the per-market `LiveBookEvent`
+        // streams. Buffer is generous because trade bursts arrive in HL chunks.
+        let (internal_changes_tx, internal_changes_rx) =
+            tokio::sync::mpsc::channel::<Vec<Action>>(4096);
+
         let config = HyperLiquidPublicConfig {
             markets: market_configs,
             ..Default::default()
@@ -96,20 +103,65 @@ impl LiveBookSource for HyperliquidLiveSource {
         let public = HyperLiquidPublic::new_with_depth(
             venue.clone(),
             config,
-            changes_tx,
+            internal_changes_tx,
             mapping,
             md,
             depth_tx,
         );
 
-        let router = tokio::spawn(route_depth_updates(depth_rx, senders));
+        let depth_router = tokio::spawn(route_depth_updates(depth_rx, senders.clone()));
+        let trade_router = tokio::spawn(route_trade_actions(internal_changes_rx, senders));
 
         let mut handles: Vec<JoinHandle<Result<()>>> = public.handles;
-        handles.push(router);
+        handles.push(depth_router);
+        handles.push(trade_router);
 
         info!(%venue, "hyperliquid live source connected");
         Ok(LiveSourceConnection::new(feeds, handles))
     }
+}
+
+/// Drain `Action::SetTradeFlow` items and forward each contained
+/// [`PublicTrade`] to the matching market's `LiveBookEvent::Trade` channel.
+/// Other action variants are dropped — the mock only cares about trade flow
+/// at this layer.
+async fn route_trade_actions(
+    mut rx: tokio::sync::mpsc::Receiver<Vec<rengine_types::Action>>,
+    senders: HashMap<VenueBookKey, mpsc::UnboundedSender<LiveBookEvent>>,
+) -> Result<()> {
+    while let Some(actions) = rx.recv().await {
+        for action in actions {
+            let Action::SetTradeFlow(key, trades) = action else {
+                continue;
+            };
+            let Some(sender) = senders.get(&key) else {
+                continue;
+            };
+            for trade in trades.data {
+                // rengine_types::Side uses orderbook semantics (Bid/Ask).
+                // The taker side of a public trade matches the side the
+                // aggressor lifted: a `Bid` trade was a buy (lifted the ask),
+                // an `Ask` trade was a sell (hit the bid).
+                let side = match trade.side {
+                    rengine_types::Side::Bid => MockSide::Buy,
+                    rengine_types::Side::Ask => MockSide::Sell,
+                };
+                let trade_id_u64 = trade.trade_id.parse::<u64>().unwrap_or(0);
+                let evt = LiveBookEvent::Trade {
+                    side,
+                    price: trade.price,
+                    size: trade.size,
+                    time_ms: trade.time,
+                    trade_id: trade_id_u64,
+                };
+                if sender.send(evt).is_err() {
+                    warn!(?key, "live trade feed dropped");
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fan out `BookDepthUpdate` frames to the per-market channels built in
