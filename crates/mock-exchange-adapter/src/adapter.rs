@@ -785,6 +785,17 @@ fn send_execution_result(changes_tx: &ChangesTx, result: OrderbookResults) {
 /// and never reconnect — the trader stayed silent until manually
 /// restarted. This is the boot-race the mock-exchange + trader compose
 /// stack hit reliably, so wrap it in a retry loop instead.
+/// Walk a tungstenite::Error's chain looking for an io::ConnectionRefused
+/// — same idea as discover_mapping's helper, so we only spin on the
+/// "peer isn't listening yet" case and surface every other failure.
+fn ws_err_is_connection_refused(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error as TtError;
+    if let TtError::Io(io_err) = err {
+        return io_err.kind() == std::io::ErrorKind::ConnectionRefused;
+    }
+    false
+}
+
 async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
     // 8 attempts roughly 0.5 + 1 + 2 + 4 + 8 + 16 + 30 + 30 = ~91s total.
     // Plenty for a compose stack to come up; bail out before forever.
@@ -798,11 +809,17 @@ async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
                 return Some(ws);
             }
             Err(err) => {
+                // Only retry the peer-not-listening case. Anything else
+                // (DNS, TLS handshake, invalid URL, HTTP upgrade rejected,
+                // …) is a real failure we want to surface fast.
+                if !ws_err_is_connection_refused(&err) {
+                    error!(?err, "mock-exchange WS connect failed (non-retryable)");
+                    return None;
+                }
                 warn!(
-                    ?err,
                     attempt = attempt + 1,
                     delay_ms,
-                    "mock-exchange WS connect failed; retrying"
+                    "mock-exchange WS ECONNREFUSED; retrying"
                 );
                 sleep(Duration::from_millis(*delay_ms)).await;
             }
