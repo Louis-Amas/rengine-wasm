@@ -1,17 +1,11 @@
-use crate::{
-    types::*,
-    ws::{ActionResponse, ExtraData, Message, PostResponse},
-};
+use crate::{types::*, ws::Message};
 use anyhow::{bail, Result};
 use chrono::Utc;
-use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{
-    Account, Action, BookKey, ExecutionResult, Mapping, OpenOrder, OrderInfo, TimeInForce,
-    Timestamp, TimestampedData,
-};
+use rengine_types::{Account, Action, BookKey, Mapping, OpenOrder, OrderInfo, TimeInForce};
 use rust_decimal::Decimal;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::sync::Arc;
+use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 pub(crate) struct HyperLiquidPrivateStreamer {
@@ -69,6 +63,17 @@ impl HyperLiquidPrivateStreamer {
         let results: Vec<Action> = updates
             .data
             .into_iter()
+            .filter(|order| {
+                // why: same wallet may stream both spot + perp on shared ws;
+                // each streamer must only emit actions for instruments matching its account
+                match self
+                    .instrument_mapping
+                    .map_instrument(&self.account.venue, &order.order.coin)
+                {
+                    Ok(details) => details.market_type == self.account.market_type,
+                    Err(_) => false,
+                }
+            })
             .filter_map(|order| order_update_to_action(self.account.clone(), order))
             .collect();
 
@@ -139,110 +144,34 @@ impl HyperLiquidPrivateStreamer {
 
     pub(crate) async fn handle_connection(
         self,
-        mut receiver: UnboundedReceiver<(Message, Option<ExtraData>)>,
+        mut receiver: broadcast::Receiver<Arc<Message>>,
     ) -> Result<()> {
-        while let Some((msg, extra_data)) = receiver.recv().await {
-            match msg {
-                Message::OrderUpdates(updates) => {
-                    if let Err(err) = self.handle_order_updates(updates) {
-                        warn!(?err);
+        loop {
+            match receiver.recv().await {
+                Ok(msg) => match &*msg {
+                    Message::OrderUpdates(updates) => {
+                        if let Err(err) = self.handle_order_updates(updates.clone()) {
+                            warn!(?err);
+                        }
                     }
-                }
-                Message::User(user) => {
-                    if let Err(err) = self.handle_user(user) {
-                        warn!(?err);
+                    Message::User(user) => {
+                        if let Err(err) = self.handle_user(user.clone()) {
+                            warn!(?err);
+                        }
                     }
+                    Message::Unknown
+                    | Message::Pong
+                    | Message::SubscriptionResponse
+                    | Message::Error { .. }
+                    | Message::Post(_) => {}
+                    _ => {
+                        error!(?msg, "couldn't handle message");
+                    }
+                },
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(n, "[hyperliquid] private streamer lagged");
                 }
-                Message::Post(data) => {
-                    let PostResponse::Action { payload } = data.data.response;
-
-                    let action = match payload.response {
-                        ActionResponse::Order { data } => {
-                            let Some(extra_data) = extra_data else {
-                                warn!(?extra_data, "missing extra data for orders with msg");
-                                continue;
-                            };
-
-                            match extra_data {
-                                ExtraData::Orders(emited_at, orders, instant) => {
-                                    record_latency(LatencyId::HyperLiquidOrderPlace, instant);
-                                    let results = data.bulk_post_results(orders);
-                                    Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                        TimestampedData {
-                                            data: results,
-                                            emited_at,
-                                            received_at: Timestamp::now(),
-                                        },
-                                    ))
-                                }
-                                _ => {
-                                    warn!(
-                                        "received extra data which is not order for order response"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        ActionResponse::Cancel { data } => {
-                            let Some(extra_data) = extra_data else {
-                                warn!(?data, "missing extra data for cancels with msg");
-                                continue;
-                            };
-
-                            match extra_data {
-                                ExtraData::Cancel(emited_at, cancels, instant) => {
-                                    record_latency(LatencyId::HyperLiquidOrderCancel, instant);
-                                    let results = data.bulk_cancel_results(cancels);
-                                    Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                        TimestampedData {
-                                            data: results,
-                                            emited_at,
-                                            received_at: Timestamp::now(),
-                                        },
-                                    ))
-                                }
-                                _ => {
-                                    warn!(
-                                        "received extra data which is not cancel for cancel response"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        ActionResponse::BatchModify { data } => {
-                            let Some(extra_data) = extra_data else {
-                                warn!("missing extra data for batch modify response");
-                                continue;
-                            };
-
-                            match extra_data {
-                                ExtraData::Modify(emited_at, modifies, instant) => {
-                                    record_latency(LatencyId::HyperLiquidOrderModify, instant);
-                                    let results = data.bulk_modify_results(modifies);
-                                    Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                        TimestampedData {
-                                            data: results,
-                                            emited_at,
-                                            received_at: Timestamp::now(),
-                                        },
-                                    ))
-                                }
-                                _ => {
-                                    warn!(
-                                        "received extra data which is not modify for batch modify response"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-
-                    send_changes(&self.changes_tx, vec![action]);
-                }
-                Message::Unknown | Message::Pong | Message::SubscriptionResponse => {}
-                _ => {
-                    error!(?msg, "couldn't handle message");
-                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
 

@@ -5,17 +5,13 @@ use crate::{
     assets::HyperliquidAssetIndex,
     hyperliquid::HyperLiquidPrivateConfig,
     private::{http::HyperLiquidPrivateReader, ws::HyperLiquidPrivateStreamer},
-    ws::{ExtraData, Subscription, WsClient, WsHyperliquidMessage},
+    ws_hub::HyperliquidWsHub,
     HyperLiquidPerp,
 };
 use anyhow::Result;
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{Account, Mapping};
-use std::time::Duration;
-use tokio::{
-    sync::{broadcast, mpsc},
-    task::JoinHandle,
-};
+use tokio::task::JoinHandle;
 use tracing::info;
 
 pub struct HyperLiquidPrivate {
@@ -32,52 +28,18 @@ impl HyperLiquidPrivate {
         asset_index: HyperliquidAssetIndex,
         changes_tx: ChangesTx,
         hip3_dexes: Vec<String>,
+        ws_hub: &mut HyperliquidWsHub,
     ) -> Self {
         let trading_address = config.trading_account.signer.address();
         info!("new hyperliquid {account} with trading address {trading_address}");
 
-        let (outcoming_message_tx, outcoming_message_rx) =
-            mpsc::unbounded_channel::<(WsHyperliquidMessage, Option<ExtraData>)>();
-
-        let (incoming_msgs_tx, incoming_msgs_rx) = mpsc::unbounded_channel();
-
-        // Subscribe per-dex: HIP-3 dexes emit order/user events on their
-        // own WS channels, and canonical subscriptions don't cover them.
-        let mut subs = vec![
-            Subscription::UserEvents {
-                user: trading_address,
-                dex: None,
-            },
-            Subscription::OrderUpdates {
-                user: trading_address,
-                dex: None,
-            },
-        ];
-        for dex in &hip3_dexes {
-            subs.push(Subscription::UserEvents {
-                user: trading_address,
-                dex: Some(dex.clone()),
-            });
-            subs.push(Subscription::OrderUpdates {
-                user: trading_address,
-                dex: Some(dex.clone()),
-            });
-        }
-
-        let (reconnect_tx, reconnect_rx) = broadcast::channel::<()>(1);
-        let ws_client = WsClient::new(
-            subs,
-            reconnect_tx,
-            incoming_msgs_tx,
-            outcoming_message_rx,
-            Duration::from_secs(60 * 60 * 10),
-        );
-        let ws_run_handle = tokio::spawn(ws_client.run());
+        let ws_handle = ws_hub.register(trading_address, &hip3_dexes);
 
         let streamer =
             HyperLiquidPrivateStreamer::new(account.clone(), mappings.clone(), changes_tx.clone());
 
-        let handle_connection_handle = tokio::spawn(streamer.handle_connection(incoming_msgs_rx));
+        let handle_connection_handle =
+            tokio::spawn(streamer.handle_connection(ws_handle.incoming_rx));
 
         let reader = HyperLiquidPrivateReader::new(
             account.clone(),
@@ -86,11 +48,11 @@ impl HyperLiquidPrivate {
             mappings.clone(),
             hip3_dexes.clone(),
         );
-        let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(reconnect_rx));
+        let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(ws_handle.reconnect_rx));
 
         let reader = HyperLiquidPrivateReader::new(
             account,
-            changes_tx,
+            changes_tx.clone(),
             config.account_address,
             mappings.clone(),
             hip3_dexes,
@@ -100,18 +62,17 @@ impl HyperLiquidPrivate {
             config.trading_account.signer,
             mappings,
             asset_index,
-            outcoming_message_tx,
+            ws_handle.outgoing_tx,
             config.max_response_duration,
+            ws_handle.ws_id,
+            ws_handle.pending_posts,
+            changes_tx,
         );
 
         Self {
             http: reader,
             exchange,
-            handles: vec![
-                ws_run_handle,
-                run_on_reconnect_handle,
-                handle_connection_handle,
-            ],
+            handles: vec![run_on_reconnect_handle, handle_connection_handle],
         }
     }
 

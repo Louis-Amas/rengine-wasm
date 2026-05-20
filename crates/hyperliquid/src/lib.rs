@@ -1,5 +1,6 @@
 pub use assets::{HyperliquidAssetIndex, SPOT_ID_OFFSET};
 pub use execution::HyperLiquidPerp;
+pub use ws_hub::HyperliquidWsHub;
 
 pub mod assets;
 pub(crate) mod execution;
@@ -9,6 +10,7 @@ pub mod private;
 pub mod public;
 pub(crate) mod types;
 pub(crate) mod ws;
+pub mod ws_hub;
 
 use anyhow::Result;
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue};

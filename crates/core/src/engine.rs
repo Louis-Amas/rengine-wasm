@@ -21,7 +21,9 @@ use evm::{
     AnyEvmExecutor, EvmReaderHandler,
 };
 use futures::{future::join_all, FutureExt};
-use hyperliquid::{private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex};
+use hyperliquid::{
+    private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex, HyperliquidWsHub,
+};
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
@@ -125,6 +127,9 @@ pub struct Engine {
     /// Sends are non-blocking and drop if no receiver is listening — the
     /// engine treats this channel as pure fan-out telemetry.
     events_tx: LiveEventTx,
+    // why: one shared ws connection per trading address; multiple HyperLiquidPrivate
+    // instances on the same wallet (spot + perp) reuse it instead of double-connecting.
+    hyperliquid_ws_hub: HyperliquidWsHub,
 }
 
 impl Engine {
@@ -293,6 +298,7 @@ impl Engine {
                         asset_index,
                         self.changes_tx.clone(),
                         hip3_dexes,
+                        &mut self.hyperliquid_ws_hub,
                     )
                     .await;
 
@@ -1035,6 +1041,7 @@ impl Engine {
             venue_cmd_tx,
             venue_cmd_rx,
             events_tx,
+            hyperliquid_ws_hub: HyperliquidWsHub::new(),
         };
 
         engine.setup_evm_executors(config.evm_executors).await?;
@@ -1042,6 +1049,8 @@ impl Engine {
         engine
             .setup_exchanges(config.exchanges, config.readers)
             .await?;
+        let hub_handles = engine.hyperliquid_ws_hub.take_handles();
+        engine.handles.extend(hub_handles);
         info!("all exchanges initialized");
 
         // Wait a bit to read state from exchanges

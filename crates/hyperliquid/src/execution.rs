@@ -1,7 +1,8 @@
 use crate::{
     assets::HyperliquidAssetIndex,
     types::Tif,
-    ws::{ExtraData, Payload, PostRequest, RequestType, WsHyperliquidMessage},
+    ws::{ExtraData, Payload, PostReply, PostRequest, RequestType, WsHyperliquidMessage},
+    ws_hub::PendingPosts,
 };
 use alloy::{
     primitives::{address, keccak256, Address, B256, U256},
@@ -14,16 +15,27 @@ use async_trait::async_trait;
 use chrono::Utc;
 use const_hex::Buffer;
 use rengine_interfaces::ExchangeExecution;
-use rengine_types::{Mapping, OrderInfo, OrderReference, Side, Symbol, TimeInForce, Timestamp};
+use rengine_metrics::latencies::{record_latency, LatencyId};
+use rengine_non_wasm_types::{send_changes, ChangesTx};
+use rengine_types::{
+    Action, ExecutionResult, Mapping, OrderInfo, OrderReference, Side, Symbol, TimeInForce,
+    Timestamp, TimestampedData,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
     fmt,
-    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::UnboundedSender;
-use tracing::error;
+use tokio::{
+    sync::{mpsc::UnboundedSender, oneshot},
+    time::timeout,
+};
+use tracing::{error, warn};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Limit {
@@ -275,33 +287,41 @@ async fn sign_hash(hash: B256, wallet: &PrivateKeySigner) -> Result<Signature> {
 pub struct HyperLiquidPerp {
     key: PrivateKeySigner,
     outcoming_message_tx: UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
-    ws_id: AtomicU64,
+    ws_id: Arc<AtomicU64>,
+    pending_posts: PendingPosts,
     nonce_gen: NonceGen,
     pub instrument_mapping: Mapping,
     pub asset_index: HyperliquidAssetIndex,
     max_response_duration: Duration,
+    changes_tx: ChangesTx,
 }
 
 impl HyperLiquidPerp {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         key: PrivateKeySigner,
         instrument_mapping: Mapping,
         asset_index: HyperliquidAssetIndex,
         outcoming_message_tx: UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
         max_response_duration: Duration,
+        ws_id: Arc<AtomicU64>,
+        pending_posts: PendingPosts,
+        changes_tx: ChangesTx,
     ) -> Self {
         Self {
             key,
             outcoming_message_tx,
-            ws_id: Default::default(),
+            ws_id,
+            pending_posts,
             nonce_gen: Default::default(),
             instrument_mapping,
             asset_index,
             max_response_duration,
+            changes_tx,
         }
     }
 
-    async fn send_action(&self, action: Actions, extra_data: Option<ExtraData>) -> Result<()> {
+    async fn send_action(&self, action: Actions) -> Result<oneshot::Receiver<PostReply>> {
         let now = Utc::now().timestamp_millis();
         let nonce = self.nonce_gen.nonce(now) as u64;
 
@@ -317,15 +337,43 @@ impl HyperLiquidPerp {
             request_type: RequestType::Action,
             payload,
         };
-        // Unique ws message id
+        // why: unique ws message id matched against pending_posts in the hub fanout task
         let id = self.ws_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel::<PostReply>();
+        self.pending_posts.lock().await.insert(id, reply_tx);
+
         let ws_message = WsHyperliquidMessage::Post { id, request };
 
-        if let Err(err) = self.outcoming_message_tx.send((ws_message, extra_data)) {
+        if let Err(err) = self.outcoming_message_tx.send((ws_message, None)) {
             error!(?err, "[hyperliquid] failure sending message");
+            self.pending_posts.lock().await.remove(&id);
+            bail!("failure sending ws post message");
         }
 
-        Ok(())
+        Ok(reply_rx)
+    }
+
+    fn spawn_post_handler<F>(&self, reply_rx: oneshot::Receiver<PostReply>, build: F)
+    where
+        F: FnOnce(PostReply) -> Option<Action> + Send + 'static,
+    {
+        let changes_tx = self.changes_tx.clone();
+        let max_wait = self.max_response_duration;
+        tokio::spawn(async move {
+            match timeout(max_wait, reply_rx).await {
+                Ok(Ok(reply)) => {
+                    if let Some(action) = build(reply) {
+                        send_changes(&changes_tx, vec![action]);
+                    }
+                }
+                Ok(Err(_)) => {
+                    warn!("[hyperliquid] post reply oneshot dropped before reply arrived");
+                }
+                Err(_) => {
+                    warn!("[hyperliquid] timed out waiting for post reply");
+                }
+            }
+        });
     }
 }
 
@@ -342,9 +390,33 @@ impl ExchangeExecution for HyperLiquidPerp {
             orders: requests?,
             grouping: "na".to_string(),
         });
-        let extra_data = ExtraData::Orders(Timestamp::now(), orders_cloned, Instant::now());
 
-        self.send_action(action, Some(extra_data)).await
+        let emited_at = Timestamp::now();
+        let instant = Instant::now();
+        let reply_rx = self.send_action(action).await?;
+
+        self.spawn_post_handler(reply_rx, move |reply| match reply {
+            PostReply::Order(data) => {
+                record_latency(LatencyId::HyperLiquidOrderPlace, instant);
+                let results = data.bulk_post_results(orders_cloned);
+                Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
+                    TimestampedData {
+                        data: results,
+                        emited_at,
+                        received_at: Timestamp::now(),
+                    },
+                )))
+            }
+            other => {
+                warn!(
+                    ?other,
+                    "[hyperliquid] unexpected post reply for order action"
+                );
+                None
+            }
+        });
+
+        Ok(())
     }
 
     async fn cancel_orders(&self, cancels: Vec<(Symbol, OrderReference)>) -> Result<()> {
@@ -375,8 +447,29 @@ impl ExchangeExecution for HyperLiquidPerp {
                 .collect();
 
             let action = Actions::Cancel(BulkCancel { cancels: requests? });
-            let extra_data = ExtraData::Cancel(Timestamp::now(), cancels_cloned, Instant::now());
-            self.send_action(action, Some(extra_data)).await?;
+            let emited_at = Timestamp::now();
+            let instant = Instant::now();
+            let reply_rx = self.send_action(action).await?;
+            self.spawn_post_handler(reply_rx, move |reply| match reply {
+                PostReply::Cancel(data) => {
+                    record_latency(LatencyId::HyperLiquidOrderCancel, instant);
+                    let results = data.bulk_cancel_results(cancels_cloned);
+                    Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
+                        TimestampedData {
+                            data: results,
+                            emited_at,
+                            received_at: Timestamp::now(),
+                        },
+                    )))
+                }
+                other => {
+                    warn!(
+                        ?other,
+                        "[hyperliquid] unexpected post reply for cancel action"
+                    );
+                    None
+                }
+            });
         }
 
         if !cloid_cancels.is_empty() {
@@ -396,8 +489,29 @@ impl ExchangeExecution for HyperLiquidPerp {
                 .collect();
 
             let action = Actions::CancelByCloid(BulkCancelByCloid { cancels: requests? });
-            let extra_data = ExtraData::Cancel(Timestamp::now(), cancels_cloned, Instant::now());
-            self.send_action(action, Some(extra_data)).await?;
+            let emited_at = Timestamp::now();
+            let instant = Instant::now();
+            let reply_rx = self.send_action(action).await?;
+            self.spawn_post_handler(reply_rx, move |reply| match reply {
+                PostReply::Cancel(data) => {
+                    record_latency(LatencyId::HyperLiquidOrderCancel, instant);
+                    let results = data.bulk_cancel_results(cancels_cloned);
+                    Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
+                        TimestampedData {
+                            data: results,
+                            emited_at,
+                            received_at: Timestamp::now(),
+                        },
+                    )))
+                }
+                other => {
+                    warn!(
+                        ?other,
+                        "[hyperliquid] unexpected post reply for cancel-by-cloid action"
+                    );
+                    None
+                }
+            });
         }
 
         Ok(())
@@ -432,9 +546,32 @@ impl ExchangeExecution for HyperLiquidPerp {
         let action = Actions::BatchModify(BulkModifyStruct {
             modifies: requests?,
         });
-        let extra_data = ExtraData::Modify(Timestamp::now(), modifies_cloned, Instant::now());
 
-        self.send_action(action, Some(extra_data)).await
+        let emited_at = Timestamp::now();
+        let instant = Instant::now();
+        let reply_rx = self.send_action(action).await?;
+        self.spawn_post_handler(reply_rx, move |reply| match reply {
+            PostReply::BatchModify(data) => {
+                record_latency(LatencyId::HyperLiquidOrderModify, instant);
+                let results = data.bulk_modify_results(modifies_cloned);
+                Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
+                    TimestampedData {
+                        data: results,
+                        emited_at,
+                        received_at: Timestamp::now(),
+                    },
+                )))
+            }
+            other => {
+                warn!(
+                    ?other,
+                    "[hyperliquid] unexpected post reply for modify action"
+                );
+                None
+            }
+        });
+
+        Ok(())
     }
 
     fn max_response_duration(&self) -> Duration {
