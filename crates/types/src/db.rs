@@ -160,6 +160,21 @@ pub struct TopBookDb {
     pub ask_size: Decimal,
 }
 
+/// Full L2 orderbook snapshot persisted to `ClickHouse`. The book itself is
+/// stored as a JSON-encoded `OrderBook` in `book_json` — keeps the schema
+/// simple at the cost of in-DB queryability per level (intended for replay).
+#[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L2BookDb {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
+    pub received_at: DateTime<Utc>,
+    pub venue: Venue,
+    pub base: Symbol,
+    pub quote: Symbol,
+    pub market_type: String,
+    pub sequence: u64,
+    pub book_json: String,
+}
+
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BalanceDb {
     #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
@@ -384,12 +399,14 @@ pub enum Record {
     Storage(StorageDb),
     PublicTrade(PublicTradeDb),
     EvmTx(EvmTxDb),
+    L2Book(L2BookDb),
 }
 
 impl Record {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::TopBook(_) => "top_book",
+            Self::L2Book(_) => "l2_book",
             Self::Balance(_) => "balance",
             Self::Trade(_) => "trade",
             Self::OpenOrder(_) => "open_order",

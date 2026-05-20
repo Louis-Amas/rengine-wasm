@@ -37,8 +37,8 @@ use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
-        BalanceDb, ExposureDb, IndicatorDb, MarketMetadataDb, MarketSelectionDb, PositionDb,
-        PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
+        BalanceDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb, MarketSelectionDb,
+        PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionRequest, ExecutionResult, Instrument, Mapping, MappingInner, MarketType, OpenOrder,
@@ -96,6 +96,7 @@ pub struct Engine {
     db: Db,
     handles: Vec<JoinHandle<Result<()>>>,
     save_public_trades: bool,
+    save_l2_book: bool,
     top_book_streams: StreamMap<VenueBookKey, WatchStream<TopBookUpdate>>,
     register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
     l2_depth_streams: StreamMap<VenueBookKey, WatchStream<OrderBook>>,
@@ -862,6 +863,12 @@ impl Engine {
             .as_ref()
             .map(|c| c.save_public_trade)
             .unwrap_or(false);
+        let save_l2_book = config
+            .db
+            .clickhouse
+            .as_ref()
+            .map(|c| c.save_l2_book)
+            .unwrap_or(false);
 
         let db_config = mem::take(&mut config.db);
         let db = Db::new(db_config).await?;
@@ -1016,6 +1023,7 @@ impl Engine {
             evm_readers: Arc::new(evm_readers),
             evm_executors: Default::default(),
             save_public_trades,
+            save_l2_book,
             db,
             top_book_streams: StreamMap::new(),
             register_rx: md_receivers.top_rx,
@@ -1082,20 +1090,37 @@ impl Engine {
     /// Persist the latest L2 orderbook into state so strategies can read it
     /// via the `orderbook` binding. The registry guarantees each book is
     /// already trimmed to the configured max depth.
+    ///
+    /// Returns an `L2Book` record so the caller can ship the snapshot to
+    /// `ClickHouse` when `save_l2_book` is on. Serializing here costs one JSON
+    /// encode per snapshot; the caller decides whether to keep the record.
     fn handle_set_orderbook(
         &self,
         updated_keys: &mut HashSet<StateUpdateKey>,
         state: &mut State,
+        time: DateTime<Utc>,
         mut venue_key: VenueBookKey,
         book: OrderBook,
-    ) -> Result<()> {
+    ) -> Result<Record> {
         let instrument = self
             .mappings
             .map_instrument(&venue_key.venue, &venue_key.instrument)?;
         venue_key.instrument = instrument.key();
+        let venue = venue_key.venue.clone();
+        let sequence = book.sequence;
+        let book_json = serde_json::to_string(&book)?;
         updated_keys.insert(StateUpdateKey::SetOrderbook(venue_key.clone()));
         state.orderbooks.insert(venue_key, book);
-        Ok(())
+
+        Ok(Record::L2Book(L2BookDb {
+            received_at: time,
+            venue,
+            base: instrument.base,
+            quote: instrument.quote,
+            market_type: instrument.market_type.to_string(),
+            sequence,
+            book_json,
+        }))
     }
 
     fn handle_set_top_book(
@@ -1345,10 +1370,19 @@ impl Engine {
                     };
                 }
                 Action::SetOrderbook(book_key, book) => {
-                    if let Err(err) =
-                        self.handle_set_orderbook(&mut updated_keys, &mut state, book_key, book)
-                    {
-                        warn!("couldn't apply orderbook update {err}");
+                    match self.handle_set_orderbook(
+                        &mut updated_keys,
+                        &mut state,
+                        now,
+                        book_key,
+                        book,
+                    ) {
+                        Ok(record) => {
+                            if self.save_l2_book {
+                                records.push(record);
+                            }
+                        }
+                        Err(err) => warn!("couldn't apply orderbook update {err}"),
                     }
                 }
                 Action::SetOpenOrder(book_key, id, open_order) => {

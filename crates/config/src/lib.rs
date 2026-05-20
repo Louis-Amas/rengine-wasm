@@ -64,6 +64,8 @@ pub struct ClickHouseConfig {
     pub metrics_interval: Duration,
     #[serde(default)]
     pub save_public_trade: bool,
+    #[serde(default)]
+    pub save_l2_book: bool,
 }
 
 #[derive(Deserialize, Debug, Serialize)]

@@ -109,6 +109,10 @@ static MIGRATIONS: &[(&str, &str)] = &[
         "0023_storage.sql",
         include_str!("../clickhouse_migrations/0023_storage.sql"),
     ),
+    (
+        "0024_l2_book.sql",
+        include_str!("../clickhouse_migrations/0024_l2_book.sql"),
+    ),
 ];
 
 impl Migration {
