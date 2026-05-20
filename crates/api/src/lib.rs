@@ -86,12 +86,28 @@ struct TogglePayload {
     enabled: bool,
 }
 
+/// Source files + crate dependencies persisted next to a deployed wasm
+/// component, so `list_transformers` / `get_transformer_source` can return
+/// the original Rust source instead of "compiled-elsewhere".
+///
+/// Matches the shape of `components::SourcePayload` minus `config_toml`,
+/// which already lives on [`WasmPayload`].
+#[derive(Deserialize)]
+struct SourceBundle {
+    files: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct WasmPayload {
     #[serde(with = "as_base64")]
     wasm: Vec<u8>,
     #[serde(default)]
     config_toml: String,
+    /// Optional source bundle.
+    #[serde(default)]
+    source: Option<SourceBundle>,
 }
 
 /// POST /strategies/:id
@@ -128,9 +144,22 @@ async fn add_transformer(
     let id: TransformerId = id.into();
     info!("add transformer {id}");
 
+    let source_json = payload.source.as_ref().map(|s| {
+        serde_json::json!({
+            "files": s.files,
+            "dependencies": s.dependencies,
+        })
+        .to_string()
+    });
     let result = state
         .transformers_handler
-        .add(id, &payload.wasm, true, None, payload.config_toml)
+        .add(
+            id,
+            &payload.wasm,
+            true,
+            source_json,
+            payload.config_toml,
+        )
         .await;
 
     match result {
