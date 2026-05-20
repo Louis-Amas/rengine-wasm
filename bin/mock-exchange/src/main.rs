@@ -6,7 +6,7 @@
 //!
 //! When `MOCK_SEED` is unset or `true`, the default account is pre-funded and
 //! a handful of resting limit orders are planted on both sides of
-//! `BTC/USDC-perp`, `ETH/USDC-perp`, and `BTC/USDC-spot` so the UI and any
+//! `btc/usdc-perp`, `eth/usdc-perp`, and `btc/usdc-spot` so the UI and any
 //! connected rengine shows meaningful state without any manual bootstrap.
 //!
 //! Run with:
@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
         .filter(|v| !v.is_empty());
 
     // Optional comma-separated filter of markets to mirror, e.g.
-    // `MOCK_REPLICATE_MARKETS=ETH/USDC-perp`. When unset, every market the
+    // `MOCK_REPLICATE_MARKETS=eth/usdc-perp`. When unset, every market the
     // adapter knows how to map is mirrored.
     let replicate_markets = env::var("MOCK_REPLICATE_MARKETS")
         .ok()
@@ -141,7 +141,7 @@ async fn build_live_sources(
 /// perp books onto the same `base/quote-marketType` markets the seed plants
 /// locally. Spot pairs are skipped until their "@N" mapping is wired in.
 /// `market_filter`, when provided, restricts the mirrored set to only those
-/// markets (matched by `Display` form, e.g. `ETH/USDC-perp`).
+/// markets (matched by `Display` form, e.g. `eth/usdc-perp`).
 async fn build_hyperliquid_source(
     market_filter: Option<&[String]>,
     hip3_dexes: &[String],
@@ -156,8 +156,8 @@ async fn build_hyperliquid_source(
     // once their dex meta has been discovered, because their instrument
     // names (`dex:COIN`) only become valid keys after that fold.
     let mut all_markets: Vec<(Instrument, Market)> = vec![
-        (Instrument::from("BTC"), "BTC/USDC-perp".parse().unwrap()),
-        (Instrument::from("ETH"), "ETH/USDC-perp".parse().unwrap()),
+        (Instrument::from("BTC"), "btc/usdc-perp".parse().unwrap()),
+        (Instrument::from("ETH"), "eth/usdc-perp".parse().unwrap()),
     ];
 
     let venue = Venue::from("hyperliquid");
@@ -186,16 +186,10 @@ async fn build_hyperliquid_source(
                     // Prediction markets aren't mirrored through this mock path.
                     rengine_types::MarketType::Prediction => continue,
                 };
-                // The mock's existing markets (BTC, ETH) use uppercase USDC
-                // in their Market::to_string form, and operators write
-                // `MOCK_REPLICATE_MARKETS=brentoil/USDC-perp` to match. The
-                // hyperliquid mapping stores quote lowercase ("usdc"), so
-                // we uppercase the quote here to keep the filter match
-                // consistent with the rest of the mock-exchange.
                 let market_str = format!(
                     "{}/{}-{}",
                     details.base.as_str(),
-                    details.quote.as_str().to_uppercase(),
+                    details.quote.as_str(),
                     market_type_str
                 );
                 match market_str.parse::<Market>() {
@@ -216,8 +210,10 @@ async fn build_hyperliquid_source(
         None => all_markets,
         Some(filter) => {
             // Compare case-insensitively so operators don't have to remember
-            // whether the canonical form is `brentoil/USDC-perp` or
-            // `BRENTOIL/usdc-perp`.
+            // whether the canonical form is `brentoil/usdc-perp` or
+            // `BRENTOIL/USDC-perp` — the mock's canonical form is lowercase
+            // (matches what hyperliquid emits), but operators sometimes
+            // type it uppercase by habit.
             let filter_lc: Vec<String> = filter.iter().map(|f| f.to_lowercase()).collect();
             let filtered: Vec<_> = all_markets
                 .iter()
@@ -249,7 +245,7 @@ async fn build_hyperliquid_source(
 /// Trader account pre-funded with spot-side assets (quote + bases). Used by
 /// `config/mock.toml`'s `mock-exchange|spot|demo_spot` subscription.
 const DEMO_SPOT_ACCOUNT: &str = "demo_spot";
-/// Trader account pre-funded with quote only — perps collateralize in USDC,
+/// Trader account pre-funded with quote only — perps collateralize in usdc,
 /// holding base is not meaningful. Used by `mock-exchange|perp|demo_perp`.
 const DEMO_PERP_ACCOUNT: &str = "demo_perp";
 
@@ -257,9 +253,9 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
     info!("seeding liquidity + demo accounts with balances and resting orders");
 
     let markets: &[(MarketType, &str, &str, Decimal, Decimal)] = &[
-        (MarketType::Perp, "BTC", "USDC", dec!(65_000), dec!(0.01)),
-        (MarketType::Perp, "ETH", "USDC", dec!(3_500), dec!(0.1)),
-        (MarketType::Spot, "BTC", "USDC", dec!(65_000), dec!(0.01)),
+        (MarketType::Perp, "btc", "usdc", dec!(65_000), dec!(0.01)),
+        (MarketType::Perp, "eth", "usdc", dec!(3_500), dec!(0.1)),
+        (MarketType::Spot, "btc", "usdc", dec!(65_000), dec!(0.01)),
     ];
 
     let mut ex = exchange.write().await;
@@ -268,9 +264,9 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
     // side so rengine subscribers don't see its fills pollute their balance
     // stream — it exists only to back the resting book depth below.
     for (currency, amount) in &[
-        ("USDC", dec!(1_000_000)),
-        ("BTC", dec!(50)),
-        ("ETH", dec!(500)),
+        ("usdc", dec!(1_000_000)),
+        ("btc", dec!(50)),
+        ("eth", dec!(500)),
     ] {
         ex.set_balance(
             DEFAULT_ACCOUNT.to_string(),
@@ -281,9 +277,9 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
 
     // Spot trader: quote + bases of the seeded spot markets.
     for (currency, amount) in &[
-        ("USDC", dec!(1_000_000)),
-        ("BTC", dec!(10)),
-        ("ETH", dec!(100)),
+        ("usdc", dec!(1_000_000)),
+        ("btc", dec!(10)),
+        ("eth", dec!(100)),
     ] {
         ex.set_balance(
             DEMO_SPOT_ACCOUNT.to_string(),
@@ -292,10 +288,10 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
         );
     }
 
-    // Perp trader: USDC collateral only.
+    // Perp trader: usdc collateral only.
     ex.set_balance(
         DEMO_PERP_ACCOUNT.to_string(),
-        "USDC".to_string(),
+        "usdc".to_string(),
         dec!(1_000_000),
     );
 

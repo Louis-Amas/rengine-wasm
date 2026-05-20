@@ -51,6 +51,17 @@ pub enum LiveBookEvent {
     },
     /// Perp funding rate update. Silently ignored for spot markets.
     FundingRate { rate: Decimal },
+    /// Public trade-tape event from the upstream venue. Forwarded to
+    /// WS subscribers via [`Exchange::publish_public_trade`] under the
+    /// `PUBLIC_TRADE_ACCOUNT` sentinel; no balance / position state
+    /// changes. `time_ms` is a unix-millisecond timestamp.
+    Trade {
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+        time_ms: u64,
+        trade_id: u64,
+    },
 }
 
 /// A single market's live feed: the market it describes, the maximum depth
@@ -123,6 +134,18 @@ pub async fn run_live_replay(
                     warn!(%market, ?err, "failed to apply funding update");
                 }
             }
+            LiveBookEvent::Trade {
+                side,
+                price,
+                size,
+                time_ms,
+                trade_id,
+            } => {
+                use chrono::{DateTime, Utc};
+                let time = DateTime::<Utc>::from_timestamp_millis(time_ms as i64)
+                    .unwrap_or_else(Utc::now);
+                exchange.publish_public_trade(&market, side, price, size, time, trade_id);
+            }
         }
     }
 
@@ -177,7 +200,7 @@ mod tests {
         let (exchange, _rx) = Exchange::new(Default::default());
         let exchange = Arc::new(RwLock::new(exchange));
 
-        let market: Market = "ETH/USDC-perp".parse().unwrap();
+        let market: Market = "eth/usdc-perp".parse().unwrap();
         let (tx, rx) = mpsc::unbounded_channel::<LiveBookEvent>();
         let feed = LiveBookFeed::new(market.clone(), rx).with_max_depth(3);
 
@@ -228,7 +251,7 @@ mod tests {
         let (mut exchange, mut rx) = Exchange::new(Default::default());
         exchange.is_initialized = true;
 
-        let market: Market = "ETH/USDC-perp".parse().unwrap();
+        let market: Market = "eth/usdc-perp".parse().unwrap();
 
         // Seed the book with an initial snapshot.
         exchange
@@ -276,7 +299,7 @@ mod tests {
         let (exchange, _rx) = Exchange::new(Default::default());
         let exchange = Arc::new(RwLock::new(exchange));
 
-        let market: Market = "BTC/USDC-perp".parse().unwrap();
+        let market: Market = "btc/usdc-perp".parse().unwrap();
         let (tx, rx) = mpsc::unbounded_channel::<LiveBookEvent>();
         let feed = LiveBookFeed::new(market.clone(), rx);
         let replay = spawn_live_replay(exchange.clone(), feed);

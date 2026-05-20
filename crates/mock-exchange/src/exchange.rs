@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
 const BOOK_LEVEL_DEPTH: usize = 10;
-const DEFAULT_PERP_COLLATERAL: &str = "USDC";
+const DEFAULT_PERP_COLLATERAL: &str = "usdc";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExchangeState {
@@ -677,6 +677,41 @@ impl Exchange {
         Ok(())
     }
 
+    /// Broadcast a public-tape trade for `market` to any WS subscribers of
+    /// the `PUBLIC_TRADE_ACCOUNT` sentinel. Used by the live-replay path to
+    /// mirror an upstream venue's public trade stream into the mock so
+    /// downstream readers (and transformers) can observe trade flow.
+    ///
+    /// The trade is *not* attributed to any real account — no balance or
+    /// position deltas are applied. `trade_id` is used as both `tid` and
+    /// `oid`; `cloid` is `None`; fees are zero.
+    pub fn publish_public_trade(
+        &self,
+        market: &crate::types::Market,
+        side: crate::types::Side,
+        price: rust_decimal::Decimal,
+        size: rust_decimal::Decimal,
+        time: chrono::DateTime<chrono::Utc>,
+        trade_id: u64,
+    ) {
+        let trade = crate::types::Trade {
+            coin: market.to_string(),
+            side,
+            price,
+            size,
+            time,
+            oid: trade_id,
+            cloid: None,
+            fee: rust_decimal::Decimal::ZERO,
+            fee_token: "usd".to_string(),
+            tid: trade_id,
+        };
+        self.send_with_latency(ExchangeEvent::Trades(
+            crate::PUBLIC_TRADE_ACCOUNT.to_string(),
+            trade,
+        ));
+    }
+
     /// Ensure `DEFAULT_ACCOUNT` has effectively-unbounded reserves of both
     /// sides of `market` so it can post resting liquidity on behalf of a
     /// replay feed without ever tripping the balance checks.
@@ -938,10 +973,10 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_order_removes_open_order() {
         let (mut exchange, _rx) = Exchange::new(Default::default());
-        let market: Market = "BTC/USD-spot".parse().unwrap();
+        let market: Market = "btc/usd-spot".parse().unwrap();
         exchange.is_initialized = true;
 
-        exchange.set_balance("user1".into(), "BTC".into(), dec!(1));
+        exchange.set_balance("user1".into(), "btc".into(), dec!(1));
 
         let place_order = PlaceOrder {
             account: "user1".to_string(),
@@ -983,10 +1018,10 @@ mod tests {
     async fn test_market_order_executes() {
         let (mut exchange, _rx) = Exchange::new(Default::default());
         exchange.is_initialized = true;
-        exchange.set_balance("user1".to_string(), "USD".to_string(), dec!(50000));
-        exchange.set_balance("user2".to_string(), "BTC".to_string(), dec!(1));
+        exchange.set_balance("user1".to_string(), "usd".to_string(), dec!(50000));
+        exchange.set_balance("user2".to_string(), "btc".to_string(), dec!(1));
 
-        let market: Market = "BTC/USD-spot".parse().unwrap();
+        let market: Market = "btc/usd-spot".parse().unwrap();
         exchange
             .execute_order(
                 &market,
@@ -1018,20 +1053,20 @@ mod tests {
         let buyer = exchange.state.accounts.get("user1").unwrap();
         let seller = exchange.state.accounts.get("user2").unwrap();
 
-        assert_eq!(buyer.balances.get("BTC").unwrap(), &dec!(1));
-        assert_eq!(buyer.balances.get("USD").unwrap(), &dec!(25000));
-        assert_eq!(seller.balances.get("BTC").unwrap(), &dec!(0));
-        assert_eq!(seller.balances.get("USD").unwrap(), &dec!(25000));
+        assert_eq!(buyer.balances.get("btc").unwrap(), &dec!(1));
+        assert_eq!(buyer.balances.get("usd").unwrap(), &dec!(25000));
+        assert_eq!(seller.balances.get("btc").unwrap(), &dec!(0));
+        assert_eq!(seller.balances.get("usd").unwrap(), &dec!(25000));
     }
 
     #[tokio::test]
     async fn test_perp_position_long() {
         let (mut exchange, _rx) = Exchange::new(Default::default());
-        let market: Market = "ETH/USDC-perp".parse().unwrap();
+        let market: Market = "eth/usdc-perp".parse().unwrap();
 
         exchange.set_balance(
             DEFAULT_ACCOUNT.to_string(),
-            "USDC".into(),
+            "usdc".into(),
             Decimal::MAX / Decimal::TWO,
         );
         exchange
@@ -1065,7 +1100,7 @@ mod tests {
             )
             .unwrap();
 
-        exchange.set_balance("user1".to_string(), "USDC".into(), dec!(30000));
+        exchange.set_balance("user1".to_string(), "usdc".into(), dec!(30000));
         exchange
             .execute_order(
                 &market,

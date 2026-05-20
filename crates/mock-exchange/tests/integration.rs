@@ -145,7 +145,7 @@ async fn expect_book(ws: &mut Ws, coin: &str, seq: u64) -> Result<BookData> {
 async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     let (mut mock, client, mut ws) = start().await?;
 
-    let market: Market = "BTC/USD-spot".parse()?;
+    let market: Market = "btc/usd-spot".parse()?;
     let maker = "maker";
     let taker = "taker";
 
@@ -165,11 +165,11 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     expect_balance_event(&mut ws, taker, &[]).await?;
 
     // Fund accounts via HTTP
-    client.set_balance("BTC", maker, dec!(2)).await?;
-    client.set_balance("USD", taker, dec!(60_000)).await?;
+    client.set_balance("btc", maker, dec!(2)).await?;
+    client.set_balance("usd", taker, dec!(60_000)).await?;
 
-    expect_balance_event(&mut ws, maker, &[("BTC", dec!(2), dec!(0))]).await?;
-    expect_balance_event(&mut ws, taker, &[("USD", dec!(60_000), dec!(0))]).await?;
+    expect_balance_event(&mut ws, maker, &[("btc", dec!(2), dec!(0))]).await?;
+    expect_balance_event(&mut ws, taker, &[("usd", dec!(60_000), dec!(0))]).await?;
 
     // Maker places a limit sell 1 BTC @ 30_000
     let maker_oid = client
@@ -200,7 +200,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     .await?;
     expect_book(&mut ws, &market.to_string(), 1).await?;
     // Locked BTC
-    expect_balance_event(&mut ws, maker, &[("BTC", dec!(2), dec!(1))]).await?;
+    expect_balance_event(&mut ws, maker, &[("btc", dec!(2), dec!(1))]).await?;
 
     // Confirm via HTTP get_open_orders
     let open = client.get_open_orders(&market, maker).await?;
@@ -252,15 +252,15 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
         &mut ws,
         maker,
         &[
-            ("BTC", dec!(1.6), dec!(0.6)),
-            ("USD", dec!(12_000), dec!(0)),
+            ("btc", dec!(1.6), dec!(0.6)),
+            ("usd", dec!(12_000), dec!(0)),
         ],
     )
     .await?;
     expect_balance_event(
         &mut ws,
         taker,
-        &[("BTC", dec!(0.4), dec!(0)), ("USD", dec!(48_000), dec!(0))],
+        &[("btc", dec!(0.4), dec!(0)), ("usd", dec!(48_000), dec!(0))],
     )
     .await?;
 
@@ -281,7 +281,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     expect_balance_event(
         &mut ws,
         maker,
-        &[("BTC", dec!(1.6), dec!(0)), ("USD", dec!(12_000), dec!(0))],
+        &[("btc", dec!(1.6), dec!(0)), ("usd", dec!(12_000), dec!(0))],
     )
     .await?;
     expect_book(&mut ws, &market.to_string(), 3).await?;
@@ -297,12 +297,12 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
 async fn spot_modify_order_changes_price() -> Result<()> {
     let (mut mock, client, mut ws) = start().await?;
 
-    let market: Market = "ETH/USDC-spot".parse()?;
+    let market: Market = "eth/usdc-spot".parse()?;
     let account = "trader";
 
     subscribe(&mut ws, "openOrders", "accountId", account).await?;
 
-    client.set_balance("ETH", account, dec!(5)).await?;
+    client.set_balance("eth", account, dec!(5)).await?;
 
     let oid = client
         .place_order(
@@ -385,7 +385,7 @@ async fn spot_modify_order_changes_price() -> Result<()> {
 async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
     let (mut mock, client, mut ws) = start().await?;
 
-    let market: Market = "ETH/USDC-perp".parse()?;
+    let market: Market = "eth/usdc-perp".parse()?;
     let maker = "mm";
     let trader = "trader";
 
@@ -395,7 +395,7 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
 
     // Maker funds and posts both sides of the book
     client
-        .set_balance("USDC", maker, dec!(1_000_000_000))
+        .set_balance("usdc", maker, dec!(1_000_000_000))
         .await?;
     client
         .place_order(
@@ -429,7 +429,7 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
         .await?;
 
     // Trader takes the ask
-    client.set_balance("USDC", trader, dec!(30_000)).await?;
+    client.set_balance("usdc", trader, dec!(30_000)).await?;
     client
         .place_order(
             market.clone(),

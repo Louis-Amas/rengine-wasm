@@ -3,10 +3,10 @@
 # Brings up everything wired locally against the in-process mock exchange,
 # no external venues or ClickHouse dependency:
 #   - mock-exchange       :9010 (HTTP), :9011 (WS) — pre-seeded with two-
-#                         sided books on BTC/USDC-perp, ETH/USDC-perp, and
-#                         BTC/USDC-spot, plus two pre-funded trader accounts:
-#                         `demo_spot` (USDC + BTC + ETH) and `demo_perp`
-#                         (USDC only). See `config/mock.toml`.
+#                         sided books on btc/usdc-perp, eth/usdc-perp, and
+#                         btc/usdc-spot, plus two pre-funded trader accounts:
+#                         `demo_spot` (usdc + btc + eth) and `demo_perp`
+#                         (usdc only). See `config/mock.toml`.
 #   - mock-exchange-ui    :9012 — control UI for the mock exchange.
 #   - trader              :9013 (HTTP API), :9014 (MCP) — rengine engine,
 #                         configured via config/mock.toml to read + trade
@@ -52,9 +52,9 @@ services:
       - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
       # Restrict which hyperliquid markets are mirrored. Comma-separated list
       # of `base/quote-marketType` strings. Omit to mirror every market the
-      # adapter knows (BTC/USDC-perp + ETH/USDC-perp, plus any HIP-3 markets
+      # adapter knows (btc/usdc-perp + eth/usdc-perp, plus any HIP-3 markets
       # registered via MOCK_REPLICATE_HIP3_DEXES below).
-      - MOCK_REPLICATE_MARKETS=ETH/USDC-perp,brentoil/USDC-perp
+      - MOCK_REPLICATE_MARKETS=eth/usdc-perp,brentoil/usdc-perp
       # HIP-3 builder-deployed perp dexes to fold into the hyperliquid
       # mapping. Comma-separated dex names (e.g. `xyz` for `xyz:BRENTOIL`).
       # Mirrors the prod `[readers.hyperliquid] hip3_dexes` setting so the

@@ -4,7 +4,7 @@
 #   HTTP: http://mock-exchange:9000  (list_markets, orderbook, orders…)
 #   WS:   ws://mock-exchange:9001    (l2Book, trades, openOrders, balances…)
 #
-# The default seed populates BTC/USDC-perp, ETH/USDC-perp, and BTC/USDC-spot
+# The default seed populates btc/usdc-perp, eth/usdc-perp, and btc/usdc-spot
 # with balances + two-sided books, so the trader has something to read on
 # boot without extra steps.
 #
@@ -32,7 +32,7 @@ metrics_interval = "5s"
 # engine sends, so no credentials are needed. Spot and perp use distinct
 # accounts so their balance views don't mix: `demo_spot` carries quote + the
 # base tokens of the seeded spot markets, while `demo_perp` carries only
-# USDC (perps collateralize in quote). The `mock-exchange-bin` pre-funds
+# usdc (perps collateralize in quote). The `mock-exchange-bin` pre-funds
 # both at startup when `MOCK_SEED=true`.
 [exchanges."mock-exchange|spot|demo_spot"]
 type = "mock"
@@ -45,8 +45,8 @@ type = "mock"
 http_url = "http://mock-exchange:9000"
 ws_url = "ws://mock-exchange:9001"
 markets = [
-  "BTC/USDC-spot",
-  "BTC/USDC-perp",
-  "ETH/USDC-perp",
-  "brentoil/USDC-perp",
+  "btc/usdc-spot",
+  "btc/usdc-perp",
+  "eth/usdc-perp",
+  "brentoil/usdc-perp",
 ]

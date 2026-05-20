@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn test_order_serialization() {
         let order = Order {
-            coin: "ETH/USDC-perp".to_string(),
+            coin: "eth/usdc-perp".to_string(),
             oid: 1234567890,
             cloid: Some("order_1234567890".to_string()),
             side: Side::Sell,
@@ -473,14 +473,14 @@ mod tests {
 
         let serialized = serde_json::to_string(&order).unwrap();
 
-        let expected = r#"{"coin":"ETH/USDC-perp","oid":1234567890,"cloid":"order_1234567890","side":"ask","limitPx":"1600","sz":"0.05","origSz":"0.05","timestamp":1747039787755,"tif":"gtc","status":"new"}"#;
+        let expected = r#"{"coin":"eth/usdc-perp","oid":1234567890,"cloid":"order_1234567890","side":"ask","limitPx":"1600","sz":"0.05","origSz":"0.05","timestamp":1747039787755,"tif":"gtc","status":"new"}"#;
         assert_eq!(serialized, expected);
     }
 
     #[test]
     fn test_trade_serialization() {
         let trade = Trade {
-            coin: "ETH/USDC-spot".to_string(),
+            coin: "eth/usdc-spot".to_string(),
             side: Side::Buy,
             price: Decimal::from(1820),
             size: dec!(0.1),
@@ -488,13 +488,13 @@ mod tests {
             oid: 1001,
             cloid: Some("1002".to_string()),
             fee: dec!(0.01),
-            fee_token: "USD".to_string(),
+            fee_token: "usd".to_string(),
             tid: 1,
         };
 
         let serialized = serde_json::to_string(&trade).unwrap();
 
-        let expected = r#"{"coin":"ETH/USDC-spot","side":"bid","px":"1820","sz":"0.1","time":1746689701962,"oid":1001,"cloid":"1002","fee":"0.01","feeToken":"USD","tid":1}"#;
+        let expected = r#"{"coin":"eth/usdc-spot","side":"bid","px":"1820","sz":"0.1","time":1746689701962,"oid":1001,"cloid":"1002","fee":"0.01","feeToken":"usd","tid":1}"#;
         assert_eq!(serialized, expected);
     }
 
