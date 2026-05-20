@@ -89,6 +89,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1.7"
 chrono = { version = "0.4", features = ["serde"] }
 borsh = { version = "1.5", features = ["derive"] }
 rust_decimal = { version = "1.36", features = ["borsh", "serde-str", "maths", "c-repr"] }
