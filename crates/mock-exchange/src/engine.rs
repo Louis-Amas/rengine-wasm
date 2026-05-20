@@ -57,6 +57,17 @@ impl MatchingEngine {
         }
     }
 
+    /// Ensure a market exists in the engine's book registry with an empty
+    /// book. Used by live-replay startup to pre-register markets the
+    /// upstream feed will eventually populate, so HTTP `/markets` and
+    /// downstream readers see the full list immediately instead of waiting
+    /// for the first L2 snapshot.
+    pub fn register_market(&mut self, market: Market) {
+        self.markets
+            .entry(market)
+            .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()));
+    }
+
     pub fn sequence_number(&mut self, market: &Market) -> u64 {
         self.markets
             .entry(market.clone())

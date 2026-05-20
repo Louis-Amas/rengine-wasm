@@ -104,6 +104,20 @@ impl MockExchange {
 
         let exchange = Arc::new(RwLock::new(exchange));
 
+        // Pre-register every live-feed market in the engine's book
+        // registry BEFORE the HTTP server starts serving `/markets`.
+        // Otherwise downstream readers (e.g. rengine trader) race the
+        // first L2 snapshot arrival from upstream and end up with a
+        // mapping that's missing whatever market hadn't ticked yet.
+        // Empty books are fine — subsequent snapshot events populate
+        // them via the live-replay loop.
+        {
+            let mut ex = exchange.write().await;
+            for feed in &live_feeds {
+                ex.state.engine.register_market(feed.market.clone());
+            }
+        }
+
         let persistence_path = config.and_then(|c| c.persistence_path);
 
         let mut mock = Self {
