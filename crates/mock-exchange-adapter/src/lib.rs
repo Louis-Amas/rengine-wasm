@@ -28,8 +28,39 @@ use std::collections::HashMap;
 /// whatever casing the caller seeded, so rengine keys match the mock's
 /// internal keys exactly.
 pub async fn discover_mapping(http_base_url: &str, venue: Venue) -> Result<MappingInner> {
+    // The mock-exchange and trader come up in parallel in compose. If the
+    // trader wins the race, an immediate `list_markets()` returns
+    // ECONNREFUSED and the venue ends up with an empty mapping — every
+    // later WS subscribe then bails on `missing venue`. Retry a few
+    // times with backoff so the trader survives its peer's slow boot.
     let client = ExchangeClient::new(http_base_url.to_string());
-    let markets = client.list_markets().await?;
+    let delays_ms: [u64; 6] = [250, 500, 1_000, 2_000, 4_000, 8_000];
+    let markets = {
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            match client.list_markets().await {
+                Ok(m) => break m,
+                Err(err) => {
+                    if attempt > delays_ms.len() {
+                        // Out of retries — surface the last error.
+                        return Err(last_err.unwrap_or(err));
+                    }
+                    let delay = delays_ms[attempt - 1];
+                    tracing::warn!(
+                        ?err,
+                        attempt,
+                        delay_ms = delay,
+                        url = %http_base_url,
+                        "mock-exchange list_markets failed; retrying"
+                    );
+                    last_err = Some(err);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+            }
+        }
+    };
 
     let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
     let mut tokens: HashMap<Symbol, Symbol> = HashMap::new();
