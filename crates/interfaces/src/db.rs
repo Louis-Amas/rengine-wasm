@@ -12,6 +12,9 @@ use rengine_types::{
 pub trait StrategyRepository: Send + Sync {
     async fn add_strategy(&self, strategy: StrategyDb) -> Result<()>;
     async fn set_enable(&self, name: &str, enabled: bool) -> Result<()>;
+    /// Partial update — only `config_toml` is rewritten so operator-tuned
+    /// state (enabled / wasm / source) stays untouched during a hot reload.
+    async fn set_strategy_config(&self, name: &str, config_toml: &str) -> Result<()>;
     async fn list_strategies(&self) -> Result<Vec<StrategyDb>>;
 }
 

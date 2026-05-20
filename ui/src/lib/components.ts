@@ -20,6 +20,10 @@ export interface StrategyInfo {
   id: string;
   enabled: boolean;
   source: string | null;
+  /// TOML config the plugin was last initialised with. Empty string when
+  /// the operator has never set one. Surfaced in the editor as a
+  /// `config.toml` tab that hot-reloads without rebuilding the wasm.
+  config_toml?: string;
 }
 
 export interface TransformerInfo {

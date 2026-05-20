@@ -1263,6 +1263,10 @@ pub fn build_router(state: AppState) -> Router {
             "/components/transformers/{id}/config",
             post(components::update_transformer_config),
         )
+        .route(
+            "/components/strategies/{id}/config",
+            post(components::update_strategy_config),
+        )
         .route("/components/evm/venues", get(components::list_evm_venues))
         .route(
             "/components/evm/{venue}/multicalls",

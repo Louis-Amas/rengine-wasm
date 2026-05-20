@@ -351,6 +351,31 @@ pub(crate) struct ConfigPayload {
     pub config_toml: String,
 }
 
+/// Hot-swap just the TOML config of a running strategy. Mirrors the
+/// transformer endpoint — re-`init`s the existing wasm instance with the
+/// new TOML and rewrites only the `config_toml` column.
+pub(crate) async fn update_strategy_config(
+    AxumState(state): AxumState<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ConfigPayload>,
+) -> impl IntoResponse {
+    let sid: StrategyId = id.into();
+    match state
+        .strategies_handler
+        .update_config(sid, payload.config_toml)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "success": false,
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
 /// Hot-swap just the TOML config of a running transformer. Separate from
 /// `deploy_*_source` so operators can retune behaviour without a rebuild.
 pub(crate) async fn update_transformer_config(

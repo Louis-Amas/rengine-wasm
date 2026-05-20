@@ -26,6 +26,10 @@ pub struct StrategyInfo {
     pub id: StrategyId,
     pub enabled: bool,
     pub source: Option<String>,
+    /// Current TOML config the plugin was initialised with. Shipped to the
+    /// UI so operators can read/edit without rebuilding the component.
+    #[serde(default)]
+    pub config_toml: String,
 }
 
 struct StrategyWrapper {
@@ -40,7 +44,6 @@ struct StrategyWrapper {
     last_execution: Option<Instant>,
     latency_ids: LatencyIds,
     source: Option<String>,
-    #[allow(dead_code)] // kept so re-instantiation (e.g. after restart) can reuse it
     config_toml: String,
 }
 
@@ -242,8 +245,50 @@ impl StrategiesHandler {
                 id: id.clone(),
                 enabled: w.enabled,
                 source: w.source.clone(),
+                config_toml: w.config_toml.clone(),
             })
             .collect()
+    }
+
+    /// Hot-swap just the TOML config of a running strategy. Re-initialises
+    /// the existing wasm instance with the new TOML; trigger keys /
+    /// interval / cooldown are picked up immediately, and the plugin's
+    /// state (which lives inside the component's linear memory) is
+    /// reset — `init` in the guest macro writes a fresh `State::default()`
+    /// on every call.
+    pub async fn update_config(&self, id: StrategyId, config_toml: String) -> Result<()> {
+        let mut lock = self.inner.write().await;
+        let StrategiesHandlerInner {
+            strategies,
+            runtime,
+            db,
+        } = &mut *lock;
+
+        let strategy = strategies
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("missing strategy with id {id}"))?;
+
+        let config = runtime.subscriptions(&strategy.strategy, &config_toml)?;
+
+        db.set_strategy_config(&id, &config_toml).await?;
+
+        strategy.keys = config.triggers_keys.clone();
+        strategy.cooldown = config.cooldown;
+        strategy.interval = None;
+        strategy.utc_interval = None;
+        for key in &config.triggers_keys {
+            match key {
+                StateUpdateKey::Timer { interval } => strategy.interval = Some(*interval),
+                StateUpdateKey::UtcTimer { interval } => strategy.utc_interval = Some(*interval),
+                _ => {}
+            }
+        }
+        strategy.next_execution = None;
+        strategy.next_utc_execution = None;
+        strategy.last_execution = None;
+        strategy.config_toml = config_toml;
+
+        Ok(())
     }
 
     pub async fn set_enabled(&self, id: StrategyId, enabled: bool) -> Result<()> {

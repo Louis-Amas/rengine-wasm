@@ -31,9 +31,11 @@ export default async function Page({
       type="strategy"
       id={id}
       initialSource={initialSource}
+      initialConfigToml={info?.config_toml ?? ""}
       initialEnabled={info?.enabled ?? true}
       testable={true}
       deployPath={`/api/components/strategies/${encodeURIComponent(id)}/source`}
+      configPath={`/api/components/strategies/${encodeURIComponent(id)}/config`}
     />
   );
 }

@@ -19,7 +19,10 @@ use self::{
         handle_add_multicall, handle_list_multicalls, handle_remove_multicall,
         handle_update_multicall_config,
     },
-    strategies::{handle_add_strategy, handle_list_strategies, handle_toggle_strategy},
+    strategies::{
+        handle_add_strategy, handle_list_strategies, handle_toggle_strategy,
+        handle_update_strategy_config,
+    },
     trades::{
         handle_add_trades, handle_delete_initial_cex_balance, handle_list_trades,
         handle_load_exposures, handle_load_initial_cex_balances, handle_upsert_initial_cex_balance,
@@ -91,6 +94,11 @@ enum DuckDbMessage {
         resp: oneshot::Sender<Result<()>>,
     },
     UpdateTransformerConfig {
+        name: String,
+        config_toml: String,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    UpdateStrategyConfig {
         name: String,
         config_toml: String,
         resp: oneshot::Sender<Result<()>>,
@@ -355,6 +363,13 @@ fn dispatch_message(conn: &mut Connection, msg: DuckDbMessage) {
         } => {
             handle_update_transformer_config(conn, name, config_toml, resp);
         }
+        DuckDbMessage::UpdateStrategyConfig {
+            name,
+            config_toml,
+            resp,
+        } => {
+            handle_update_strategy_config(conn, name, config_toml, resp);
+        }
         DuckDbMessage::ListStrategies { resp } => {
             handle_list_strategies(conn, resp);
         }
@@ -528,6 +543,16 @@ impl StrategyRepository for DuckDb {
         self.tx.send(DuckDbMessage::ToggleStrategy {
             name: name.to_string(),
             enabled,
+            resp: resp_tx,
+        })?;
+        resp_rx.await?
+    }
+
+    async fn set_strategy_config(&self, name: &str, config_toml: &str) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx.send(DuckDbMessage::UpdateStrategyConfig {
+            name: name.to_string(),
+            config_toml: config_toml.to_string(),
             resp: resp_tx,
         })?;
         resp_rx.await?

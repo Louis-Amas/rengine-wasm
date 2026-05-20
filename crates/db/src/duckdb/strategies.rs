@@ -17,6 +17,19 @@ pub(super) fn handle_add_strategy(
     let _ = resp.send(result.map(|_| ()).map_err(Into::into));
 }
 
+pub(super) fn handle_update_strategy_config(
+    conn: &Connection,
+    name: String,
+    config_toml: String,
+    resp: oneshot::Sender<Result<()>>,
+) {
+    let result = conn.execute(
+        "UPDATE strategy SET config_toml = ?1 WHERE strategy_name = ?2;",
+        params![config_toml, name],
+    );
+    let _ = resp.send(result.map(|_| ()).map_err(Into::into));
+}
+
 pub(super) fn handle_toggle_strategy(
     conn: &Connection,
     name: String,
