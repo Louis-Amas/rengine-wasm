@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS l2_book (
     quote         LowCardinality(String) NOT NULL,
     market_type   LowCardinality(String) NOT NULL,
     sequence      UInt64 NOT NULL,
-    book_json     String CODEC(ZSTD(3)) NOT NULL
+    book_json     String NOT NULL CODEC(ZSTD(3))
 )
 ENGINE = MergeTree()
 ORDER BY (venue, base, quote, market_type, received_at)
