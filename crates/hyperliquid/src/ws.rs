@@ -7,15 +7,11 @@ use anyhow::{anyhow, Result};
 use futures::{SinkExt, StreamExt};
 use rengine_types::{
     BulkCancelResult, BulkCancelStatus, BulkModifyResult, BulkModifyStatus, BulkPostResult,
-    BulkPostStatus, Instrument, OrderInfo, OrderReference, OrderbookResults, Symbol, Timestamp,
+    BulkPostStatus, Instrument, OrderInfo, OrderReference, OrderbookResults, Symbol,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::{
-    self,
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{self, time::Duration};
 use tokio::{
     select,
     sync::{broadcast, mpsc},
@@ -23,7 +19,7 @@ use tokio::{
     time::{sleep, Instant as InstantTokio},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -137,7 +133,7 @@ impl From<OrderDataStatus> for BulkPostStatus {
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum CancelDataStatus {
+pub(crate) enum CancelDataStatus {
     Success,
     Error(String),
 }
@@ -246,7 +242,9 @@ pub(crate) enum Message {
     NoData,
     Post(PostData),
     SubscriptionResponse,
-    // HyperliquidError(String),
+    Error {
+        data: String,
+    },
     // AllMids(AllMids),
     Trades(HyperliquidTrades),
     L2Book(L2Book),
@@ -263,22 +261,40 @@ pub(crate) enum Message {
     Unknown,
 }
 
-#[derive(Debug)]
-pub(crate) enum ExtraData {
-    Orders(Timestamp, Vec<(Symbol, OrderInfo)>, Instant),
-    Cancel(Timestamp, Vec<(Symbol, OrderReference)>, Instant),
-    Modify(Timestamp, Vec<(Symbol, OrderReference, OrderInfo)>, Instant),
+#[derive(Debug, Clone)]
+pub(crate) enum PostReply {
+    Order(ExchangeDataStatuses<OrderDataStatus>),
+    Cancel(ExchangeDataStatuses<CancelDataStatus>),
+    BatchModify(ExchangeDataStatuses<OrderDataStatus>),
 }
 
-const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
+impl PostReply {
+    pub(crate) fn from_post(data: PostData) -> Self {
+        let PostResponse::Action { payload } = data.data.response;
+        match payload.response {
+            ActionResponse::Order { data } => Self::Order(data),
+            ActionResponse::Cancel { data } => Self::Cancel(data),
+            ActionResponse::BatchModify { data } => Self::BatchModify(data),
+        }
+    }
+}
+
+// why: kept as a placeholder type — the outgoing channel still threads
+// Option<ExtraData> for backward compatibility with the public WsClient
+// usage, but the private path no longer populates it (replies are routed
+// via pending_posts instead).
+#[derive(Debug)]
+pub(crate) enum ExtraData {}
+
+pub(crate) const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 
 pub(crate) struct WsClient {
     subscriptions: Vec<Subscription>,
     reconnect_signal_tx: broadcast::Sender<()>,
     incoming_message_sender: mpsc::UnboundedSender<(Message, Option<ExtraData>)>,
     outcoming_message_receiver: mpsc::UnboundedReceiver<(WsHyperliquidMessage, Option<ExtraData>)>,
-    ids_data: HashMap<u64, ExtraData>,
     idle_timeout: Duration,
+    ws_url: String,
 }
 
 impl WsClient {
@@ -292,13 +308,34 @@ impl WsClient {
         )>,
         idle_timeout: Duration,
     ) -> Self {
+        Self::new_with_url(
+            subscriptions,
+            reconnect_signal_tx,
+            incoming_message_sender,
+            outcoming_message_receiver,
+            idle_timeout,
+            WS_URL.to_string(),
+        )
+    }
+
+    pub(crate) const fn new_with_url(
+        subscriptions: Vec<Subscription>,
+        reconnect_signal_tx: broadcast::Sender<()>,
+        incoming_message_sender: mpsc::UnboundedSender<(Message, Option<ExtraData>)>,
+        outcoming_message_receiver: mpsc::UnboundedReceiver<(
+            WsHyperliquidMessage,
+            Option<ExtraData>,
+        )>,
+        idle_timeout: Duration,
+        ws_url: String,
+    ) -> Self {
         Self {
             subscriptions,
             reconnect_signal_tx,
             incoming_message_sender,
             outcoming_message_receiver,
-            ids_data: Default::default(),
             idle_timeout,
+            ws_url,
         }
     }
 
@@ -316,13 +353,12 @@ impl WsClient {
         let ping_msg = serde_json::to_string(&WsHyperliquidMessage::Ping)?;
         loop {
             info!("[hyperliquid] try to connect to stream");
-            self.ids_data.clear();
             if let Err(err) = self.reconnect_signal_tx.send(()) {
                 error!(
                     "[hyperliquid] catastrophic failure couldn't send reconnection signal, {err:?}"
                 );
             }
-            let (mut stream, _) = match connect_async(WS_URL).await {
+            let (mut stream, _) = match connect_async(&self.ws_url).await {
                 Ok(stream) => stream,
                 Err(err) => {
                     error!("couldn't connect to hyperliquid stream {err:?}");
@@ -362,21 +398,23 @@ impl WsClient {
                                 idle_timer.as_mut().reset(InstantTokio::now() + self.idle_timeout);
 
 
-                                let extra_data = match &parsed {
-                                    Message::Post(data) => {
-                                        let id = data.data.id;
-
-                                        self.ids_data.remove(&id)
-                                    }
+                                match &parsed {
                                     Message::Unknown => {
-                                        warn!("[hyperliquid] couldn't parse msg {msg}");
+                                        warn!("[hyperliquid] unknown channel msg {msg}");
                                         continue;
-                                    },
-                                    _ => None
-                                };
+                                    }
+                                    Message::Error { data } => {
+                                        if data.starts_with("Already subscribed") {
+                                            debug!("[hyperliquid] {data}");
+                                        } else {
+                                            warn!("[hyperliquid] ws error {data}");
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
 
-
-                                if let Err(err) = self.incoming_message_sender.send((parsed, extra_data)) {
+                                if let Err(err) = self.incoming_message_sender.send((parsed, None)) {
                                     error!("[hyperliquid] catastrophic error sending message {err:?}");
                                 }
                             }
@@ -388,8 +426,7 @@ impl WsClient {
                             }
                         }
                     },
-                    Some((original_msg, extra_data)) = self.outcoming_message_receiver.recv() => {
-
+                    Some((original_msg, _)) = self.outcoming_message_receiver.recv() => {
                         let Ok(msg) = serde_json::to_string(&original_msg) else {
                             warn!("[hyperliquid] couldn't serialize msg {original_msg:?}");
                             continue;
@@ -397,12 +434,6 @@ impl WsClient {
 
                         if let Err(err) = stream.send(WsMessage::Text(msg)).await {
                             warn!("[hyperliquid] couldn't send ws message {err:?}");
-                        }
-
-                        if let WsHyperliquidMessage::Post { id, request: _ } = original_msg {
-                            if let Some(extra_data) = extra_data {
-                                self.ids_data.insert(id, extra_data);
-                            }
                         }
                     }
                     _ = ticker.tick() => {
