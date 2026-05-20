@@ -186,10 +186,16 @@ async fn build_hyperliquid_source(
                     // Prediction markets aren't mirrored through this mock path.
                     rengine_types::MarketType::Prediction => continue,
                 };
+                // The mock's existing markets (BTC, ETH) use uppercase USDC
+                // in their Market::to_string form, and operators write
+                // `MOCK_REPLICATE_MARKETS=brentoil/USDC-perp` to match. The
+                // hyperliquid mapping stores quote lowercase ("usdc"), so
+                // we uppercase the quote here to keep the filter match
+                // consistent with the rest of the mock-exchange.
                 let market_str = format!(
                     "{}/{}-{}",
                     details.base.as_str(),
-                    details.quote.as_str(),
+                    details.quote.as_str().to_uppercase(),
                     market_type_str
                 );
                 match market_str.parse::<Market>() {
@@ -209,9 +215,13 @@ async fn build_hyperliquid_source(
     let markets = match market_filter {
         None => all_markets,
         Some(filter) => {
+            // Compare case-insensitively so operators don't have to remember
+            // whether the canonical form is `brentoil/USDC-perp` or
+            // `BRENTOIL/usdc-perp`.
+            let filter_lc: Vec<String> = filter.iter().map(|f| f.to_lowercase()).collect();
             let filtered: Vec<_> = all_markets
                 .iter()
-                .filter(|(_, m)| filter.iter().any(|f| f == &m.to_string()))
+                .filter(|(_, m)| filter_lc.contains(&m.to_string().to_lowercase()))
                 .cloned()
                 .collect();
             if filtered.is_empty() {
