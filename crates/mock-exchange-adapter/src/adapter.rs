@@ -34,6 +34,7 @@ use rengine_types::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    io,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -41,10 +42,14 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpStream, task::JoinHandle, time::sleep};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error as TtError, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+use tracing::{debug, error, info, warn};
 
 const HANDSHAKE_SETTLE: Duration = Duration::from_millis(50);
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
-use tracing::{debug, error, info, warn};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -785,15 +790,11 @@ fn send_execution_result(changes_tx: &ChangesTx, result: OrderbookResults) {
 /// and never reconnect — the trader stayed silent until manually
 /// restarted. This is the boot-race the mock-exchange + trader compose
 /// stack hit reliably, so wrap it in a retry loop instead.
-/// Walk a tungstenite::Error's chain looking for an io::ConnectionRefused
-/// — same idea as discover_mapping's helper, so we only spin on the
+/// Walk a `tungstenite::Error`'s chain looking for an `io::ConnectionRefused`
+/// — same idea as `discover_mapping`'s helper, so we only spin on the
 /// "peer isn't listening yet" case and surface every other failure.
-fn ws_err_is_connection_refused(err: &tokio_tungstenite::tungstenite::Error) -> bool {
-    use tokio_tungstenite::tungstenite::Error as TtError;
-    if let TtError::Io(io_err) = err {
-        return io_err.kind() == std::io::ErrorKind::ConnectionRefused;
-    }
-    false
+fn ws_err_is_connection_refused(err: &TtError) -> bool {
+    matches!(err, TtError::Io(io_err) if io_err.kind() == io::ErrorKind::ConnectionRefused)
 }
 
 async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
@@ -819,6 +820,7 @@ async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
                 warn!(
                     attempt = attempt + 1,
                     delay_ms,
+                    url = %ws_url,
                     "mock-exchange WS ECONNREFUSED; retrying"
                 );
                 sleep(Duration::from_millis(*delay_ms)).await;

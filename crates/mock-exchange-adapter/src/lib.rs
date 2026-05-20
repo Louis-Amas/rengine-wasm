@@ -20,6 +20,22 @@ pub use live_source::HyperliquidLiveSource;
 use mock_exchange::client::ExchangeClient;
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, Symbol, Venue};
 use std::collections::HashMap;
+use std::io;
+use std::time::Duration;
+use tokio::time::sleep;
+
+/// Walk the error chain looking for an `io::Error` whose kind is
+/// `ConnectionRefused` — the canonical "peer isn't listening yet" signal
+/// reqwest surfaces through hyper. We only retry on that; any other error
+/// (4xx, 5xx, malformed JSON, timeouts, DNS, …) is surfaced immediately
+/// so real failures don't disappear into a quiet backoff loop.
+fn is_connection_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::ConnectionRefused)
+    })
+}
 
 /// Discover the default mapping by asking a running `mock-exchange` for its
 /// current markets. Each `base/quote-market_type` market becomes an
@@ -27,24 +43,6 @@ use std::collections::HashMap;
 /// with the same base/quote carried through verbatim — the mock preserves
 /// whatever casing the caller seeded, so rengine keys match the mock's
 /// internal keys exactly.
-/// Walk the error chain looking for an io::Error whose kind is
-/// `ConnectionRefused` — the canonical "peer isn't listening yet" signal
-/// reqwest surfaces through hyper. We only retry on that; any other error
-/// (4xx, 5xx, malformed JSON, timeouts, DNS, …) is surfaced immediately
-/// so real failures don't disappear into a quiet backoff loop.
-fn is_connection_refused(err: &anyhow::Error) -> bool {
-    let mut cur: &(dyn std::error::Error + 'static) = err.as_ref();
-    loop {
-        if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
-            return io_err.kind() == std::io::ErrorKind::ConnectionRefused;
-        }
-        match cur.source() {
-            Some(next) => cur = next,
-            None => return false,
-        }
-    }
-}
-
 pub async fn discover_mapping(http_base_url: &str, venue: Venue) -> Result<MappingInner> {
     // The mock-exchange and trader come up in parallel in compose. If the
     // trader wins the race, an immediate `list_markets()` returns
@@ -81,7 +79,7 @@ pub async fn discover_mapping(http_base_url: &str, venue: Venue) -> Result<Mappi
                         url = %http_base_url,
                         "mock-exchange list_markets ECONNREFUSED; retrying"
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    sleep(Duration::from_millis(delay)).await;
                 }
             }
         }
