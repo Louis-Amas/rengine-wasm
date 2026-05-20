@@ -136,6 +136,10 @@ fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn 
     let all_markets: Vec<(Instrument, Market)> = vec![
         (Instrument::from("BTC"), "BTC/USDC-perp".parse().unwrap()),
         (Instrument::from("ETH"), "ETH/USDC-perp".parse().unwrap()),
+        (
+            Instrument::from("brentoil"),
+            "brentoil/USDC-perp".parse().unwrap(),
+        ),
     ];
 
     let markets = match market_filter {
@@ -147,7 +151,7 @@ fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn 
                 .collect();
             if filtered.is_empty() {
                 bail!(
-                    "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: BTC/USDC-perp, ETH/USDC-perp)",
+                    "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: BTC/USDC-perp, ETH/USDC-perp, brentoil/USDC-perp)",
                     filter
                 );
             }

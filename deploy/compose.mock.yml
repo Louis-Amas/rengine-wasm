@@ -52,8 +52,8 @@ services:
       - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
       # Restrict which hyperliquid markets are mirrored. Comma-separated list
       # of `base/quote-marketType` strings. Omit to mirror every market the
-      # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp).
-      - MOCK_REPLICATE_MARKETS=ETH/USDC-perp
+      # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp + brentoil/USDC-perp).
+      - MOCK_REPLICATE_MARKETS=ETH/USDC-perp,brentoil/USDC-perp
     restart: unless-stopped
     # No in-container healthcheck — the distroless image has no shell or
     # network probe. Dependents use `service_started` and the HTTP clients

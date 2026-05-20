@@ -48,4 +48,5 @@ markets = [
   "BTC/USDC-spot",
   "BTC/USDC-perp",
   "ETH/USDC-perp",
+  "brentoil/USDC-perp",
 ]
