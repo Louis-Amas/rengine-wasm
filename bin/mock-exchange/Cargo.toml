@@ -15,6 +15,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+hyperliquid.workspace = true
 mock-exchange.workspace = true
 mock-exchange-adapter.workspace = true
 rengine-non-wasm-types.workspace = true

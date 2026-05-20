@@ -52,8 +52,14 @@ services:
       - MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid
       # Restrict which hyperliquid markets are mirrored. Comma-separated list
       # of `base/quote-marketType` strings. Omit to mirror every market the
-      # adapter knows (currently BTC/USDC-perp + ETH/USDC-perp + brentoil/USDC-perp).
+      # adapter knows (BTC/USDC-perp + ETH/USDC-perp, plus any HIP-3 markets
+      # registered via MOCK_REPLICATE_HIP3_DEXES below).
       - MOCK_REPLICATE_MARKETS=ETH/USDC-perp,brentoil/USDC-perp
+      # HIP-3 builder-deployed perp dexes to fold into the hyperliquid
+      # mapping. Comma-separated dex names (e.g. `xyz` for `xyz:BRENTOIL`).
+      # Mirrors the prod `[readers.hyperliquid] hip3_dexes` setting so the
+      # mock can resolve `dex:COIN` instruments end-to-end.
+      - MOCK_REPLICATE_HIP3_DEXES=xyz
     restart: unless-stopped
     # No in-container healthcheck — the distroless image has no shell or
     # network probe. Dependents use `service_started` and the HTTP clients

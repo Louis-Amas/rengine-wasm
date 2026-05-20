@@ -80,15 +80,30 @@ async fn main() -> Result<()> {
         })
         .filter(|v| !v.is_empty());
 
+    // HIP-3 builder-deployed perp dexes (e.g. `xyz`) to fold into the
+    // hyperliquid mapping at startup. Without this, instruments like
+    // `xyz:BRENTOIL` cannot be resolved by the live source.
+    let hip3_dexes: Vec<String> = env::var("MOCK_REPLICATE_HIP3_DEXES")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     info!(
         http_port,
         ws_port,
         seed,
         ?replicate,
         ?replicate_markets,
+        ?hip3_dexes,
         "starting mock exchange"
     );
-    let sources = build_live_sources(replicate.as_deref(), replicate_markets.as_deref())?;
+    let sources =
+        build_live_sources(replicate.as_deref(), replicate_markets.as_deref(), &hip3_dexes).await?;
     let mut mock = if sources.is_empty() {
         MockExchange::new(http_port, ws_port, config).await?
     } else {
@@ -110,13 +125,14 @@ async fn main() -> Result<()> {
 /// plain `MockExchange::new` path. Unknown venues are a hard error — silently
 /// ignoring them would leave an operator with a mock that doesn't mirror what
 /// they asked for.
-fn build_live_sources(
+async fn build_live_sources(
     replicate: Option<&str>,
     market_filter: Option<&[String]>,
+    hip3_dexes: &[String],
 ) -> Result<Vec<Box<dyn LiveBookSource>>> {
     match replicate {
         None => Ok(Vec::new()),
-        Some("hyperliquid") => Ok(vec![build_hyperliquid_source(market_filter)?]),
+        Some("hyperliquid") => Ok(vec![build_hyperliquid_source(market_filter, hip3_dexes).await?]),
         Some(other) => bail!("unsupported MOCK_REPLICATE_LIVE_EXCHANGE value: {other}"),
     }
 }
@@ -126,33 +142,85 @@ fn build_live_sources(
 /// locally. Spot pairs are skipped until their "@N" mapping is wired in.
 /// `market_filter`, when provided, restricts the mirrored set to only those
 /// markets (matched by `Display` form, e.g. `ETH/USDC-perp`).
-fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn LiveBookSource>> {
+async fn build_hyperliquid_source(
+    market_filter: Option<&[String]>,
+    hip3_dexes: &[String],
+) -> Result<Box<dyn LiveBookSource>> {
     // `HyperLiquidPublic` still wants a rengine Action channel and a
     // market-data registry even though the live source only cares about
     // full depth — drain both so the underlying tasks stay alive.
     let (changes_tx, _changes_rx) = mpsc::channel(1024);
     let (md, _receivers) = MarketDataRegistry::new();
 
-    let all_markets: Vec<(Instrument, Market)> = vec![
+    // Core hyperliquid perps. HIP-3 builder-deployed markets are added below
+    // once their dex meta has been discovered, because their instrument
+    // names (`dex:COIN`) only become valid keys after that fold.
+    let mut all_markets: Vec<(Instrument, Market)> = vec![
         (Instrument::from("BTC"), "BTC/USDC-perp".parse().unwrap()),
         (Instrument::from("ETH"), "ETH/USDC-perp".parse().unwrap()),
-        (
-            Instrument::from("brentoil"),
-            "brentoil/USDC-perp".parse().unwrap(),
-        ),
     ];
+
+    let venue = Venue::from("hyperliquid");
+
+    // Build a real mapping when any HIP-3 dex is configured so the live
+    // source can resolve `dex:COIN` instruments. Otherwise the existing
+    // default mapping is fine for core BTC/ETH.
+    let mapping = if hip3_dexes.is_empty() {
+        Mapping::default()
+    } else {
+        let (mapping_inner, _asset_index) =
+            hyperliquid::discover_mapping(venue.clone(), hip3_dexes).await?;
+        // Surface every discovered HIP-3 instrument so the operator can see
+        // what's now mirrorable; pair each one with a `<base>/usdc-perp`
+        // market so mock orders/books slot into the standard naming.
+        if let Some(venue_instruments) = mapping_inner.instrument_mapping().get(&venue) {
+            for (inst, details) in venue_instruments {
+                let inst_str = inst.as_str();
+                let is_hip3 = inst_str.contains(':');
+                if !is_hip3 {
+                    continue;
+                }
+                let market_type_str = match details.market_type {
+                    rengine_types::MarketType::Spot => "spot",
+                    rengine_types::MarketType::Perp => "perp",
+                    // Prediction markets aren't mirrored through this mock path.
+                    rengine_types::MarketType::Prediction => continue,
+                };
+                let market_str = format!(
+                    "{}/{}-{}",
+                    details.base.as_str(),
+                    details.quote.as_str(),
+                    market_type_str
+                );
+                match market_str.parse::<Market>() {
+                    Ok(m) => all_markets.push((inst.clone(), m)),
+                    Err(err) => warn!(
+                        instrument = inst_str,
+                        market_str = %market_str,
+                        ?err,
+                        "skipping HIP-3 instrument with unparsable market"
+                    ),
+                }
+            }
+        }
+        Mapping::new(mapping_inner)
+    };
 
     let markets = match market_filter {
         None => all_markets,
         Some(filter) => {
             let filtered: Vec<_> = all_markets
-                .into_iter()
+                .iter()
                 .filter(|(_, m)| filter.iter().any(|f| f == &m.to_string()))
+                .cloned()
                 .collect();
             if filtered.is_empty() {
+                let known: Vec<String> =
+                    all_markets.iter().map(|(_, m)| m.to_string()).collect();
                 bail!(
-                    "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: BTC/USDC-perp, ETH/USDC-perp, brentoil/USDC-perp)",
-                    filter
+                    "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: {})",
+                    filter,
+                    known.join(", ")
                 );
             }
             filtered
@@ -160,10 +228,10 @@ fn build_hyperliquid_source(market_filter: Option<&[String]>) -> Result<Box<dyn 
     };
 
     Ok(Box::new(HyperliquidLiveSource::new(
-        Venue::from("hyperliquid"),
+        venue,
         markets,
         changes_tx,
-        Mapping::default(),
+        mapping,
         md,
     )))
 }
