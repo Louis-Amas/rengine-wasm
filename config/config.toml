@@ -14,6 +14,7 @@ password = "password"
 db_name = "rengine"
 offload_interval = "5s"
 metrics_interval = "5s"
+save_l2_book = true
 
 [exchanges."hyperliquid|perp|default"]
 type = "hyperliquid"
