@@ -275,24 +275,22 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
         );
     }
 
-    // Spot trader: quote + bases of the seeded spot markets.
-    for (currency, amount) in &[
-        ("usdc", dec!(1_000_000)),
-        ("btc", dec!(10)),
-        ("eth", dec!(100)),
-    ] {
-        ex.set_balance(
-            DEMO_SPOT_ACCOUNT.to_string(),
-            (*currency).to_string(),
-            *amount,
-        );
-    }
+    // Spot trader: usdc only. Intentionally NO btc / eth balance so the
+    // trader can't accidentally short-sell from a pre-seeded inventory —
+    // any base it wants to hold has to be bought through the mock.
+    ex.set_balance(
+        DEMO_SPOT_ACCOUNT.to_string(),
+        "usdc".to_string(),
+        dec!(1_000),
+    );
 
-    // Perp trader: usdc collateral only.
+    // Perp trader: small usdc collateral so position-sizing math stays
+    // realistic and a runaway prompt can't accidentally crank a 6-figure
+    // notional. 1k cap matches the spot account.
     ex.set_balance(
         DEMO_PERP_ACCOUNT.to_string(),
         "usdc".to_string(),
-        dec!(1_000_000),
+        dec!(1_000),
     );
 
     for (market_type, base, quote, mid, size) in markets {
