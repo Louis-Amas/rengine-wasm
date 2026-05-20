@@ -30,6 +30,13 @@ use ws::WsServer;
 
 pub const DEFAULT_ACCOUNT: &str = "mock_exchange_default_account";
 
+/// Sentinel account name used by [`Exchange::publish_public_trade`] to
+/// broadcast a public trade-tape event over the existing
+/// `ExchangeEvent::Trades` channel without affecting any real account's
+/// balance / position state. WS subscribers that want the public tape
+/// subscribe to this account's trades stream.
+pub const PUBLIC_TRADE_ACCOUNT: &str = "__public_trade_tape__";
+
 pub struct MockExchange {
     pub exchange: Arc<RwLock<Exchange>>,
     handles: Vec<JoinHandle<Result<()>>>,
