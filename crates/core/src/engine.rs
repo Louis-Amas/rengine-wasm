@@ -1570,6 +1570,38 @@ impl Engine {
 
         for (result, request) in results.into_iter().zip(requests) {
             info!(?request, "successfully handled request");
+            // For EvmTx requests, pending_transactions[label] was incremented
+            // on dispatch and is normally cleared by the receipt poller via
+            // Action::EndExecution. If the tx never even reached the
+            // mempool (gas estimation reverted, RPC error before send, no
+            // executor for the account), no receipt ever arrives — so the
+            // counter would stay positive forever and the strategy's
+            // pending-gate would block all future emissions for that label.
+            // Clear it here on any failure path.
+            let evm_failed = matches!(&request, ExecutionRequest::EvmTx(_))
+                && match &result {
+                    Ok(Some(Record::EvmTx(db))) => {
+                        db.error.is_some() || db.tx_hash.is_empty()
+                    }
+                    Ok(None) => true,
+                    Err(_) => true,
+                    _ => false,
+                };
+            if evm_failed {
+                if let ExecutionRequest::EvmTx((label, _, _)) = &request {
+                    let mut state = self.state.write();
+                    if let Some(count) = state.pending_transactions.get_mut(label) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            state.pending_transactions.remove(label);
+                        }
+                    }
+                    warn!(
+                        ?label,
+                        "evm tx never reached the chain; cleared pending_transactions entry"
+                    );
+                }
+            }
             match result {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {}
