@@ -175,15 +175,12 @@ impl Exchanges {
                 match reader.fetch_market_metadata().await {
                     Ok(rows) if rows.is_empty() => {}
                     Ok(rows) => {
-                        let count = rows.len();
                         if let Err(err) = repo.upsert_market_metadata(rows).await {
                             error!(
                                 venue = %venue,
                                 ?err,
                                 "failed to upsert market_metadata"
                             );
-                        } else {
-                            info!(venue = %venue, count, "market_metadata refreshed");
                         }
                     }
                     Err(err) => error!(
