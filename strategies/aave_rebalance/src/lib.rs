@@ -108,11 +108,14 @@ pub struct Config {
     #[serde(default)]
     pub cooldown_secs: u64,
     /// Periodic re-trigger interval as a humantime duration string
-    /// (`"10s"`, `"1m30s"`, `"500ms"`). When set, the strategy also fires
-    /// on a `Timer` at this cadence in addition to the indicator triggers,
-    /// so it can sweep wallet/Aave drift that doesn't produce a fresh
-    /// `SetIndicator` event. Leave unset to disable the timer.
-    #[serde(default, with = "rengine_serde_utils::option_duration_serde")]
+    /// (`"10s"`, `"1m30s"`, `"500ms"`). Defaults to `"10s"` so the strategy
+    /// always sweeps wallet/Aave drift even when no `SetIndicator` fires.
+    /// Set to `"0s"` to disable the timer and rely purely on indicator
+    /// triggers.
+    #[serde(
+        default = "default_tick_interval",
+        with = "rengine_serde_utils::option_duration_serde"
+    )]
     pub tick_interval: Option<Duration>,
 }
 
@@ -129,7 +132,7 @@ impl Default for Config {
             buffer_pct: Decimal::ZERO,
             dust: default_dust(),
             cooldown_secs: 0,
-            tick_interval: None,
+            tick_interval: default_tick_interval(),
         }
     }
 }
@@ -140,6 +143,10 @@ fn default_prefix() -> String {
 
 fn default_dust() -> Decimal {
     dec!(0)
+}
+
+fn default_tick_interval() -> Option<Duration> {
+    Some(Duration::from_secs(10))
 }
 
 impl Plugin for AaveRebalance {
@@ -155,7 +162,9 @@ impl Plugin for AaveRebalance {
             aave_key(&config.indicator_prefix).into(),
         ));
         if let Some(interval) = config.tick_interval {
-            triggers.insert(StateUpdateKey::Timer { interval });
+            if !interval.is_zero() {
+                triggers.insert(StateUpdateKey::Timer { interval });
+            }
         }
         StrategyConfiguration {
             triggers_keys: triggers,
