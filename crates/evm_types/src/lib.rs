@@ -145,11 +145,20 @@ pub struct LogSubscription {
 use alloy::sol;
 
 sol! {
+    /// `gas_limit` is an opt-out from on-chain gas estimation: any non-zero
+    /// value is used verbatim as the tx's gas limit (estimation is skipped).
+    /// `0` keeps the historic behaviour where the executor calls
+    /// `eth_estimateGas` against the live node. Setting an explicit limit
+    /// matters when a strategy submits a chain of dependent txs in one
+    /// batch (e.g. approve → supply): estimation runs immediately, before
+    /// the prior tx has mined, so it sees the *pre-batch* on-chain state
+    /// and would revert on the dependent call (e.g. allowance still 0).
     #[derive(Debug, PartialEq, Eq)]
     struct EvmTxRequest {
         address to;
         uint256 value;
         bytes data;
+        uint256 gas_limit;
     }
 }
 

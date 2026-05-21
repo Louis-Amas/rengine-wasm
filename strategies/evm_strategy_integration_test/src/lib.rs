@@ -51,6 +51,7 @@ impl Plugin for MyPlugin {
             to: target,
             value: U256::ZERO,
             data: call_data.into(),
+            gas_limit: U256::ZERO,
         };
         let data = tx_request.abi_encode();
 
@@ -65,6 +66,7 @@ impl Plugin for MyPlugin {
             to: target,
             value: U256::ZERO,
             data: transfer_call_data.into(),
+            gas_limit: U256::ZERO,
         };
         let transfer_data = transfer_tx_request.abi_encode();
 

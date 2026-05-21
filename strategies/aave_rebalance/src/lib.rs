@@ -363,11 +363,19 @@ fn parse_address(s: &str, field: &str) -> Result<Address, String> {
     Address::from_str(s).map_err(|e| format!("invalid {field} address `{s}`: {e}"))
 }
 
+/// Hardcoded gas limit (in wei units) for approve / supply / withdraw txs.
+/// Each Aave V3 op stays well under this even on mainnet, and the executor
+/// honours non-zero `gas_limit` verbatim, skipping `eth_estimateGas` — which
+/// matters when approve + supply ship in the same batch (estimation runs
+/// before approve mines, so on-chain allowance would still be too low).
+const GAS_LIMIT: u64 = 500_000;
+
 fn build_evm_tx(to: Address, data: Vec<u8>) -> Vec<u8> {
     EvmTxRequest {
         to,
         value: U256::ZERO,
         data: data.into(),
+        gas_limit: U256::from(GAS_LIMIT),
     }
     .abi_encode()
 }

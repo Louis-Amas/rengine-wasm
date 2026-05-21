@@ -40,6 +40,7 @@ impl Plugin for MyPlugin {
             to: alloy::primitives::Address::from([0x02; 20]),
             value: alloy::primitives::U256::ZERO,
             data: call_data.into(),
+            gas_limit: alloy::primitives::U256::ZERO,
         };
         let data = tx_request.abi_encode();
 

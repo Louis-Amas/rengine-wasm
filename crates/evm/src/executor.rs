@@ -189,27 +189,37 @@ impl EvmExecutor {
         tx_req.max_fee_per_gas = Some(fees.max_fee_per_gas);
         tx_req.max_priority_fee_per_gas = Some(fees.max_priority_fee_per_gas);
 
-        // Estimate gas without nonce to avoid "Nonce too high" error
-        let gas_limit = match self.provider.estimate_gas(tx_req.clone()).await {
-            Ok(gas) => gas,
-            Err(e) => {
-                tracing::error!(venue = %self.venue, chain_id = self.chain_id, "failed to estimate gas: {e}");
-                return Ok(Some(Record::EvmTx(EvmTxDb {
-                    tx_hash: String::new(),
-                    block_number: 0,
-                    nonce: 0,
-                    from: self.from.to_string(),
-                    to: req.to.to_string(),
-                    value: req.value.to_string(),
-                    gas_limit: 0,
-                    gas_price: None,
-                    max_fee_per_gas: Some(fees.max_fee_per_gas.to_string()),
-                    max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas.to_string()),
-                    data: hex::encode(&req.data),
-                    transfers: None,
-                    error: Some(format!("failed to estimate gas: {e}")),
-                    created_at: Utc::now(),
-                })));
+        // Estimate gas without nonce to avoid "Nonce too high" error.
+        // If the caller supplied an explicit gas_limit (non-zero), skip
+        // estimation — useful for chained txs (approve → supply in one
+        // batch) where estimation runs before the prior tx has mined and
+        // would otherwise revert on the dependent call.
+        let gas_limit = if !req.gas_limit.is_zero() {
+            req.gas_limit
+                .try_into()
+                .map_err(|e| anyhow!("gas_limit {} does not fit in u64: {e}", req.gas_limit))?
+        } else {
+            match self.provider.estimate_gas(tx_req.clone()).await {
+                Ok(gas) => gas,
+                Err(e) => {
+                    tracing::error!(venue = %self.venue, chain_id = self.chain_id, "failed to estimate gas: {e}");
+                    return Ok(Some(Record::EvmTx(EvmTxDb {
+                        tx_hash: String::new(),
+                        block_number: 0,
+                        nonce: 0,
+                        from: self.from.to_string(),
+                        to: req.to.to_string(),
+                        value: req.value.to_string(),
+                        gas_limit: 0,
+                        gas_price: None,
+                        max_fee_per_gas: Some(fees.max_fee_per_gas.to_string()),
+                        max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas.to_string()),
+                        data: hex::encode(&req.data),
+                        transfers: None,
+                        error: Some(format!("failed to estimate gas: {e}")),
+                        created_at: Utc::now(),
+                    })));
+                }
             }
         };
 
@@ -452,6 +462,7 @@ mod tests {
             to: invalid_address,
             value: alloy::primitives::U256::ZERO,
             data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]), // likely to revert
+            gas_limit: alloy::primitives::U256::ZERO,
         };
         let encoded_req = req.abi_encode();
 
@@ -555,6 +566,7 @@ mod tests {
             to: token,
             value: alloy::primitives::U256::ZERO,
             data: Bytes::from(data),
+            gas_limit: alloy::primitives::U256::ZERO,
         };
         let encoded_req = req.abi_encode();
 
