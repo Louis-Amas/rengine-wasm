@@ -6,6 +6,7 @@
 //! source, and return build diagnostics to the caller.
 
 use crate::AppState;
+use alloy::hex;
 use anyhow::Result;
 use axum::{
     extract::{Path, State as AxumState},
@@ -13,7 +14,6 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use alloy::hex;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use evm::{EvmLogInfo, MultiCallInfo};
 use parking_lot::RwLock;

@@ -142,8 +142,8 @@ pub async fn run_live_replay(
                 trade_id,
             } => {
                 use chrono::{DateTime, Utc};
-                let time = DateTime::<Utc>::from_timestamp_millis(time_ms as i64)
-                    .unwrap_or_else(Utc::now);
+                let time =
+                    DateTime::<Utc>::from_timestamp_millis(time_ms as i64).unwrap_or_else(Utc::now);
                 exchange.publish_public_trade(&market, side, price, size, time, trade_id);
             }
         }

@@ -30,26 +30,7 @@ pub mod ts_milliseconds {
     }
 }
 
-pub mod duration_serde {
-    use serde::{de, Deserialize, Deserializer, Serializer};
-    use std::time::Duration;
-
-    pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let s = humantime::format_duration(*duration).to_string();
-        serializer.serialize_str(&s)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        humantime::parse_duration(&s).map_err(de::Error::custom)
-    }
-}
+pub use rengine_serde_utils::duration_serde;
 
 static RESERVED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
 

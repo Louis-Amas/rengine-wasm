@@ -102,8 +102,12 @@ async fn main() -> Result<()> {
         ?hip3_dexes,
         "starting mock exchange"
     );
-    let sources =
-        build_live_sources(replicate.as_deref(), replicate_markets.as_deref(), &hip3_dexes).await?;
+    let sources = build_live_sources(
+        replicate.as_deref(),
+        replicate_markets.as_deref(),
+        &hip3_dexes,
+    )
+    .await?;
     let mut mock = if sources.is_empty() {
         MockExchange::new(http_port, ws_port, config).await?
     } else {
@@ -132,7 +136,9 @@ async fn build_live_sources(
 ) -> Result<Vec<Box<dyn LiveBookSource>>> {
     match replicate {
         None => Ok(Vec::new()),
-        Some("hyperliquid") => Ok(vec![build_hyperliquid_source(market_filter, hip3_dexes).await?]),
+        Some("hyperliquid") => Ok(vec![
+            build_hyperliquid_source(market_filter, hip3_dexes).await?,
+        ]),
         Some(other) => bail!("unsupported MOCK_REPLICATE_LIVE_EXCHANGE value: {other}"),
     }
 }
@@ -221,8 +227,7 @@ async fn build_hyperliquid_source(
                 .cloned()
                 .collect();
             if filtered.is_empty() {
-                let known: Vec<String> =
-                    all_markets.iter().map(|(_, m)| m.to_string()).collect();
+                let known: Vec<String> = all_markets.iter().map(|(_, m)| m.to_string()).collect();
                 bail!(
                     "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: {})",
                     filter,
@@ -234,11 +239,7 @@ async fn build_hyperliquid_source(
     };
 
     Ok(Box::new(HyperliquidLiveSource::new(
-        venue,
-        markets,
-        changes_tx,
-        mapping,
-        md,
+        venue, markets, changes_tx, mapping, md,
     )))
 }
 

@@ -30,6 +30,7 @@
 //! buffer_pct       = "2.5"
 //! dust             = "1"
 //! cooldown_secs    = 30
+//! tick_interval    = "60s"   # also re-evaluate every 60s on a timer
 //! ```
 
 use alloy::{
@@ -106,6 +107,13 @@ pub struct Config {
     /// refresh before this strategy is re-triggered.
     #[serde(default)]
     pub cooldown_secs: u64,
+    /// Periodic re-trigger interval as a humantime duration string
+    /// (`"10s"`, `"1m30s"`, `"500ms"`). When set, the strategy also fires
+    /// on a `Timer` at this cadence in addition to the indicator triggers,
+    /// so it can sweep wallet/Aave drift that doesn't produce a fresh
+    /// `SetIndicator` event. Leave unset to disable the timer.
+    #[serde(default, with = "rengine_serde_utils::option_duration_serde")]
+    pub tick_interval: Option<Duration>,
 }
 
 impl Default for Config {
@@ -121,6 +129,7 @@ impl Default for Config {
             buffer_pct: Decimal::ZERO,
             dust: default_dust(),
             cooldown_secs: 0,
+            tick_interval: None,
         }
     }
 }
@@ -145,6 +154,9 @@ impl Plugin for AaveRebalance {
         triggers.insert(StateUpdateKey::SetIndicator(
             aave_key(&config.indicator_prefix).into(),
         ));
+        if let Some(interval) = config.tick_interval {
+            triggers.insert(StateUpdateKey::Timer { interval });
+        }
         StrategyConfiguration {
             triggers_keys: triggers,
             cooldown: if config.cooldown_secs > 0 {

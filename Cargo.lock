@@ -25,6 +25,7 @@ dependencies = [
  "anyhow",
  "borsh",
  "evm-types",
+ "rengine-serde-utils",
  "rengine-types",
  "rust_decimal",
  "rust_decimal_macros",
@@ -4879,7 +4880,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
- "humantime",
+ "rengine-serde-utils",
  "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
@@ -5495,7 +5496,6 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
- "humantime",
  "parking_lot",
  "prediction-markets",
  "rengine-interfaces",
@@ -6365,6 +6365,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rengine-serde-utils"
+version = "0.0.1"
+dependencies = [
+ "humantime",
+ "serde",
+]
+
+[[package]]
 name = "rengine-types"
 version = "0.0.1"
 dependencies = [
@@ -6374,7 +6382,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "hex",
- "humantime",
+ "rengine-serde-utils",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -6393,6 +6401,7 @@ dependencies = [
  "chrono",
  "humantime",
  "rengine-metrics",
+ "rengine-serde-utils",
  "reqwest",
  "rust_decimal",
  "serde",

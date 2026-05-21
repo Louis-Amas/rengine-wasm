@@ -133,6 +133,7 @@ rengine-metrics = { path = "crates/metrics" }
 rengine-mcp = { path = "crates/mcp" }
 mock-exchange-adapter = { path = "crates/mock-exchange-adapter" }
 rengine-non-wasm-types = { path = "crates/non_wasm_types" }
+rengine-serde-utils = { path = "crates/serde-utils" }
 rengine-types = { path = "crates/types" }
 rengine-utils = { path = "crates/utils" }
 simple-strategy = { path = "strategies/simple_strategy" }

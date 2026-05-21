@@ -26,7 +26,6 @@ async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
-humantime.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 rust_decimal.workspace = true

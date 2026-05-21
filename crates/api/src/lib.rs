@@ -16,7 +16,7 @@ use rengine_types::{
 };
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc::UnboundedSender},
@@ -94,7 +94,7 @@ struct TogglePayload {
 /// which already lives on [`WasmPayload`].
 #[derive(Deserialize)]
 struct SourceBundle {
-    files: std::collections::HashMap<String, String>,
+    files: HashMap<String, String>,
     #[serde(default)]
     dependencies: Vec<String>,
 }
@@ -153,13 +153,7 @@ async fn add_transformer(
     });
     let result = state
         .transformers_handler
-        .add(
-            id,
-            &payload.wasm,
-            true,
-            source_json,
-            payload.config_toml,
-        )
+        .add(id, &payload.wasm, true, source_json, payload.config_toml)
         .await;
 
     match result {

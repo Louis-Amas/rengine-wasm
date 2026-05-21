@@ -3,9 +3,9 @@ use crate::{
     types::{
         Account, BookLevel, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
         LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType, PlaceOrder,
-        Position, Side, TimeInForce,
+        Position, Side, TimeInForce, Trade,
     },
-    DEFAULT_ACCOUNT,
+    DEFAULT_ACCOUNT, PUBLIC_TRADE_ACCOUNT,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -687,14 +687,14 @@ impl Exchange {
     /// `oid`; `cloid` is `None`; fees are zero.
     pub fn publish_public_trade(
         &self,
-        market: &crate::types::Market,
-        side: crate::types::Side,
-        price: rust_decimal::Decimal,
-        size: rust_decimal::Decimal,
+        market: &Market,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
         time: chrono::DateTime<chrono::Utc>,
         trade_id: u64,
     ) {
-        let trade = crate::types::Trade {
+        let trade = Trade {
             coin: market.to_string(),
             side,
             price,
@@ -702,12 +702,12 @@ impl Exchange {
             time,
             oid: trade_id,
             cloid: None,
-            fee: rust_decimal::Decimal::ZERO,
+            fee: Decimal::ZERO,
             fee_token: "usd".to_string(),
             tid: trade_id,
         };
         self.send_with_latency(ExchangeEvent::Trades(
-            crate::PUBLIC_TRADE_ACCOUNT.to_string(),
+            PUBLIC_TRADE_ACCOUNT.to_string(),
             trade,
         ));
     }

@@ -175,17 +175,4 @@ const fn default_max_response_duration() -> Duration {
     Duration::from_secs(5)
 }
 
-mod duration_serde_inline {
-    use humantime;
-    use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
-    use std::time::Duration;
-
-    pub(super) fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-        humantime::format_duration(*d).to_string().serialize(s)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-        let s = String::deserialize(d)?;
-        humantime::parse_duration(&s).map_err(DeError::custom)
-    }
-}
+use rengine_utils::duration_serde as duration_serde_inline;

@@ -6,46 +6,14 @@ use crate::{
 use anyhow::{anyhow, Result};
 use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};
+use rengine_serde_utils::option_duration_serde;
 use rust_decimal::Decimal;
-use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
-
-mod option_duration_serde {
-    //! Serde adapter for `Option<Duration>` round-tripping via humantime
-    //! strings (`"2s"`, `"5m"`), so polling-interval TOML stays readable.
-    //! Inlined here because `rengine-types` can't depend on `rengine-utils`
-    //! (cycle via `rengine-metrics`).
-    use super::{DeError, Deserialize, Deserializer, Duration, Serializer};
-
-    pub(super) fn serialize<S>(
-        duration: &Option<Duration>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match duration {
-            Some(d) => {
-                let s = humantime::format_duration(*d).to_string();
-                serializer.serialize_some(&s)
-            }
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s: Option<String> = Option::deserialize(deserializer)?;
-        s.map(|s| humantime::parse_duration(&s).map_err(DeError::custom))
-            .transpose()
-    }
-}
 
 /// Market specification containing contract size, precision, and trading limits.
 /// This information is fetched from exchange APIs and can be used by strategies

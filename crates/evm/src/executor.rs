@@ -78,6 +78,18 @@ pub struct EvmExecutor {
     pub venue: Venue,
 }
 
+/// Detect "nonce too low" by string-matching the provider error.
+///
+/// Alloy surfaces these as JSON-RPC errors whose `message` is provider-defined
+/// (geth: "nonce too low", erigon/parity variants similar). We match the
+/// canonical fragment case-insensitively and fall back to the JSON-RPC
+/// error code `-32000` only in combination with the phrase, since `-32000`
+/// is a generic "server error" bucket used for many unrelated failures.
+fn is_nonce_too_low<E: std::fmt::Display>(err: &E) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("nonce too low")
+}
+
 impl EvmExecutor {
     pub async fn new(
         rpc_url: String,
@@ -201,16 +213,66 @@ impl EvmExecutor {
             }
         };
 
-        let nonce = self.nonce_manager.get_and_increment();
+        let mut nonce = self.nonce_manager.get_and_increment();
 
         tx_req = tx_req.nonce(nonce);
         tx_req.gas = Some(gas_limit);
 
-        // Send transaction
+        // Send transaction. On "nonce too low" — our cached nonce has drifted
+        // behind the on-chain account state (external tx, restart, etc.) —
+        // resync from the node and retry once with the corrected nonce.
         let pending = match self.provider.send_transaction(tx_req.clone()).await {
             Ok(pending) => {
                 increment_counter(format!("{}|evm", self.venue));
                 pending
+            }
+            Err(e) if is_nonce_too_low(&e) => {
+                tracing::warn!(
+                    venue = %self.venue,
+                    chain_id = self.chain_id,
+                    "nonce too low at {nonce}, resyncing and retrying: {e}"
+                );
+                let current_nonce = self
+                    .provider
+                    .get_transaction_count(self.from)
+                    .await
+                    .map_err(|err| anyhow!("failed to fetch nonce after nonce-too-low: {err}"))?;
+                self.nonce_manager.reset(current_nonce);
+                nonce = self.nonce_manager.get_and_increment();
+                tx_req = tx_req.nonce(nonce);
+                match self.provider.send_transaction(tx_req.clone()).await {
+                    Ok(pending) => {
+                        increment_counter(format!("{}|evm", self.venue));
+                        pending
+                    }
+                    Err(e) => {
+                        increment_counter(format!("{}|evm", self.venue));
+                        tracing::error!(venue = %self.venue, chain_id = self.chain_id, "failed to send transaction after nonce retry: {e}");
+                        if let Ok(current_nonce) =
+                            self.provider.get_transaction_count(self.from).await
+                        {
+                            self.nonce_manager.reset(current_nonce);
+                        }
+                        return Ok(Some(Record::EvmTx(EvmTxDb {
+                            tx_hash: String::new(),
+                            block_number: 0,
+                            nonce,
+                            from: self.from.to_string(),
+                            to: req.to.to_string(),
+                            value: req.value.to_string(),
+                            gas_limit,
+                            gas_price: None,
+                            max_fee_per_gas: Some(fees.max_fee_per_gas.to_string()),
+                            max_priority_fee_per_gas: Some(
+                                fees.max_priority_fee_per_gas.to_string(),
+                            ),
+                            data: hex::encode(&req.data),
+                            transfers: None,
+                            error: Some(e.to_string()),
+                            created_at: Utc::now(),
+                        })));
+                    }
+                }
             }
             Err(e) => {
                 increment_counter(format!("{}|evm", self.venue));

@@ -19,9 +19,7 @@ use anyhow::Result;
 pub use live_source::HyperliquidLiveSource;
 use mock_exchange::client::ExchangeClient;
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, Symbol, Venue};
-use std::collections::HashMap;
-use std::io;
-use std::time::Duration;
+use std::{collections::HashMap, io, time::Duration};
 use tokio::time::sleep;
 
 /// Walk the error chain looking for an `io::Error` whose kind is

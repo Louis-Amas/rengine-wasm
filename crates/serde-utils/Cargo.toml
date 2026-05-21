@@ -1,0 +1,15 @@
+[package]
+name = "rengine-serde-utils"
+description = "WASM-safe serde adapters (humantime durations, etc.) — only depends on serde + humantime so it's reachable from strategy/transformer cdylibs and from rengine-types (which can't depend on rengine-utils due to a cycle through rengine-metrics)."
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+humantime.workspace = true
+serde.workspace = true
