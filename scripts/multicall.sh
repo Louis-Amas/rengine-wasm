@@ -31,7 +31,7 @@ API_BASE="${API_BASE%/evm}"
 # Auto-wired deps the wasm-builder injects regardless of the user list.
 # Anything else in [dependencies] is sent as a requested_deps token.
 AUTO_DEPS=(
-  rengine-types rengine-macros
+  rengine-types rengine-macros rengine-serde-utils
   strategy-api evm-multicall-api evm-logs-api evm-types
   borsh anyhow rust_decimal rust_decimal_macros
 )
