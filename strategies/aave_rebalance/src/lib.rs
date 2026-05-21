@@ -221,14 +221,12 @@ impl Plugin for AaveRebalance {
                 if amount_wei.is_zero() {
                     return Ok(Vec::new());
                 }
-                // Stateless approve→supply gating: if the on-chain allowance
-                // already covers this deposit, skip approve and go straight
-                // to supply. The allowance indicator is refreshed by the
-                // multicall every N blocks, so a freshly-mined approve from
-                // a prior tick lifts us into this branch automatically.
+                // Fast path: if on-chain allowance already covers the deposit
+                // (e.g. a previous approve mined and the multicall picked it
+                // up), skip approve and emit supply only.
                 if allowance >= amount {
                     trace!(
-                        "aave_rebalance supply {amount} wallet={wallet} aave={aave} allowance={allowance} (allowance covers)"
+                        "aave_rebalance supply {amount} wallet={wallet} aave={aave} allowance={allowance} (allowance covers, skipping approve)"
                     );
                     let supply = build_evm_tx(
                         aave_pool,
@@ -240,29 +238,48 @@ impl Plugin for AaveRebalance {
                         }
                         .abi_encode(),
                     );
-                    Ok(vec![ExecutionRequest::EvmTx((
+                    return Ok(vec![ExecutionRequest::EvmTx((
                         LABEL_SUPPLY.into(),
                         account,
                         supply.into(),
-                    ))])
-                } else {
-                    trace!(
-                        "aave_rebalance approve {amount} wallet={wallet} aave={aave} allowance={allowance} (allowance short)"
-                    );
-                    let approve = build_evm_tx(
-                        token,
-                        approveCall {
-                            spender: aave_pool,
-                            amount: amount_wei,
-                        }
-                        .abi_encode(),
-                    );
-                    Ok(vec![ExecutionRequest::EvmTx((
-                        LABEL_APPROVE.into(),
-                        account,
-                        approve.into(),
-                    ))])
+                    ))]);
                 }
+
+                // Default path: emit approve + supply *in the same batch*.
+                // Each tx gets a sequential nonce from the executor; approve
+                // (lower nonce) mines first and lifts the allowance, so
+                // supply (higher nonce, processed next) sees the allowance
+                // it needs. No cross-tick state, no allowance-indicator
+                // round-trip — the deposit completes in one cycle.
+                trace!(
+                    "aave_rebalance approve+supply {amount} wallet={wallet} aave={aave} allowance={allowance} (batched)"
+                );
+                let approve = build_evm_tx(
+                    token,
+                    approveCall {
+                        spender: aave_pool,
+                        amount: amount_wei,
+                    }
+                    .abi_encode(),
+                );
+                let supply = build_evm_tx(
+                    aave_pool,
+                    IPool::supplyCall {
+                        asset: token,
+                        amount: amount_wei,
+                        onBehalfOf: onchain_address,
+                        referralCode: 0,
+                    }
+                    .abi_encode(),
+                );
+                Ok(vec![
+                    ExecutionRequest::EvmTx((
+                        LABEL_APPROVE.into(),
+                        account.clone(),
+                        approve.into(),
+                    )),
+                    ExecutionRequest::EvmTx((LABEL_SUPPLY.into(), account, supply.into())),
+                ])
             }
             Decision::Withdraw(amount) => {
                 let amount_wei = to_wei(amount, config.token_decimals)?;
