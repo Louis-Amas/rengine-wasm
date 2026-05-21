@@ -36,7 +36,7 @@ use rengine_interfaces::db::{
     MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
-use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
+use rengine_non_wasm_types::{send_changes, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
         BalanceDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb, MarketSelectionDb,
@@ -1518,98 +1518,111 @@ impl Engine {
         Ok((records, updated_keys, aggregated_trades))
     }
 
+    /// Dispatch each request and return immediately. EVM submissions get
+    /// their own tokio task and feed `EndExecution` back through `changes_tx`
+    /// on failure / through the receipt poller on success. CEX dispatches
+    /// stay inline because their `handle_execution_request` impls already
+    /// return after queueing onto a WS channel.
+    ///
+    /// Returns an empty `Vec<Record>` to preserve the call shape — per-tx
+    /// records are now persisted from inside the spawned tasks.
     pub async fn handle_requests<I>(&self, requests: I) -> Vec<Record>
     where
         I: Iterator<Item = ExecutionRequest>,
     {
-        let futures_and_requests: Vec<_> = requests
-            .map(|request| {
-                let fut = match &request {
-                    ExecutionRequest::EvmTx((label, account, tx)) => {
-                        let label = label.clone();
-                        if let Some(executor) = self.evm_executors.get(account) {
-                            *self
-                                .state
-                                .write()
-                                .pending_transactions
-                                .entry(label.clone())
-                                .or_insert(0) += 1;
+        let records = Vec::new();
 
-                            let executor = executor.clone();
-                            let tx = tx.clone();
-                            async move {
-                                match executor.execute(label, tx.0.clone()).await {
-                                    Ok(record) => Ok(record),
-                                    Err(e) => {
-                                        error!(?e, "failed to execute evm tx");
-                                        Ok(None)
-                                    }
-                                }
+        for request in requests {
+            match request {
+                ExecutionRequest::EvmTx((label, account, tx)) => {
+                    // EVM dispatch awaits `eth_estimateGas` + `eth_sendRawTransaction`
+                    // RPC roundtrips, which used to block the engine crank
+                    // loop for the duration of the slowest tx in the batch.
+                    // Spawn it instead and let the receipt poller (or the
+                    // failure-path End Execution emitted from inside the task)
+                    // feed back via `changes_tx` through the normal change
+                    // loop. CEX `handle_execution_request` already returns
+                    // immediately (their impls queue onto a WS channel and
+                    // handle replies in their own tasks), so it stays inline.
+                    let Some(executor) = self.evm_executors.get(&account).cloned() else {
+                        error!(?label, ?account, "no evm executor for account");
+                        continue;
+                    };
+
+                    *self
+                        .state
+                        .write()
+                        .pending_transactions
+                        .entry(label.clone())
+                        .or_insert(0) += 1;
+
+                    let chain_id = executor.chain_id();
+                    let changes_tx = self.changes_tx.clone();
+                    let analytic_repo = self.db.analytic_repo();
+                    let tx_bytes = tx.0.clone();
+                    let task_label = label.clone();
+
+                    tokio::spawn(async move {
+                        let result = executor.execute(task_label.clone(), tx_bytes).await;
+                        // Did the tx actually reach the chain? If not, the
+                        // receipt poller will never emit `EndExecution`, so
+                        // we synthesise one here through `changes_tx` to
+                        // unblock the strategy's pending-gate. Mirrors what
+                        // the previous in-crank cleanup did.
+                        let failed = match &result {
+                            // EOA executor returned a record but the tx never
+                            // made it onto the chain (gas estimation reverted,
+                            // RPC error before send, etc).
+                            Ok(Some(Record::EvmTx(db))) => {
+                                db.error.is_some() || db.tx_hash.is_empty()
                             }
-                            .boxed()
-                        } else {
-                            async move { Err(anyhow!("no evm executor for account")) }.boxed()
+                            // executor call itself errored — no record, no
+                            // receipt to ever clear pending.
+                            Err(_) => true,
+                            // SafeExecutor: queued, receipt poller will
+                            // settle; any other record type: not an evm tx.
+                            _ => false,
+                        };
+                        if failed {
+                            warn!(
+                                label = ?task_label,
+                                "evm tx never reached the chain; emitting EndExecution to clear pending"
+                            );
+                            send_changes(
+                                &changes_tx,
+                                vec![Action::EndExecution(task_label.clone(), chain_id, 0)],
+                            );
                         }
-                    }
-                    _ => {
-                        let fut = self
-                            .execution_exchanges
-                            .handle_execution_request(request.clone());
-                        async move { fut.await.map_err(|e| anyhow!(e)).map(|_| None) }.boxed()
-                    }
-                };
-                (fut, request)
-            })
-            .collect();
 
-        let (futures, requests): (Vec<_>, Vec<_>) = futures_and_requests.into_iter().unzip();
-
-        let results = join_all(futures).await;
-
-        let mut records = Vec::new();
-
-        for (result, request) in results.into_iter().zip(requests) {
-            info!(?request, "successfully handled request");
-            // For EvmTx requests, pending_transactions[label] was incremented
-            // on dispatch and is normally cleared by the receipt poller via
-            // Action::EndExecution. If the tx never even reached the
-            // mempool (gas estimation reverted, RPC error before send, no
-            // executor for the account), no receipt ever arrives — so the
-            // counter would stay positive forever and the strategy's
-            // pending-gate would block all future emissions for that label.
-            // Clear it here on any failure path.
-            let evm_failed = matches!(&request, ExecutionRequest::EvmTx(_))
-                && match &result {
-                    Ok(Some(Record::EvmTx(db))) => {
-                        db.error.is_some() || db.tx_hash.is_empty()
-                    }
-                    Ok(None) => true,
-                    Err(_) => true,
-                    _ => false,
-                };
-            if evm_failed {
-                if let ExecutionRequest::EvmTx((label, _, _)) = &request {
-                    let mut state = self.state.write();
-                    if let Some(count) = state.pending_transactions.get_mut(label) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            state.pending_transactions.remove(label);
+                        // Persist the per-tx record (success or failed) on
+                        // its own. The crank loop's batch-insert at the end
+                        // of `handle_changes` no longer sees these records,
+                        // which is fine — they're independent of the rest.
+                        if let (Some(repo), Ok(Some(record))) = (analytic_repo, result) {
+                            if let Err(err) = repo.batch_insert(vec![record]).await {
+                                error!(?err, label = ?task_label, "couldn't persist evm tx record");
+                            }
                         }
-                    }
-                    warn!(
-                        ?label,
-                        "evm tx never reached the chain; cleared pending_transactions entry"
-                    );
+                    });
                 }
-            }
-            match result {
-                Ok(Some(record)) => records.push(record),
-                Ok(None) => {}
-                Err(err) => {
-                    error!(?request, ?err, "error handling request");
+                other => {
+                    // Non-EVM execution dispatches return quickly — the
+                    // exchange impls (hyperliquid, binance, polymarket,
+                    // mock) queue onto a WS channel / spawn their own reply
+                    // handler — so awaiting here doesn't block on any RPC
+                    // roundtrip and keeps the existing semantics intact.
+                    info!(request = ?other, "handling execution request");
+                    if let Err(err) = self
+                        .execution_exchanges
+                        .handle_execution_request(other.clone())
+                        .await
+                    {
+                        error!(request = ?other, ?err, "error handling request");
+                    }
                 }
             }
         }
+
         records
     }
 

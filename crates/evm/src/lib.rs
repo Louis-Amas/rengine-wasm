@@ -81,6 +81,13 @@ impl AnyEvmExecutor {
             Self::Safe(executor) => executor.safe_address,
         }
     }
+
+    pub const fn chain_id(&self) -> u64 {
+        match self {
+            Self::Eoa(executor) => executor.chain_id,
+            Self::Safe(executor) => executor.chain_id,
+        }
+    }
 }
 pub mod test_utils;
 mod types;
