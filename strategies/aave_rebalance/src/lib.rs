@@ -363,12 +363,17 @@ fn parse_address(s: &str, field: &str) -> Result<Address, String> {
     Address::from_str(s).map_err(|e| format!("invalid {field} address `{s}`: {e}"))
 }
 
-/// Hardcoded gas limit (in wei units) for approve / supply / withdraw txs.
-/// Each Aave V3 op stays well under this even on mainnet, and the executor
+/// Hardcoded gas limit for approve / supply / withdraw txs. The executor
 /// honours non-zero `gas_limit` verbatim, skipping `eth_estimateGas` — which
 /// matters when approve + supply ship in the same batch (estimation runs
 /// before approve mines, so on-chain allowance would still be too low).
-const GAS_LIMIT: u64 = 500_000;
+///
+/// Sized for Arbitrum: the L1 calldata posting cost is folded into the
+/// intrinsic-gas check as L2 gas, so a 500k cap that's fine on mainnet
+/// trips "intrinsic gas too low" on Arbitrum when L1 is busy. 3M covers
+/// Aave V3 supply (~250-400k L2) plus a wide L1-fee margin and stays well
+/// under Arbitrum's ~32M block limit.
+const GAS_LIMIT: u64 = 3_000_000;
 
 fn build_evm_tx(to: Address, data: Vec<u8>) -> Vec<u8> {
     EvmTxRequest {
