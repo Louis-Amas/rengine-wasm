@@ -288,6 +288,16 @@ impl StrategiesHandler {
         strategy.last_execution = None;
         strategy.config_toml = config_toml;
 
+        // Re-init wipes plugin state (see init in impl_guest_from_plugin), so
+        // operators can correlate a stale-state symptom with the config push.
+        tracing::info!(
+            strategy_id = %id,
+            interval_secs = strategy.interval.map(|d| d.as_secs()),
+            cooldown_secs = strategy.cooldown.map(|d| d.as_secs()),
+            trigger_count = strategy.keys.len(),
+            "applied new strategy config (plugin state reset)"
+        );
+
         Ok(())
     }
 
