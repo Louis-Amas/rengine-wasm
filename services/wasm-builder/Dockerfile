@@ -43,6 +43,7 @@ WORKDIR /deps
 COPY crates/strategy_api/ /deps/strategy-api/
 COPY crates/types/ /deps/rengine-types/
 COPY crates/macros/ /deps/rengine-macros/
+COPY crates/serde-utils/ /deps/rengine-serde-utils/
 
 # evm-multicall-api and its transitive deps
 COPY crates/evm_multicall_api/ /deps/evm-multicall-api/
@@ -92,13 +93,25 @@ anyhow = "1"
 arc-swap = "1.7"
 chrono = { version = "0.4", features = ["serde"] }
 borsh = { version = "1.5", features = ["derive"] }
+rengine-serde-utils = { path = "../rengine-serde-utils" }
 rust_decimal = { version = "1.36", features = ["borsh", "serde-str", "maths", "c-repr"] }
 rust_decimal_macros = "1.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol_str = { version = "0.3", features = ["borsh", "serde"] }
 hex = "0.4"
+TOML
+
+# rengine-serde-utils Cargo.toml
+RUN cat > /deps/rengine-serde-utils/Cargo.toml <<'TOML'
+[package]
+name = "rengine-serde-utils"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
 humantime = "2"
+serde = { version = "1", features = ["derive"] }
 TOML
 
 # rengine-macros Cargo.toml
