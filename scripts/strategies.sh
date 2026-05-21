@@ -27,7 +27,7 @@ API_BASE="${API_BASE:-http://localhost:3000}"
 API_BASE="${API_BASE%/strategies}"
 
 AUTO_DEPS=(
-  rengine-types rengine-macros
+  rengine-types rengine-macros rengine-serde-utils
   strategy-api evm-multicall-api evm-logs-api evm-types
   borsh anyhow rust_decimal rust_decimal_macros
 )

@@ -23,17 +23,22 @@ pub fn component_meta(component_type: &str) -> Option<ComponentMeta> {
         // evm-types is included for every component type so strategies that
         // emit `EvmTx` requests (e.g. an Aave rebalancer) can reach for its
         // `EvmTxRequest` / ERC20 sol bindings without re-declaring them.
+        //
+        // rengine-serde-utils is auto-wired everywhere so configs can use
+        // humantime duration strings (`"10s"`) via the shared `duration_serde`
+        // / `option_duration_serde` adapters without re-implementing them
+        // per component.
         "transformer" | "strategy" => Some(ComponentMeta {
             api_crate: "strategy-api",
-            extra_deps: &["evm-types"],
+            extra_deps: &["evm-types", "rengine-serde-utils"],
         }),
         "multicall" => Some(ComponentMeta {
             api_crate: "evm-multicall-api",
-            extra_deps: &["evm-types"],
+            extra_deps: &["evm-types", "rengine-serde-utils"],
         }),
         "evm_logs" => Some(ComponentMeta {
             api_crate: "evm-logs-api",
-            extra_deps: &["evm-types"],
+            extra_deps: &["evm-types", "rengine-serde-utils"],
         }),
         _ => None,
     }

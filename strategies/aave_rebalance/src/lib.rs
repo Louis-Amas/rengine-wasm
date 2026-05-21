@@ -3,15 +3,21 @@
 //!
 //! Drives off the indicators published by the `aave_balance_multicall`:
 //!
-//! - `{indicator_prefix}:wallet` — free wallet balance (token units)
-//! - `{indicator_prefix}:aave`   — supplied balance on Aave (token units)
+//! - `{indicator_prefix}:wallet`    — free wallet balance (token units)
+//! - `{indicator_prefix}:aave`      — supplied balance on Aave (token units)
+//! - `{indicator_prefix}:allowance` — current ERC20 allowance to the Aave pool
 //!
 //! ## Decision rule
 //!
-//! * `wallet > target + dust` → deposit `wallet - target` into Aave
-//!   (emits `approve` then `supply`).
+//! Fully stateless — no in-process bookkeeping. The on-chain `allowance`
+//! indicator tells us whether `approve` is still needed:
+//!
+//! * `wallet > target + dust`:
+//!   - if `allowance >= (wallet - target)` → `supply(wallet - target)` directly
+//!   - else → `approve(wallet - target)`; the next tick will see the bumped
+//!     allowance via the multicall and emit `supply`.
 //! * `wallet < target * (1 - buffer_pct/100) - dust` and Aave has balance
-//!   → withdraw `min(target - wallet, aave)` from Aave (emits `withdraw`).
+//!   → withdraw `min(target - wallet, aave)` from Aave.
 //! * Otherwise no-op.
 //!
 //! `dust` exists so we don't churn at every micro-drift across the boundary.
@@ -30,7 +36,7 @@
 //! buffer_pct       = "2.5"
 //! dust             = "1"
 //! cooldown_secs    = 30
-//! tick_interval    = "60s"   # also re-evaluate every 60s on a timer
+//! tick_interval    = "10s"   # re-evaluate every 10s on a timer
 //! ```
 
 use alloy::{
@@ -67,14 +73,11 @@ sol! {
 
 struct AaveRebalance;
 
-/// In-process bookkeeping. We submit `approve` first, then on a later
-/// tick — once the engine reports the approve receipt — emit the
-/// `supply`. The amount is captured at approve-time so a stale wallet
-/// reading between ticks can't shift the deposit size.
+/// Stateless. The decision is fully derived from the wallet / aave /
+/// allowance indicators each tick — survives wasm re-instantiation and
+/// process restarts without losing the approve→supply hand-off.
 #[derive(Default)]
-pub struct State {
-    pending_supply_amount_wei: Option<U256>,
-}
+pub struct State;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
@@ -102,9 +105,9 @@ pub struct Config {
     /// Ignore deltas smaller than this (in token units) — anti-churn.
     #[serde(default = "default_dust")]
     pub dust: Decimal,
-    /// Cooldown between executions (seconds). The strategy fires off two
-    /// txs (approve + supply) for a deposit, and the indicators may not
-    /// refresh before this strategy is re-triggered.
+    /// Cooldown between executions (seconds). Throttles re-firing while
+    /// the previous deposit/withdraw is still being mined and the
+    /// indicators haven't refreshed yet.
     #[serde(default)]
     pub cooldown_secs: u64,
     /// Periodic re-trigger interval as a humantime duration string
@@ -161,6 +164,9 @@ impl Plugin for AaveRebalance {
         triggers.insert(StateUpdateKey::SetIndicator(
             aave_key(&config.indicator_prefix).into(),
         ));
+        triggers.insert(StateUpdateKey::SetIndicator(
+            allowance_key(&config.indicator_prefix).into(),
+        ));
         if let Some(interval) = config.tick_interval {
             if !interval.is_zero() {
                 triggers.insert(StateUpdateKey::Timer { interval });
@@ -178,7 +184,7 @@ impl Plugin for AaveRebalance {
 
     fn execute(
         config: &Self::Config,
-        state: &mut Self::State,
+        _state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
         if !config_is_valid(config) {
             return Ok(Vec::new());
@@ -188,8 +194,7 @@ impl Plugin for AaveRebalance {
         // The engine increments `pending_transactions[label]` when it
         // dispatches an `EvmTx` and decrements it via `EndExecution` when
         // the receipt lands. Any non-zero count means "still pending" —
-        // emitting another tx for the same label (or a dependent op)
-        // would race the network state.
+        // emitting another tx would race the network state.
         let approve_pending = get_pending_transactions(LABEL_APPROVE) > 0;
         let supply_pending = get_pending_transactions(LABEL_SUPPLY) > 0;
         let withdraw_pending = get_pending_transactions(LABEL_WITHDRAW) > 0;
@@ -202,31 +207,10 @@ impl Plugin for AaveRebalance {
         let token = parse_address(&config.token, "token")?;
         let aave_pool = parse_address(&config.aave_pool, "aave_pool")?;
 
-        // ----- Stage 2 of a deposit: approve has mined, emit supply -----
-        // Captured the amount at approve-time so an indicator refresh
-        // between ticks can't drift the deposit size away from the
-        // already-approved allowance.
-        if let Some(amount_wei) = state.pending_supply_amount_wei.take() {
-            trace!("aave_rebalance supply amount_wei={amount_wei} (post-approve)");
-            let supply = build_evm_tx(
-                aave_pool,
-                IPool::supplyCall {
-                    asset: token,
-                    amount: amount_wei,
-                    onBehalfOf: onchain_address,
-                    referralCode: 0,
-                }
-                .abi_encode(),
-            );
-            return Ok(vec![ExecutionRequest::EvmTx((
-                LABEL_SUPPLY.into(),
-                account,
-                supply.into(),
-            ))]);
-        }
-
         let wallet = get_indicator(&wallet_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
         let aave = get_indicator(&aave_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
+        let allowance =
+            get_indicator(&allowance_key(&config.indicator_prefix)).unwrap_or(Decimal::ZERO);
 
         let decision = decide(wallet, aave, config.target, config.buffer_pct, config.dust);
 
@@ -237,27 +221,48 @@ impl Plugin for AaveRebalance {
                 if amount_wei.is_zero() {
                     return Ok(Vec::new());
                 }
-                trace!(
-                    "aave_rebalance deposit {amount} wallet={wallet} aave={aave} target={} (emitting approve)",
-                    config.target
-                );
-                // Stage the supply: the next tick — after the approve
-                // receipt fires `EndExecution` and lifts `approve_pending`
-                // — will emit the supply with this exact amount.
-                state.pending_supply_amount_wei = Some(amount_wei);
-                let approve = build_evm_tx(
-                    token,
-                    approveCall {
-                        spender: aave_pool,
-                        amount: amount_wei,
-                    }
-                    .abi_encode(),
-                );
-                Ok(vec![ExecutionRequest::EvmTx((
-                    LABEL_APPROVE.into(),
-                    account,
-                    approve.into(),
-                ))])
+                // Stateless approve→supply gating: if the on-chain allowance
+                // already covers this deposit, skip approve and go straight
+                // to supply. The allowance indicator is refreshed by the
+                // multicall every N blocks, so a freshly-mined approve from
+                // a prior tick lifts us into this branch automatically.
+                if allowance >= amount {
+                    trace!(
+                        "aave_rebalance supply {amount} wallet={wallet} aave={aave} allowance={allowance} (allowance covers)"
+                    );
+                    let supply = build_evm_tx(
+                        aave_pool,
+                        IPool::supplyCall {
+                            asset: token,
+                            amount: amount_wei,
+                            onBehalfOf: onchain_address,
+                            referralCode: 0,
+                        }
+                        .abi_encode(),
+                    );
+                    Ok(vec![ExecutionRequest::EvmTx((
+                        LABEL_SUPPLY.into(),
+                        account,
+                        supply.into(),
+                    ))])
+                } else {
+                    trace!(
+                        "aave_rebalance approve {amount} wallet={wallet} aave={aave} allowance={allowance} (allowance short)"
+                    );
+                    let approve = build_evm_tx(
+                        token,
+                        approveCall {
+                            spender: aave_pool,
+                            amount: amount_wei,
+                        }
+                        .abi_encode(),
+                    );
+                    Ok(vec![ExecutionRequest::EvmTx((
+                        LABEL_APPROVE.into(),
+                        account,
+                        approve.into(),
+                    ))])
+                }
             }
             Decision::Withdraw(amount) => {
                 let amount_wei = to_wei(amount, config.token_decimals)?;
@@ -331,6 +336,10 @@ fn wallet_key(prefix: &str) -> String {
 
 fn aave_key(prefix: &str) -> String {
     format!("{prefix}:aave")
+}
+
+fn allowance_key(prefix: &str) -> String {
+    format!("{prefix}:allowance")
 }
 
 fn parse_address(s: &str, field: &str) -> Result<Address, String> {
