@@ -63,11 +63,12 @@ build() {
 build rengine . Dockerfile
 
 # 2. Mock-exchange Next.js UI.
-#    NEXT_PUBLIC_* are baked at build time, so the URLs the browser will
-#    hit *in production* must be passed in here. Override via env when
-#    deploying behind a different hostname.
-MOCK_PUBLIC_WS_URL="${MOCK_PUBLIC_WS_URL:-ws://localhost:9011}"
-MOCK_PUBLIC_HTTP_URL="${MOCK_PUBLIC_HTTP_URL:-http://localhost:9010}"
+#    WS / HTTP URLs are resolved at runtime from the browser's
+#    `window.location.hostname`, so no build arg is needed for the common
+#    case. Override `MOCK_PUBLIC_WS_URL` / `MOCK_PUBLIC_HTTP_URL` only if
+#    the WS / HTTP services live on a host different from the UI itself.
+MOCK_PUBLIC_WS_URL="${MOCK_PUBLIC_WS_URL:-}"
+MOCK_PUBLIC_HTTP_URL="${MOCK_PUBLIC_HTTP_URL:-}"
 build rengine-mock-ui ./crates/mock-exchange/ui ./crates/mock-exchange/ui/Dockerfile \
   --build-arg "NEXT_PUBLIC_MOCK_WS_URL=${MOCK_PUBLIC_WS_URL}" \
   --build-arg "NEXT_PUBLIC_MOCK_HTTP_URL=${MOCK_PUBLIC_HTTP_URL}"

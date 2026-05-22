@@ -11,7 +11,7 @@ import { TradesTape } from "@/components/TradesTape";
 import { MarketSelector } from "@/components/MarketSelector";
 import { AdminPanel } from "@/components/AdminPanel";
 import { marketToString, type Market } from "@/lib/types";
-import { useMockWs } from "@/lib/useMockWs";
+import { resolveWsUrl, useMockWs } from "@/lib/useMockWs";
 import { useAccounts } from "@/lib/useAccounts";
 
 // Intentionally NOT the mock's internal DEFAULT_ACCOUNT ("mock_exchange_default_account").
@@ -19,13 +19,16 @@ import { useAccounts } from "@/lib/useAccounts";
 // filtered out (see crates/mock-exchange/src/exchange.rs). Using a plain
 // account name here means trades and position updates flow through to the UI.
 const DEFAULT_ACCOUNT = "demo";
+
 // Header display only — actual HTTP requests go through the Next.js
 // `/api/proxy/*` route and are resolved server-side via MOCK_HTTP_URL.
-const HTTP_URL = process.env.NEXT_PUBLIC_MOCK_HTTP_URL ?? "http://localhost:9000";
-const WS_URL =
-  typeof window !== "undefined"
-    ? (process.env.NEXT_PUBLIC_MOCK_WS_URL ?? "ws://localhost:9001")
-    : "ws://localhost:9001";
+function resolveHttpUrl(): string {
+  const override = process.env.NEXT_PUBLIC_MOCK_HTTP_URL;
+  if (override) return override;
+  if (typeof window === "undefined") return "http://localhost:9010";
+  const port = process.env.NEXT_PUBLIC_MOCK_HTTP_PORT ?? "9010";
+  return `${window.location.protocol}//${window.location.hostname}:${port}`;
+}
 
 export default function Page() {
   const [market, setMarket] = useState<Market>({
@@ -41,6 +44,15 @@ export default function Page() {
 
   const accounts = useAccounts(accountsRefreshKey);
   const ws = useMockWs({ coin, accountId: account });
+
+  // Display URLs in the header — resolved client-side so they reflect the
+  // host the user actually opened the UI on (e.g. rengine-finland-1).
+  const [httpUrl, setHttpUrl] = useState("");
+  const [wsUrl, setWsUrl] = useState("");
+  useEffect(() => {
+    setHttpUrl(resolveHttpUrl());
+    setWsUrl(resolveWsUrl());
+  }, []);
 
   const filteredOrders = useMemo(
     () => ws.orders.filter((o) => o.coin === coin),
@@ -82,8 +94,8 @@ export default function Page() {
       <ConnectionBar
         status={ws.status}
         lastEventAt={ws.lastEventAt}
-        httpUrl={HTTP_URL}
-        wsUrl={WS_URL}
+        httpUrl={httpUrl}
+        wsUrl={wsUrl}
       />
 
       <MarketSelector

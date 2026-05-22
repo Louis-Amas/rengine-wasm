@@ -28,9 +28,21 @@ export interface WsSubscriptions {
   marketForFunding?: string;
 }
 
-const WS_URL =
-  process.env.NEXT_PUBLIC_MOCK_WS_URL ?? "ws://localhost:9001";
 const RECONNECT_DELAY_MS = 1500;
+
+// Resolved at call time (inside the effect) rather than at module load so it
+// can read `window.location` — the bundle is shared across every host the UI
+// is served from (localhost:9012 in dev, rengine-finland-1:9012 in prod, …),
+// so a baked-in `ws://localhost:9011` only works for the dev case. An explicit
+// `NEXT_PUBLIC_MOCK_WS_URL` still wins if set.
+export function resolveWsUrl(): string {
+  const override = process.env.NEXT_PUBLIC_MOCK_WS_URL;
+  if (override) return override;
+  if (typeof window === "undefined") return "ws://localhost:9011";
+  const port = process.env.NEXT_PUBLIC_MOCK_WS_PORT ?? "9011";
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.hostname}:${port}`;
+}
 
 // Consume messages emitted by `crates/mock-exchange/src/ws.rs`. The mock WS
 // sends several distinct shapes on the same socket — we dispatch by the fields
@@ -67,7 +79,7 @@ export function useMockWs(sub: WsSubscriptions): WsState {
     const connect = () => {
       if (cancelled) return;
       setState((s) => ({ ...s, status: "connecting" }));
-      const ws = new WebSocket(WS_URL);
+      const ws = new WebSocket(resolveWsUrl());
       wsRef.current = ws;
 
       ws.addEventListener("open", () => {

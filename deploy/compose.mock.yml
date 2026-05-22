@@ -75,13 +75,11 @@ services:
   mock-exchange-ui:
     build:
       context: ../crates/mock-exchange/ui
-      # NEXT_PUBLIC_* are inlined into the Next.js bundle at build time, so
-      # the WS URL (and the HTTP URL shown in the header) must be passed as
-      # build args, not runtime env. Override via `--build-arg` if publishing
-      # the stack under a different host/port.
-      args:
-        NEXT_PUBLIC_MOCK_WS_URL: ws://localhost:9011
-        NEXT_PUBLIC_MOCK_HTTP_URL: http://localhost:9010
+      # The WS / HTTP host URLs are resolved at runtime from the browser's
+      # `window.location.hostname`, so the same bundle works whether the UI
+      # is opened on `localhost`, `rengine-finland-1`, or anywhere else.
+      # Only override these args if the WS / HTTP services live on a host
+      # *different* from the page itself.
     ports:
       - "9012:3100"
     environment:
