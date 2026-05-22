@@ -335,28 +335,49 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                 .unwrap_or_default();
 
             for pos in result.asset_positions {
+                let coin = &pos.position.coin;
                 let key = BookKey {
                     account: self.account.clone(),
-                    instrument: pos.position.coin.clone(),
+                    instrument: coin.clone(),
                 };
 
                 let size = pos.position.szi;
-                let entry_price = pos.position.entry_px.unwrap_or_default();
-                let mark_price = mark_by_coin
-                    .get(pos.position.coin.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                let liquidation_price = pos.position.liquidation_px.unwrap_or_default();
-                let leverage = pos.position.leverage.value;
-                let unrealized_pnl = pos.position.unrealized_pnl;
+
+                // For an open position, the venue must publish entry,
+                // liquidation, and a mark. Anything else is a venue contract
+                // violation — refuse to fabricate zeros into strategy state.
+                // We skip the row (don't emit + don't pollute the cache);
+                // the next REST poll will retry. Size==0 rows with missing
+                // fields are expected (flat slots) and silently ignored.
+                let Some(entry_price) = pos.position.entry_px else {
+                    if !size.is_zero() {
+                        warn!(%coin, "skipping position update: missing entry_px");
+                    }
+                    continue;
+                };
+                let Some(liquidation_price) = pos.position.liquidation_px else {
+                    if !size.is_zero() {
+                        warn!(%coin, "skipping position update: missing liquidation_px");
+                    }
+                    continue;
+                };
+                let Some(mark_price) = mark_by_coin.get(coin.as_str()).copied() else {
+                    if !size.is_zero() {
+                        warn!(
+                            %coin,
+                            "skipping position update: coin missing from perp_meta_and_asset_ctxs",
+                        );
+                    }
+                    continue;
+                };
 
                 let perp_position = PerpPosition {
                     size,
                     entry_price,
                     mark_price,
-                    leverage,
+                    leverage: pos.position.leverage.value,
                     liquidation_price,
-                    unrealized_pnl,
+                    unrealized_pnl: pos.position.unrealized_pnl,
                 };
                 next_cache.insert(key.clone(), perp_position.clone());
                 actions.push(Action::SetPerpPosition(key, perp_position));

@@ -307,12 +307,31 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 instrument,
             };
 
-            // Binance REST `positionRisk` already carries every field a
-            // strategy-visible `PerpPosition` needs. `leverage` isn't
-            // directly published — derive it from `notional / initial_margin`
-            // (the venue uses initial_margin as the equity proxy for the
-            // position itself). Fall back to 0 when initial_margin is 0
-            // to avoid div-by-zero.
+            // Binance REST `positionRisk` should always carry a non-zero
+            // entry_price, mark_price, and liquidation_price for an open
+            // position. If any are zero, that's a venue contract violation —
+            // skip rather than fabricate a corrupt `PerpPosition` into the
+            // strategy state. The next poll will retry.
+            if pos.entry_price.is_zero()
+                || pos.mark_price.is_zero()
+                || pos.liquidation_price.is_zero()
+            {
+                tracing::warn!(
+                    symbol = %pos.symbol,
+                    size = %pos.position_amt,
+                    entry = %pos.entry_price,
+                    mark = %pos.mark_price,
+                    liq = %pos.liquidation_price,
+                    "skipping position update: venue returned zero in a required field",
+                );
+                continue;
+            }
+
+            // `leverage` isn't directly published — derive it from
+            // `notional / initial_margin` (binance uses initial_margin as
+            // the equity proxy for the position itself). Fall back to 0
+            // only when initial_margin is 0 to avoid div-by-zero — that's
+            // a numerical edge, not a missing-field case.
             let leverage = if pos.initial_margin.is_zero() {
                 Decimal::ZERO
             } else {

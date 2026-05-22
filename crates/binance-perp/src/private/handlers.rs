@@ -48,25 +48,36 @@ pub fn handle_account_update(
         // Merge the WS delta against the cached REST snapshot. The cache
         // entry carries the last `mark_price` / `liquidation_price` /
         // `leverage` we saw — between REST polls those stay frozen, which
-        // is documented on `PerpPosition`. If size moves to zero, the
+        // is documented on `PerpPosition`. The lock is held only by tokio
+        // tasks (WS handler + REST poller), never by the crank loop, so
+        // it's off the strategy hot path. If size moves to zero, the
         // engine deletes the state entry.
         let mut cache = position_cache.lock().unwrap();
-        let cached = cache.get(&key).cloned().unwrap_or_default();
+        // Read the cached scalars by copy — Decimal is Copy — instead of
+        // cloning the whole struct just to drop the borrow.
+        let (cached_mark, cached_leverage, cached_liq) = cache
+            .get(&key)
+            .map(|p| (p.mark_price, p.leverage, p.liquidation_price))
+            .unwrap_or_default();
         let merged = PerpPosition {
             size: pos.position_amount,
             entry_price: pos.entry_price,
-            mark_price: cached.mark_price,
-            leverage: if cached.mark_price.is_zero() {
+            mark_price: cached_mark,
+            // Without a fresh mark we can't sensibly report leverage either;
+            // the venue's WS frame doesn't carry it.
+            leverage: if cached_mark.is_zero() {
                 Decimal::ZERO
             } else {
-                cached.leverage
+                cached_leverage
             },
-            liquidation_price: cached.liquidation_price,
+            liquidation_price: cached_liq,
             unrealized_pnl: pos.unrealized_pnl,
         };
         if merged.size.is_zero() {
             cache.remove(&key);
         } else {
+            // One clone unavoidable: the action payload takes ownership and
+            // the cache needs its own copy for the next merge.
             cache.insert(key.clone(), merged.clone());
         }
         drop(cache);

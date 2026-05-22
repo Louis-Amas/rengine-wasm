@@ -133,25 +133,37 @@ impl HyperLiquidPrivateStreamer {
                     if fill.dir.is_perp() {
                         let value = Self::position_value(fill)?;
                         // Merge against cached REST snapshot. Only `size` is
-                        // fresh; mark/leverage/liq_price/upnl carry over from
-                        // the last poll. Cache is dropped when size hits 0.
+                        // fresh from the WS fill; mark/leverage/liq_price
+                        // carry over from the last poll. The lock is held
+                        // exclusively by tokio tasks (WS handler + REST
+                        // poller) — never by the crank loop — so it's not
+                        // on the strategy hot path.
                         let mut cache = self.position_cache.lock().unwrap();
-                        let cached = cache.get(&book_key).cloned().unwrap_or_default();
+                        // Read the cached scalars by copy (Decimal is Copy)
+                        // instead of cloning the whole struct — keeps the
+                        // critical section to just the fields we need.
+                        let (cached_entry, cached_mark, cached_leverage, cached_liq) = cache
+                            .get(&book_key)
+                            .map(|p| (p.entry_price, p.mark_price, p.leverage, p.liquidation_price))
+                            .unwrap_or_default();
                         let merged = PerpPosition {
                             size: value,
-                            entry_price: cached.entry_price,
-                            mark_price: cached.mark_price,
-                            leverage: cached.leverage,
-                            liquidation_price: cached.liquidation_price,
-                            unrealized_pnl: if cached.mark_price.is_zero() {
+                            entry_price: cached_entry,
+                            mark_price: cached_mark,
+                            leverage: cached_leverage,
+                            liquidation_price: cached_liq,
+                            unrealized_pnl: if cached_mark.is_zero() {
                                 Decimal::ZERO
                             } else {
-                                value * (cached.mark_price - cached.entry_price)
+                                value * (cached_mark - cached_entry)
                             },
                         };
                         if merged.size.is_zero() {
                             cache.remove(&book_key);
                         } else {
+                            // One clone unavoidable: the action payload
+                            // takes ownership and the cache needs its own
+                            // copy for the next merge.
                             cache.insert(book_key.clone(), merged.clone());
                         }
                         drop(cache);
