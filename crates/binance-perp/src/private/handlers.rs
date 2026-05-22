@@ -59,18 +59,26 @@ pub fn handle_account_update(
             .get(&key)
             .map(|p| (p.mark_price, p.leverage, p.liquidation_price))
             .unwrap_or_default();
+        // When `cached_mark` is zero we haven't seen a REST snapshot yet
+        // (or the venue just opened the position). Without a basis for the
+        // slow-changing fields, emit zeros for all three consistently
+        // instead of mixing a zero mark with a stale leverage / liq.
+        // WS-authoritative fields (size, entry, uPnL) are still correct.
+        let have_rest_snapshot = !cached_mark.is_zero();
         let merged = PerpPosition {
             size: pos.position_amount,
             entry_price: pos.entry_price,
             mark_price: cached_mark,
-            // Without a fresh mark we can't sensibly report leverage either;
-            // the venue's WS frame doesn't carry it.
-            leverage: if cached_mark.is_zero() {
-                Decimal::ZERO
-            } else {
+            leverage: if have_rest_snapshot {
                 cached_leverage
+            } else {
+                Decimal::ZERO
             },
-            liquidation_price: cached_liq,
+            liquidation_price: if have_rest_snapshot {
+                cached_liq
+            } else {
+                Decimal::ZERO
+            },
             unrealized_pnl: pos.unrealized_pnl,
         };
         if merged.size.is_zero() {

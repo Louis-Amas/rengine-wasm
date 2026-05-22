@@ -146,16 +146,30 @@ impl HyperLiquidPrivateStreamer {
                             .get(&book_key)
                             .map(|p| (p.entry_price, p.mark_price, p.leverage, p.liquidation_price))
                             .unwrap_or_default();
+                        // Without a REST snapshot we have no basis for any of
+                        // mark/leverage/liq — emit zeros for all three
+                        // consistently instead of mixing fields with a zero
+                        // mark. WS-authoritative fields (size, entry from
+                        // cache, derived uPnL) remain meaningful.
+                        let have_rest_snapshot = !cached_mark.is_zero();
                         let merged = PerpPosition {
                             size: value,
                             entry_price: cached_entry,
                             mark_price: cached_mark,
-                            leverage: cached_leverage,
-                            liquidation_price: cached_liq,
-                            unrealized_pnl: if cached_mark.is_zero() {
-                                Decimal::ZERO
+                            leverage: if have_rest_snapshot {
+                                cached_leverage
                             } else {
+                                Decimal::ZERO
+                            },
+                            liquidation_price: if have_rest_snapshot {
+                                cached_liq
+                            } else {
+                                Decimal::ZERO
+                            },
+                            unrealized_pnl: if have_rest_snapshot {
                                 value * (cached_mark - cached_entry)
+                            } else {
+                                Decimal::ZERO
                             },
                         };
                         if merged.size.is_zero() {

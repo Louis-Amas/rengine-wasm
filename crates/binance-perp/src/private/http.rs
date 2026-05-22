@@ -368,8 +368,11 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
         // Cache rows the venue no longer reports get dropped.
         let actions = {
             let mut cache = self.position_cache.lock().unwrap();
-            let rest_keys: HashSet<BookKey> = rest_rows.iter().map(|(k, _)| k.clone()).collect();
+            // Borrowed keyset — `retain` only needs a peek, so this saves a
+            // per-row `BookKey` clone (each one is a malloc).
+            let rest_keys: HashSet<&BookKey> = rest_rows.iter().map(|(k, _)| k).collect();
             cache.retain(|k, _| rest_keys.contains(k));
+            drop(rest_keys);
 
             let mut actions = Vec::with_capacity(rest_rows.len());
             for (key, rest) in rest_rows {

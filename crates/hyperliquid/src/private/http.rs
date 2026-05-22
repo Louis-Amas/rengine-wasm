@@ -3,6 +3,7 @@ use alloy::primitives::Address;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::future::join_all;
 use rengine_interfaces::ExchangePrivateReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
@@ -313,24 +314,47 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
         // written and drop cache rows the venue no longer reports.
         let mut rest_rows: Vec<(BookKey, PerpPosition)> = Vec::new();
 
-        // `asset_positions` is keyed by the HIP-3 dex-prefixed coin name,
-        // so positions across dexes never collide. For each dex we also
-        // fetch the asset contexts so we can populate `mark_price` (which
-        // `AssetPosition` itself doesn't carry).
-        for dex in iter::once(None).chain(self.hip3_dexes.iter().map(|d| Some(d.as_str()))) {
-            let result = match self
+        // Each dex's clearinghouseState + asset-ctxs roundtrip is independent,
+        // so we parallelize over the dex list. With N HIP-3 dexes this turns
+        // 2N sequential awaits into 2N concurrent ones — roughly an N-fold
+        // tail-latency improvement when the venue has multiple dexes
+        // configured.
+        let dexes: Vec<Option<&str>> = iter::once(None)
+            .chain(self.hip3_dexes.iter().map(|d| Some(d.as_str())))
+            .collect();
+        let per_dex = join_all(dexes.iter().map(|dex| async move {
+            let dex = *dex;
+            let user_state = self
                 .client
                 .user_state_for_dex(self.account_address, dex)
-                .await
-            {
+                .await;
+            // `perp_meta_and_asset_ctxs` is only useful when there's at least
+            // one non-flat position to attach a mark to — short-circuit when
+            // the user has nothing open on this dex.
+            let needs_marks = user_state
+                .as_ref()
+                .ok()
+                .is_some_and(|s| s.asset_positions.iter().any(|p| !p.position.szi.is_zero()));
+            let asset_ctxs = if needs_marks {
+                self.client.perp_meta_and_asset_ctxs(dex).await.ok()
+            } else {
+                None
+            };
+            (dex.map(str::to_string), user_state, asset_ctxs)
+        }))
+        .await;
+
+        // `asset_positions` is keyed by the HIP-3 dex-prefixed coin name,
+        // so positions across dexes never collide.
+        for (dex, user_state, asset_ctxs) in per_dex {
+            let result = match user_state {
                 Ok(r) => r,
                 Err(err) => {
-                    warn!(?err, dex = ?dex, "clearinghouseState fetch failed (positions)");
+                    warn!(?err, ?dex, "clearinghouseState fetch failed (positions)");
                     continue;
                 }
             };
 
-            let asset_ctxs = self.client.perp_meta_and_asset_ctxs(dex).await.ok();
             let mark_by_coin: HashMap<String, Decimal> = asset_ctxs
                 .map(|ctxs| {
                     ctxs.0
@@ -403,11 +427,11 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
         // the same struct that's in the cache.
         let actions = {
             let mut cache = self.position_cache.lock().unwrap();
-            let rest_keys: HashSet<BookKey> = rest_rows.iter().map(|(k, _)| k.clone()).collect();
-
-            // Drop cache rows the venue no longer reports — those positions
-            // closed between polls.
+            // Use references — no per-row clone for the keyset; `retain`
+            // borrows the cache key, so this is enough.
+            let rest_keys: HashSet<&BookKey> = rest_rows.iter().map(|(k, _)| k).collect();
             cache.retain(|k, _| rest_keys.contains(k));
+            drop(rest_keys);
 
             let mut actions = Vec::with_capacity(rest_rows.len());
             for (key, rest) in rest_rows {
@@ -422,6 +446,11 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                     },
                     None => rest,
                 };
+                // One clone is unavoidable here: the cache needs lasting
+                // ownership for the next merge, and the action payload
+                // moves the value out. Clone the smaller one (merged) into
+                // the cache and let the key go through unchanged into the
+                // action.
                 cache.insert(key.clone(), merged.clone());
                 actions.push(Action::SetPerpPosition(key, merged));
             }
