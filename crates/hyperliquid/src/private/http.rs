@@ -11,7 +11,7 @@ use rengine_types::{
 };
 use rust_decimal::Decimal;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     iter,
     sync::{Arc, Mutex},
 };
@@ -299,13 +299,24 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             return Ok(());
         }
 
-        let mut actions: Vec<Action> = Vec::new();
-        let mut next_cache: HashMap<BookKey, PerpPosition> = HashMap::new();
+        // REST is authoritative only for the slow-changing fields the WS
+        // user-fill stream doesn't carry: `mark_price`, `liquidation_price`,
+        // `leverage`. WS is authoritative for `size`, `entry_price`,
+        // `unrealized_pnl`. Without this split, an in-flight REST request
+        // could race a WS fill — the venue's snapshot was taken before the
+        // fill, so applying it wholesale would clobber the post-fill size
+        // with a stale one (neither venue exposes a sequence number to
+        // disambiguate).
+        //
+        // We collect what REST sees into `rest_rows` outside the lock, then
+        // under the lock we merge REST's slow fields onto whatever WS has
+        // written and drop cache rows the venue no longer reports.
+        let mut rest_rows: Vec<(BookKey, PerpPosition)> = Vec::new();
 
         // `asset_positions` is keyed by the HIP-3 dex-prefixed coin name,
-        // so positions across dexes never collide. For each dex we also fetch
-        // the asset contexts in parallel so we can populate `mark_price`
-        // (which `AssetPosition` itself doesn't carry).
+        // so positions across dexes never collide. For each dex we also
+        // fetch the asset contexts so we can populate `mark_price` (which
+        // `AssetPosition` itself doesn't carry).
         for dex in iter::once(None).chain(self.hip3_dexes.iter().map(|d| Some(d.as_str()))) {
             let result = match self
                 .client
@@ -319,9 +330,6 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                 }
             };
 
-            // Mark prices come from the dex's asset contexts. Best-effort —
-            // if this fails the positions still go out, just with
-            // mark_price=0 for whatever wasn't already cached.
             let asset_ctxs = self.client.perp_meta_and_asset_ctxs(dex).await.ok();
             let mark_by_coin: HashMap<String, Decimal> = asset_ctxs
                 .map(|ctxs| {
@@ -343,12 +351,11 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
 
                 let size = pos.position.szi;
 
-                // For an open position, the venue must publish entry,
-                // liquidation, and a mark. Anything else is a venue contract
-                // violation — refuse to fabricate zeros into strategy state.
-                // We skip the row (don't emit + don't pollute the cache);
-                // the next REST poll will retry. Size==0 rows with missing
-                // fields are expected (flat slots) and silently ignored.
+                // For an open position the venue must publish entry,
+                // liquidation, and a mark. Skip on missing fields so we
+                // don't pollute the cache with zeros; the next poll retries.
+                // Size==0 with missing fields are flat slots and silently
+                // ignored.
                 let Some(entry_price) = pos.position.entry_px else {
                     if !size.is_zero() {
                         warn!(%coin, "skipping position update: missing entry_px");
@@ -371,24 +378,55 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                     continue;
                 };
 
-                let perp_position = PerpPosition {
-                    size,
-                    entry_price,
-                    mark_price,
-                    leverage: pos.position.leverage.value,
-                    liquidation_price,
-                    unrealized_pnl: pos.position.unrealized_pnl,
-                };
-                next_cache.insert(key.clone(), perp_position.clone());
-                actions.push(Action::SetPerpPosition(key, perp_position));
+                rest_rows.push((
+                    key,
+                    PerpPosition {
+                        size,
+                        entry_price,
+                        mark_price,
+                        leverage: pos.position.leverage.value,
+                        liquidation_price,
+                        unrealized_pnl: pos.position.unrealized_pnl,
+                    },
+                ));
             }
         }
 
-        // Full overwrite — REST is the authoritative snapshot.
-        {
+        // Merge REST's slow fields onto the cache. For each REST row:
+        //
+        // - If the cache already has the key (WS has been writing fills),
+        //   preserve WS's `size` / `entry_price` / `unrealized_pnl`; refresh
+        //   `mark_price` / `liquidation_price` / `leverage` from REST.
+        // - Otherwise, insert the REST row wholesale — first-time observation.
+        //
+        // The emitted action carries the post-merge value, so strategies see
+        // the same struct that's in the cache.
+        let actions = {
             let mut cache = self.position_cache.lock().unwrap();
-            *cache = next_cache;
-        }
+            let rest_keys: HashSet<BookKey> = rest_rows.iter().map(|(k, _)| k.clone()).collect();
+
+            // Drop cache rows the venue no longer reports — those positions
+            // closed between polls.
+            cache.retain(|k, _| rest_keys.contains(k));
+
+            let mut actions = Vec::with_capacity(rest_rows.len());
+            for (key, rest) in rest_rows {
+                let merged = match cache.get(&key) {
+                    Some(ws) => PerpPosition {
+                        size: ws.size,
+                        entry_price: ws.entry_price,
+                        unrealized_pnl: ws.unrealized_pnl,
+                        mark_price: rest.mark_price,
+                        liquidation_price: rest.liquidation_price,
+                        leverage: rest.leverage,
+                    },
+                    None => rest,
+                };
+                cache.insert(key.clone(), merged.clone());
+                actions.push(Action::SetPerpPosition(key, merged));
+            }
+            actions
+        };
 
         send_changes(&self.changes_tx, actions);
 
