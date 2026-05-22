@@ -13,6 +13,7 @@ import { AdminPanel } from "@/components/AdminPanel";
 import { marketToString, type Market } from "@/lib/types";
 import { resolveWsUrl, useMockWs } from "@/lib/useMockWs";
 import { useAccounts } from "@/lib/useAccounts";
+import { useMarkets } from "@/lib/useMarkets";
 
 // Intentionally NOT the mock's internal DEFAULT_ACCOUNT ("mock_exchange_default_account").
 // That reserved ID seeds the book on startup and has its trade/position events
@@ -31,9 +32,12 @@ function resolveHttpUrl(): string {
 }
 
 export default function Page() {
+  // Lowercase to match how the mock seeds markets (e.g. `btc/usdc-perp`).
+  // The mock matches market strings exactly — uppercase here would mean the
+  // initial WS subscription targets a market the engine doesn't have.
   const [market, setMarket] = useState<Market>({
-    base: "BTC",
-    quote: "USDC",
+    base: "btc",
+    quote: "usdc",
     market_type: "perp",
   });
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
@@ -43,6 +47,7 @@ export default function Page() {
   const coin = useMemo(() => marketToString(market), [market]);
 
   const accounts = useAccounts(accountsRefreshKey);
+  const markets = useMarkets();
   const ws = useMockWs({ coin, accountId: account });
 
   // Display URLs in the header — resolved client-side so they reflect the
@@ -69,10 +74,13 @@ export default function Page() {
     if (account === "mock_exchange_default_account") return;
     autoSeeded.current = true;
 
+    // Lowercase to match the mock's canonical currency casing — uppercase
+    // here would create separate balance buckets the seeded books can't
+    // settle against.
     const seed: Array<[string, string]> = [
-      ["USDC", "1000000"],
-      ["BTC", "10"],
-      ["ETH", "100"],
+      ["usdc", "1000000"],
+      ["btc", "10"],
+      ["eth", "100"],
     ];
     Promise.all(
       seed.map(([currency, amount]) =>
@@ -102,6 +110,7 @@ export default function Page() {
         value={market}
         account={account}
         accounts={accounts}
+        markets={markets}
         onMarketChange={setMarket}
         onAccountChange={setAccount}
       />

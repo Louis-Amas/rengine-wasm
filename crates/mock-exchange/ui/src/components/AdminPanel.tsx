@@ -10,13 +10,13 @@ interface Props {
 }
 
 const DEFAULT_SEED: Array<{ currency: string; amount: string }> = [
-  { currency: "USDC", amount: "1000000" },
-  { currency: "BTC", amount: "50" },
-  { currency: "ETH", amount: "500" },
+  { currency: "usdc", amount: "1000000" },
+  { currency: "btc", amount: "50" },
+  { currency: "eth", amount: "500" },
 ];
 
 export function AdminPanel({ account, market, onBalanceChanged }: Props) {
-  const [currency, setCurrency] = useState("USDC");
+  const [currency, setCurrency] = useState("usdc");
   const [amount, setAmount] = useState("100000");
   const [fundingRate, setFundingRate] = useState("0.0001");
   const [wsLatency, setWsLatency] = useState("0ms");
@@ -95,9 +95,9 @@ export function AdminPanel({ account, market, onBalanceChanged }: Props) {
           <div className="grid grid-cols-[1fr_1fr_auto] gap-2">
             <input
               aria-label="Currency"
-              className="field metric uppercase"
+              className="field metric"
               value={currency}
-              onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+              onChange={(e) => setCurrency(e.target.value)}
             />
             <input
               aria-label="Amount"
