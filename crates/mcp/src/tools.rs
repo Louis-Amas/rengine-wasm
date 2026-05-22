@@ -538,7 +538,10 @@ impl McpState {
         let entries: serde_json::Map<String, serde_json::Value> = state
             .positions
             .iter()
-            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+            .map(|(k, v)| {
+                let value = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+                (k.to_string(), value)
+            })
             .collect();
 
         Ok(json_text(serde_json::Value::Object(entries)))

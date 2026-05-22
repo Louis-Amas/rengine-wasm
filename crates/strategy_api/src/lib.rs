@@ -2,7 +2,7 @@ pub mod orderbook;
 
 use anyhow::Result;
 use rengine_types::{
-    Decimal, ExecutionRequest, MarketSpec, OrderBook, OrderInfo, PublicTrade, Side,
+    Decimal, ExecutionRequest, MarketSpec, OrderBook, OrderInfo, PerpPosition, PublicTrade, Side,
     StrategyConfiguration, TopBookUpdate, VenueBookKey,
 };
 use std::{collections::HashMap, fmt::Arguments};
@@ -53,10 +53,19 @@ pub fn get_open_orders(key: &str) -> Result<HashMap<String, OrderInfo>, String> 
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
-pub fn get_perp_position(key: &str) -> Result<Decimal, String> {
-    let value = bindings::perp_positions(key)?;
-
-    borsh::from_slice(&value).map_err(|err| err.to_string())
+/// Strategy-visible perp position for a `BookKey`. Returns
+/// `PerpPosition::default()` when the strategy has no open position on that
+/// book — i.e. an absent entry in `state.positions` is interpreted as "flat",
+/// not as an error. Strategies typically use
+/// `.unwrap_or_default().size` to get the signed open quantity.
+pub fn get_perp_position(key: &str) -> Result<PerpPosition, String> {
+    match bindings::perp_positions(key) {
+        Ok(value) => borsh::from_slice(&value).map_err(|err| err.to_string()),
+        // Missing-position errors are expected — the host emits one whenever
+        // the strategy has no open position on this key. Translate them into
+        // the default sentinel so call sites don't have to special-case.
+        Err(_) => Ok(PerpPosition::default()),
+    }
 }
 
 pub fn get_spot_exposure(key: &str) -> Result<Decimal, String> {

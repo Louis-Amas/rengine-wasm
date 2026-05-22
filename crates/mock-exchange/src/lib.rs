@@ -16,7 +16,7 @@ use crate::exchange::Exchange;
 use anyhow::Result;
 use http::HttpServer;
 use live_replay::{spawn_live_replay, LiveBookFeed, LiveBookSource};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{
         mpsc::{unbounded_channel, UnboundedSender},
@@ -27,6 +27,31 @@ use tokio::{
 use tracing::{error, info, warn};
 use types::{EventReceiver, ExchangeConfig, LatencyConfig};
 use ws::WsServer;
+
+/// Periodic task that drives [`Exchange::check_liquidations`]. Runs until the
+/// `JoinHandle` is aborted (which happens on `MockExchange::stop`). Logs and
+/// continues on sweep errors so a single bad tick doesn't stop the loop.
+async fn periodic_liquidation_task(
+    exchange: Arc<RwLock<Exchange>>,
+    interval: Duration,
+) -> Result<()> {
+    use tokio::time::{interval as tokio_interval, MissedTickBehavior};
+    let mut ticker = tokio_interval(interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // First tick fires immediately; skip it so the test harness has a beat
+    // to seed positions before we start checking.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let mut ex = exchange.write().await;
+        if !ex.is_initialized {
+            continue;
+        }
+        if let Err(err) = ex.check_liquidations() {
+            warn!(?err, "periodic liquidation sweep failed");
+        }
+    }
+}
 
 pub const DEFAULT_ACCOUNT: &str = "mock_exchange_default_account";
 
@@ -104,6 +129,15 @@ impl MockExchange {
 
         let exchange = Arc::new(RwLock::new(exchange));
 
+        let risk_overrides = config
+            .as_ref()
+            .map(|c| c.risk_overrides.clone())
+            .unwrap_or_default();
+        let liquidation_check_interval = config
+            .as_ref()
+            .map(|c| c.liquidation_check_interval)
+            .unwrap_or_else(|| Duration::from_millis(1000));
+
         // Pre-register every live-feed market in the engine's book
         // registry BEFORE the HTTP server starts serving `/markets`.
         // Otherwise downstream readers (e.g. rengine trader) race the
@@ -111,10 +145,20 @@ impl MockExchange {
         // mapping that's missing whatever market hadn't ticked yet.
         // Empty books are fine — subsequent snapshot events populate
         // them via the live-replay loop.
+        //
+        // Risk overrides from the config also flow in here — markets not
+        // listed inherit `MarketRisk::default()`. Doing this before the WS
+        // server starts keeps the risk gate consistent from tick zero.
         {
             let mut ex = exchange.write().await;
             for feed in &live_feeds {
-                ex.state.engine.register_market(feed.market.clone());
+                let risk = risk_overrides.get(&feed.market).cloned();
+                ex.state.engine.register_market(feed.market.clone(), risk);
+            }
+            for (market, risk) in &risk_overrides {
+                ex.state
+                    .engine
+                    .register_market(market.clone(), Some(risk.clone()));
             }
         }
 
@@ -130,6 +174,18 @@ impl MockExchange {
 
         mock.start(events_rx, http_port, ws_port, latency_config)
             .await;
+
+        // Periodic liquidation sweep — fires `check_liquidations` against
+        // the held `Exchange` lock every `liquidation_check_interval`. Skips
+        // ticks where the exchange hasn't finished booting (HTTP/WS servers
+        // aren't ready). Pinned here (not inside the WS server) so the sweep
+        // runs even on a venue with no traffic — required for the
+        // `periodic_sweep_liquidates_with_no_fills` test.
+        let liquidation_handle = tokio::spawn(periodic_liquidation_task(
+            exchange.clone(),
+            liquidation_check_interval,
+        ));
+        mock.handles.push(liquidation_handle);
 
         for feed in live_feeds {
             let handle = spawn_live_replay(exchange.clone(), feed);

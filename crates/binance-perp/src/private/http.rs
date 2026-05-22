@@ -9,16 +9,25 @@ use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
 use rengine_interfaces::ExchangePrivateReader;
 use rengine_types::{
     primitive::MarketType, Account, Action, BalanceKey, BookKey, Decimal, Instrument, Mapping,
-    OpenOrder, OrderInfo, Side, Symbol, TimeInForce, Trade,
+    OpenOrder, OrderInfo, PerpPosition, Side, Symbol, TimeInForce, Trade,
 };
 use rengine_utils::http::RequestExt;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fmt::{self, Debug},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
+
+/// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
+/// reader saw. Seeded by the REST sync on connect and refreshed by every
+/// subsequent REST poll. WS `ACCOUNT_UPDATE` frames merge their delta fields
+/// (size, entry, uPnL) onto the cached snapshot before being emitted, so
+/// strategies never observe partial fields.
+pub type PerpPositionCache = Arc<Mutex<HashMap<BookKey, PerpPosition>>>;
 
 #[derive(Clone)]
 pub struct BinancePerpPrivateReader {
@@ -29,6 +38,10 @@ pub struct BinancePerpPrivateReader {
     account: Account,
     changes_tx: mpsc::Sender<Vec<Action>>,
     mapping: Mapping,
+    /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
+    /// merged against the last full REST snapshot. Each subsequent REST poll
+    /// overwrites the entry; reconnect drops the entire map.
+    pub position_cache: PerpPositionCache,
 }
 
 impl BinancePerpPrivateReader {
@@ -61,6 +74,7 @@ impl BinancePerpPrivateReader {
             account,
             changes_tx,
             mapping,
+            position_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -279,6 +293,9 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
     async fn fetch_positions(&self) -> Result<()> {
         let positions = self.positions(None).await?;
         let mut actions = Vec::new();
+        // Track which keys came back with a position so we can drop stale
+        // cache entries for symbols that just went flat.
+        let mut seen = HashMap::new();
 
         for pos in positions {
             if pos.position_amt.is_zero() {
@@ -289,7 +306,39 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 account: self.account.clone(),
                 instrument,
             };
-            actions.push(Action::SetPerpPosition(book_key, pos.position_amt));
+
+            // Binance REST `positionRisk` already carries every field a
+            // strategy-visible `PerpPosition` needs. `leverage` isn't
+            // directly published — derive it from `notional / initial_margin`
+            // (the venue uses initial_margin as the equity proxy for the
+            // position itself). Fall back to 0 when initial_margin is 0
+            // to avoid div-by-zero.
+            let leverage = if pos.initial_margin.is_zero() {
+                Decimal::ZERO
+            } else {
+                pos.notional.abs() / pos.initial_margin
+            };
+            let perp_position = PerpPosition {
+                size: pos.position_amt,
+                entry_price: pos.entry_price,
+                mark_price: pos.mark_price,
+                leverage,
+                liquidation_price: pos.liquidation_price,
+                unrealized_pnl: pos.un_realized_profit,
+            };
+            seen.insert(book_key.clone(), perp_position.clone());
+            actions.push(Action::SetPerpPosition(book_key, perp_position));
+        }
+
+        // Full overwrite: REST is the authoritative snapshot. Symbols that
+        // were in the cache last poll but absent this time are no longer
+        // open positions; the engine already deletes the state entry on
+        // size=0, so we don't need to emit anything for them, but we must
+        // drop the cache row so the next WS merge doesn't pick up a stale
+        // mark_price for a closed position.
+        {
+            let mut cache = self.position_cache.lock().unwrap();
+            *cache = seen;
         }
 
         if !actions.is_empty() {

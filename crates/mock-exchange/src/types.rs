@@ -218,12 +218,22 @@ pub struct Position {
 }
 
 impl Position {
-    pub fn new(market: Market) -> Self {
+    /// Backwards-compatible constructor — uses the default `mm_rate`. Prefer
+    /// [`Position::with_mm_rate`] from the exchange layer so the rate comes
+    /// from the per-market [`MarketRisk`] config.
+    pub const fn new(market: Market) -> Self {
+        Self::with_mm_rate(market, dec!(0.02))
+    }
+
+    /// Construct a position with an explicit maintenance-margin rate. The
+    /// exchange uses this to thread `MarketRisk::mm_rate` through to fresh
+    /// positions when opened.
+    pub const fn with_mm_rate(market: Market, mm_rate: Decimal) -> Self {
         Self {
             market,
-            size: Default::default(),
-            entry_price: Default::default(),
-            mm_rate: dec!(0.02),
+            size: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+            mm_rate,
         }
     }
 
@@ -237,6 +247,7 @@ impl Position {
                 collateral: wallet_balance,
                 size: self.size,
                 entry_price: self.entry_price,
+                mark_price,
             };
         }
 
@@ -265,6 +276,7 @@ impl Position {
             collateral: wallet_balance,
             size: self.size,
             entry_price: self.entry_price,
+            mark_price,
         }
     }
 }
@@ -278,6 +290,34 @@ pub struct PositionMetrics {
     pub leverage: Decimal,
     pub liquidation_price: Decimal,
     pub upnl: Decimal,
+    /// Mid price used by [`Position::metrics`] when this metric was produced.
+    /// Carried so downstream consumers (adapter, UI) don't have to look up
+    /// the book again to render the position view.
+    pub mark_price: Decimal,
+}
+
+/// Per-market risk parameters. Stored on the matching engine alongside the
+/// book registry so both `pre_trade_check` and `apply_perp_trade_to_account`
+/// can look up the maintenance-margin rate / max-leverage cap for the market
+/// without going through `ExchangeConfig` each time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarketRisk {
+    /// Maintenance margin rate. Cloned onto every new `Position` for the
+    /// market — pre-existing positions keep whatever rate they were
+    /// initialized with.
+    pub mm_rate: Decimal,
+    /// Hard cap on `notional / equity` for new perp orders submitted by
+    /// non-`DEFAULT_ACCOUNT` accounts. Liquidation sweeps bypass this.
+    pub max_leverage: Decimal,
+}
+
+impl Default for MarketRisk {
+    fn default() -> Self {
+        Self {
+            mm_rate: dec!(0.02),
+            max_leverage: dec!(20),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -376,6 +416,16 @@ pub enum ExchangeEvent {
     Balances(String, Vec<Balance>),
     Positions(String, PositionMetrics),
     FundingRate(Market, Decimal),
+    /// Emitted after the periodic / post-fill liquidation sweep force-closes
+    /// a position. Carries the pre-liquidation signed size and the mid the
+    /// sweep used as the mark price; the matching `Trades` / `Positions`
+    /// events fire alongside this from the underlying synthetic close.
+    Liquidation {
+        account: String,
+        market: Market,
+        size: Decimal,
+        mark_price: Decimal,
+    },
 }
 
 pub type EventReceiver = mpsc::UnboundedReceiver<ExchangeEvent>;
@@ -425,11 +475,40 @@ pub enum OrderAction {
     CancelAll(CancelAll),
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ExchangeConfig {
     #[serde(default)]
     pub markets: HashMap<Market, BookData>,
     pub persistence_path: Option<String>,
+    /// Per-market risk overrides. Markets not listed inherit
+    /// [`MarketRisk::default()`]. Picked up at boot when the live-replay
+    /// markets are pre-registered; subsequent runtime overrides go through
+    /// `MatchingEngine::register_market`.
+    #[serde(default)]
+    pub risk_overrides: HashMap<Market, MarketRisk>,
+    /// How often the periodic liquidation sweep runs. Defaults to 1s.
+    /// `#[serde(default)]` here keeps existing TOML configs (which don't
+    /// know about this field) working.
+    #[serde(
+        default = "default_liquidation_check_interval",
+        with = "duration_serde"
+    )]
+    pub liquidation_check_interval: Duration,
+}
+
+const fn default_liquidation_check_interval() -> Duration {
+    Duration::from_millis(1000)
+}
+
+impl Default for ExchangeConfig {
+    fn default() -> Self {
+        Self {
+            markets: HashMap::new(),
+            persistence_path: None,
+            risk_overrides: HashMap::new(),
+            liquidation_check_interval: default_liquidation_check_interval(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]

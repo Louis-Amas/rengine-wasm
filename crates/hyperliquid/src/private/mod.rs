@@ -4,13 +4,20 @@ pub(crate) mod ws;
 use crate::{
     assets::HyperliquidAssetIndex,
     hyperliquid::HyperLiquidPrivateConfig,
-    private::{http::HyperLiquidPrivateReader, ws::HyperLiquidPrivateStreamer},
+    private::{
+        http::{HyperLiquidPrivateReader, PerpPositionCache},
+        ws::HyperLiquidPrivateStreamer,
+    },
     ws_hub::HyperliquidWsHub,
     HyperLiquidPerp,
 };
 use anyhow::Result;
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{Account, Mapping};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::task::JoinHandle;
 use tracing::info;
 
@@ -35,27 +42,39 @@ impl HyperLiquidPrivate {
 
         let ws_handle = ws_hub.register(trading_address, &hip3_dexes);
 
-        let streamer =
-            HyperLiquidPrivateStreamer::new(account.clone(), mappings.clone(), changes_tx.clone());
+        // Single cache shared between the WS streamer (merges deltas) and
+        // both `HyperLiquidPrivateReader` clones (the reconnect-loop reader
+        // and the one stored on `Self.http` used by polling). Without the
+        // shared cache, the WS reader would never see fresh REST snapshots.
+        let position_cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+
+        let streamer = HyperLiquidPrivateStreamer::new(
+            account.clone(),
+            mappings.clone(),
+            changes_tx.clone(),
+            position_cache.clone(),
+        );
 
         let handle_connection_handle =
             tokio::spawn(streamer.handle_connection(ws_handle.incoming_rx));
 
-        let reader = HyperLiquidPrivateReader::new(
+        let reader = HyperLiquidPrivateReader::new_with_cache(
             account.clone(),
             changes_tx.clone(),
             config.account_address,
             mappings.clone(),
             hip3_dexes.clone(),
+            position_cache.clone(),
         );
         let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(ws_handle.reconnect_rx));
 
-        let reader = HyperLiquidPrivateReader::new(
+        let reader = HyperLiquidPrivateReader::new_with_cache(
             account,
             changes_tx.clone(),
             config.account_address,
             mappings.clone(),
             hip3_dexes,
+            position_cache,
         );
 
         let exchange = HyperLiquidPerp::new(

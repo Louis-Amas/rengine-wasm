@@ -114,6 +114,9 @@ impl BinancePerpPrivate {
             Ok(())
         });
 
+        // Share the position merge cache between the WS message handler
+        // (consumes deltas) and the HTTP reader (full snapshots refresh it).
+        let position_cache = http.position_cache.clone();
         let handle_msgs = tokio::spawn(async move {
             let mut rx = incoming_msgs_rx;
             while let Some(msg) = rx.recv().await {
@@ -123,7 +126,12 @@ impl BinancePerpPrivate {
                             BinanceUserDataEvent::AccountUpdate {
                                 event_time,
                                 update_data,
-                            } => handle_account_update(event_time, update_data, account.clone()),
+                            } => handle_account_update(
+                                event_time,
+                                update_data,
+                                account.clone(),
+                                &position_cache,
+                            ),
                             BinanceUserDataEvent::OrderTradeUpdate { event_time, order } => {
                                 handle_order_trade_update(
                                     event_time,

@@ -7,12 +7,21 @@ use rengine_interfaces::ExchangePrivateReader;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, InstrumentDetails, Mapping, MarketType, OpenOrder,
-    OrderInfo, Symbol, TimeInForce, Trade,
+    OrderInfo, PerpPosition, Symbol, TimeInForce, Trade,
 };
 use rust_decimal::Decimal;
-use std::iter;
+use std::{
+    collections::HashMap,
+    iter,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::broadcast;
 use tracing::{error, warn};
+
+/// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
+/// reader observed. The WS user-fill stream only carries fresh size, so the
+/// streamer merges its delta onto the cached snapshot before emitting.
+pub(crate) type PerpPositionCache = Arc<Mutex<HashMap<BookKey, PerpPosition>>>;
 
 pub struct HyperLiquidPrivateReader {
     client: HttpClient,
@@ -23,15 +32,42 @@ pub struct HyperLiquidPrivateReader {
     /// HIP-3 builder-deployed dex names whose isolated clearinghouse/
     /// openOrders/userFills should be polled alongside the canonical dex.
     hip3_dexes: Vec<String>,
+    pub position_cache: PerpPositionCache,
 }
 
 impl HyperLiquidPrivateReader {
+    /// Convenience constructor that builds a fresh per-reader cache. Used by
+    /// tests; production code calls [`Self::new_with_cache`] so the WS
+    /// streamer and the polling reader share state.
+    #[cfg(test)]
     pub(crate) fn new(
         account: Account,
         changes_tx: ChangesTx,
         account_address: Address,
         instrument_mapping: Mapping,
         hip3_dexes: Vec<String>,
+    ) -> Self {
+        Self::new_with_cache(
+            account,
+            changes_tx,
+            account_address,
+            instrument_mapping,
+            hip3_dexes,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
+    /// Like [`Self::new`] but allows the caller to inject a pre-built cache —
+    /// used by [`crate::private::HyperLiquidPrivate`] so the WS streamer and
+    /// the two `HyperLiquidPrivateReader` clones it owns all see the same
+    /// merge state.
+    pub(crate) fn new_with_cache(
+        account: Account,
+        changes_tx: ChangesTx,
+        account_address: Address,
+        instrument_mapping: Mapping,
+        hip3_dexes: Vec<String>,
+        position_cache: PerpPositionCache,
     ) -> Self {
         Self {
             client: HttpClient::default(),
@@ -40,6 +76,7 @@ impl HyperLiquidPrivateReader {
             account_address,
             mapping: instrument_mapping,
             hip3_dexes,
+            position_cache,
         }
     }
 
@@ -263,9 +300,12 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
         }
 
         let mut actions: Vec<Action> = Vec::new();
+        let mut next_cache: HashMap<BookKey, PerpPosition> = HashMap::new();
 
         // `asset_positions` is keyed by the HIP-3 dex-prefixed coin name,
-        // so positions across dexes never collide.
+        // so positions across dexes never collide. For each dex we also fetch
+        // the asset contexts in parallel so we can populate `mark_price`
+        // (which `AssetPosition` itself doesn't carry).
         for dex in iter::once(None).chain(self.hip3_dexes.iter().map(|d| Some(d.as_str()))) {
             let result = match self
                 .client
@@ -279,13 +319,54 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                 }
             };
 
+            // Mark prices come from the dex's asset contexts. Best-effort —
+            // if this fails the positions still go out, just with
+            // mark_price=0 for whatever wasn't already cached.
+            let asset_ctxs = self.client.perp_meta_and_asset_ctxs(dex).await.ok();
+            let mark_by_coin: HashMap<String, Decimal> = asset_ctxs
+                .map(|ctxs| {
+                    ctxs.0
+                        .universe
+                        .iter()
+                        .zip(ctxs.1.iter())
+                        .map(|(u, ctx)| (u.name.to_string(), ctx.mark_px))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             for pos in result.asset_positions {
                 let key = BookKey {
                     account: self.account.clone(),
                     instrument: pos.position.coin.clone(),
                 };
-                actions.push(Action::SetPerpPosition(key, pos.position.szi));
+
+                let size = pos.position.szi;
+                let entry_price = pos.position.entry_px.unwrap_or_default();
+                let mark_price = mark_by_coin
+                    .get(pos.position.coin.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                let liquidation_price = pos.position.liquidation_px.unwrap_or_default();
+                let leverage = pos.position.leverage.value;
+                let unrealized_pnl = pos.position.unrealized_pnl;
+
+                let perp_position = PerpPosition {
+                    size,
+                    entry_price,
+                    mark_price,
+                    leverage,
+                    liquidation_price,
+                    unrealized_pnl,
+                };
+                next_cache.insert(key.clone(), perp_position.clone());
+                actions.push(Action::SetPerpPosition(key, perp_position));
             }
+        }
+
+        // Full overwrite — REST is the authoritative snapshot.
+        {
+            let mut cache = self.position_cache.lock().unwrap();
+            *cache = next_cache;
         }
 
         send_changes(&self.changes_tx, actions);

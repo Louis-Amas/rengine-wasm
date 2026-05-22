@@ -44,8 +44,8 @@ use rengine_types::{
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionRequest, ExecutionResult, Instrument, Mapping, MappingInner, MarketType, OpenOrder,
-    OrderBook, OrderbookResults, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate,
-    Venue, VenueBookKey,
+    OrderBook, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey,
+    TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -1259,13 +1259,13 @@ impl Engine {
         &self,
         state: &mut State,
         mut book_key: BookKey,
-        size: Decimal,
+        position: PerpPosition,
     ) -> Result<Record> {
         let instrument = self
             .mappings
             .map_instrument(&book_key.account.venue, &book_key.instrument)?;
         book_key.instrument = instrument.key();
-        info!(?size, "handle set perp position {book_key}");
+        info!(?position, "handle set perp position {book_key}");
 
         // FIXME: improve position mapping
         let position_record = Record::Position(PositionDb {
@@ -1274,16 +1274,23 @@ impl Engine {
             account_id: book_key.account.account_id.clone(),
             symbol: instrument.key(),
             position_type: "margin".to_string(),
-            side: if size.is_sign_positive() {
+            side: if position.size.is_sign_positive() {
                 "long".to_string()
             } else {
                 "short".to_string()
             },
-            size,
+            size: position.size,
         });
 
-        let entry = state.positions.entry(book_key).or_default();
-        *entry = size;
+        // Flat positions must not linger in state — strategies treat an absent
+        // entry as "no position" via the default sentinel returned by
+        // `get_perp_position`. Storing a zero-sized struct would leak as a
+        // ghost entry on `state.positions.iter()`.
+        if position.size.is_zero() {
+            state.positions.remove(&book_key);
+        } else {
+            state.positions.insert(book_key, position);
+        }
 
         Ok(position_record)
     }
@@ -1412,8 +1419,8 @@ impl Engine {
                         warn!("couldn't update open order {err:?}");
                     };
                 }
-                Action::SetPerpPosition(book_key, size) => {
-                    match self.handle_set_perp_positon(&mut state, book_key, size) {
+                Action::SetPerpPosition(book_key, position) => {
+                    match self.handle_set_perp_positon(&mut state, book_key, position) {
                         Ok(record) => records.push(record),
                         Err(err) => warn!("couldn't set perp position {err:?}"),
                     };

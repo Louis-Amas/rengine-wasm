@@ -5,6 +5,7 @@ use crate::{
     identifiers::{BalanceKey, BookKey, VenueBookKey},
     keys::{ExecutionLabel, IndicatorKey, StorageKey},
     order::{OpenOrder, OrderInfo},
+    position::PerpPosition,
     trade::Trade,
     PublicTrades,
 };
@@ -23,7 +24,7 @@ pub struct State {
     /// venue's configured `max_depth`.
     pub orderbooks: HashMap<VenueBookKey, OrderBook>,
     pub open_orders: HashMap<BookKey, HashMap<String, OrderInfo>>,
-    pub positions: HashMap<BookKey, Decimal>,
+    pub positions: HashMap<BookKey, PerpPosition>,
     pub spot_exposures: HashMap<BalanceKey, Decimal>,
     /// Market specifications for trading instruments, keyed by `VenueBookKey`
     pub market_specs: HashMap<VenueBookKey, MarketSpec>,
@@ -48,7 +49,7 @@ pub enum Action {
     SetOpenOrder(BookKey, String, OpenOrder),
     RemoveOpenOrder(BookKey, String),
     UpdateOpenOrder(BookKey, String, Decimal),
-    SetPerpPosition(BookKey, Decimal),
+    SetPerpPosition(BookKey, PerpPosition),
     SetTradeFlow(VenueBookKey, PublicTrades),
     RecordTrades(Vec<(BookKey, Trade)>),
     HandleExecutionResult(ExecutionResult),

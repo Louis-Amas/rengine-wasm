@@ -1,8 +1,10 @@
-use crate::{types::*, ws::Message};
+use crate::{private::http::PerpPositionCache, types::*, ws::Message};
 use anyhow::{bail, Result};
 use chrono::Utc;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{Account, Action, BookKey, Mapping, OpenOrder, OrderInfo, TimeInForce};
+use rengine_types::{
+    Account, Action, BookKey, Mapping, OpenOrder, OrderInfo, PerpPosition, TimeInForce,
+};
 use rust_decimal::Decimal;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -12,6 +14,10 @@ pub(crate) struct HyperLiquidPrivateStreamer {
     account: Account,
     instrument_mapping: Mapping,
     changes_tx: ChangesTx,
+    /// Shared cache populated by the REST sync; user-fill deltas are merged
+    /// onto these entries before being emitted so strategies never see a
+    /// partial `PerpPosition`.
+    position_cache: PerpPositionCache,
 }
 
 fn order_update_to_action(account: Account, order: OrderUpdate) -> Option<Action> {
@@ -51,11 +57,13 @@ impl HyperLiquidPrivateStreamer {
         account: Account,
         instrument_mapping: Mapping,
         changes_tx: ChangesTx,
+        position_cache: PerpPositionCache,
     ) -> Self {
         Self {
             account,
             instrument_mapping,
             changes_tx,
+            position_cache,
         }
     }
 
@@ -124,7 +132,30 @@ impl HyperLiquidPrivateStreamer {
 
                     if fill.dir.is_perp() {
                         let value = Self::position_value(fill)?;
-                        last_set = Some(Action::SetPerpPosition(book_key, value));
+                        // Merge against cached REST snapshot. Only `size` is
+                        // fresh; mark/leverage/liq_price/upnl carry over from
+                        // the last poll. Cache is dropped when size hits 0.
+                        let mut cache = self.position_cache.lock().unwrap();
+                        let cached = cache.get(&book_key).cloned().unwrap_or_default();
+                        let merged = PerpPosition {
+                            size: value,
+                            entry_price: cached.entry_price,
+                            mark_price: cached.mark_price,
+                            leverage: cached.leverage,
+                            liquidation_price: cached.liquidation_price,
+                            unrealized_pnl: if cached.mark_price.is_zero() {
+                                Decimal::ZERO
+                            } else {
+                                value * (cached.mark_price - cached.entry_price)
+                            },
+                        };
+                        if merged.size.is_zero() {
+                            cache.remove(&book_key);
+                        } else {
+                            cache.insert(book_key.clone(), merged.clone());
+                        }
+                        drop(cache);
+                        last_set = Some(Action::SetPerpPosition(book_key, merged));
                     }
                 }
 

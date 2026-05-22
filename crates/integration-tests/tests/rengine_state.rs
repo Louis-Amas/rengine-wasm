@@ -332,7 +332,7 @@ async fn engine_state_reflects_perp_position_from_adapter() -> Result<()> {
     let book_key = mock_eth_usdc_perp_book_key();
     harness
         .wait_for("perp position tracked", Duration::from_secs(2), |state| {
-            state.positions.get(&book_key).copied() == Some(dec!(5))
+            state.positions.get(&book_key).map(|p| p.size) == Some(dec!(5))
         })
         .await?;
 

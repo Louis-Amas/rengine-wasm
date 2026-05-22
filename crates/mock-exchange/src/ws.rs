@@ -160,7 +160,7 @@ impl WsServer {
                             account_id == crate::DEFAULT_ACCOUNT
                         }
                         ExchangeEvent::Book(_) => true,
-                        ExchangeEvent::FundingRate(..) => false,
+                        ExchangeEvent::FundingRate(..) | ExchangeEvent::Liquidation { .. } => false,
                     };
                     if !from_default_account {
                         debug!("forward event {event:?}");
@@ -183,6 +183,17 @@ impl WsServer {
                         }
                         ExchangeEvent::FundingRate(market, funding) => {
                             Self::handle_funding_event(&state, market, funding).await?;
+                        }
+                        // No WS-visible channel for liquidations today — the
+                        // matching `Trades` / `Positions` events from the
+                        // synthetic close already reach subscribers, so we
+                        // log + drop the standalone event. Strategies that
+                        // need to react read the size-0 position update.
+                        ExchangeEvent::Liquidation { account, market, size, mark_price } => {
+                            tracing::info!(
+                                %account, %market, %size, %mark_price,
+                                "liquidation forced close",
+                            );
                         }
                     }
                 }

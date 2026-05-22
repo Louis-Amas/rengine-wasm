@@ -1,21 +1,30 @@
-use crate::private::types::{
-    AccountUpdateData, BinanceExecutionType, BinanceOrderStatus, OrderTradeUpdateData,
+use crate::private::{
+    http::PerpPositionCache,
+    types::{AccountUpdateData, BinanceExecutionType, BinanceOrderStatus, OrderTradeUpdateData},
 };
 use chrono::{DateTime, TimeZone, Utc};
 use rengine_types::{
     identifiers::{Account, BalanceKey, BookKey},
     order::{OpenOrder, OrderInfo},
+    position::PerpPosition,
     primitive::{MarketType, Timestamp},
     state::Action,
     trade::Trade,
-    Instrument, Mapping, Symbol,
+    Decimal, Instrument, Mapping, Symbol,
 };
 
-/// Handle account update events (balance and position updates)
+/// Handle account update events (balance and position updates).
+///
+/// `position_cache` is the per-reader merge buffer (see
+/// [`crate::private::http::PerpPositionCache`]). The WS frame only carries
+/// `size` / `entry_price` / `unrealized_pnl`, so we read the cached entry
+/// (seeded by the last REST sync), overlay the fresh fields, and emit the
+/// merged `PerpPosition`. Strategies never see partial fields.
 pub fn handle_account_update(
     _event_time: DateTime<Utc>,
     update_data: AccountUpdateData,
     account: Account,
+    position_cache: &PerpPositionCache,
 ) -> Vec<Action> {
     let mut actions = vec![];
 
@@ -35,7 +44,33 @@ pub fn handle_account_update(
             account: account.clone(),
             instrument: exchange_symbol,
         };
-        actions.push(Action::SetPerpPosition(key, pos.position_amount));
+
+        // Merge the WS delta against the cached REST snapshot. The cache
+        // entry carries the last `mark_price` / `liquidation_price` /
+        // `leverage` we saw — between REST polls those stay frozen, which
+        // is documented on `PerpPosition`. If size moves to zero, the
+        // engine deletes the state entry.
+        let mut cache = position_cache.lock().unwrap();
+        let cached = cache.get(&key).cloned().unwrap_or_default();
+        let merged = PerpPosition {
+            size: pos.position_amount,
+            entry_price: pos.entry_price,
+            mark_price: cached.mark_price,
+            leverage: if cached.mark_price.is_zero() {
+                Decimal::ZERO
+            } else {
+                cached.leverage
+            },
+            liquidation_price: cached.liquidation_price,
+            unrealized_pnl: pos.unrealized_pnl,
+        };
+        if merged.size.is_zero() {
+            cache.remove(&key);
+        } else {
+            cache.insert(key.clone(), merged.clone());
+        }
+        drop(cache);
+        actions.push(Action::SetPerpPosition(key, merged));
     }
 
     actions
@@ -122,4 +157,120 @@ pub fn handle_order_trade_update(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::private::types::{BinanceMarginType, BinancePosition, BinancePositionSide};
+    use chrono::TimeZone;
+    use rengine_types::{primitive::MarketType as RengineMarketType, AccountId, Venue};
+    use rust_decimal_macros::dec;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    fn account() -> Account {
+        Account {
+            venue: Venue::from("binance"),
+            market_type: RengineMarketType::Perp,
+            account_id: AccountId::from("bot"),
+        }
+    }
+
+    fn ws_position(
+        symbol: &str,
+        amount: Decimal,
+        entry: Decimal,
+        upnl: Decimal,
+    ) -> BinancePosition {
+        BinancePosition {
+            symbol: symbol.into(),
+            position_amount: amount,
+            entry_price: entry,
+            unrealized_pnl: upnl,
+            margin_type: BinanceMarginType::Cross,
+            isolated_wallet: Decimal::ZERO,
+            position_side: BinancePositionSide::Both,
+        }
+    }
+
+    /// `ACCOUNT_UPDATE` with a non-empty cache should emit a fully-populated
+    /// `PerpPosition` action that takes the WS deltas for `size` /
+    /// `entry_price` / `unrealized_pnl` and carries the rest from cache.
+    /// Strategies see the merged struct, never partial fields.
+    #[test]
+    fn account_update_merges_against_cache() {
+        let cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+        // Seed the cache as if a prior REST sync populated mark/liq.
+        let key = BookKey {
+            account: account(),
+            instrument: Instrument::from("ETHUSDT"),
+        };
+        cache.lock().unwrap().insert(
+            key,
+            PerpPosition {
+                size: dec!(0.5),
+                entry_price: dec!(2900),
+                mark_price: dec!(3000),
+                leverage: dec!(2),
+                liquidation_price: dec!(2500),
+                unrealized_pnl: dec!(50),
+            },
+        );
+
+        let update = AccountUpdateData {
+            balances: vec![],
+            positions: vec![ws_position("ETHUSDT", dec!(1), dec!(3001), dec!(-1))],
+        };
+        let now = chrono::Utc.timestamp_millis_opt(0).single().unwrap();
+        let actions = handle_account_update(now, update, account(), &cache);
+        let position = match actions.into_iter().next().unwrap() {
+            Action::SetPerpPosition(_, p) => p,
+            other => panic!("expected SetPerpPosition, got {other:?}"),
+        };
+        // Fresh fields override:
+        assert_eq!(position.size, dec!(1));
+        assert_eq!(position.entry_price, dec!(3001));
+        assert_eq!(position.unrealized_pnl, dec!(-1));
+        // Cached fields preserved:
+        assert_eq!(position.mark_price, dec!(3000));
+        assert_eq!(position.liquidation_price, dec!(2500));
+    }
+
+    /// Going to size 0 should drop the cache entry so the next REST sync
+    /// starts from a clean slate.
+    #[test]
+    fn account_update_clears_cache_on_flat() {
+        let cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+        let key = BookKey {
+            account: account(),
+            instrument: Instrument::from("ETHUSDT"),
+        };
+        cache.lock().unwrap().insert(
+            key,
+            PerpPosition {
+                size: dec!(1),
+                entry_price: dec!(3000),
+                mark_price: dec!(3000),
+                leverage: dec!(5),
+                liquidation_price: dec!(2500),
+                unrealized_pnl: dec!(0),
+            },
+        );
+
+        let update = AccountUpdateData {
+            balances: vec![],
+            positions: vec![ws_position(
+                "ETHUSDT",
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::ZERO,
+            )],
+        };
+        let now = chrono::Utc.timestamp_millis_opt(0).single().unwrap();
+        let _ = handle_account_update(now, update, account(), &cache);
+        assert!(cache.lock().unwrap().is_empty());
+    }
 }
