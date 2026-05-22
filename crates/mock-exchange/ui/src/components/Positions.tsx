@@ -44,6 +44,7 @@ export function Positions({ positions }: { positions: PositionMetrics[] }) {
                   </div>
                   <Field label="Size" value={fmtNum(size, 6)} emphasize={size !== 0} />
                   <Field label="Entry" value={fmtNum(p.entry_price)} />
+                  <Field label="Mark" value={fmtNum(p.mark_price)} />
                   <Field label="Leverage" value={`${fmtNum(p.leverage, 2)}×`} />
                   <Field label="Liq." value={fmtNum(p.liquidation_price)} />
                 </div>

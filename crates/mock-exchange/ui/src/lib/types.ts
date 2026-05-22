@@ -89,6 +89,7 @@ export interface PositionMetrics {
   market: string;
   size: DecimalString;
   entry_price: DecimalString;
+  mark_price: DecimalString;
   collateral: DecimalString;
   leverage: DecimalString;
   liquidation_price: DecimalString;

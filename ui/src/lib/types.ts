@@ -60,13 +60,22 @@ export interface BalanceKeyParts {
   symbol: string;
 }
 
+export interface PerpPosition {
+  size: DecimalString;
+  entry_price: DecimalString;
+  mark_price: DecimalString;
+  leverage: DecimalString;
+  liquidation_price: DecimalString;
+  unrealized_pnl: DecimalString;
+}
+
 export interface RengineState {
   indicators?: Record<string, DecimalString>;
   balances?: Record<string, DecimalString>;
   book?: Record<string, TopBookUpdate>;
   orderbooks?: Record<string, OrderBook>;
   open_orders?: Record<string, Record<string, OrderInfo>>;
-  positions?: Record<string, DecimalString>;
+  positions?: Record<string, PerpPosition>;
   spot_exposures?: Record<string, DecimalString>;
   market_specs?: Record<string, unknown>;
   storage?: Record<string, unknown>;
