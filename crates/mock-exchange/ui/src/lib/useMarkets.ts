@@ -1,14 +1,18 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { Market } from "./types";
+import { parseMarket, type Market } from "./types";
 
 const POLL_MS = 5000;
 
 /// Polls `/api/proxy/markets` and returns the markets the mock currently
 /// knows about (seeded books + any registered via live replication).
-/// Markets only appear after the first book seed, so we re-poll periodically
-/// to pick up dynamically-registered ones.
+///
+/// The mock's `Market` has a custom `Serialize` impl that emits the value
+/// as the plain string `"base/quote-type"` (see
+/// `crates/mock-exchange/src/types.rs`), so the endpoint returns a
+/// `string[]` rather than an array of structured objects. We parse each
+/// string back into a `Market` here so callers can keep the typed shape.
 export function useMarkets(): Market[] {
   const [markets, setMarkets] = useState<Market[]>([]);
 
@@ -19,8 +23,11 @@ export function useMarkets(): Market[] {
       try {
         const r = await fetch("/api/proxy/markets", { cache: "no-store" });
         if (!r.ok) return;
-        const body = (await r.json()) as Market[];
-        if (!cancelled) setMarkets(body);
+        const body = (await r.json()) as string[];
+        const parsed = body
+          .map(parseMarket)
+          .filter((m): m is Market => m !== null);
+        if (!cancelled) setMarkets(parsed);
       } catch {
         // Silent — the connection bar surfaces upstream failures.
       }
