@@ -194,10 +194,8 @@ impl EvmExecutor {
         // estimation — useful for chained txs (approve → supply in one
         // batch) where estimation runs before the prior tx has mined and
         // would otherwise revert on the dependent call.
-        let gas_limit = if !req.gas_limit.is_zero() {
+        let gas_limit = if req.gas_limit != 0 {
             req.gas_limit
-                .try_into()
-                .map_err(|e| anyhow!("gas_limit {} does not fit in u64: {e}", req.gas_limit))?
         } else {
             match self.provider.estimate_gas(tx_req.clone()).await {
                 Ok(gas) => gas,
@@ -462,7 +460,7 @@ mod tests {
             to: invalid_address,
             value: alloy::primitives::U256::ZERO,
             data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]), // likely to revert
-            gas_limit: alloy::primitives::U256::ZERO,
+            gas_limit: 0,
         };
         let encoded_req = req.abi_encode();
 
@@ -566,7 +564,7 @@ mod tests {
             to: token,
             value: alloy::primitives::U256::ZERO,
             data: Bytes::from(data),
-            gas_limit: alloy::primitives::U256::ZERO,
+            gas_limit: 0,
         };
         let encoded_req = req.abi_encode();
 

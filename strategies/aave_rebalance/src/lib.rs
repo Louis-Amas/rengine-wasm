@@ -380,7 +380,7 @@ fn build_evm_tx(to: Address, data: Vec<u8>) -> Vec<u8> {
         to,
         value: U256::ZERO,
         data: data.into(),
-        gas_limit: U256::from(GAS_LIMIT),
+        gas_limit: GAS_LIMIT,
     }
     .abi_encode()
 }

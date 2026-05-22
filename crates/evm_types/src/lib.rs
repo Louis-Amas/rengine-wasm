@@ -158,7 +158,7 @@ sol! {
         address to;
         uint256 value;
         bytes data;
-        uint256 gas_limit;
+        uint64 gas_limit;
     }
 }
 

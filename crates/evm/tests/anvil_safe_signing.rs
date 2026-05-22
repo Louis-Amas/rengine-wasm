@@ -172,7 +172,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         to: token,
         value: U256::ZERO,
         data: Bytes::from(approve_call.abi_encode()),
-        gas_limit: U256::ZERO,
+        gas_limit: 0,
     };
 
     let label = "safe-approve";
