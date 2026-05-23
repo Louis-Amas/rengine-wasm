@@ -1,0 +1,125 @@
+HIP-4 mainnet trading — what's still missing
+=============================================
+
+This document tracks what's left before HIP-4 outcome markets can be traded
+live on Hyperliquid mainnet through the rengine engine. The base integration
+(branch `feat/hyperliquid-hip4-outcomes`) covers asset-id encoding, the
+`outcomeMeta` endpoint, runtime enable/disable, and a validated signing path.
+Everything below is on top of that.
+
+Ordering: blockers first, defensive next, nice-to-have last.
+
+
+BLOCKERS — will silently break trading if shipped as-is
+--------------------------------------------------------
+
+1. Private WS demux for `MarketType::Prediction`
+   File: crates/hyperliquid/src/private/ws.rs:62-83
+   Issue: `handle_order_updates` filters fills by
+       `details.market_type == self.account.market_type`.
+   Today only `Perp` and `Spot` streamers are wired. An outcome fill will
+   match neither and be silently dropped — the engine will not see it.
+   Fix:
+   - Add a `MarketType::Prediction` arm in whatever spawns private streamers
+     (look for callers of `HyperLiquidPrivateStreamer::new`), or generalise
+     the filter so one streamer can carry multiple market types.
+   - Verify the fill path emits the right `Action` (likely
+     `RecordTokenBalance` for the side token, not `SetPerpPosition`).
+   - The existing `Direction::is_perp()` check in private/ws.rs:125 already
+     correctly skips `SetPerpPosition` for outcomes — that part is fine.
+
+2. Runtime book subscription when `enable_outcome` is called
+   File: crates/hyperliquid/src/public/ws.rs (and the streamer that owns it)
+   Issue: the public streamer builds its `Subscription::L2Book` set from the
+   instrument mapping. `Mapping::extend` swaps the ArcSwap atomically, but
+   the streamer needs to *act on* the new entries — i.e. send a fresh
+   `subscribe` frame to the WS hub for the new `#<encoding>` coin string.
+   Confirm whether the streamer re-reads the mapping on every loop tick or
+   only at startup. If startup-only, enabling an outcome at runtime gives
+   you the asset id but no L2 feed.
+   Fix:
+   - Either watch the mapping for changes and emit `subscribe` frames, or
+     expose a `subscribe_instrument(coin)` method on the WS hub that
+     `enable_outcome` callers can invoke after `Mapping::extend`.
+
+3. USDH token alias on the venue
+   File: crates/hyperliquid/src/outcomes.rs (in `register_outcome`)
+   Issue: `register_outcome` writes `quote: Symbol::from("usdh")` into
+   `InstrumentDetails` but does not add a `USDH -> usdh` entry in the
+   venue's `token_mapping`. Balance frames coming back as `"USDH"` won't
+   decode in `Mapping::map_symbol`.
+   Fix: in `register_outcome`, also insert
+       added_tokens.insert(Symbol::from("USDH"), Symbol::from("usdh"));
+       added_tokens.insert(Symbol::from("usdh"), Symbol::from("usdh"));
+   so the existing token map covers the canonical quote.
+
+
+DEFENSIVE — won't break, but worth adding before live mainnet trading
+----------------------------------------------------------------------
+
+4. HIP-4 order validation in `OrderRequest::from_order_info`
+   File: crates/hyperliquid/src/execution.rs:97-122
+   Issue: Hyperliquid requires HIP-4 prices in [0.001, 0.999] and integer
+   sizes. A mis-rounded strategy order gets signed, sent, and rejected
+   mid-flight — wasted nonce and a confusing error message.
+   Fix: branch on the resolved instrument's `MarketType::Prediction` and
+   bail with a clear error when:
+     - `order.price < dec!(0.001)` or `order.price > dec!(0.999)`
+     - `order.size.fract() != Decimal::ZERO`
+   The instrument's market type is reachable through `instrument_mapping`
+   (already a field on `HyperLiquidPerp`).
+
+5. `MarketSpec` for outcomes
+   File: crates/hyperliquid/src/http.rs (add `all_outcome_market_specs`)
+   Issue: outcomes never get a `MarketSpec`. The hot path (`OrderRequest`
+   serialize) doesn't need one — but if your risk layer / size rounder /
+   `fetch_market_specs()` consumer does, outcomes silently fall through.
+   Fix: add a `market_spec_from_outcome(entry, side_idx)` builder that
+   returns a `MarketSpec` with `price_decimals = 3`, `size_decimals = 0`,
+   `price_increment = 0.001`, `size_increment = 1`, `min_notional = None`,
+   `market_type = Prediction`, then wire it into the
+   `PublicExchangeReader::fetch_market_specs` implementation for enabled
+   outcomes.
+
+
+NICE TO HAVE — deferrable
+--------------------------
+
+6. Settlement event handling
+   When a market settles, holders' Yes/No side-token balance drops to 0
+   and they receive USDH (or 0 USDH and the side-token stays). The
+   existing balance poll will catch it eventually; an explicit
+   `userEvents` handler for the settlement message gives immediate
+   visibility (useful for PnL accounting / strategy callbacks).
+
+7. Live mainnet smoke test
+   Same recipe as `place_and_cancel_outcome_order_against_testnet` in
+   crates/hyperliquid/src/outcomes.rs:
+     - swap `HttpClient::testnet()` -> `HttpClient::mainnet()`
+     - swap `sign_l1_action_testnet` -> `sign_l1_action`
+   Use a tiny order (`size = 1`, `price = 0.001`) on a deeply
+   out-of-the-money side so it rests rather than fills. Cancel
+   immediately. Gate behind `HYPERLIQUID_MAINNET_LIVE=1` so it's never
+   accidentally part of a default `--ignored` sweep.
+
+8. Make `HyperLiquidPerp` aware of network
+   Today the executor is mainnet-only — it always calls `sign_l1_action`
+   (source "a"). To run a strategy on testnet end-to-end (not just the
+   research/L2 surface), thread an `is_mainnet: bool` (or
+   `network: Network`) into `HyperLiquidPerp::new` and call
+   `sign_l1_action_testnet` when false. Currently
+   `sign_l1_action_testnet` is `#[cfg(test)]` — promote it to
+   `pub(crate)` (or `pub`) when this lands.
+
+
+SANITY CHECKLIST BEFORE THE FIRST MAINNET ORDER
+------------------------------------------------
+
+[ ] (1) private streamer accepts MarketType::Prediction
+[ ] (2) enable_outcome triggers a live L2Book subscribe
+[ ] (3) usdh token alias in the venue token map
+[ ] (4) order-side validation rejects bad price/size pre-sign
+[ ] mainnet `outcomeMeta` returns the expected universe (sanity HTTP call)
+[ ] wallet holds USDH on mainnet (swap via @1338)
+[ ] mainnet smoke test (item 7) places + cancels a 1-USDH order
+[ ] settlement balance change shows up in `RecordTokenBalance` actions

@@ -1,3 +1,4 @@
+use crate::outcomes::OutcomeMetaResponse;
 use crate::types::{AssetPosition, HyperLiquidSide, Trade};
 use alloy::primitives::Address;
 use anyhow::{anyhow, Result};
@@ -348,6 +349,11 @@ pub(crate) enum InfoRequest {
     RecentTrades {
         coin: String,
     },
+    /// HIP-4 outcome-market metadata. Lists every active outcome question and
+    /// its sides; per the Hyperliquid asset-ids docs, side coins are addressed
+    /// as `#<encoding>` where `encoding = 10 * outcome + side` and the
+    /// matching asset id is `100_000_000 + encoding`.
+    OutcomeMeta,
 }
 
 impl InfoRequest {
@@ -356,19 +362,44 @@ impl InfoRequest {
     }
 }
 
-const URL: &str = "https://api.hyperliquid.xyz";
+pub const MAINNET_URL: &str = "https://api.hyperliquid.xyz";
+pub const TESTNET_URL: &str = "https://api.hyperliquid-testnet.xyz";
 
-#[derive(Default)]
-pub(crate) struct HttpClient {
+pub struct HttpClient {
     client: Client,
+    base_url: String,
+}
+
+impl Default for HttpClient {
+    fn default() -> Self {
+        Self::mainnet()
+    }
 }
 
 impl HttpClient {
+    /// Builds a client pointed at mainnet (`api.hyperliquid.xyz`).
+    pub fn mainnet() -> Self {
+        Self {
+            client: Client::default(),
+            base_url: MAINNET_URL.to_string(),
+        }
+    }
+
+    /// Builds a client pointed at the Hyperliquid testnet
+    /// (`api.hyperliquid-testnet.xyz`). Useful for exercising HIP-4 outcome
+    /// flows without risking real USDH.
+    pub fn testnet() -> Self {
+        Self {
+            client: Client::default(),
+            base_url: TESTNET_URL.to_string(),
+        }
+    }
+
     async fn send_info_request<T: for<'a> Deserialize<'a>>(
         &self,
         info_request: InfoRequest,
     ) -> Result<T> {
-        let url = format!("{URL}/info");
+        let url = format!("{}/info", self.base_url);
         let label = info_request.label();
         self.client
             .request(Method::POST, url)
@@ -388,7 +419,7 @@ impl HttpClient {
         &self,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = format!("{URL}/exchange");
+        let url = format!("{}/exchange", self.base_url);
         self.client
             .request(Method::POST, url)
             .json(payload)
@@ -518,6 +549,14 @@ impl HttpClient {
     pub(crate) async fn spot_meta(&self) -> Result<SpotMetaResponse> {
         let input = InfoRequest::SpotMeta;
         self.send_info_request(input).await
+    }
+
+    /// Fetch HIP-4 outcome-market metadata. Unlike `meta` / `spotMeta`, this
+    /// list churns daily as binary markets are auto-deployed and settled;
+    /// callers should treat it as a research/discovery surface, not a
+    /// startup-time universe.
+    pub(crate) async fn outcome_meta(&self) -> Result<OutcomeMetaResponse> {
+        self.send_info_request(InfoRequest::OutcomeMeta).await
     }
 
     /// Fetch spot market metadata with asset contexts (includes mark price, etc.)

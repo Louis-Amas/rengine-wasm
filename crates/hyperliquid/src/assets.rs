@@ -36,10 +36,26 @@ pub const fn hip3_asset_id(perp_dex_index: u32, index_in_meta: u32) -> u32 {
     HIP3_ID_OFFSET + perp_dex_index * HIP3_DEX_STRIDE + index_in_meta
 }
 
+/// Base id offset for HIP-4 outcome-market sides.
+///
+/// Per the Hyperliquid asset-ids doc, each outcome side encodes as
+/// `encoding = 10 * outcome + side`, and the asset id is
+/// `OUTCOME_ID_OFFSET + encoding`. The wire coin string is `#<encoding>`.
+pub const OUTCOME_ID_OFFSET: u32 = 100_000_000;
+pub const OUTCOME_SIDES_PER_MARKET: u32 = 10;
+
+/// Compute the on-chain asset id for one side of a HIP-4 outcome market.
+pub const fn outcome_asset_id(outcome: u32, side: u8) -> u32 {
+    OUTCOME_ID_OFFSET + outcome * OUTCOME_SIDES_PER_MARKET + side as u32
+}
+
 /// Name → asset id lookup. Cheap to clone — the inner table is `Arc`-shared.
 #[derive(Clone, Default, Debug)]
 pub struct HyperliquidAssetIndex {
     inner: Arc<RwLock<HashMap<Symbol, u32>>>,
+    /// Per-outcome alias bookkeeping so [`Self::remove_outcome_aliases`]
+    /// knows exactly which keys to drop without scanning the full table.
+    outcomes: Arc<RwLock<HashMap<u32, Vec<Symbol>>>>,
 }
 
 impl HyperliquidAssetIndex {
@@ -165,6 +181,40 @@ impl HyperliquidAssetIndex {
 
     pub(crate) fn inner_write(&self) -> RwLockWriteGuard<'_, HashMap<Symbol, u32>> {
         self.inner.write().expect("asset index lock poisoned")
+    }
+
+    /// Insert HIP-4 outcome aliases and remember them under `outcome_id` so a
+    /// later [`Self::remove_outcome_aliases`] can drop exactly the same keys.
+    /// Existing entries are not overwritten — same `or_insert` semantics as
+    /// the perp/spot path, so a HIP-4 alias never shadows a canonical ticker.
+    pub(crate) fn insert_outcome_aliases(&self, outcome_id: u32, aliases: &[(Symbol, u32)]) {
+        use std::collections::hash_map::Entry;
+        let mut table = self.inner.write().expect("asset index lock poisoned");
+        let mut outcomes = self.outcomes.write().expect("outcomes lock poisoned");
+        let bucket = outcomes.entry(outcome_id).or_default();
+        for (alias, id) in aliases {
+            // why: only record the symbol in our bookkeeping if we actually
+            // claimed it — otherwise a future disable could yank an alias
+            // that belongs to a canonical perp / spot market.
+            if let Entry::Vacant(slot) = table.entry(alias.clone()) {
+                slot.insert(*id);
+                bucket.push(alias.clone());
+            }
+        }
+    }
+
+    /// Remove every alias previously registered for `outcome_id`. The outcome
+    /// bookkeeping entry itself is also cleared so a subsequent enable starts
+    /// fresh. No-op if the outcome wasn't enabled.
+    pub fn remove_outcome_aliases(&self, outcome_id: u32) {
+        let mut outcomes = self.outcomes.write().expect("outcomes lock poisoned");
+        let Some(aliases) = outcomes.remove(&outcome_id) else {
+            return;
+        };
+        let mut table = self.inner.write().expect("asset index lock poisoned");
+        for alias in aliases {
+            table.remove(&alias);
+        }
     }
 }
 

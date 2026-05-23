@@ -193,7 +193,7 @@ pub(crate) enum Actions {
 }
 
 impl Actions {
-    fn hash(&self, timestamp: u64, _: Option<Address>) -> Result<B256> {
+    pub(crate) fn hash(&self, timestamp: u64, _: Option<Address>) -> Result<B256> {
         let mut bytes = rmp_serde::to_vec_named(self)?;
         bytes.extend(timestamp.to_be_bytes());
         bytes.push(0);
@@ -245,10 +245,27 @@ pub(crate) async fn sign_l1_action(
     wallet: &PrivateKeySigner,
     connection_id: B256,
 ) -> Result<Signature> {
-    let source = "a".to_string();
+    sign_l1_action_with_source(wallet, connection_id, "a").await
+}
 
+/// Testnet variant: same EIP-712 domain (`name=Exchange, chain_id=1337`),
+/// but the inner `Agent.source` is `"b"` instead of `"a"`. Recovery on the
+/// testnet validator only succeeds with this source.
+#[cfg(test)]
+pub(crate) async fn sign_l1_action_testnet(
+    wallet: &PrivateKeySigner,
+    connection_id: B256,
+) -> Result<Signature> {
+    sign_l1_action_with_source(wallet, connection_id, "b").await
+}
+
+async fn sign_l1_action_with_source(
+    wallet: &PrivateKeySigner,
+    connection_id: B256,
+    source: &str,
+) -> Result<Signature> {
     let payload = Agent {
-        source,
+        source: source.to_string(),
         connectionId: connection_id,
     };
 

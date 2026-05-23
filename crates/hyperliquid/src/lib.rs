@@ -1,11 +1,17 @@
-pub use assets::{HyperliquidAssetIndex, SPOT_ID_OFFSET};
+pub use assets::{HyperliquidAssetIndex, OUTCOME_ID_OFFSET, SPOT_ID_OFFSET};
 pub use execution::HyperLiquidPerp;
+pub use http::{HttpClient, MAINNET_URL, TESTNET_URL};
+pub use outcomes::{
+    disable_outcome, enable_outcome, list_outcomes, register_outcome, OutcomeEntry,
+    OutcomeMetaResponse, OutcomeSideSpec,
+};
 pub use ws_hub::HyperliquidWsHub;
 
 pub mod assets;
 pub(crate) mod execution;
 pub(crate) mod http;
 pub mod hyperliquid;
+pub mod outcomes;
 pub mod private;
 pub mod public;
 pub(crate) mod types;
