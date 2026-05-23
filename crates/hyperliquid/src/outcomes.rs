@@ -22,7 +22,7 @@
 
 use crate::assets::{outcome_asset_id, HyperliquidAssetIndex};
 use crate::http::HttpClient;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use rengine_types::{
     Instrument, InstrumentDetails, Mapping, MappingInner, MarketType, Symbol, Venue,
 };
@@ -100,20 +100,17 @@ pub fn register_outcome(
     entry: &OutcomeEntry,
 ) -> Result<Vec<Instrument>> {
     if entry.side_specs.is_empty() {
-        return Err(anyhow!(
-            "hip4 outcome {} has no sideSpecs",
-            entry.outcome
-        ));
+        bail!("hip4 outcome {} has no sideSpecs", entry.outcome);
     }
     if entry.side_specs.len() > 10 {
         // The `10 * outcome + side` encoding leaves room for only ten sides
         // per outcome; if the server ever ships an 11-side market we'd
         // collide with the next outcome's asset ids.
-        return Err(anyhow!(
+        bail!(
             "hip4 outcome {} has {} sides — encoding only supports up to 10",
             entry.outcome,
             entry.side_specs.len()
-        ));
+        );
     }
 
     let outcome_name_lower = entry.name.to_lowercase();
@@ -123,8 +120,8 @@ pub fn register_outcome(
     let mut keys: Vec<Instrument> = Vec::with_capacity(entry.side_specs.len());
 
     for (side_idx, side) in entry.side_specs.iter().enumerate() {
-        let side_u8 = u8::try_from(side_idx)
-            .map_err(|_| anyhow!("side index {side_idx} exceeds u8"))?;
+        let side_u8 =
+            u8::try_from(side_idx).map_err(|_| anyhow!("side index {side_idx} exceeds u8"))?;
         let id = outcome_asset_id(entry.outcome, side_u8);
         let encoding = 10u32 * entry.outcome + side_u8 as u32;
         let native_coin = format!("#{encoding}");
@@ -157,7 +154,10 @@ pub fn register_outcome(
             },
         );
 
-        added_tokens.insert(Symbol::from(side.name.as_str()), Symbol::from(side_lower.as_str()));
+        added_tokens.insert(
+            Symbol::from(side.name.as_str()),
+            Symbol::from(side_lower.as_str()),
+        );
         keys.push(key);
     }
 
