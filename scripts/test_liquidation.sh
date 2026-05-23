@@ -31,6 +31,21 @@ POSITION_SIZE="${POSITION_SIZE:-0.05}"
 command -v curl >/dev/null || { echo "need curl" >&2; exit 1; }
 command -v jq   >/dev/null || { echo "need jq"   >&2; exit 1; }
 
+# Wait up to ~5s for the mock to answer (handles the case where `docker
+# compose up -d` returned before the HTTP server bound).
+wait_for_mock() {
+  local i
+  for i in $(seq 1 25); do
+    if curl -fsS "$MOCK_HTTP/markets" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "mock-exchange at $MOCK_HTTP is unreachable" >&2
+  exit 1
+}
+wait_for_mock
+
 post() {
   # POST JSON to mock-exchange; suppress body but bail on HTTP errors so a
   # bad shape is surfaced immediately.
@@ -71,8 +86,9 @@ place_market() {
 }
 
 cancel_all() {
-  # $1 account
-  post "$(jq -nc --arg a "$1" '{ action: "cancelAll", data: { account: $a } }')" || true
+  # $1 account. The mock returns 404 when there are no orders to cancel —
+  # that's expected for first-run accounts, so swallow stderr too.
+  post "$(jq -nc --arg a "$1" '{ action: "cancelAll", data: { account: $a } }')" 2>/dev/null || true
 }
 
 set_balance() {
@@ -83,12 +99,14 @@ set_balance() {
 }
 
 show_position() {
-  curl -fsS "$TRADER_HTTP/state" | jq --arg acct "$ACCOUNT" '
+  # Scope to the target market so unrelated positions on the same account
+  # don't muddle the output.
+  curl -fsS "$TRADER_HTTP/state" | jq --arg acct "$ACCOUNT" --arg mkt "$MARKET" '
     .positions
     | to_entries
-    | map(select(.key | contains($acct)))
+    | map(select(.key | contains($acct) and contains($mkt)))
     | if length == 0 then
-        "FLAT — no open position on \($acct)"
+        "FLAT — no open \($mkt) position on \($acct)"
       else map({
         key,
         size:  .value.size,
@@ -111,11 +129,11 @@ cancel_all  "$ACCOUNT"
 cancel_all  "$MM"
 
 section "2. plant tight maker quotes around mid 65,000"
-place_limit "$MM" "Buy"  "64999" "1"
-place_limit "$MM" "Sell" "65001" "1"
+place_limit "$MM" "bid"  "64999" "1"
+place_limit "$MM" "ask" "65001" "1"
 
 section "3. open leveraged long: buy $POSITION_SIZE BTC at market"
-place_market "$ACCOUNT" "Buy" "$POSITION_SIZE"
+place_market "$ACCOUNT" "bid" "$POSITION_SIZE"
 sleep 0.6
 show_position
 
@@ -124,8 +142,8 @@ cancel_all "$MM"
 # A 10-BTC sell at 56,000 sweeps every remaining bid above that level and
 # rests the excess as the new best ask. Then a matching bid at 55,990
 # pins the mid at ~55,995 — far below any healthy long's liquidation price.
-place_limit "$MM" "Sell" "56000" "10"
-place_limit "$MM" "Buy"  "55990" "10"
+place_limit "$MM" "ask" "56000" "10"
+place_limit "$MM" "bid"  "55990" "10"
 
 section "5. wait 2s for the periodic liquidation sweep (interval = 1s)"
 sleep 2
