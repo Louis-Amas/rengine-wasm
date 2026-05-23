@@ -113,7 +113,13 @@ funding_indicator = "hyperliquid-funding-eth"
 
     let mut guard = state.write();
     guard.spot_exposures.insert(spot_exposure_key, dec!(0.0054));
-    guard.positions.insert(position_key, -dec!(0.0044));
+    guard.positions.insert(
+        position_key,
+        rengine_types::PerpPosition {
+            size: -dec!(0.0044),
+            ..Default::default()
+        },
+    );
     drop(guard);
 
     let result = runtime.execute(&strategy, None).unwrap();

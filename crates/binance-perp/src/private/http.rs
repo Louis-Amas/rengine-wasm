@@ -9,16 +9,25 @@ use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
 use rengine_interfaces::ExchangePrivateReader;
 use rengine_types::{
     primitive::MarketType, Account, Action, BalanceKey, BookKey, Decimal, Instrument, Mapping,
-    OpenOrder, OrderInfo, Side, Symbol, TimeInForce, Trade,
+    OpenOrder, OrderInfo, PerpPosition, Side, Symbol, TimeInForce, Trade,
 };
 use rengine_utils::http::RequestExt;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fmt::{self, Debug},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
+
+/// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
+/// reader saw. Seeded by the REST sync on connect and refreshed by every
+/// subsequent REST poll. WS `ACCOUNT_UPDATE` frames merge their delta fields
+/// (size, entry, uPnL) onto the cached snapshot before being emitted, so
+/// strategies never observe partial fields.
+pub type PerpPositionCache = Arc<Mutex<HashMap<BookKey, PerpPosition>>>;
 
 #[derive(Clone)]
 pub struct BinancePerpPrivateReader {
@@ -29,6 +38,10 @@ pub struct BinancePerpPrivateReader {
     account: Account,
     changes_tx: mpsc::Sender<Vec<Action>>,
     mapping: Mapping,
+    /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
+    /// merged against the last full REST snapshot. Each subsequent REST poll
+    /// overwrites the entry; reconnect drops the entire map.
+    pub position_cache: PerpPositionCache,
 }
 
 impl BinancePerpPrivateReader {
@@ -61,6 +74,7 @@ impl BinancePerpPrivateReader {
             account,
             changes_tx,
             mapping,
+            position_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -277,8 +291,19 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
     }
 
     async fn fetch_positions(&self) -> Result<()> {
+        // REST is authoritative only for the slow-changing fields the WS
+        // ACCOUNT_UPDATE doesn't carry: `mark_price`, `liquidation_price`,
+        // `leverage`. WS is authoritative for `size`, `entry_price`,
+        // `unrealized_pnl`. Without this split, an in-flight REST request
+        // could race a WS fill — the snapshot was taken before the fill,
+        // so applying it wholesale would clobber the post-fill size with
+        // a stale one.
+        //
+        // We collect REST rows outside the lock, then under the lock merge
+        // REST's slow fields onto whatever WS has written and drop cache
+        // rows the venue no longer reports.
         let positions = self.positions(None).await?;
-        let mut actions = Vec::new();
+        let mut rest_rows: Vec<(BookKey, PerpPosition)> = Vec::new();
 
         for pos in positions {
             if pos.position_amt.is_zero() {
@@ -289,8 +314,84 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 account: self.account.clone(),
                 instrument,
             };
-            actions.push(Action::SetPerpPosition(book_key, pos.position_amt));
+
+            // Binance REST `positionRisk` should always carry a non-zero
+            // entry_price, mark_price, and liquidation_price for an open
+            // position. If any are zero, that's a venue contract violation —
+            // skip rather than fabricate a corrupt `PerpPosition` into the
+            // strategy state. The next poll will retry.
+            if pos.entry_price.is_zero()
+                || pos.mark_price.is_zero()
+                || pos.liquidation_price.is_zero()
+            {
+                tracing::warn!(
+                    symbol = %pos.symbol,
+                    size = %pos.position_amt,
+                    entry = %pos.entry_price,
+                    mark = %pos.mark_price,
+                    liq = %pos.liquidation_price,
+                    "skipping position update: venue returned zero in a required field",
+                );
+                continue;
+            }
+
+            // `leverage` isn't directly published — derive it from
+            // `notional / initial_margin` (binance uses initial_margin as
+            // the equity proxy for the position itself). Fall back to 0
+            // only when initial_margin is 0 to avoid div-by-zero — that's
+            // a numerical edge, not a missing-field case.
+            let leverage = if pos.initial_margin.is_zero() {
+                Decimal::ZERO
+            } else {
+                pos.notional.abs() / pos.initial_margin
+            };
+            rest_rows.push((
+                book_key,
+                PerpPosition {
+                    size: pos.position_amt,
+                    entry_price: pos.entry_price,
+                    mark_price: pos.mark_price,
+                    leverage,
+                    liquidation_price: pos.liquidation_price,
+                    unrealized_pnl: pos.un_realized_profit,
+                },
+            ));
         }
+
+        // Merge REST's slow fields onto the cache. For each REST row:
+        //
+        // - If the cache already has the key (WS has been writing fills),
+        //   preserve WS's `size` / `entry_price` / `unrealized_pnl`; refresh
+        //   `mark_price` / `liquidation_price` / `leverage` from REST.
+        // - Otherwise insert the REST row wholesale — first observation.
+        //
+        // Cache rows the venue no longer reports get dropped.
+        let actions = {
+            let mut cache = self.position_cache.lock().unwrap();
+            // Borrowed keyset — `retain` only needs a peek, so this saves a
+            // per-row `BookKey` clone (each one is a malloc).
+            let rest_keys: HashSet<&BookKey> = rest_rows.iter().map(|(k, _)| k).collect();
+            cache.retain(|k, _| rest_keys.contains(k));
+            drop(rest_keys);
+
+            let mut actions = Vec::with_capacity(rest_rows.len());
+            for (key, rest) in rest_rows {
+                let merged = match cache.get(&key) {
+                    Some(ws) => PerpPosition {
+                        size: ws.size,
+                        entry_price: ws.entry_price,
+                        unrealized_pnl: ws.unrealized_pnl,
+                        mark_price: rest.mark_price,
+                        liquidation_price: rest.liquidation_price,
+                        leverage: rest.leverage,
+                    },
+                    None => rest,
+                };
+                cache.insert(key.clone(), merged.clone());
+                actions.push(Action::SetPerpPosition(key, merged));
+            }
+            actions
+        };
 
         if !actions.is_empty() {
             self.changes_tx

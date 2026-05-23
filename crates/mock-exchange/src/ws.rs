@@ -1,5 +1,5 @@
 use crate::{
-    exchange::Exchange,
+    exchange::{Exchange, DEFAULT_PERP_COLLATERAL},
     types::{
         Balance, BookData, EngineOrder, EventReceiver, ExchangeEvent, FundingData, Market, Order,
         PositionMetrics, Trade,
@@ -160,7 +160,7 @@ impl WsServer {
                             account_id == crate::DEFAULT_ACCOUNT
                         }
                         ExchangeEvent::Book(_) => true,
-                        ExchangeEvent::FundingRate(..) => false,
+                        ExchangeEvent::FundingRate(..) | ExchangeEvent::Liquidation { .. } => false,
                     };
                     if !from_default_account {
                         debug!("forward event {event:?}");
@@ -183,6 +183,17 @@ impl WsServer {
                         }
                         ExchangeEvent::FundingRate(market, funding) => {
                             Self::handle_funding_event(&state, market, funding).await?;
+                        }
+                        // No WS-visible channel for liquidations today — the
+                        // matching `Trades` / `Positions` events from the
+                        // synthetic close already reach subscribers, so we
+                        // log + drop the standalone event. Strategies that
+                        // need to react read the size-0 position update.
+                        ExchangeEvent::Liquidation { account, market, size, mark_price } => {
+                            tracing::info!(
+                                %account, %market, %size, %mark_price,
+                                "liquidation forced close",
+                            );
                         }
                     }
                 }
@@ -343,6 +354,60 @@ impl WsServer {
                                     .entry(account_id.clone())
                                     .or_default()
                                     .insert(id);
+
+                                // Snapshot the account's currently-open
+                                // positions so a fresh subscriber (e.g. the
+                                // mock UI after a refresh) sees what's
+                                // already on the books instead of waiting
+                                // for the next position update.
+                                let snapshot: Vec<PositionMetrics> = {
+                                    let exchange = state.exchange.read().await;
+                                    exchange
+                                        .state
+                                        .accounts
+                                        .get(&account_id)
+                                        .map(|account| {
+                                            account
+                                                .positions
+                                                .iter()
+                                                .filter(|(_, p)| !p.size.is_zero())
+                                                .map(|(market, position)| {
+                                                    let mark = exchange
+                                                        .state
+                                                        .engine
+                                                        .get_mid_price(market)
+                                                        .unwrap_or_default();
+                                                    let wallet = account
+                                                        .balances
+                                                        .get(&market.quote)
+                                                        .copied()
+                                                        .or_else(|| {
+                                                            account
+                                                                .balances
+                                                                .get(DEFAULT_PERP_COLLATERAL)
+                                                                .copied()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    position.metrics(mark, wallet)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                };
+
+                                let writer = state
+                                    .writers
+                                    .get_mut(&id)
+                                    .ok_or_else(|| anyhow!("couldn't find id"))?;
+                                for metrics in snapshot {
+                                    let message = AccountMessage {
+                                        account: account_id.clone(),
+                                        message: metrics,
+                                    };
+                                    let json = serde_json::to_string(&message)?;
+                                    writer.send(Message::Text(json)).await?;
+                                }
+
                                 positions_subscriptions.insert(account_id);
                             }
                             SubscriptionType::FundingRate { market } => {

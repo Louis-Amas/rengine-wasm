@@ -426,7 +426,10 @@ async fn get_state_positions(
                     .as_ref()
                     .is_none_or(|i| key.instrument.as_str() == i)
         })
-        .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+        .map(|(k, v)| {
+            let value = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+            (k.to_string(), value)
+        })
         .collect();
     (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
 }

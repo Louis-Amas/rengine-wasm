@@ -18,8 +18,8 @@ use rengine_interfaces::ExchangeExecution;
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Action, ExecutionResult, Mapping, OrderInfo, OrderReference, Side, Symbol, TimeInForce,
-    Timestamp, TimestampedData,
+    Action, ExecutionResult, Mapping, OrderInfo, OrderReference, OrderType, Side, Symbol,
+    TimeInForce, Timestamp, TimestampedData,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer};
@@ -93,6 +93,35 @@ where
     serializer.serialize_str(&trimmed)
 }
 
+/// 5% slippage cap for Market-as-IOC orders on Hyperliquid. Matches what the
+/// Hyperliquid web UI uses for its own market button — generous enough to walk
+/// the book on thin perps, tight enough to cap pathological fills.
+const MARKET_SLIPPAGE_BPS: u32 = 500;
+
+/// Round a price to 5 significant figures — Hyperliquid's universal price cap.
+fn round_to_5_sig_figs(price: Decimal) -> Decimal {
+    if price.is_zero() {
+        return price;
+    }
+    let mut int_digits: i32 = 0;
+    let mut v = price.abs();
+    while v >= Decimal::ONE {
+        v /= Decimal::TEN;
+        int_digits += 1;
+    }
+    let dp = (5i32 - int_digits).max(0) as u32;
+    price.round_dp(dp)
+}
+
+fn market_slippage_price(reference_price: Decimal, side: Side) -> Decimal {
+    let bps = Decimal::new(MARKET_SLIPPAGE_BPS.into(), 4);
+    let factor = match side {
+        Side::Bid => Decimal::ONE + bps,
+        Side::Ask => Decimal::ONE - bps,
+    };
+    round_to_5_sig_figs(reference_price * factor)
+}
+
 impl OrderRequest {
     fn from_order_info(
         asset_index: &HyperliquidAssetIndex,
@@ -108,10 +137,20 @@ impl OrderRequest {
             other => (false, other.into()),
         };
 
+        // Hyperliquid has no native Market type — a "market" order is a marketable
+        // Limit with IOC, priced a few percent through the touch so it crosses
+        // multiple levels and the IOC drops any unfilled remainder instead of
+        // letting it rest. Rounded to 5 sig figs (HL's universal price cap).
+        let (tif, limit_px) = if order.order_type == OrderType::Market {
+            (Tif::Ioc, market_slippage_price(order.price, order.side))
+        } else {
+            (tif, order.price)
+        };
+
         let order = Self {
             asset: id,
             is_buy,
-            limit_px: order.price,
+            limit_px,
             sz: order.size,
             reduce_only,
             order_type: Order::Limit(Limit { tif }),
@@ -608,16 +647,40 @@ impl NonceGen {
 mod test {
     use crate::{
         assets::hip3_asset_id,
-        execution::{sign_l1_action, Actions, BulkOrder, Limit, Order, OrderRequest, Tif},
+        execution::{
+            market_slippage_price, round_to_5_sig_figs, sign_l1_action, Actions, BulkOrder, Limit,
+            Order, OrderRequest, Tif,
+        },
         http::HttpClient,
         ws::{Payload, PostRequest, RequestType, WsHyperliquidMessage},
     };
     use alloy::{primitives::B256, signers::local::PrivateKeySigner};
     use anyhow::Result;
     use chrono::Utc;
+    use rengine_types::Side;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::str::FromStr;
+
+    #[test]
+    fn market_slippage_crosses_through_touch_and_respects_5_sig_figs() {
+        // Ask: market sell — limit must be below the touch, but still a valid 5-sig-fig price.
+        assert_eq!(market_slippage_price(dec!(2032.6), Side::Ask), dec!(1931));
+        // Bid: market buy — limit must be above the touch.
+        assert_eq!(market_slippage_price(dec!(2032.6), Side::Bid), dec!(2134.2));
+        // Triple-digit price.
+        assert_eq!(market_slippage_price(dec!(94.355), Side::Ask), dec!(89.637));
+        assert_eq!(market_slippage_price(dec!(94.355), Side::Bid), dec!(99.073));
+        // Integer price stays an integer (HL always allows integer prices).
+        assert_eq!(market_slippage_price(dec!(67000), Side::Bid), dec!(70350));
+    }
+
+    #[test]
+    fn round_to_5_sig_figs_handles_zero_and_negatives() {
+        assert_eq!(round_to_5_sig_figs(dec!(0)), dec!(0));
+        assert_eq!(round_to_5_sig_figs(dec!(123.456789)), dec!(123.46));
+        assert_eq!(round_to_5_sig_figs(dec!(-123.456789)), dec!(-123.46));
+    }
 
     fn get_wallet() -> Result<PrivateKeySigner> {
         "e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e"

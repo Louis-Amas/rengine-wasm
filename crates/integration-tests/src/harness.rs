@@ -3,8 +3,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use mock_exchange::{
-    client::ExchangeClient, types::ExchangeConfig as MockExchangeConfig, utils::get_available_port,
-    MockExchange,
+    client::ExchangeClient, exchange::Exchange as MockExchangeCore,
+    types::ExchangeConfig as MockExchangeConfig, utils::get_available_port, MockExchange,
 };
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{broadcast, mpsc::UnboundedSender, oneshot},
+    sync::{broadcast, mpsc::UnboundedSender, oneshot, RwLock as TokioRwLock},
     task::JoinHandle,
     time::{self, sleep},
 };
@@ -291,6 +291,14 @@ impl EngineHarness {
     /// calls not coming from a strategy) use this.
     pub fn bound_executor(&self, account: Account) -> MockExchangeBoundExecutor {
         MockExchangeBoundExecutor::new(self.adapter.executor.clone(), account)
+    }
+
+    /// Shared handle to the underlying mock-exchange instance. Tests that
+    /// need to bypass the adapter (e.g. directly write into `state.accounts`
+    /// to seed a synthetic position, or call `register_market` to override
+    /// the per-market risk config at runtime) use this.
+    pub fn adapter_exchange_handle(&self) -> Arc<TokioRwLock<MockExchangeCore>> {
+        self.exchange.exchange.clone()
     }
 
     pub fn read_top_book(&self, key: &VenueBookKey) -> Option<TopBookUpdate> {

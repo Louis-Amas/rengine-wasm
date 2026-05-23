@@ -29,8 +29,8 @@ use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
     BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
     InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo, OrderReference,
-    OrderbookResults, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade, Venue,
-    VenueBookKey,
+    OrderbookResults, PerpPosition, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade,
+    Venue, VenueBookKey,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -1213,9 +1213,21 @@ fn handle_position_frame(
         account: account.clone(),
         instrument: details.key(),
     };
+
+    // `MockPositionMetrics` already carries every field the strategy-visible
+    // `PerpPosition` needs — direct copy. `mark_price` is the mid the mock
+    // computed the metrics against; `upnl` is signed.
+    let perp_position = PerpPosition {
+        size: position.size,
+        entry_price: position.entry_price,
+        mark_price: position.mark_price,
+        leverage: position.leverage,
+        liquidation_price: position.liquidation_price,
+        unrealized_pnl: position.upnl,
+    };
     send_changes(
         changes_tx,
-        vec![Action::SetPerpPosition(book_key, position.size)],
+        vec![Action::SetPerpPosition(book_key, perp_position)],
     );
     Ok(())
 }

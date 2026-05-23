@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
 const BOOK_LEVEL_DEPTH: usize = 10;
-const DEFAULT_PERP_COLLATERAL: &str = "usdc";
+pub(crate) const DEFAULT_PERP_COLLATERAL: &str = "usdc";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExchangeState {
@@ -43,6 +43,12 @@ pub struct Exchange {
     /// consolidated Book event at the end instead of leaking the transient
     /// empty/partial book states subscribers would otherwise see.
     pub suppress_book_events: bool,
+    /// Re-entrancy guard for liquidation: when `true`, `internal_execute_order`
+    /// skips the post-fill `check_liquidations` call and `pre_trade_check`
+    /// allows the synthetic close to bypass both the balance check and the
+    /// max-leverage gate. Set by `check_liquidations` while it submits the
+    /// forced close orders, cleared at the end of the sweep.
+    pub in_liquidation_sweep: bool,
     pub latency_config: Arc<RwLock<LatencyConfig>>,
 }
 
@@ -66,6 +72,7 @@ impl Exchange {
             latency_events_tx,
             is_initialized: false,
             suppress_book_events: false,
+            in_liquidation_sweep: false,
             latency_config,
         };
 
@@ -99,6 +106,7 @@ impl Exchange {
                 latency_events_tx,
                 is_initialized: false,
                 suppress_book_events: false,
+                in_liquidation_sweep: false,
                 latency_config,
             },
             events_rx,
@@ -169,44 +177,103 @@ impl Exchange {
         self.state.updated_account.clear();
     }
 
-    fn has_enough_balance(&mut self, market: &Market, order: &PlaceOrder) -> bool {
-        let account = self
-            .state
-            .accounts
-            .entry(order.account.clone())
-            .or_default();
+    /// Combined balance + max-leverage gate, replacing the older
+    /// `has_enough_balance`. Two gates:
+    ///
+    /// 1. Quote-collateral availability — perps and spot buys need quote to
+    ///    cover notional; spot sells need base.
+    /// 2. Max-leverage cap — for perp orders from non-`DEFAULT_ACCOUNT`
+    ///    accounts (and outside an in-flight liquidation sweep), the
+    ///    projected `notional / equity` must stay under
+    ///    `MarketRisk::max_leverage`.
+    fn pre_trade_check(&mut self, market: &Market, order: &PlaceOrder) -> bool {
+        // The balance gate writes through `or_default`, so the account row
+        // exists when we read it again for the leverage check below.
+        let balance_ok = {
+            let account = self
+                .state
+                .accounts
+                .entry(order.account.clone())
+                .or_default();
 
-        // Perps collateralize in quote on both sides (shorts don't hold base).
-        // Spot sells require base; spot/perp buys require quote to cover notional.
-        match (market.market_type, order.side, &order.order_type) {
-            (_, Side::Buy, OrderType::Limit { price, .. })
-            | (MarketType::Perp, Side::Sell, OrderType::Limit { price, .. }) => {
-                let cost = price * order.quantity;
-                account
-                    .balances
-                    .get(&market.quote)
-                    .copied()
-                    .unwrap_or_default()
-                    >= cost
+            match (market.market_type, order.side, &order.order_type) {
+                (_, Side::Buy, OrderType::Limit { price, .. })
+                | (MarketType::Perp, Side::Sell, OrderType::Limit { price, .. }) => {
+                    let cost = price * order.quantity;
+                    account
+                        .balances
+                        .get(&market.quote)
+                        .copied()
+                        .unwrap_or_default()
+                        >= cost
+                }
+                (_, Side::Buy, OrderType::Market)
+                | (MarketType::Perp, Side::Sell, OrderType::Market) => {
+                    account
+                        .balances
+                        .get(&market.quote)
+                        .copied()
+                        .unwrap_or_default()
+                        > Decimal::ZERO
+                }
+                (MarketType::Spot, Side::Sell, _) => {
+                    account
+                        .balances
+                        .get(&market.base)
+                        .copied()
+                        .unwrap_or_default()
+                        >= order.quantity
+                }
             }
-            (_, Side::Buy, OrderType::Market)
-            | (MarketType::Perp, Side::Sell, OrderType::Market) => {
-                account
-                    .balances
-                    .get(&market.quote)
-                    .copied()
-                    .unwrap_or_default()
-                    > Decimal::ZERO
-            }
-            (MarketType::Spot, Side::Sell, _) => {
-                account
-                    .balances
-                    .get(&market.base)
-                    .copied()
-                    .unwrap_or_default()
-                    >= order.quantity
+        };
+
+        if !balance_ok {
+            return false;
+        }
+
+        // Leverage gate. Skipped for `DEFAULT_ACCOUNT` (its synthetic
+        // `Decimal::MAX/2` collateral makes the ratio meaningless and it's
+        // the absorbing maker side) and during an in-flight liquidation
+        // sweep (the synthetic close needs to land regardless of margin).
+        if market.market_type == MarketType::Perp
+            && order.account != DEFAULT_ACCOUNT
+            && order.account != PUBLIC_TRADE_ACCOUNT
+            && !self.in_liquidation_sweep
+        {
+            let risk = self.state.engine.market_risk(market);
+            let mid = self.state.engine.get_mid_price(market).unwrap_or_default();
+            let account = self.state.accounts.get(&order.account);
+            let (curr_size, entry_price) = account
+                .and_then(|a| a.positions.get(market))
+                .map(|p| (p.size, p.entry_price))
+                .unwrap_or_default();
+            let delta = if order.side == Side::Buy {
+                order.quantity
+            } else {
+                -order.quantity
+            };
+            let new_size = curr_size + delta;
+            let prospective_notional = new_size.abs() * mid;
+            let upnl = curr_size * (mid - entry_price);
+            // Perp collateral is the market's quote symbol. We don't pin to a
+            // fixed "usdc" key — tests post with `set_balance("USDC", …)` and
+            // the existing adapter-level tests round-trip the original case
+            // through unchanged.
+            let wallet_balance = account
+                .and_then(|a| {
+                    a.balances
+                        .get(&market.quote)
+                        .copied()
+                        .or_else(|| a.balances.get(DEFAULT_PERP_COLLATERAL).copied())
+                })
+                .unwrap_or_default();
+            let equity = wallet_balance + upnl;
+            if !equity.is_zero() && prospective_notional / equity > risk.max_leverage {
+                return false;
             }
         }
+
+        true
     }
 
     pub fn internal_execute_order(
@@ -219,8 +286,8 @@ impl Exchange {
             info!("execute_order {market} {order:?}");
         }
         let account_id = order.account.clone();
-        if !self.has_enough_balance(market, &order) {
-            bail!("[{market}][{order:?}] Insufficient balance for order");
+        if !self.pre_trade_check(market, &order) {
+            bail!("[{market}][{order:?}] order rejected by pre-trade check");
         }
 
         let before_sequence_number = self.state.engine.sequence_number(market);
@@ -257,7 +324,154 @@ impl Exchange {
 
         self.emit_balance_events();
 
+        // Post-fill liquidation sweep — every trade may have moved the mid
+        // enough to flip an open position past its liquidation price. The
+        // re-entrancy guard prevents the synthetic close orders submitted
+        // by `check_liquidations` from recursing back into another sweep.
+        if !self.in_liquidation_sweep {
+            if let Err(err) = self.check_liquidations() {
+                warn!("liquidation sweep failed {err:?}");
+            }
+        }
+
         Ok(id)
+    }
+
+    /// Force-execute an order, bypassing both the balance check and the
+    /// max-leverage gate. Used by [`Exchange::check_liquidations`] to submit
+    /// the synthetic market close orders that liquidate underwater positions.
+    /// Callers must set `in_liquidation_sweep = true` around the call so the
+    /// post-fill sweep doesn't recurse and the leverage gate is bypassed.
+    fn force_execute_order(&mut self, market: &Market, order: PlaceOrder) -> Result<u64> {
+        let account_id = order.account.clone();
+
+        let before_sequence_number = self.state.engine.sequence_number(market);
+
+        let (order, trades) = self.state.engine.submit_order(
+            market,
+            order.side,
+            order.order_type,
+            order.quantity,
+            order.cloid,
+            None,
+        )?;
+        let id = order.id;
+        self.state
+            .orders_to_account
+            .insert(order.id, account_id.clone());
+
+        self.apply_trades(&account_id, order, &trades, market)?;
+
+        let after_sequence_number = self.state.engine.sequence_number(market);
+
+        if before_sequence_number != after_sequence_number {
+            let time = Utc::now();
+            if let Some(book) = self
+                .state
+                .engine
+                .get_book_data(market, time, BOOK_LEVEL_DEPTH)
+            {
+                if self.is_initialized && !self.suppress_book_events {
+                    self.send_with_latency(ExchangeEvent::Book(book));
+                }
+            }
+        }
+
+        self.emit_balance_events();
+        Ok(id)
+    }
+
+    /// Sweep every account (excluding the synthetic `DEFAULT_ACCOUNT` /
+    /// `PUBLIC_TRADE_ACCOUNT`) for positions whose mid has crossed their
+    /// computed `liquidation_price`. For each candidate, submit a synthetic
+    /// opposite-side market close via [`Exchange::force_execute_order`] and
+    /// emit `ExchangeEvent::Liquidation` after the close.
+    ///
+    /// Candidates are snapshotted first; if liquidating an early candidate
+    /// moves the mid enough to flip a later-OK position into the red, the
+    /// *next* sweep tick catches it (acceptable approximation, see plan §4b).
+    pub fn check_liquidations(&mut self) -> Result<()> {
+        // 1. Snapshot candidates.
+        let mut candidates: Vec<(String, Market, Decimal, Decimal)> = Vec::new();
+        for (account_id, account) in &self.state.accounts {
+            if account_id == DEFAULT_ACCOUNT || account_id == PUBLIC_TRADE_ACCOUNT {
+                continue;
+            }
+            for (market, position) in &account.positions {
+                if position.size.is_zero() {
+                    continue;
+                }
+                let Some(mid) = self.state.engine.get_mid_price(market) else {
+                    continue;
+                };
+                let wallet_balance = account
+                    .balances
+                    .get(&market.quote)
+                    .copied()
+                    .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
+                    .unwrap_or_default();
+                let metrics = position.metrics(mid, wallet_balance);
+                // A non-positive liq means the position is over-collateralised
+                // (the formula yields ≤ 0 when collateral ≥ size·entry), so
+                // there is no realistic mark at which the user blows up.
+                if metrics.liquidation_price <= Decimal::ZERO {
+                    continue;
+                }
+                let triggered = if position.size.is_sign_positive() {
+                    mid <= metrics.liquidation_price
+                } else {
+                    mid >= metrics.liquidation_price
+                };
+                if triggered {
+                    candidates.push((account_id.clone(), market.clone(), position.size, mid));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        // 2. Force-close each candidate. The re-entrancy guard prevents the
+        // post-fill sweep inside `internal_execute_order` from firing — but
+        // we use `force_execute_order` here directly anyway, which also
+        // bypasses the leverage / balance gates. `force_execute_order`
+        // already returns `Err` on its internal failure modes; nothing in
+        // the loop body uses `?`, so the flag is reliably cleared on the
+        // expected error paths. A panic mid-sweep would leak the flag,
+        // but mock-exchange panics are treated as bugs to fix at the
+        // source rather than defensively wrapping every entry point.
+        self.in_liquidation_sweep = true;
+        for (account_id, market, size, mid) in candidates {
+            let opposite = if size.is_sign_positive() {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let close = PlaceOrder {
+                account: account_id.clone(),
+                side: opposite,
+                order_type: OrderType::Market,
+                quantity: size.abs(),
+                cloid: None,
+            };
+            match self.force_execute_order(&market, close) {
+                Ok(_) => {
+                    self.send_with_latency(ExchangeEvent::Liquidation {
+                        account: account_id,
+                        market,
+                        size,
+                        mark_price: mid,
+                    });
+                }
+                Err(err) => {
+                    warn!(?err, "couldn't force-close liquidated position");
+                }
+            }
+        }
+        self.in_liquidation_sweep = false;
+
+        Ok(())
     }
 
     pub fn execute_order(&mut self, market: &Market, order: PlaceOrder) -> Result<u64> {
@@ -405,11 +619,15 @@ impl Exchange {
             .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
 
+        // mm_rate sourced from the per-market `MarketRisk` registry. We pull
+        // it out before borrowing the account mutably so we don't clash with
+        // the `state.engine` borrow on the line below.
+        let mm_rate = self.state.engine.market_risk(market).mm_rate;
         let account = self.state.accounts.get_mut(account_id).unwrap();
         let pos = account
             .positions
             .entry(market.clone())
-            .or_insert_with(|| Position::new(market.clone()));
+            .or_insert_with(|| Position::with_mm_rate(market.clone(), mm_rate));
 
         let delta = if is_buy {
             trade.quantity
@@ -419,16 +637,26 @@ impl Exchange {
         let old_size = pos.size;
         let new_size = old_size + delta;
 
-        let same_direction = (old_size.is_sign_positive() && new_size.is_sign_positive())
+        let same_sign = (old_size.is_sign_positive() && new_size.is_sign_positive())
             || (old_size.is_sign_negative() && new_size.is_sign_negative());
+        let is_increase = new_size.abs() > old_size.abs();
 
         if new_size.is_zero() {
             pos.entry_price = Decimal::ZERO;
-        } else if same_direction {
+        } else if same_sign && is_increase {
+            // Adding to an existing position on the same side: weighted-
+            // average entry. Only the *added* notional contributes — the
+            // existing entry stays anchored on its share of the position.
             let abs_old = old_size.abs();
             let abs_new = new_size.abs();
             pos.entry_price = (pos.entry_price * abs_old + trade.price * delta.abs()) / abs_new;
+        } else if same_sign {
+            // Same-sign reduction (partial close): entry price is unchanged.
+            // The closed slice realises PnL at `trade.price`; the rest of the
+            // position keeps its original cost basis.
         } else {
+            // Direction flip: the residual position is entirely on the new
+            // side at the fill price.
             pos.entry_price = trade.price;
         }
 
@@ -460,8 +688,9 @@ impl Exchange {
             // are only used for the Positions event, so compute them here.
             let wallet_balance = account
                 .balances
-                .get(DEFAULT_PERP_COLLATERAL)
+                .get(&market.quote)
                 .copied()
+                .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
                 .unwrap_or_default();
             let mark_price = self.state.engine.get_mid_price(market).unwrap_or_default();
             let position_metrics = pos.metrics(mark_price, wallet_balance);

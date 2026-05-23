@@ -31,6 +31,13 @@ signer = "$PRIVATE_KEY"
 
 [exchanges."hyperliquid|perp|default".private_exchange_polling_config]
 fetch_balances_interval = "5s"
+# `fetch_positions` is the only source of `mark_price` / `liquidation_price` /
+# `leverage` — neither WS user-fills nor WS ACCOUNT_UPDATE carry them. Without
+# a periodic poll these fields stay frozen at whatever the last
+# connect/reconnect REST sync wrote, which on a stable connection means
+# they don't refresh at all. 30s is a reasonable trade-off between freshness
+# and rate-limit budget.
+fetch_positions_interval = "30s"
 
 [exchanges."hyperliquid|spot|default"]
 type = "hyperliquid"

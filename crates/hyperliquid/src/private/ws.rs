@@ -1,8 +1,10 @@
-use crate::{types::*, ws::Message};
+use crate::{private::http::PerpPositionCache, types::*, ws::Message};
 use anyhow::{bail, Result};
 use chrono::Utc;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
-use rengine_types::{Account, Action, BookKey, Mapping, OpenOrder, OrderInfo, TimeInForce};
+use rengine_types::{
+    Account, Action, BookKey, Mapping, OpenOrder, OrderInfo, PerpPosition, TimeInForce,
+};
 use rust_decimal::Decimal;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -12,6 +14,10 @@ pub(crate) struct HyperLiquidPrivateStreamer {
     account: Account,
     instrument_mapping: Mapping,
     changes_tx: ChangesTx,
+    /// Shared cache populated by the REST sync; user-fill deltas are merged
+    /// onto these entries before being emitted so strategies never see a
+    /// partial `PerpPosition`.
+    position_cache: PerpPositionCache,
 }
 
 fn order_update_to_action(account: Account, order: OrderUpdate) -> Option<Action> {
@@ -51,11 +57,13 @@ impl HyperLiquidPrivateStreamer {
         account: Account,
         instrument_mapping: Mapping,
         changes_tx: ChangesTx,
+        position_cache: PerpPositionCache,
     ) -> Self {
         Self {
             account,
             instrument_mapping,
             changes_tx,
+            position_cache,
         }
     }
 
@@ -124,7 +132,56 @@ impl HyperLiquidPrivateStreamer {
 
                     if fill.dir.is_perp() {
                         let value = Self::position_value(fill)?;
-                        last_set = Some(Action::SetPerpPosition(book_key, value));
+                        // Merge against cached REST snapshot. Only `size` is
+                        // fresh from the WS fill; mark/leverage/liq_price
+                        // carry over from the last poll. The lock is held
+                        // exclusively by tokio tasks (WS handler + REST
+                        // poller) — never by the crank loop — so it's not
+                        // on the strategy hot path.
+                        let mut cache = self.position_cache.lock().unwrap();
+                        // Read the cached scalars by copy (Decimal is Copy)
+                        // instead of cloning the whole struct — keeps the
+                        // critical section to just the fields we need.
+                        let (cached_entry, cached_mark, cached_leverage, cached_liq) = cache
+                            .get(&book_key)
+                            .map(|p| (p.entry_price, p.mark_price, p.leverage, p.liquidation_price))
+                            .unwrap_or_default();
+                        // Without a REST snapshot we have no basis for any of
+                        // mark/leverage/liq — emit zeros for all three
+                        // consistently instead of mixing fields with a zero
+                        // mark. WS-authoritative fields (size, entry from
+                        // cache, derived uPnL) remain meaningful.
+                        let have_rest_snapshot = !cached_mark.is_zero();
+                        let merged = PerpPosition {
+                            size: value,
+                            entry_price: cached_entry,
+                            mark_price: cached_mark,
+                            leverage: if have_rest_snapshot {
+                                cached_leverage
+                            } else {
+                                Decimal::ZERO
+                            },
+                            liquidation_price: if have_rest_snapshot {
+                                cached_liq
+                            } else {
+                                Decimal::ZERO
+                            },
+                            unrealized_pnl: if have_rest_snapshot {
+                                value * (cached_mark - cached_entry)
+                            } else {
+                                Decimal::ZERO
+                            },
+                        };
+                        if merged.size.is_zero() {
+                            cache.remove(&book_key);
+                        } else {
+                            // One clone unavoidable: the action payload
+                            // takes ownership and the cache needs its own
+                            // copy for the next merge.
+                            cache.insert(book_key.clone(), merged.clone());
+                        }
+                        drop(cache);
+                        last_set = Some(Action::SetPerpPosition(book_key, merged));
                     }
                 }
 

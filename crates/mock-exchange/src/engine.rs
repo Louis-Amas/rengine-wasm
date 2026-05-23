@@ -1,7 +1,7 @@
 use crate::{
     types::{
-        BookData, BookLevel, EngineOrder, EngineTrade, Market, Order, OrderStatus, OrderType, Side,
-        TimeInForce,
+        BookData, BookLevel, EngineOrder, EngineTrade, Market, MarketRisk, Order, OrderStatus,
+        OrderType, Side, TimeInForce,
     },
     utils::serde_atomic_u64,
 };
@@ -22,6 +22,12 @@ use tracing::debug;
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct MatchingEngine {
     pub markets: HashMap<Market, MarketBook>,
+    /// Per-market risk parameters. Missing entries fall back to
+    /// [`MarketRisk::default()`] via [`MatchingEngine::market_risk`]. The map
+    /// is populated by [`MatchingEngine::register_market`] (called from
+    /// `lib.rs` for live-replay markets and from tests).
+    #[serde(default)]
+    pub market_risk: HashMap<Market, MarketRisk>,
     orders_to_market: HashMap<u64, Market>,
     next_order_id: u64,
     #[serde(with = "serde_atomic_u64")]
@@ -62,10 +68,25 @@ impl MatchingEngine {
     /// upstream feed will eventually populate, so HTTP `/markets` and
     /// downstream readers see the full list immediately instead of waiting
     /// for the first L2 snapshot.
-    pub fn register_market(&mut self, market: Market) {
+    ///
+    /// `risk` overrides the per-market `mm_rate` / `max_leverage` defaults.
+    /// `None` leaves the market on [`MarketRisk::default()`]. Calling
+    /// `register_market` again with a fresh `Some(risk)` overwrites whatever
+    /// was previously stored — useful in tests that want to adjust the cap
+    /// mid-run.
+    pub fn register_market(&mut self, market: Market, risk: Option<MarketRisk>) {
         self.markets
-            .entry(market)
+            .entry(market.clone())
             .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()));
+        if let Some(r) = risk {
+            self.market_risk.insert(market, r);
+        }
+    }
+
+    /// Risk parameters for `market`. Falls back to the default config when no
+    /// override has been registered.
+    pub fn market_risk(&self, market: &Market) -> MarketRisk {
+        self.market_risk.get(market).cloned().unwrap_or_default()
     }
 
     pub fn sequence_number(&mut self, market: &Market) -> u64 {

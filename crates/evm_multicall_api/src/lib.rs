@@ -1,6 +1,8 @@
 use anyhow::Result;
 pub use evm_types::{Call3, Result as MulticallResult};
-use rengine_types::{evm::MulticallPluginConfig, Action, Decimal, OrderInfo, TopBookUpdate};
+use rengine_types::{
+    evm::MulticallPluginConfig, Action, Decimal, OrderInfo, PerpPosition, TopBookUpdate,
+};
 use std::{collections::HashMap, fmt::Arguments};
 
 pub mod bindings {
@@ -32,10 +34,14 @@ pub fn get_open_orders(key: &str) -> Result<HashMap<String, OrderInfo>, String> 
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
-pub fn get_perp_position(key: &str) -> Result<Decimal, String> {
-    let value = bindings::perp_positions(key)?;
-
-    borsh::from_slice(&value).map_err(|err| err.to_string())
+/// Multicall-side mirror of [`strategy_api::get_perp_position`]. Returns
+/// `PerpPosition::default()` when the strategy has no open position on the
+/// requested book.
+pub fn get_perp_position(key: &str) -> Result<PerpPosition, String> {
+    match bindings::perp_positions(key) {
+        Ok(value) => borsh::from_slice(&value).map_err(|err| err.to_string()),
+        Err(_) => Ok(PerpPosition::default()),
+    }
 }
 
 pub fn get_spot_exposure(key: &str) -> Result<Decimal, String> {

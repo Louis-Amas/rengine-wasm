@@ -208,14 +208,28 @@ pub(crate) struct User {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PositionData {
     pub coin: SharedStr,
-    // pub entry_px: Option<Decimal>,
-    // pub leverage: Leverage,
-    // pub liquidation_px: Option<Decimal>,
+    pub entry_px: Option<Decimal>,
+    pub leverage: Leverage,
+    pub liquidation_px: Option<Decimal>,
     // pub margin_used: String,
     // pub position_value: String,
     // pub return_on_equity: String,
     pub szi: Decimal,
-    // pub unrealized_pnl: Decimal,
+    pub unrealized_pnl: Decimal,
+}
+
+/// Hyperliquid's `clearinghouseState` returns leverage as a small object with
+/// a `type` discriminator and a `value` for the multiplier. We only need the
+/// numeric value to populate `PerpPosition.leverage`; the discriminator is
+/// not currently surfaced anywhere upstream.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Leverage {
+    // Hyperliquid emits this as a bare JSON integer (e.g. `5`), not a
+    // quoted decimal — using `Decimal` here breaks the whole
+    // `clearinghouseState` decode. Leverage tiers are always small
+    // positive integers, so `u32` is the right primitive type.
+    pub value: u32,
 }
 
 #[derive(Deserialize, Debug)]
@@ -239,4 +253,55 @@ pub(crate) struct HyperliquidTrade {
 #[derive(Deserialize, Debug, Clone)]
 pub(crate) struct HyperliquidTrades {
     pub data: Vec<HyperliquidTrade>,
+}
+
+#[cfg(test)]
+mod position_deserialize_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    /// Snapshot of a real `clearinghouseState` `assetPositions[]` entry,
+    /// trimmed to the fields we read. Exercises the now-uncommented
+    /// `entry_px`, `leverage`, `liquidation_px`, `unrealized_pnl` fields.
+    #[test]
+    fn position_data_round_trips_full_fields() {
+        let json = r#"{
+            "coin": "ETH",
+            "entryPx": "3000.5",
+            "leverage": {"type": "cross", "value": 10},
+            "liquidationPx": "2700.25",
+            "marginUsed": "300.0",
+            "positionValue": "3000.5",
+            "returnOnEquity": "0",
+            "szi": "1.0",
+            "unrealizedPnl": "-2.5"
+        }"#;
+        let pos: PositionData = serde_json::from_str(json).expect("should parse");
+        assert_eq!(pos.coin.as_str(), "ETH");
+        assert_eq!(pos.entry_px, Some(dec!(3000.5)));
+        assert_eq!(pos.leverage.value, 10);
+        assert_eq!(pos.liquidation_px, Some(dec!(2700.25)));
+        assert_eq!(pos.szi, dec!(1.0));
+        assert_eq!(pos.unrealized_pnl, dec!(-2.5));
+    }
+
+    /// Hyperliquid emits `entryPx`/`liquidationPx` as `null` for flat
+    /// positions. The Option fields must absorb those cleanly.
+    #[test]
+    fn position_data_handles_null_entry_and_liquidation() {
+        let json = r#"{
+            "coin": "BTC",
+            "entryPx": null,
+            "leverage": {"type": "cross", "value": 5},
+            "liquidationPx": null,
+            "marginUsed": "0",
+            "positionValue": "0",
+            "returnOnEquity": "0",
+            "szi": "0",
+            "unrealizedPnl": "0"
+        }"#;
+        let pos: PositionData = serde_json::from_str(json).expect("should parse");
+        assert!(pos.entry_px.is_none());
+        assert!(pos.liquidation_px.is_none());
+    }
 }

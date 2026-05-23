@@ -84,6 +84,9 @@ macro_rules! impl_imports_for {
                     .get(&key)
                     .ok_or_else(|| format!("missing position key {key}"))?;
 
+                // Whole `PerpPosition` struct goes across the WIT boundary as
+                // opaque borsh-encoded bytes — the strategy_api side decodes
+                // it as `PerpPosition`. WIT signature itself is unchanged.
                 borsh::to_vec(position).map_err(|err| err.to_string())
             }
 

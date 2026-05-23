@@ -190,7 +190,9 @@ impl Plugin for Farb {
             spot_exposure = dec!(0);
         }
 
-        let perp_position = get_perp_position(&perp_position_key).unwrap_or(Decimal::ZERO);
+        let perp_position = get_perp_position(&perp_position_key)
+            .map(|p| p.size)
+            .unwrap_or(Decimal::ZERO);
 
         let almost_zero = config.almost_zero_quote / perp_book.mid();
         let clip_size_base = config.clip_size_base;
