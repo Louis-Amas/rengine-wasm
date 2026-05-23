@@ -519,25 +519,16 @@ async fn liquidation_triggers_on_mid_move() -> Result<()> {
         )
         .await?;
 
-    // Force a synthetic position on the trader: short 1 at entry 100 with a
-    // wallet of 1000 USDC. Mock's liq formula:
-    //   liq = (wallet - size*entry) / (size*(1-mm))
-    //       = (1000 - (-1)*100) / ((-1)*0.98)
-    //       = 1100 / -0.98 ≈ -1122  (negative → no trigger)
-    // We need a setup where `mid >= liq` triggers. For a short, that
-    // happens when liq is positive and below mid. Choose entry=5000,
-    // wallet=10000 → (10000 - (-1)*5000)/((-1)*0.98) = 15000/-0.98 ≈ -15306.
-    // Still negative. For shorts the formula always yields a negative liq
-    // when wallet+|size*entry| > 0. So we instead test the long branch by
-    // arranging `wallet > size*entry` so liq is positive but mid is below
-    // it — the trigger for a long is `mid <= liq`.
-    //
-    // Underwater long: size=1 at entry 4000 with wallet 7000.
-    //   liq = (7000 - 4000)/0.98 ≈ 3061 — between mid (3000) and entry
-    //   (4000), so the sweep's "mid <= liq < entry" trigger fires.
+    // Force an underwater long on the trader. Liq formula:
+    //   liq = (size·entry − wallet) / (size·(1 − mm))
+    // For size=1, entry=4000, wallet=1000:
+    //   liq = (4000 − 1000) / 0.98 ≈ 3061
+    // Mid is seeded at 3000 (between maker bid 2999 and ask 3001), and
+    // 3000 ≤ 3061, so the sweep's `mid <= liq` long-trigger fires. Equity
+    // at mid: 1000 + (3000−4000)·1 = 0, i.e. the trader is exactly wiped.
     {
         let mut ex = mock.exchange.write().await;
-        ex.set_balance(trader.to_string(), "usdc".into(), dec!(7_000));
+        ex.set_balance(trader.to_string(), "usdc".into(), dec!(1_000));
         let account = ex.state.accounts.entry(trader.to_string()).or_default();
         let pos = account
             .positions
@@ -660,11 +651,18 @@ async fn position_metrics_carries_full_fields() -> Result<()> {
     // mark_price is the mid the metrics were computed against — both sides
     // are seeded so mid is 3000.
     assert_eq!(metrics.mark_price, dec!(3_000));
-    // liquidation_price is non-zero with a real position (sign depends on
-    // wallet/entry — mock's simplified formula can yield a negative price
-    // for an undercollateralised long; what matters is that the field made
-    // it across the WS boundary populated).
-    assert!(!metrics.liquidation_price.is_zero());
+    // 10x long with 300 USDC collateral at entry 3001, mm = 0.02:
+    //   liq = (size·entry − collateral) / (size·(1 − mm))
+    //       = (1·3001 − 300) / 0.98 = 2701 / 0.98 ≈ 2756.12
+    // Must be positive and strictly below entry for a healthy long.
+    assert!(metrics.liquidation_price > Decimal::ZERO);
+    assert!(metrics.liquidation_price < metrics.entry_price);
+    let expected_liq = (metrics.size * metrics.entry_price - dec!(300)) / dec!(0.98);
+    assert!(
+        (metrics.liquidation_price - expected_liq).abs() < dec!(0.01),
+        "liq {} ≠ expected {expected_liq}",
+        metrics.liquidation_price,
+    );
 
     mock.stop().await;
     Ok(())

@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
 const BOOK_LEVEL_DEPTH: usize = 10;
-const DEFAULT_PERP_COLLATERAL: &str = "usdc";
+pub(crate) const DEFAULT_PERP_COLLATERAL: &str = "usdc";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExchangeState {
@@ -411,25 +411,10 @@ impl Exchange {
                     .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
                     .unwrap_or_default();
                 let metrics = position.metrics(mid, wallet_balance);
-                // Mock's simplified liq formula can yield "unrealistic"
-                // values: negative for a healthy short, or above entry for
-                // an over-collateralized long. Real perps would never
-                // report those. Sanity-clamp:
-                //
-                // - non-positive liq → "no risk of liquidation"
-                // - long whose liq is at-or-above entry → over-collateralised
-                // - short whose liq is at-or-below entry → over-collateralised
+                // A non-positive liq means the position is over-collateralised
+                // (the formula yields ≤ 0 when collateral ≥ size·entry), so
+                // there is no realistic mark at which the user blows up.
                 if metrics.liquidation_price <= Decimal::ZERO {
-                    continue;
-                }
-                if position.size.is_sign_positive()
-                    && metrics.liquidation_price >= position.entry_price
-                {
-                    continue;
-                }
-                if position.size.is_sign_negative()
-                    && metrics.liquidation_price <= position.entry_price
-                {
                     continue;
                 }
                 let triggered = if position.size.is_sign_positive() {
@@ -652,16 +637,26 @@ impl Exchange {
         let old_size = pos.size;
         let new_size = old_size + delta;
 
-        let same_direction = (old_size.is_sign_positive() && new_size.is_sign_positive())
+        let same_sign = (old_size.is_sign_positive() && new_size.is_sign_positive())
             || (old_size.is_sign_negative() && new_size.is_sign_negative());
+        let is_increase = new_size.abs() > old_size.abs();
 
         if new_size.is_zero() {
             pos.entry_price = Decimal::ZERO;
-        } else if same_direction {
+        } else if same_sign && is_increase {
+            // Adding to an existing position on the same side: weighted-
+            // average entry. Only the *added* notional contributes — the
+            // existing entry stays anchored on its share of the position.
             let abs_old = old_size.abs();
             let abs_new = new_size.abs();
             pos.entry_price = (pos.entry_price * abs_old + trade.price * delta.abs()) / abs_new;
+        } else if same_sign {
+            // Same-sign reduction (partial close): entry price is unchanged.
+            // The closed slice realises PnL at `trade.price`; the rest of the
+            // position keeps its original cost basis.
         } else {
+            // Direction flip: the residual position is entirely on the new
+            // side at the fill price.
             pos.entry_price = trade.price;
         }
 

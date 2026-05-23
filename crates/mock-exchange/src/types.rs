@@ -261,11 +261,22 @@ impl Position {
             notional / equity
         };
 
-        let denom = self.size * (Decimal::ONE - self.mm_rate);
+        // Liquidation price solves `equity == maintenance_margin`:
+        //   collateral + (mark − entry)·size == mm_rate · |size| · mark
+        // → mark_liq = (size·entry − collateral) / (size · (1 − sign(size)·mm))
+        // The sign(size)·mm term gives `(1 − mm)` for longs and `(1 + mm)` for
+        // shorts, which makes the formula symmetric and yields a positive
+        // liquidation price for both directions when the position is healthy.
+        let mm_signed = if self.size.is_sign_positive() {
+            self.mm_rate
+        } else {
+            -self.mm_rate
+        };
+        let denom = self.size * (Decimal::ONE - mm_signed);
         let liquidation_price = if denom.is_zero() {
             Decimal::ZERO
         } else {
-            (wallet_balance - self.size * self.entry_price) / denom
+            (self.size * self.entry_price - wallet_balance) / denom
         };
 
         PositionMetrics {
