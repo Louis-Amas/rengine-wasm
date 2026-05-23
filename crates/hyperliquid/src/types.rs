@@ -225,7 +225,11 @@ pub(crate) struct PositionData {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Leverage {
-    pub value: Decimal,
+    // Hyperliquid emits this as a bare JSON integer (e.g. `5`), not a
+    // quoted decimal — using `Decimal` here breaks the whole
+    // `clearinghouseState` decode. Leverage tiers are always small
+    // positive integers, so `u32` is the right primitive type.
+    pub value: u32,
 }
 
 #[derive(Deserialize, Debug)]
@@ -264,7 +268,7 @@ mod position_deserialize_tests {
         let json = r#"{
             "coin": "ETH",
             "entryPx": "3000.5",
-            "leverage": {"type": "cross", "value": "10"},
+            "leverage": {"type": "cross", "value": 10},
             "liquidationPx": "2700.25",
             "marginUsed": "300.0",
             "positionValue": "3000.5",
@@ -275,7 +279,7 @@ mod position_deserialize_tests {
         let pos: PositionData = serde_json::from_str(json).expect("should parse");
         assert_eq!(pos.coin.as_str(), "ETH");
         assert_eq!(pos.entry_px, Some(dec!(3000.5)));
-        assert_eq!(pos.leverage.value, dec!(10));
+        assert_eq!(pos.leverage.value, 10);
         assert_eq!(pos.liquidation_px, Some(dec!(2700.25)));
         assert_eq!(pos.szi, dec!(1.0));
         assert_eq!(pos.unrealized_pnl, dec!(-2.5));
@@ -288,7 +292,7 @@ mod position_deserialize_tests {
         let json = r#"{
             "coin": "BTC",
             "entryPx": null,
-            "leverage": {"type": "cross", "value": "5"},
+            "leverage": {"type": "cross", "value": 5},
             "liquidationPx": null,
             "marginUsed": "0",
             "positionValue": "0",

@@ -408,7 +408,7 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                         size,
                         entry_price,
                         mark_price,
-                        leverage: pos.position.leverage.value,
+                        leverage: Decimal::from(pos.position.leverage.value),
                         liquidation_price,
                         unrealized_pnl: pos.position.unrealized_pnl,
                     },
