@@ -165,6 +165,10 @@ pub enum BulkPostStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub enum BulkCancelStatus {
     Success,
+    /// The order is no longer at the exchange (already cancelled, filled, or
+    /// never placed). Treat as a successful cancel and clean any stale local
+    /// state — otherwise we leak ghost open orders.
+    Gone,
     Error(String),
 }
 

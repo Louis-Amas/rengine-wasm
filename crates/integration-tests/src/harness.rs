@@ -2,10 +2,9 @@
 //! before the engine's crank loop starts consuming events.
 
 use anyhow::{anyhow, Context, Result};
-use mock_exchange::exchange::Exchange as MockExchangeCore;
 use mock_exchange::{
-    client::ExchangeClient, types::ExchangeConfig as MockExchangeConfig, utils::get_available_port,
-    MockExchange,
+    client::ExchangeClient, exchange::Exchange as MockExchangeCore,
+    types::ExchangeConfig as MockExchangeConfig, utils::get_available_port, MockExchange,
 };
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;

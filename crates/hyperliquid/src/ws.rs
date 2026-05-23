@@ -142,6 +142,12 @@ impl From<CancelDataStatus> for BulkCancelStatus {
     fn from(value: CancelDataStatus) -> Self {
         match value {
             CancelDataStatus::Success => Self::Success,
+            // Hyperliquid lumps "never placed", "already canceled", and "filled"
+            // into one error string. None of those should leave a ghost order
+            // sitting in local open_orders — map to `Gone` so the engine cleans up.
+            CancelDataStatus::Error(err) if err.contains("already canceled, or filled") => {
+                Self::Gone
+            }
             CancelDataStatus::Error(err) => Self::Error(err),
         }
     }

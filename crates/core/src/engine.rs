@@ -44,8 +44,8 @@ use rengine_types::{
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionRequest, ExecutionResult, Instrument, Mapping, MappingInner, MarketType, OpenOrder,
-    OrderBook, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey,
-    TopBookUpdate, Venue, VenueBookKey,
+    OrderBook, OrderReference, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State,
+    StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -1479,10 +1479,25 @@ impl Engine {
                         OrderbookResults::BulkCancel(cancel_results) => {
                             for cancel in cancel_results {
                                 match &cancel.status {
+                                    BulkCancelStatus::Gone => {
+                                        info!(
+                                            ?cancel,
+                                            "order gone from exchange, removing from local state"
+                                        );
+                                        let order_id_str = match &cancel.order_id {
+                                            OrderReference::ExternalOrderId(id) => id.as_str(),
+                                            OrderReference::ClientOrderId(id) => id.as_str(),
+                                        };
+                                        for orders in state.open_orders.values_mut() {
+                                            if orders.remove(order_id_str).is_some() {
+                                                break;
+                                            }
+                                        }
+                                    }
                                     BulkCancelStatus::Error(err) => {
                                         error!(?cancel, ?err, "couldn't cancel");
                                     }
-                                    _ => info!(?cancel, "success cancel"),
+                                    BulkCancelStatus::Success => info!(?cancel, "success cancel"),
                                 }
                             }
                         }
