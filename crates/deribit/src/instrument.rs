@@ -20,6 +20,7 @@ use chrono::{TimeZone, Utc};
 use rengine_types::{InstrumentDetails, MarketType, Symbol};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 
 /// Call / put discriminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +107,63 @@ pub fn option_details(
     }
 }
 
+/// A Deribit option's identity parsed back out of its native name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedOption {
+    /// Expiry in epoch milliseconds (Deribit options expire 08:00 UTC).
+    pub expiration_ms: i64,
+    pub strike: rust_decimal::Decimal,
+    pub kind: OptionKind,
+}
+
+/// Parse a Deribit option native name like `BTC-27JUN25-100000-C` into its
+/// expiry / strike / kind. Returns `None` for non-option names (perps,
+/// futures) or anything that doesn't match the 4-part option shape.
+pub fn parse_option_name(native: &str) -> Option<ParsedOption> {
+    let mut parts = native.split('-');
+    let _currency = parts.next()?;
+    let expiry = parts.next()?;
+    let strike = parts.next()?;
+    let kind = parts.next()?;
+    if parts.next().is_some() {
+        return None; // more than 4 segments -> not a vanilla option
+    }
+    let kind = OptionKind::parse(kind)?;
+    let strike = rust_decimal::Decimal::from_str(strike).ok()?;
+    let expiration_ms = parse_deribit_expiry(expiry)?;
+    Some(ParsedOption {
+        expiration_ms,
+        strike,
+        kind,
+    })
+}
+
+/// Parse Deribit's `DDMMMYY` expiry token (`27JUN25`) to epoch millis at the
+/// 08:00 UTC settlement instant.
+fn parse_deribit_expiry(token: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    // Split into <day><MON><yy>: day is the leading digits, year the trailing
+    // two digits, month the three letters between.
+    let bytes = token.as_bytes();
+    let day_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if day_len == 0 || token.len() < day_len + 3 + 2 {
+        return None;
+    }
+    let day: u32 = token[..day_len].parse().ok()?;
+    let mon_str = &token[day_len..day_len + 3];
+    let year_str = &token[day_len + 3..];
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(mon_str))? as u32
+        + 1;
+    let year = 2000 + year_str.parse::<i32>().ok()?;
+    Utc.with_ymd_and_hms(year, month, day, 8, 0, 0)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+}
+
 /// The settlement currency for a Deribit native instrument name — the token
 /// before the first `-` or `_`, lower-cased (`BTC-27JUN25-...` -> `btc`).
 pub fn currency_of(instrument_name: &str) -> String {
@@ -161,5 +219,22 @@ mod tests {
         assert_eq!(currency_of("BTC-PERPETUAL"), "btc");
         assert_eq!(currency_of("ETH_USDC-PERPETUAL"), "eth");
         assert_eq!(currency_of("BTC-27JUN25-100000-C"), "btc");
+    }
+
+    #[test]
+    fn parse_option_name_roundtrips() {
+        let parsed = parse_option_name("BTC-27JUN25-100000-C").expect("parses");
+        assert_eq!(parsed.strike, dec!(100000));
+        assert_eq!(parsed.kind, OptionKind::Call);
+        let expected = Utc
+            .with_ymd_and_hms(2025, 6, 27, 8, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parsed.expiration_ms, expected);
+
+        // Non-options return None.
+        assert!(parse_option_name("BTC-PERPETUAL").is_none());
+        assert!(parse_option_name("BTC-27JUN25").is_none());
     }
 }

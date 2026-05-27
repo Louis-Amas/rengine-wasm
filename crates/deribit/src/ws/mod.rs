@@ -60,6 +60,12 @@ pub struct DeribitTicker {
     pub best_ask_amount: Option<Decimal>,
     #[serde(default, deserialize_with = "de::option::deserialize")]
     pub current_funding: Option<Decimal>,
+    /// Mark implied volatility, in percent (options only).
+    #[serde(default, deserialize_with = "de::option::deserialize")]
+    pub mark_iv: Option<Decimal>,
+    /// Forward / underlying price for the option's expiry (options only).
+    #[serde(default, deserialize_with = "de::option::deserialize")]
+    pub underlying_price: Option<Decimal>,
 }
 
 /// `user.changes.{kind}.{currency}.{interval}` push payload.

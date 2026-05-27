@@ -97,6 +97,14 @@ pub fn get_pending_transactions(key: &str) -> u32 {
     bindings::pending_transactions(key)
 }
 
+/// Host wall-clock time in milliseconds since the Unix epoch, sampled once
+/// per execution cycle. Use with a `Timer`/`UtcTimer` trigger so a transformer
+/// recomputes time-sensitive values (e.g. option time-to-expiry) as the clock
+/// advances even when no market update fires.
+pub fn now_ms() -> u64 {
+    bindings::now()
+}
+
 pub fn trace(args: Arguments<'_>) {
     bindings::trace(&args.to_string());
 }

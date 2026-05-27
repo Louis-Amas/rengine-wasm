@@ -1,5 +1,6 @@
 //! Public WS streamer: live top-of-book + funding from `ticker.*`.
 
+use crate::instrument;
 use crate::ws::{subscribe_msg, ws_base, DeribitTicker, DeribitWsEnvelope};
 use anyhow::Result;
 use frunk_ws::{
@@ -13,7 +14,9 @@ use frunk_ws::{
     types::{ConnectHandler, ContextState},
 };
 use rengine_non_wasm_types::{send_changes, ChangesTx, TopBookRegistry};
-use rengine_types::{Action, Instrument, Level, Mapping, TopBookUpdate, Venue, VenueBookKey};
+use rengine_types::{
+    Action, Instrument, Level, Mapping, MarketType, TopBookUpdate, Venue, VenueBookKey,
+};
 use rust_decimal::Decimal;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time};
@@ -140,25 +143,66 @@ fn handle_ticker(
         let _ = top.get_sender(key).send(update);
     }
 
+    let Ok(details) = mapping.map_instrument(venue, &native) else {
+        return;
+    };
+    let canonical = details.key();
+    let mut actions = Vec::new();
+
     if let Some(funding) = ticker.current_funding {
-        if let Ok(details) = mapping.map_instrument(venue, &native) {
-            let key = format!("{}-funding-{}", venue, details.key())
-                .as_str()
-                .into();
-            send_changes(changes_tx, vec![Action::SetIndicator(key, funding)]);
+        actions.push(Action::SetIndicator(
+            indicator_key(venue, "funding", &canonical),
+            funding,
+        ));
+    }
+
+    // Option analytics: publish the Black-Scholes inputs a transformer needs
+    // (mark IV as a fraction, the expiry forward, and the expiry instant) so
+    // it can compute N(d2) itself using the `now` host clock.
+    if details.market_type == MarketType::Option {
+        if let Some(iv_pct) = ticker.mark_iv {
+            actions.push(Action::SetIndicator(
+                indicator_key(venue, "iv", &canonical),
+                iv_pct / Decimal::ONE_HUNDRED,
+            ));
+        }
+        if let Some(forward) = ticker.underlying_price {
+            actions.push(Action::SetIndicator(
+                indicator_key(venue, "fwd", &canonical),
+                forward,
+            ));
+        }
+        if let Some(parsed) = instrument::parse_option_name(native.as_str()) {
+            actions.push(Action::SetIndicator(
+                indicator_key(venue, "expiry-ms", &canonical),
+                Decimal::from(parsed.expiration_ms),
+            ));
         }
     }
+
+    send_changes(changes_tx, actions);
+}
+
+/// `{venue}-{field}-{canonical}` indicator key.
+fn indicator_key(
+    venue: &Venue,
+    field: &str,
+    canonical: &Instrument,
+) -> rengine_types::IndicatorKey {
+    format!("{venue}-{field}-{canonical}").as_str().into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::spawn;
+    use crate::public::discover_mapping;
     use rengine_non_wasm_types::MarketDataRegistry;
     use rengine_types::{Mapping, Venue};
     use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
     use std::time::Duration;
     use tokio::sync::mpsc;
-    use tokio::time::timeout;
+    use tokio::time::{timeout, Instant};
 
     /// Live: connect to Deribit's public WS, subscribe to the BTC perpetual
     /// ticker, and assert a top-of-book update arrives through the registry.
@@ -195,6 +239,82 @@ mod tests {
         assert!(
             book.top_ask.price > Decimal::ZERO,
             "expected a non-zero ask from live Deribit"
+        );
+
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    /// Live: discover a real active BTC option, stream its ticker, and assert
+    /// the connector emits sane `deribit-iv-/fwd-/expiry-ms-` indicators.
+    /// Run with `cargo test -p deribit -- --ignored` (network required).
+    #[tokio::test]
+    #[ignore]
+    async fn deribit_option_iv_emission_live() {
+        use rengine_types::{Action, MarketType};
+
+        let venue: Venue = "deribit".into();
+        let fragment = discover_mapping(venue.clone(), &["btc".to_string()])
+            .await
+            .expect("discover");
+        let mapping = Mapping::new(fragment);
+        let instruments = mapping.instruments(&venue).expect("venue mapped");
+        let option_native = instruments
+            .iter()
+            .find(|(_, d)| d.market_type == MarketType::Option)
+            .map(|(native, _)| native.clone())
+            .expect("an option in the mapping");
+        println!("streaming option {option_native}");
+
+        let (changes_tx, mut changes_rx) = mpsc::channel(1000);
+        let (md, _receivers) = MarketDataRegistry::new();
+        let handles = spawn(
+            venue,
+            changes_tx,
+            md.top.clone(),
+            mapping,
+            vec![option_native],
+        );
+
+        let mut iv = None;
+        let mut fwd = None;
+        let mut expiry = None;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while iv.is_none() || fwd.is_none() || expiry.is_none() {
+            let Ok(Some(actions)) = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                changes_rx.recv(),
+            )
+            .await
+            else {
+                break;
+            };
+            for action in actions {
+                if let Action::SetIndicator(key, value) = action {
+                    if key.contains("-iv-") {
+                        iv = Some(value);
+                    } else if key.contains("-fwd-") {
+                        fwd = Some(value);
+                    } else if key.contains("-expiry-ms-") {
+                        expiry = Some(value);
+                    }
+                }
+            }
+        }
+
+        println!("iv={iv:?} fwd={fwd:?} expiry_ms={expiry:?}");
+        let iv = iv.expect("iv indicator emitted");
+        let fwd = fwd.expect("fwd indicator emitted");
+        let expiry = expiry.expect("expiry indicator emitted");
+        assert!(
+            iv > Decimal::ZERO && iv < dec!(10),
+            "iv fraction sane: {iv}"
+        );
+        assert!(fwd > Decimal::ZERO, "forward positive: {fwd}");
+        assert!(
+            expiry > dec!(1_600_000_000_000),
+            "expiry is epoch ms: {expiry}"
         );
 
         for handle in handles {

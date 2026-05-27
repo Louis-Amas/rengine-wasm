@@ -2008,6 +2008,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "btc_updown_skew"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "rengine-macros",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "strategy-api",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -7,6 +7,9 @@ pub struct WasmStateWrapper {
     pub logs: Vec<String>,
     /// Aggregated trade flows passed to transformers for this execution cycle
     pub aggregated_trade_flows: HashMap<VenueBookKey, Vec<PublicTrade>>,
+    /// Wall-clock time (ms since epoch) sampled by the host at the start of
+    /// this execution cycle and exposed to the guest via the `now` import.
+    pub now_ms: u64,
 }
 
 #[macro_export]
@@ -138,6 +141,10 @@ macro_rules! impl_imports_for {
                     .get(key.as_str())
                     .copied()
                     .unwrap_or(0)
+            }
+
+            fn now(&mut self) -> u64 {
+                self.inner.now_ms
             }
         }
     };
