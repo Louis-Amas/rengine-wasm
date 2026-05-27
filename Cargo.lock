@@ -2827,6 +2827,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "deribit"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "frunk",
+ "frunk_ws",
+ "futures",
+ "rengine-interfaces",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "rengine-utils",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "derivative"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6218,6 +6243,7 @@ dependencies = [
  "anyhow",
  "binance-perp",
  "binance-spot",
+ "deribit",
  "futures",
  "hyperliquid",
  "mock-exchange-adapter",
@@ -6240,6 +6266,7 @@ dependencies = [
  "binance-perp",
  "binance-spot",
  "chrono",
+ "deribit",
  "evm",
  "evm-types",
  "futures",

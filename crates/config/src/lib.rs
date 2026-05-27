@@ -6,6 +6,7 @@ use binance_perp::{
 use binance_spot::{
     public::http::HttpClient as BinanceSpotHttpClient, BinanceSpotConfig, BinanceSpotPublicConfig,
 };
+use deribit::{DeribitConfig, DeribitPublicConfig};
 use futures::future::join_all;
 use hyperliquid::hyperliquid::{HyperLiquidPrivateConfig, HyperLiquidPublicConfig, MarketConfig};
 use polymarket::{PolymarketPrivateConfig, PolymarketPublicConfig};
@@ -112,6 +113,7 @@ pub enum ExchangeConfig {
     Hyperliquid(HyperLiquidPrivateConfig),
     BinancePerp(BinancePerpConfig),
     BinanceSpot(BinanceSpotConfig),
+    Deribit(DeribitConfig),
     Mock(MockExchangePrivateConfig),
     Polymarket(PolymarketPrivateConfig),
 }
@@ -123,6 +125,7 @@ pub enum ReaderExchangeConfig {
     Hyperliquid(HyperLiquidPublicConfig),
     BinanceSpot(BinanceSpotPublicConfig),
     BinancePerp(BinancePerpPublicConfig),
+    Deribit(DeribitPublicConfig),
     Mock(MockExchangePublicConfig),
     Polymarket(PolymarketPublicConfig),
 }
@@ -136,6 +139,7 @@ pub enum ReaderKind {
     Hyperliquid,
     BinanceSpot,
     BinancePerp,
+    Deribit,
     Mock,
     Polymarket,
 }
@@ -146,6 +150,7 @@ impl From<&ReaderExchangeConfig> for ReaderKind {
             ReaderExchangeConfig::Hyperliquid(_) => Self::Hyperliquid,
             ReaderExchangeConfig::BinanceSpot(_) => Self::BinanceSpot,
             ReaderExchangeConfig::BinancePerp(_) => Self::BinancePerp,
+            ReaderExchangeConfig::Deribit(_) => Self::Deribit,
             ReaderExchangeConfig::Mock(_) => Self::Mock,
             ReaderExchangeConfig::Polymarket(_) => Self::Polymarket,
         }
@@ -377,6 +382,10 @@ impl Config {
                                 .discover_mapping(venue.clone())
                                 .await
                         }
+                        ReaderExchangeConfig::Deribit(cfg) => {
+                            deribit::discover_mapping(venue.clone(), &cfg.effective_currencies())
+                                .await
+                        }
                         ReaderExchangeConfig::Mock(cfg) => {
                             // Mock exchange publishes its markets over HTTP. If
                             // it isn't up yet we just log and skip; the
@@ -458,6 +467,23 @@ impl Config {
                     venue: venue.clone(),
                     instrument: i.clone(),
                     market_type: MarketType::Perp,
+                })
+                .collect(),
+            ReaderExchangeConfig::Deribit(cfg) => cfg
+                .markets
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|i| {
+                    // Canonical keys (`btc/usd-perp`, `…-c/usd-option`) encode
+                    // the market type in their suffix.
+                    let suffix = i.as_str().rsplit('-').next()?;
+                    let market_type = suffix.parse::<MarketType>().ok()?;
+                    Some(MarketSelectionDb {
+                        venue: venue.clone(),
+                        instrument: i.clone(),
+                        market_type,
+                    })
                 })
                 .collect(),
             ReaderExchangeConfig::Mock(cfg) => cfg
@@ -552,6 +578,14 @@ impl Config {
                         .map(|r| r.instrument.clone())
                         .collect();
                     info!(%venue, count = instruments.len(), "applied binance-perp market selection");
+                    cfg.markets = Some(instruments);
+                }
+                ReaderExchangeConfig::Deribit(cfg) => {
+                    // Canonical keys carry their own market_type, so we trust
+                    // the DB row's `instrument` field verbatim across both
+                    // perp and option rows.
+                    let instruments: Vec<_> = rows.iter().map(|r| r.instrument.clone()).collect();
+                    info!(%venue, count = instruments.len(), "applied deribit market selection");
                     cfg.markets = Some(instruments);
                 }
                 ReaderExchangeConfig::Mock(cfg) => {

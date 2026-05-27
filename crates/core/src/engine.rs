@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use binance_perp::{BinancePerpPrivate, BinancePerpPublic};
 use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
+use deribit::{DeribitPrivate, DeribitPublic};
 use evm::{
     executor::EvmExecutor,
     multicalls::{
@@ -347,6 +348,28 @@ impl Engine {
 
                     self.handles.extend(exchange.handles);
                 }
+                ExchangeConfig::Deribit(config) => {
+                    let (client_id, client_secret) = config.get_credentials()?;
+
+                    let exchange = DeribitPrivate::new(
+                        account.clone(),
+                        self.changes_tx.clone(),
+                        self.mappings.clone(),
+                        client_id,
+                        client_secret,
+                    );
+
+                    self.reader_exchanges.register_private_exchange(
+                        account.clone(),
+                        Arc::new(exchange.http),
+                        config.private_exchange_polling_config.clone(),
+                    );
+
+                    self.execution_exchanges
+                        .register(account, Arc::new(exchange.exchange));
+
+                    self.handles.extend(exchange.handles);
+                }
                 ExchangeConfig::Mock(_) => {
                     // Mock accounts don't register here — we stash them and
                     // let the reader loop build the `MockExchangeAdapter`
@@ -453,6 +476,31 @@ impl Engine {
                     md,
                 )
                 .await;
+
+                for h in &exchange.handles {
+                    self.reader_exchanges
+                        .track_public_handle(venue.clone(), h.abort_handle());
+                }
+
+                self.reader_exchanges
+                    .register_public_exchange(
+                        venue.clone(),
+                        Arc::new(exchange.http),
+                        config.public_exchange_polling_config,
+                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                    )
+                    .await;
+
+                self.handles.extend(exchange.handles);
+            }
+            ReaderExchangeConfig::Deribit(config) => {
+                let exchange = DeribitPublic::new(
+                    venue.clone(),
+                    config.clone(),
+                    self.changes_tx.clone(),
+                    self.mappings.clone(),
+                    md,
+                );
 
                 for h in &exchange.handles {
                     self.reader_exchanges
