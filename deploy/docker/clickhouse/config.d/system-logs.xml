@@ -1,0 +1,47 @@
+<clickhouse>
+    <!--
+      System-log retention overrides.
+
+      Stock ClickHouse mirrors its entire internal log stream into
+      `system.text_log` (and friends) with no TTL. On rengine-finland-1 this
+      grew to ~1.2 billion Debug/Trace rows (~47 GiB) in 8 days, plus tens of
+      GiB more across query/part/processors logs — dwarfing the ~2.5 GiB of
+      actual `rengine` data.
+
+      This drop-in (mounted at /etc/clickhouse-server/config.d/) turns off the
+      noisy logs and caps retention on the ones worth keeping. It only changes
+      go-forward behaviour: existing accumulated rows stay on disk until
+      truncated manually.
+    -->
+
+    <!-- Quiet the server's own log stream: Debug/Trace was the source of the
+         1.2B text_log rows. `information` keeps warnings/errors. -->
+    <logger>
+        <level>information</level>
+    </logger>
+
+    <!-- Stop mirroring the log stream into a table entirely. This is the 47 GiB
+         offender and duplicates the stdout/file log. -->
+    <text_log remove="1"/>
+
+    <!-- Per-operator profiling; not normally enabled in prod, ~13 GiB here. -->
+    <processors_profile_log remove="1"/>
+
+    <!-- Keep these for diagnostics/audit, but cap at 3 days so they can't
+         accumulate unbounded again. -->
+    <query_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </part_log>
+    <trace_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </trace_log>
+    <metric_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </metric_log>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </asynchronous_metric_log>
+</clickhouse>

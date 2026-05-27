@@ -93,6 +93,9 @@ services:
       - "9028:9000" # native TCP (was 9018)
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+      # Disable verbose text_log/processors_profile_log + cap system-log
+      # retention so they can't fill the disk again (see file header).
+      - ./docker/clickhouse/config.d:/etc/clickhouse-server/config.d:ro
     ulimits:
       nofile:
         soft: 262144
