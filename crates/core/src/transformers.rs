@@ -323,6 +323,8 @@ impl TransformersHandler {
 
         // Set the aggregated trades for all transformer executions (takes ownership)
         runtime.set_aggregated_trade_flows(aggregated_trades);
+        // Expose this cycle's wall-clock to guests via the `now` import.
+        runtime.set_now(time.timestamp_millis().max(0) as u64);
 
         for (transformer_id, transformer) in transformers {
             if !transformer.enabled {

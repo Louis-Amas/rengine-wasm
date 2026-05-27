@@ -52,9 +52,11 @@ pub const fn market_type_to_mock(mt: MarketType) -> me::MarketType {
     match mt {
         MarketType::Spot => me::MarketType::Spot,
         MarketType::Perp => me::MarketType::Perp,
-        // Mock exchange only models spot+perp; prediction markets never
-        // reach this adapter. Panic rather than silently coercing.
+        // Mock exchange only models spot+perp; prediction and option
+        // markets never reach this adapter. Panic rather than silently
+        // coercing.
         MarketType::Prediction => panic!("mock exchange does not support prediction markets"),
+        MarketType::Option => panic!("mock exchange does not support option markets"),
     }
 }
 

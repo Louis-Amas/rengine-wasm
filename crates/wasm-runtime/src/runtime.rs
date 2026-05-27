@@ -104,6 +104,7 @@ impl Runtime {
             state,
             logs: Default::default(),
             aggregated_trade_flows: Default::default(),
+            now_ms: 0,
         };
 
         let wasi_ctx = builder.build();
@@ -153,6 +154,11 @@ impl Runtime {
     /// Clear the aggregated trade flows after execution
     pub fn clear_aggregated_trade_flows(&mut self) {
         self.store.data_mut().inner.aggregated_trade_flows.clear();
+    }
+
+    /// Set the wall-clock time (ms since epoch) exposed to guests via `now`.
+    pub fn set_now(&mut self, now_ms: u64) {
+        self.store.data_mut().inner.now_ms = now_ms;
     }
 
     /// Refuel the store before each execution (if fuel metering is enabled).

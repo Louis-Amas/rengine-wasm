@@ -189,8 +189,9 @@ async fn build_hyperliquid_source(
                 let market_type_str = match details.market_type {
                     rengine_types::MarketType::Spot => "spot",
                     rengine_types::MarketType::Perp => "perp",
-                    // Prediction markets aren't mirrored through this mock path.
+                    // Prediction/option markets aren't mirrored through this mock path.
                     rengine_types::MarketType::Prediction => continue,
+                    rengine_types::MarketType::Option => continue,
                 };
                 let market_str = format!(
                     "{}/{}-{}",

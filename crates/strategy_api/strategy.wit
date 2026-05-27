@@ -16,6 +16,10 @@ world strategy {
   import pending-transactions: func(key: string) -> u32;
   import trace: func(value: string);
   import record-latency: func(key: string, value: u64);
+  /// Current wall-clock time in milliseconds since the Unix epoch, sampled
+  /// once per execution cycle by the host. Lets time-triggered transformers
+  /// compute things like option time-to-expiry without their own clock.
+  import now: func() -> u64;
 
   export init: func(config-toml: string) -> list<u8>;
   export exec: func() -> result<list<u8>, string>;

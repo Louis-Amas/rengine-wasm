@@ -56,6 +56,11 @@ pub enum MarketType {
     /// On/off-chain prediction market outcome (Polymarket et al).
     /// Outcome tokens are binary (or multi-outcome) claims priced 0..1.
     Prediction,
+    /// Dated option contract (Deribit et al). The strike, expiry and
+    /// call/put kind are encoded in the canonical instrument key
+    /// (`base/quote-option-<yyyymmdd>-<strike>-<c|p>`) and surfaced as
+    /// structured metadata via [`crate::db::MarketMetadataDb`].
+    Option,
 }
 
 impl fmt::Display for MarketType {
@@ -64,6 +69,7 @@ impl fmt::Display for MarketType {
             Self::Spot => "spot",
             Self::Perp => "perp",
             Self::Prediction => "prediction",
+            Self::Option => "option",
         };
         write!(f, "{value}")
     }
@@ -77,6 +83,7 @@ impl FromStr for MarketType {
             "spot" => Ok(Self::Spot),
             "perp" => Ok(Self::Perp),
             "prediction" => Ok(Self::Prediction),
+            "option" => Ok(Self::Option),
             other => Err(anyhow!("unknown market type: `{other}`")),
         }
     }

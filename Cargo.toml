@@ -122,6 +122,7 @@ frunk_ws = { path = "crates/frunk_ws" }
 hyperliquid = { path = "crates/hyperliquid" }
 binance-spot = { path = "crates/binance-spot" }
 binance-perp = { path = "crates/binance-perp" }
+deribit = { path = "crates/deribit" }
 mock-exchange = { path = "crates/mock-exchange" }
 rengine-api = { path = "crates/api" }
 rengine-config = { path = "crates/config" }

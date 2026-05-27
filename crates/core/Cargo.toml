@@ -21,6 +21,7 @@ wasm-runtime.workspace = true
 hyperliquid.workspace = true
 binance-perp.workspace = true
 binance-spot.workspace = true
+deribit.workspace = true
 mock-exchange-adapter.workspace = true
 polymarket.workspace = true
 prediction-markets.workspace = true
