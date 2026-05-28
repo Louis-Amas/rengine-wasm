@@ -1,0 +1,11 @@
+# MUSDC/MUSD CLPool on Mezo (Aerodrome-fork). Verified on chain:
+# token0=mUSDC (6 decimals), token1=MUSD (18 decimals), fee=500 ppm (0.05%).
+pool             = "0xCC372B7E15535aB225fe17c1075831D38ef7aC1a"
+token0           = "0x04671C72Aab5AC02A03c1098314b1BB6B560c197"  # mUSDC
+token1           = "0xdD468A1DDc392dcdbEf6db6e34E89AA338F9F186"  # MUSD
+token0_decimals  = 6
+token1_decimals  = 18
+
+indicator_prefix = "mezo-musdc-musd"
+# 1 block on Mezo ≈ 1s.
+every_x_block    = 1
