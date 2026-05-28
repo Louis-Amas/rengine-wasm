@@ -30,10 +30,15 @@ API_BASE="${API_BASE%/evm}"
 
 # Auto-wired deps the wasm-builder injects regardless of the user list.
 # Anything else in [dependencies] is sent as a requested_deps token.
+#
+# `rust_decimal` / `rust_decimal_macros` are intentionally NOT in this list:
+# the wasm-builder only auto-includes `borsh` and `anyhow`. If you strip
+# rust_decimal here it never reaches the generated Cargo.toml and any
+# `use rust_decimal_macros::dec` fails to compile remotely.
 AUTO_DEPS=(
   rengine-types rengine-macros rengine-serde-utils
   strategy-api evm-multicall-api evm-logs-api evm-types
-  borsh anyhow rust_decimal rust_decimal_macros
+  borsh anyhow
 )
 
 usage() {

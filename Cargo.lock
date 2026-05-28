@@ -4835,6 +4835,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mezo_btc_musd_arb_multicall"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "borsh",
+ "evm-multicall-api",
+ "evm-types",
+ "rengine-types",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"

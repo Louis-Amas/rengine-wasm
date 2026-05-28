@@ -1,0 +1,19 @@
+# Live BTC/MUSD CLPool on Mezo (Aerodrome-fork). Verified on chain at
+# block 9_277_956: factory=0xBB24…eB79, token0=BTC (18d), token1=MUSD (18d),
+# fee=3000 ppm, tickSpacing=200, slot0.unlocked=true.
+pool             = "0x9CBc1537d255768b431488305b1C7EFc2ac95022"
+btc_token        = "0x7b7C000000000000000000000000000000000000"
+musd_token       = "0xdD468A1DDc392dcdbEf6db6e34E89AA338F9F186"
+btc_decimals     = 18
+musd_decimals    = 18
+fee              = 3000
+
+# HL books streamed in by the hyperliquid|spot and hyperliquid|perp readers.
+# Note: HL lists spot BTC as `ubtc` (their wrapped/native-BTC symbol on the
+# spot book), not `btc`. Verified from the live indicator dump.
+hl_spot_book_key = "hyperliquid|ubtc/usdc-spot"
+hl_perp_book_key = "hyperliquid|btc/usdc-perp"
+
+indicator_prefix = "mezo-btc-arb"
+# 1 block on Mezo ≈ 1s; if the indicator volume is too much, bump this.
+every_x_block    = 1
