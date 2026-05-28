@@ -28,7 +28,7 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     db::{EvmLogsDb, EvmTxDb, MultiCallDb, Record},
     evm::MulticallPluginConfig,
-    Action, ExecutionLabel, MultiCallId, State, Venue,
+    Action, Decimal, ExecutionLabel, MultiCallId, State, Venue,
 };
 use safe_executor::SafeExecutor;
 use serde_json::json;
@@ -719,6 +719,19 @@ impl EvmReader {
         match changed {
             Ok(()) => {
                 increment_counter(format!("{}|evm", self.venue));
+
+                // Publish the new head as an indicator before dispatching
+                // this block's multicalls, so any component reading
+                // `evm:{venue}:block_number` during `handle` sees the block
+                // its results were computed against.
+                send_changes(
+                    &self.changes_tx,
+                    vec![Action::SetIndicator(
+                        format!("evm:{}:block_number", self.venue).into(),
+                        Decimal::from(latest_block_number),
+                    )],
+                );
+
                 let (call, plan) = self
                     .aggregate_multicalls_with_plan(latest_block_number)
                     .await;
