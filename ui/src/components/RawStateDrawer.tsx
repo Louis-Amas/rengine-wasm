@@ -4,6 +4,19 @@ import { useState } from "react";
 import clsx from "clsx";
 import type { RengineState } from "@/lib/types";
 
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value && typeof value === "object") {
+    return Object.keys(value as Record<string, unknown>)
+      .sort()
+      .reduce<Record<string, unknown>>((acc, key) => {
+        acc[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
+        return acc;
+      }, {});
+  }
+  return value;
+}
+
 export function RawStateDrawer({ state }: { state: RengineState | undefined }) {
   const [open, setOpen] = useState(false);
   return (
@@ -23,7 +36,7 @@ export function RawStateDrawer({ state }: { state: RengineState | undefined }) {
         )}
       >
         <pre className="metric p-4 text-[11px] leading-relaxed text-ink-muted">
-          {JSON.stringify(state ?? {}, null, 2)}
+          {JSON.stringify(sortKeysDeep(state ?? {}), null, 2)}
         </pre>
       </div>
     </div>
