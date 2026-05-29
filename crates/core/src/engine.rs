@@ -1485,8 +1485,8 @@ impl Engine {
                                             "order gone from exchange, removing from local state"
                                         );
                                         let order_id_str = match &cancel.order_id {
-                                            OrderReference::ExternalOrderId(id) => id.as_str(),
-                                            OrderReference::ClientOrderId(id) => id.as_str(),
+                                            OrderReference::ExternalOrderId(id)
+                                            | OrderReference::ClientOrderId(id) => id.as_str(),
                                         };
                                         for orders in state.open_orders.values_mut() {
                                             if orders.remove(order_id_str).is_some() {
