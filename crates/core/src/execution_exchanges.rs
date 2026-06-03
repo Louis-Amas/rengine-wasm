@@ -123,8 +123,18 @@ impl ExecutionExchanges {
             .lock()
             .map_err(|err| anyhow!("couldn't lock venue lock {err:?}"))?;
 
+        // The post gate keyed this entry by the venue-native instrument:
+        // `handle_order_action` reverse-maps each order to its native symbol
+        // before `filter_new` inserts the cache key. `book_key.instrument`
+        // arrives here in canonical form (the engine rewrites it via
+        // `InstrumentDetails::key()`), so reverse-map it back to native to
+        // match — otherwise the gate never releases until the TTL expires.
+        let native_instrument = self
+            .mappings
+            .reverse_map_instrument(&book_key.account.venue, &book_key.instrument)?;
+
         let key = OrderCacheKey {
-            instrument: book_key.instrument.clone(),
+            instrument: native_instrument,
             info: open_order.info.clone(),
         };
         if map.remove(&key).is_none() {
@@ -461,5 +471,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 2);
+    }
+
+    /// Regression for the post-gate key mismatch: `filter_new` keys the cache
+    /// by the venue-native instrument, but `remove_open_order` is called with
+    /// the canonical book key. When native != canonical (every real venue),
+    /// the early release must still match — otherwise the one-in-flight gate
+    /// stays closed until the TTL expires. We use a long TTL so the only way
+    /// the third post can go through is an effective `remove_open_order`.
+    #[tokio::test]
+    async fn test_post_gate_releases_after_remove_with_native_canonical_divergence() {
+        let venue: Venue = "test".into();
+        let native: Instrument = "ETH".into();
+        let canonical: Instrument = "eth/usdc-spot".into();
+
+        // Native "ETH" maps to canonical "eth/usdc-spot": the keys differ.
+        let details = InstrumentDetails {
+            base: Symbol::from("eth"),
+            quote: Symbol::from("usdc"),
+            market_type: MarketType::Spot,
+        };
+        let mut instruments = HashMap::new();
+        instruments.insert(native.clone(), details);
+        let inner = MappingInner::from_venue_parts(venue.clone(), instruments, HashMap::new());
+        let mut execs = ExecutionExchanges::new(Mapping::new(inner));
+
+        let account = Account {
+            venue: venue.clone(),
+            account_id: "test".into(),
+            market_type: MarketType::Spot,
+        };
+        let info = OrderInfo {
+            size: dec!(10),
+            price: dec!(100.0),
+            side: Side::Ask,
+            tif: TimeInForce::PostOnly,
+            client_order_id: None,
+            order_type: Default::default(),
+        };
+
+        // Long TTL: only an explicit remove can release the gate in this test.
+        let max_dur = Duration::from_secs(60);
+        let mock = Arc::new(MockExchange::new(Mapping::default(), max_dur));
+        execs.register(account.clone(), mock.clone());
+
+        let post = || {
+            ExecutionRequest::Orderbook(OrderActions::BulkPost((
+                account.clone(),
+                vec![(canonical.clone(), info.clone())],
+                ExecutionType::Managed,
+            )))
+        };
+
+        // First post (strategy speaks canonical) goes through; the handler
+        // reverse-maps to native before caching, and posts in native form.
+        execs.handle_execution_request(post()).await.unwrap();
+        {
+            let posted = mock.posted_orders.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0].0, native, "order should be posted in native form");
+        }
+
+        // Second post within TTL: gate is closed, filtered.
+        execs.handle_execution_request(post()).await.unwrap();
+        assert_eq!(
+            mock.posted_orders.lock().unwrap().len(),
+            1,
+            "second post must be gated"
+        );
+
+        // The order rests: the engine calls remove_open_order with the
+        // CANONICAL book key.
+        let open_order = OpenOrder {
+            info: info.clone(),
+            original_size: info.size,
+            is_snapshot: false,
+        };
+        execs
+            .remove_open_order(
+                &BookKey {
+                    account: account.clone(),
+                    instrument: canonical.clone(),
+                },
+                &open_order,
+            )
+            .unwrap();
+
+        // Gate released immediately (no TTL wait): third post goes through.
+        execs.handle_execution_request(post()).await.unwrap();
+        assert_eq!(
+            mock.posted_orders.lock().unwrap().len(),
+            2,
+            "gate should release after remove_open_order"
+        );
     }
 }

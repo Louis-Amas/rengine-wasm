@@ -43,9 +43,9 @@ use rengine_types::{
         PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionRequest, ExecutionResult, Instrument, Mapping, MappingInner, MarketType, OpenOrder,
-    OrderBook, OrderReference, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State,
-    StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
+    ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping, MappingInner,
+    MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults, PerpPosition,
+    PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -75,6 +75,94 @@ fn parse_market_type_from_instrument(instrument: &str) -> Option<MarketType> {
     suffix.parse::<MarketType>().ok()
 }
 
+/// Build the persisted top-of-book record. Each column is sourced from its
+/// matching leg — bid fields from `top_bid`, ask fields from `top_ask`.
+fn top_book_record(
+    venue: Venue,
+    instrument: &InstrumentDetails,
+    book: &TopBookUpdate,
+    received_at: DateTime<Utc>,
+) -> TopBookDb {
+    TopBookDb {
+        received_at,
+        venue,
+        base: instrument.base.clone(),
+        quote: instrument.quote.clone(),
+        market_type: instrument.market_type.to_string(),
+        ask_price: book.top_ask.price,
+        ask_size: book.top_ask.size,
+        bid_price: book.top_bid.price,
+        bid_size: book.top_bid.size,
+    }
+}
+
+/// Build a persisted perp-position record, or `None` for a flat
+/// (`size == 0`) position. Flat positions are removed from state and must not
+/// be persisted as a misleading `side = "long"`, `size = 0` row.
+fn perp_position_record(
+    account: &Account,
+    symbol: Instrument,
+    position: &PerpPosition,
+    received_at: DateTime<Utc>,
+) -> Option<PositionDb> {
+    if position.size.is_zero() {
+        return None;
+    }
+    Some(PositionDb {
+        received_at,
+        venue: account.venue.clone(),
+        account_id: account.account_id.clone(),
+        symbol,
+        position_type: "margin".to_string(),
+        side: if position.size.is_sign_positive() {
+            "long".to_string()
+        } else {
+            "short".to_string()
+        },
+        size: position.size,
+    })
+}
+
+/// Convert an exchange-supplied millisecond timestamp to a UTC datetime,
+/// returning `None` (rather than panicking) for values that overflow `i64`
+/// or fall outside chrono's representable range.
+fn millis_to_datetime(ms: u64) -> Option<DateTime<Utc>> {
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+}
+
+/// Remove an order from the per-book open-order maps by its exchange
+/// reference. `open_orders` is keyed by the external order id, so a
+/// `ClientOrderId` reference is resolved by scanning each book's
+/// `OrderInfo.client_order_id`. Returns whether an entry was removed.
+fn remove_open_order_by_reference(
+    open_orders: &mut HashMap<BookKey, HashMap<String, OrderInfo>>,
+    order_ref: &OrderReference,
+) -> bool {
+    match order_ref {
+        OrderReference::ExternalOrderId(oid) => {
+            for orders in open_orders.values_mut() {
+                if orders.remove(oid.as_str()).is_some() {
+                    return true;
+                }
+            }
+        }
+        OrderReference::ClientOrderId(cloid) => {
+            for orders in open_orders.values_mut() {
+                let matching = orders.iter().find_map(|(oid, info)| {
+                    (info.client_order_id.as_deref() == Some(cloid.as_str())).then(|| oid.clone())
+                });
+                if let Some(oid) = matching {
+                    orders.remove(&oid);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub type EvmReaders = Arc<HashMap<Venue, EvmReaderHandler>>;
 type ActionResult = (
     Vec<Record>,
@@ -97,6 +185,12 @@ pub struct Engine {
     spot_trades_exposures: TradesExposure,
     db: Db,
     handles: Vec<JoinHandle<Result<()>>>,
+    /// Public-reader WS/streamer `JoinHandle`s, keyed by venue so a respawn
+    /// (`set_enabled_markets` / `extend_mapping_and_enable`) can drop the old
+    /// venue's handles instead of leaking them into `handles` for the
+    /// process lifetime. Abort on teardown is driven by the per-venue
+    /// `AbortHandle`s the reader already tracks via `track_public_handle`.
+    public_reader_handles: HashMap<Venue, Vec<JoinHandle<Result<()>>>>,
     save_public_trades: bool,
     save_l2_book: bool,
     top_book_streams: StreamMap<VenueBookKey, WatchStream<TopBookUpdate>>,
@@ -416,7 +510,10 @@ impl Engine {
                     )
                     .await;
 
-                self.handles.extend(exchange.handles);
+                self.public_reader_handles
+                    .entry(venue.clone())
+                    .or_default()
+                    .extend(exchange.handles);
             }
             ReaderExchangeConfig::BinanceSpot(config) => {
                 let exchange = BinanceSpotPublic::new(
@@ -442,7 +539,10 @@ impl Engine {
                     )
                     .await;
 
-                self.handles.extend(exchange.handles);
+                self.public_reader_handles
+                    .entry(venue.clone())
+                    .or_default()
+                    .extend(exchange.handles);
             }
             ReaderExchangeConfig::BinancePerp(config) => {
                 let exchange = BinancePerpPublic::new(
@@ -468,7 +568,10 @@ impl Engine {
                     )
                     .await;
 
-                self.handles.extend(exchange.handles);
+                self.public_reader_handles
+                    .entry(venue.clone())
+                    .or_default()
+                    .extend(exchange.handles);
             }
             ReaderExchangeConfig::Mock(config) => {
                 if let Err(err) = self.spawn_mock_reader(venue.clone(), &config).await {
@@ -602,6 +705,9 @@ impl Engine {
         }
 
         self.reader_exchanges.stop_public_venue(&venue);
+        // Drop the previous reader's WS/streamer JoinHandles for this venue;
+        // the tasks were aborted by `stop_public_venue` above.
+        self.public_reader_handles.remove(&venue);
         self.spawn_public_reader(venue.clone(), reader).await;
         self.purge_unsubscribed_state(&venue, &markets);
         Ok(())
@@ -729,6 +835,9 @@ impl Engine {
         }
 
         self.reader_exchanges.stop_public_venue(&venue);
+        // Drop the previous reader's WS/streamer JoinHandles for this venue;
+        // the tasks were aborted by `stop_public_venue` above.
+        self.public_reader_handles.remove(&venue);
         self.spawn_public_reader(venue.clone(), reader).await;
         // Don't purge — every entry in `merged` is now subscribed and the
         // mapping has all of them.
@@ -1026,6 +1135,7 @@ impl Engine {
             mappings,
             spot_trades_exposures: TradesExposure::new(db.duckdb.clone()),
             handles: Default::default(),
+            public_reader_handles: Default::default(),
             evm_readers: Arc::new(evm_readers),
             evm_executors: Default::default(),
             save_public_trades,
@@ -1076,6 +1186,11 @@ impl Engine {
 
         for handle in &self.handles {
             handle.abort();
+        }
+        for handles in self.public_reader_handles.values() {
+            for handle in handles {
+                handle.abort();
+            }
         }
     }
 
@@ -1149,17 +1264,12 @@ impl Engine {
         updated_keys.insert(StateUpdateKey::SetTopBook(venue_key.clone()));
         state.book.insert(venue_key, book.clone());
 
-        Ok(Record::TopBook(TopBookDb {
-            received_at: time,
+        Ok(Record::TopBook(top_book_record(
             venue,
-            base: instrument.base,
-            quote: instrument.quote,
-            market_type: instrument.market_type.to_string(),
-            ask_price: book.top_ask.price,
-            ask_size: book.top_ask.size,
-            bid_price: book.top_bid.price,
-            bid_size: book.top_ask.size,
-        }))
+            &instrument,
+            &book,
+            time,
+        )))
     }
 
     fn handle_set_open_order(
@@ -1260,7 +1370,7 @@ impl Engine {
         state: &mut State,
         mut book_key: BookKey,
         position: PerpPosition,
-    ) -> Result<Record> {
+    ) -> Result<Option<Record>> {
         let instrument = self
             .mappings
             .map_instrument(&book_key.account.venue, &book_key.instrument)?;
@@ -1268,31 +1378,21 @@ impl Engine {
         info!(?position, "handle set perp position {book_key}");
 
         // FIXME: improve position mapping
-        let position_record = Record::Position(PositionDb {
-            received_at: Utc::now(),
-            venue: book_key.account.venue.clone(),
-            account_id: book_key.account.account_id.clone(),
-            symbol: instrument.key(),
-            position_type: "margin".to_string(),
-            side: if position.size.is_sign_positive() {
-                "long".to_string()
-            } else {
-                "short".to_string()
-            },
-            size: position.size,
-        });
+        let record =
+            perp_position_record(&book_key.account, instrument.key(), &position, Utc::now());
 
         // Flat positions must not linger in state — strategies treat an absent
         // entry as "no position" via the default sentinel returned by
         // `get_perp_position`. Storing a zero-sized struct would leak as a
-        // ghost entry on `state.positions.iter()`.
+        // ghost entry on `state.positions.iter()`, and `perp_position_record`
+        // skips persisting it so we don't write a misleading side/size=0 row.
         if position.size.is_zero() {
             state.positions.remove(&book_key);
         } else {
             state.positions.insert(book_key, position);
         }
 
-        Ok(position_record)
+        Ok(record.map(Record::Position))
     }
 
     fn handle_set_trade_flow(
@@ -1310,17 +1410,25 @@ impl Engine {
         let records = trades
             .data
             .iter()
-            .map(|trade| {
-                Record::PublicTrade(PublicTradeDb {
+            .filter_map(|trade| {
+                let Some(time) = millis_to_datetime(trade.time) else {
+                    warn!(
+                        time = trade.time,
+                        venue = %key.venue,
+                        "skipping public trade with out-of-range timestamp"
+                    );
+                    return None;
+                };
+                Some(Record::PublicTrade(PublicTradeDb {
                     received_at: Utc::now(),
                     venue: key.venue.clone(),
                     instrument: key.instrument.clone(),
                     price: trade.price,
                     size: trade.size,
                     side: trade.side.to_string(),
-                    time: Utc.timestamp_millis_opt(trade.time as i64).unwrap(),
+                    time,
                     trade_id: trade.trade_id.clone(),
-                })
+                }))
             })
             .collect();
 
@@ -1421,7 +1529,8 @@ impl Engine {
                 }
                 Action::SetPerpPosition(book_key, position) => {
                     match self.handle_set_perp_positon(&mut state, book_key, position) {
-                        Ok(record) => records.push(record),
+                        Ok(Some(record)) => records.push(record),
+                        Ok(None) => {}
                         Err(err) => warn!("couldn't set perp position {err:?}"),
                     };
                 }
@@ -1484,15 +1593,10 @@ impl Engine {
                                             ?cancel,
                                             "order gone from exchange, removing from local state"
                                         );
-                                        let order_id_str = match &cancel.order_id {
-                                            OrderReference::ExternalOrderId(id)
-                                            | OrderReference::ClientOrderId(id) => id.as_str(),
-                                        };
-                                        for orders in state.open_orders.values_mut() {
-                                            if orders.remove(order_id_str).is_some() {
-                                                break;
-                                            }
-                                        }
+                                        remove_open_order_by_reference(
+                                            &mut state.open_orders,
+                                            &cancel.order_id,
+                                        );
                                     }
                                     BulkCancelStatus::Error(err) => {
                                         error!(?cancel, ?err, "couldn't cancel");
@@ -1871,5 +1975,141 @@ impl Engine {
 
         self.stop().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    use rengine_types::{Level, Side, TimeInForce};
+    use rust_decimal_macros::dec;
+
+    fn acc() -> Account {
+        Account {
+            venue: "hl".into(),
+            market_type: MarketType::Perp,
+            account_id: "a".into(),
+        }
+    }
+
+    fn pos(size: Decimal) -> PerpPosition {
+        PerpPosition {
+            size,
+            entry_price: dec!(0),
+            mark_price: dec!(0),
+            leverage: dec!(0),
+            liquidation_price: dec!(0),
+            unrealized_pnl: dec!(0),
+        }
+    }
+
+    /// Regression: bid/ask legs must not be crossed when building the
+    /// persisted top-of-book record (`bid_size` once read `top_ask.size`).
+    #[test]
+    fn top_book_record_keeps_bid_and_ask_legs_separate() {
+        let details = InstrumentDetails {
+            base: "eth".into(),
+            quote: "usdc".into(),
+            market_type: MarketType::Spot,
+        };
+        let book = TopBookUpdate {
+            top_ask: Level {
+                price: dec!(101),
+                size: dec!(7),
+            },
+            top_bid: Level {
+                price: dec!(99),
+                size: dec!(3),
+            },
+        };
+        let time = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+        let rec = top_book_record("binance".into(), &details, &book, time);
+
+        assert_eq!(rec.bid_price, dec!(99));
+        assert_eq!(rec.bid_size, dec!(3), "bid_size must come from top_bid");
+        assert_eq!(rec.ask_price, dec!(101));
+        assert_eq!(rec.ask_size, dec!(7));
+        assert_eq!(rec.base.as_str(), "eth");
+        assert_eq!(rec.quote.as_str(), "usdc");
+        assert_eq!(rec.market_type, "spot");
+    }
+
+    #[test]
+    fn flat_perp_position_is_not_persisted() {
+        let sym: Instrument = "eth/usdc-perp".into();
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+        assert!(
+            perp_position_record(&acc(), sym.clone(), &pos(dec!(0)), now).is_none(),
+            "flat position must not produce a record"
+        );
+
+        let long = perp_position_record(&acc(), sym.clone(), &pos(dec!(5)), now).unwrap();
+        assert_eq!(long.side, "long");
+        assert_eq!(long.size, dec!(5));
+
+        let short = perp_position_record(&acc(), sym, &pos(dec!(-5)), now).unwrap();
+        assert_eq!(short.side, "short");
+        assert_eq!(short.size, dec!(-5));
+    }
+
+    #[test]
+    fn millis_to_datetime_handles_out_of_range_without_panicking() {
+        assert!(millis_to_datetime(0).is_some());
+        let dt = millis_to_datetime(1_700_000_000_000).unwrap();
+        assert_eq!(dt.timestamp_millis(), 1_700_000_000_000);
+
+        // Overflows i64.
+        assert!(millis_to_datetime(u64::MAX).is_none());
+        // Fits i64 but is far outside chrono's representable range.
+        assert!(millis_to_datetime(9_000_000_000_000_000_000).is_none());
+    }
+
+    #[test]
+    fn remove_open_order_by_reference_matches_external_and_client_ids() {
+        let book_key = BookKey {
+            account: acc(),
+            instrument: "eth/usdc-perp".into(),
+        };
+        let info = OrderInfo {
+            side: Side::Bid,
+            price: dec!(100),
+            size: dec!(1),
+            tif: TimeInForce::PostOnly,
+            order_type: Default::default(),
+            client_order_id: Some("mycloid".into()),
+        };
+
+        let mut open_orders: HashMap<BookKey, HashMap<String, OrderInfo>> = HashMap::new();
+        open_orders
+            .entry(book_key.clone())
+            .or_default()
+            .insert("ext-123".to_string(), info.clone());
+
+        // Remove by external order id (the map's key).
+        assert!(remove_open_order_by_reference(
+            &mut open_orders,
+            &OrderReference::ExternalOrderId("ext-123".into()),
+        ));
+        assert!(open_orders.get(&book_key).unwrap().is_empty());
+
+        // The open-order map is keyed by external id, but a cancel can
+        // reference the order by client-order-id — it must still be found.
+        open_orders
+            .get_mut(&book_key)
+            .unwrap()
+            .insert("ext-123".to_string(), info);
+        assert!(remove_open_order_by_reference(
+            &mut open_orders,
+            &OrderReference::ClientOrderId("mycloid".into()),
+        ));
+        assert!(open_orders.get(&book_key).unwrap().is_empty());
+
+        // Unknown reference removes nothing.
+        assert!(!remove_open_order_by_reference(
+            &mut open_orders,
+            &OrderReference::ExternalOrderId("nope".into()),
+        ));
     }
 }

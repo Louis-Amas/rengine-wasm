@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 use tokio::task;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Decimal) {
     *map.entry(key).or_insert(Decimal::ZERO) += delta;
@@ -15,9 +15,12 @@ fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Dec
 
 #[derive(Default, Debug, Clone)]
 struct State {
-    /// Session-local dedup by `trade_id` — authoritative for "have we
-    /// already counted this trade?" while the engine is up.
-    seen_trade: HashSet<TradeId>,
+    /// Session-local dedup by `(account, trade_id)` — authoritative for "have
+    /// we already counted this trade?" while the engine is up. Exchange trade
+    /// ids are only unique per venue/account, so the account must be part of
+    /// the key, otherwise a fill on one account would be silently dropped when
+    /// its `trade_id` collides with an already-seen fill on another account.
+    seen_trade: HashSet<(Account, TradeId)>,
     /// One-time floor seeded from `load_exposures` at startup: the highest
     /// `emitted_at` already reflected in the persisted exposure for that key.
     /// Live trades whose timestamp is `<= initial_cutoff` are assumed to be
@@ -121,7 +124,11 @@ impl TradesExposure {
         let mut updated_keys = HashSet::new();
 
         for trade in trades {
-            if self.state.seen_trade.contains(&trade.trade_id) {
+            if self
+                .state
+                .seen_trade
+                .contains(&(trade.account.clone(), trade.trade_id))
+            {
                 debug!(?trade, "already handled trade");
                 continue;
             }
@@ -150,10 +157,15 @@ impl TradesExposure {
                 continue;
             }
 
-            self.state.seen_trade.insert(trade.trade_id);
+            self.state
+                .seen_trade
+                .insert((trade.account.clone(), trade.trade_id));
             info!(?trade, "handle trade");
 
-            let notional = trade.price * trade.size;
+            let Some(notional) = trade.price.checked_mul(trade.size) else {
+                warn!(?trade, "trade notional overflowed Decimal range; skipping");
+                continue;
+            };
 
             match trade.side {
                 Side::Bid => {
@@ -168,7 +180,9 @@ impl TradesExposure {
                 }
             }
 
-            if trade.fee.is_sign_positive() && trade.fee > Decimal::ZERO {
+            // Negative fees (maker rebates) are intentionally not credited
+            // here; only positive fees reduce exposure.
+            if trade.fee > Decimal::ZERO {
                 if trade.fee_symbol == trade.base {
                     add_delta(&mut batch, base_key.clone(), -trade.fee);
                 } else if trade.fee_symbol == trade.quote {
@@ -471,6 +485,83 @@ mod tests {
 
         // Second application should not change anything
         assert!(after_dup.is_empty());
+    }
+
+    /// Exchange trade ids are only unique per venue/account, so two different
+    /// accounts can legitimately emit the same `trade_id`. The dedup set is
+    /// keyed on `(account, trade_id)`, so the second account's fill must not
+    /// be dropped as a duplicate.
+    #[tokio::test]
+    async fn cross_account_same_trade_id_not_deduped() {
+        let acc_a = acc(); // binance / spot
+        let acc_b = Account {
+            venue: "hyperliquid".into(),
+            market_type: MarketType::Perp,
+            account_id: "hotwallet".into(),
+        };
+        let t0 = Utc.with_ymd_and_hms(2045, 1, 1, 0, 0, 0).unwrap();
+
+        let trades_repo = Arc::new(MockTradesRepository::default());
+        let mut exp = TradesExposure::new(trades_repo);
+
+        let mk = |account: Account| Trade {
+            emitted_at: t0.into(),
+            received_at: t0.into(),
+            order_id: 1,
+            trade_id: 777, // identical id across both accounts
+            account,
+            base: "eth".into(),
+            quote: "usdc".into(),
+            side: Side::Bid,
+            market_type: MarketType::Spot,
+            price: dec!(1000),
+            size: dec!(1),
+            fee: dec!(0),
+            fee_symbol: "usdc".into(),
+        };
+
+        let trade_a = mk(acc_a.clone());
+        let (after_a, trades_a) = exp.apply_trades([&trade_a]);
+        assert_eq!(trades_a.len(), 1);
+        assert_eq!(after_a[&key(&acc_a, "eth")], dec!(1));
+
+        let trade_b = mk(acc_b.clone());
+        let (after_b, trades_b) = exp.apply_trades([&trade_b]);
+        // Keyed only on `trade_id`, this fill would be dropped as a duplicate
+        // and `after_b` would be empty.
+        assert_eq!(
+            trades_b.len(),
+            1,
+            "second account's fill must not be deduped"
+        );
+        assert_eq!(after_b[&key(&acc_b, "eth")], dec!(1));
+    }
+
+    /// A notional that overflows `Decimal`'s range must skip the offending
+    /// trade instead of panicking the crank loop.
+    #[tokio::test]
+    async fn notional_overflow_is_skipped_not_panicked() {
+        let trades_repo = Arc::new(MockTradesRepository::default());
+        let mut exp = TradesExposure::new(trades_repo);
+
+        let t0 = Utc.with_ymd_and_hms(2045, 1, 1, 0, 0, 0).unwrap();
+        // price * size overflows the ~7.9e28 Decimal range.
+        let huge = Decimal::MAX;
+        let bad = mk_trade(
+            t0,
+            1,
+            Side::Bid,
+            huge,
+            huge,
+            dec!(0),
+            "usdc",
+            MarketType::Spot,
+            "eth",
+            "usdc",
+        );
+        let (after, trades) = exp.apply_trades([&bad]);
+        assert!(trades.is_empty(), "overflowing trade should be skipped");
+        assert!(after.is_empty());
     }
 
     /// An `initial_cex_balance` row for (account, symbol) is subtracted from the

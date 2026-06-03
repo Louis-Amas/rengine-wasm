@@ -21,6 +21,12 @@ pub(crate) struct Exchanges {
     /// reader (polling tasks; WS/streamer handles are added by the engine).
     /// Keyed so we can tear down one venue without disturbing the others.
     public_venue_handles: HashMap<Venue, Vec<AbortHandle>>,
+    /// Per-venue `JoinHandle`s for the public polling tasks. Held here (rather
+    /// than dumped into the process-lifetime `private_handles` graveyard) so
+    /// `stop_public_venue` can drop them on respawn instead of leaking one set
+    /// per venue on every market-selection edit. Aborting is still driven by
+    /// the matching `AbortHandle`s in `public_venue_handles`.
+    public_venue_join_handles: HashMap<Venue, Vec<JoinHandle<()>>>,
 }
 
 impl Exchanges {
@@ -31,6 +37,7 @@ impl Exchanges {
             changes_tx,
             private_handles: Default::default(),
             public_venue_handles: Default::default(),
+            public_venue_join_handles: Default::default(),
         }
     }
 
@@ -63,6 +70,10 @@ impl Exchanges {
                 h.abort();
             }
         }
+        // Drop the owning JoinHandles too — the tasks were just aborted above,
+        // and keeping their handles around is exactly the per-respawn leak we
+        // want to avoid.
+        self.public_venue_join_handles.remove(venue);
         self.public_readers.remove(venue);
     }
 
@@ -103,10 +114,12 @@ impl Exchanges {
                 }
             });
             bucket.push(h.abort_handle());
-            // Keep the JoinHandle alive so the task doesn't get detached-dropped;
-            // private_handles is a convenient graveyard, even though the handle
-            // is for a public task — we abort via the AbortHandle in `bucket`.
-            self.private_handles.push(h);
+            // Keep the JoinHandle alive (so the task isn't detached-dropped)
+            // but per-venue, so `stop_public_venue` can drop it on respawn.
+            self.public_venue_join_handles
+                .entry(venue.clone())
+                .or_default()
+                .push(h);
         }
 
         if let Some(interval) = config.fetch_funding_interval {
@@ -118,7 +131,10 @@ impl Exchanges {
                 }
             });
             bucket.push(h.abort_handle());
-            self.private_handles.push(h);
+            self.public_venue_join_handles
+                .entry(venue.clone())
+                .or_default()
+                .push(h);
         }
 
         if let Some(repo) = metadata_repo {
@@ -148,7 +164,10 @@ impl Exchanges {
                     repo,
                 );
                 bucket.push(h.abort_handle());
-                self.private_handles.push(h);
+                self.public_venue_join_handles
+                    .entry(venue.clone())
+                    .or_default()
+                    .push(h);
             }
         }
     }
