@@ -141,7 +141,7 @@ pub(crate) async fn list_multicalls(
     Path(venue): Path<String>,
 ) -> impl IntoResponse {
     let venue_key: Venue = venue.into();
-    let Some(reader) = state.evm_readers.get(&venue_key) else {
+    let Some(reader) = state.evm_readers.get(&venue_key).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -164,7 +164,7 @@ pub(crate) async fn list_evm_logs(
     Path(venue): Path<String>,
 ) -> impl IntoResponse {
     let venue_key: Venue = venue.into();
-    let Some(reader) = state.evm_readers.get(&venue_key) else {
+    let Some(reader) = state.evm_readers.get(&venue_key).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -182,12 +182,29 @@ pub(crate) async fn list_evm_logs(
     }
 }
 
-/// List the venues that currently have an `EvmReaderHandler` registered.
+/// List the venues that currently have an `EvmReaderHandler` registered,
+/// with their chain metadata so the UI can render the chain list and
+/// pre-fill the edit form (chain id, current RPC + WS urls). The shape stays
+/// backwards-compatible: `venues` is still a `[string]`, with the richer
+/// per-chain objects under `chains`.
 pub(crate) async fn list_evm_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
-    let venues: Vec<String> = state.evm_readers.keys().map(ToString::to_string).collect();
+    let venues = state.evm_readers.venues().await;
+    let mut names: Vec<String> = Vec::with_capacity(venues.len());
+    let mut chains: Vec<serde_json::Value> = Vec::with_capacity(venues.len());
+    for venue in venues {
+        names.push(venue.to_string());
+        if let Some(handler) = state.evm_readers.get(&venue).await {
+            chains.push(serde_json::json!({
+                "venue": venue.to_string(),
+                "chain_id": handler.reader.chain_id,
+                "http_url": handler.reader.http_url,
+                "ws_url": handler.reader.ws_url,
+            }));
+        }
+    }
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "venues": venues })),
+        Json(serde_json::json!({ "venues": names, "chains": chains })),
     )
 }
 
@@ -496,7 +513,7 @@ pub(crate) async fn update_multicall_config(
     Json(payload): Json<ConfigPayload>,
 ) -> impl IntoResponse {
     let venue_key: Venue = venue.into();
-    let Some(reader) = state.evm_readers.get(&venue_key) else {
+    let Some(reader) = state.evm_readers.get(&venue_key).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -526,7 +543,7 @@ pub(crate) async fn deploy_multicall_source(
         return not_configured();
     }
     let venue_key: Venue = venue.clone().into();
-    let Some(reader) = state.evm_readers.get(&venue_key) else {
+    let Some(reader) = state.evm_readers.get(&venue_key).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -572,7 +589,7 @@ pub(crate) async fn deploy_evm_logs_source(
         return not_configured();
     }
     let venue_key: Venue = venue.clone().into();
-    let Some(reader) = state.evm_readers.get(&venue_key) else {
+    let Some(reader) = state.evm_readers.get(&venue_key).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),

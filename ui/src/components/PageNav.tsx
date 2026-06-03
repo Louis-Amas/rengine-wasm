@@ -8,6 +8,7 @@ const LINKS = [
   { href: "/", label: "dashboard" },
   { href: "/markets", label: "markets" },
   { href: "/components", label: "components" },
+  { href: "/chains", label: "chains" },
 ] as const;
 
 export function PageNav() {

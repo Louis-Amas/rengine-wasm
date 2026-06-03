@@ -7,7 +7,7 @@ use crate::{
     venue_config::{VenueCommand, VenueConfigurator},
 };
 use alloy::primitives::Address as EvmAddress;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use binance_perp::{BinancePerpPrivate, BinancePerpPublic};
 use binance_spot::{BinanceSpotPrivate, BinanceSpotPublic};
 use chrono::{DateTime, TimeZone, Utc};
@@ -28,19 +28,21 @@ use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, Subs
 use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
 use rengine_config::{
-    Config, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig, ReaderExchangeConfig, ReaderKind,
+    Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
+    ReaderExchangeConfig, ReaderKind,
 };
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository,
-    MultiCallRepository, TradesRepository,
+    AnalyticRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
+    MarketSelectionRepository, MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
-        BalanceDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb, MarketSelectionDb,
-        PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TransformerLogsDb,
+        BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
+        MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
+        TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping, MappingInner,
@@ -56,6 +58,7 @@ use std::{
 };
 #[cfg(test)]
 use tokio::sync::broadcast;
+use tokio::sync::RwLock as TokioRwLock;
 use tokio::{
     sync::{
         mpsc::{channel, unbounded_channel, Receiver, UnboundedReceiver, UnboundedSender},
@@ -163,7 +166,59 @@ fn remove_open_order_by_reference(
     false
 }
 
-pub type EvmReaders = Arc<HashMap<Venue, EvmReaderHandler>>;
+/// Live registry of EVM reader chains. A concurrent map (rather than the
+/// former immutable `Arc<HashMap>`) so chains can be added / updated / removed
+/// at runtime from the UI while the HTTP and MCP layers — which hold a clone —
+/// observe the change immediately. Every write happens on the single-threaded
+/// engine crank, so the lock is effectively uncontended; readers clone the
+/// `Arc<EvmReaderHandler>` out under a brief read lock and never hold the
+/// guard across an `.await`.
+#[derive(Clone, Default)]
+pub struct EvmReaders(Arc<TokioRwLock<HashMap<Venue, Arc<EvmReaderHandler>>>>);
+
+impl EvmReaders {
+    fn from_map(map: HashMap<Venue, Arc<EvmReaderHandler>>) -> Self {
+        Self(Arc::new(TokioRwLock::new(map)))
+    }
+
+    /// Clone out the handler for `venue`, releasing the read lock immediately.
+    pub async fn get(&self, venue: &Venue) -> Option<Arc<EvmReaderHandler>> {
+        self.0.read().await.get(venue).cloned()
+    }
+
+    /// Sorted list of currently-registered venues.
+    pub async fn venues(&self) -> Vec<Venue> {
+        let mut v: Vec<Venue> = self.0.read().await.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Snapshot of `(venue, handler)` pairs so callers can iterate (and
+    /// `.await` per item) without holding the lock.
+    pub async fn snapshot(&self) -> Vec<(Venue, Arc<EvmReaderHandler>)> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .map(|(v, h)| (v.clone(), h.clone()))
+            .collect()
+    }
+
+    /// Insert or replace `venue`'s handler, returning the previous one so the
+    /// caller can `abort()` its background tasks.
+    pub async fn insert(
+        &self,
+        venue: Venue,
+        handler: Arc<EvmReaderHandler>,
+    ) -> Option<Arc<EvmReaderHandler>> {
+        self.0.write().await.insert(venue, handler)
+    }
+
+    /// Remove `venue`'s handler, returning it for teardown.
+    pub async fn remove(&self, venue: &Venue) -> Option<Arc<EvmReaderHandler>> {
+        self.0.write().await.remove(venue)
+    }
+}
 type ActionResult = (
     Vec<Record>,
     HashSet<StateUpdateKey>,
@@ -203,6 +258,10 @@ pub struct Engine {
     md_registry: MarketDataRegistry,
     pub evm_readers: EvmReaders,
     pub evm_executors: HashMap<EvmAccount, Arc<AnyEvmExecutor>>,
+    /// The single shared signer key (`[evm_executor]`) used to auto-build an
+    /// EOA executor for every EVM chain — including chains added at runtime.
+    /// `None` means no signing key is configured (read-only EVM deployment).
+    evm_shared_signer: Option<String>,
     /// Current reader configuration per venue. Kept in sync with whatever
     /// the live WS/polling tasks were spawned against so that
     /// `set_enabled_markets` can rebuild a venue off its latest config.
@@ -234,51 +293,114 @@ impl Engine {
         let (events_tx, _) = broadcast::channel(16);
         Self::new(config, events_tx).await
     }
+    /// Build (but do not register) a single EVM executor for `account`. The
+    /// venue's reader must already be live — the executor reuses its provider,
+    /// chain id and pending-tx channel. Shared by boot wiring and runtime
+    /// chain-add.
+    async fn build_evm_executor(
+        &self,
+        account: &EvmAccount,
+        config: EvmExecutionConfig,
+    ) -> Result<Arc<AnyEvmExecutor>> {
+        let handler = self
+            .evm_readers
+            .get(&account.venue)
+            .await
+            .ok_or_else(|| anyhow!("no evm reader for venue {}", account.venue))?;
+
+        let executor = match config {
+            EvmExecutionConfig::Eoa { private_key } => AnyEvmExecutor::Eoa(
+                EvmExecutor::new_with_provider(
+                    handler.reader.provider.clone(),
+                    private_key,
+                    handler.pending_tx_tx.clone(),
+                    handler.reader.chain_id,
+                    account.venue.clone(),
+                )
+                .await?,
+            ),
+            EvmExecutionConfig::Safe {
+                private_key,
+                safe_address,
+            } => {
+                let safe_nonce = Arc::new(SafeNonceCache::new());
+                AnyEvmExecutor::Safe(
+                    SafeExecutor::new(
+                        handler.reader.http_url.clone(),
+                        private_key,
+                        safe_address,
+                        handler.reader.chain_id,
+                        safe_nonce,
+                        handler.pending_tx_tx.clone(),
+                    )
+                    .await?,
+                )
+            }
+        };
+
+        Ok(Arc::new(executor))
+    }
+
     async fn setup_evm_executors(
         &mut self,
         evm_executors_config: HashMap<EvmAccount, EvmExecutionConfig>,
     ) -> Result<()> {
+        // Explicit per-account executors first. These can be Safe or use a
+        // distinct key, and win over the shared-signer auto-EOA below.
         for (account, config) in evm_executors_config {
             info!("setup evm executor {account}");
-            let Some(handler) = self.evm_readers.get(&account.venue) else {
-                error!("no evm reader for venue {}", account.venue);
-                continue;
-            };
-
-            let executor = match config {
-                EvmExecutionConfig::Eoa { private_key } => AnyEvmExecutor::Eoa(
-                    EvmExecutor::new_with_provider(
-                        handler.reader.provider.clone(),
-                        private_key,
-                        handler.pending_tx_tx.clone(),
-                        handler.reader.chain_id,
-                        account.venue.clone(),
-                    )
-                    .await?,
-                ),
-                EvmExecutionConfig::Safe {
-                    private_key,
-                    safe_address,
-                } => {
-                    let safe_nonce = Arc::new(SafeNonceCache::new());
-                    AnyEvmExecutor::Safe(
-                        SafeExecutor::new(
-                            handler.reader.http_url.clone(),
-                            private_key,
-                            safe_address,
-                            handler.reader.chain_id,
-                            safe_nonce,
-                            handler.pending_tx_tx.clone(),
-                        )
-                        .await?,
-                    )
+            match self.build_evm_executor(&account, config).await {
+                Ok(executor) => {
+                    self.evm_executors.insert(account, executor);
                 }
-            };
-
-            self.evm_executors.insert(account, Arc::new(executor));
+                Err(err) => error!(%account, ?err, "failed to set up evm executor"),
+            }
         }
 
+        // Auto-EOA: every EVM chain gets an executor built from the single
+        // shared signer unless an explicit one already covers its account.
+        self.ensure_shared_executors().await;
         Ok(())
+    }
+
+    /// The auto-executor account for a chain: `{venue}|default`. The venue is
+    /// the per-chain "prefix" so one shared key drives every chain.
+    fn shared_executor_account(venue: &Venue) -> EvmAccount {
+        EvmAccount {
+            venue: venue.clone(),
+            account_id: "default".into(),
+        }
+    }
+
+    /// Ensure every live EVM reader venue has an executor built from the
+    /// shared signer. No-op when no shared signer is configured or an executor
+    /// for `{venue}|default` already exists.
+    async fn ensure_shared_executors(&mut self) {
+        let Some(private_key) = self.evm_shared_signer.clone() else {
+            return;
+        };
+        for (venue, _handler) in self.evm_readers.snapshot().await {
+            self.ensure_shared_executor(&venue, &private_key).await;
+        }
+    }
+
+    /// Single-venue variant of [`Self::ensure_shared_executors`], used when a
+    /// chain is added at runtime.
+    async fn ensure_shared_executor(&mut self, venue: &Venue, private_key: &str) {
+        let account = Self::shared_executor_account(venue);
+        if self.evm_executors.contains_key(&account) {
+            return;
+        }
+        let config = EvmExecutionConfig::Eoa {
+            private_key: private_key.to_string(),
+        };
+        match self.build_evm_executor(&account, config).await {
+            Ok(executor) => {
+                info!(%venue, "auto-registered shared EOA executor");
+                self.evm_executors.insert(account, executor);
+            }
+            Err(err) => error!(%venue, ?err, "failed to auto-register shared executor"),
+        }
     }
 
     /// Register the built-in `generic_balance` / `generic_allowance`
@@ -294,50 +416,57 @@ impl Engine {
     /// The allowance reader is skipped on venues with no configured
     /// `monitored_spenders` to avoid issuing empty multicalls.
     async fn register_generic_evm_multicalls(&self) {
-        for (venue, handler) in self.evm_readers.as_ref() {
-            let mut accounts: Vec<EvmAddress> = handler.reader.monitored_accounts.clone();
-            for (account, executor) in &self.evm_executors {
-                if &account.venue == venue {
-                    accounts.push(executor.monitored_address());
-                }
-            }
-            accounts.sort();
-            accounts.dedup();
-
-            if accounts.is_empty() {
-                info!(%venue, "no accounts to monitor; skipping generic evm multicalls");
-                continue;
-            }
-
-            let balance_reader = GenericBalanceMulticall::new(GenericBalanceConfig {
-                chain_id: handler.reader.chain_id,
-                multicall_address: handler.reader.multicall_address,
-                accounts: accounts.clone(),
-                tokens: handler.reader.tokens.clone(),
-                every_x_block: handler.reader.generic_balance_every_x_block,
-            });
-            handler
-                .add_native_multicall_reader("generic_balance", Box::new(balance_reader))
-                .await;
-            info!(%venue, ?accounts, "registered generic balance multicall");
-
-            if handler.reader.monitored_spenders.is_empty() {
-                info!(%venue, "no monitored_spenders configured; skipping generic allowance reader");
-                continue;
-            }
-
-            let allowance_reader = GenericAllowanceMulticall::new(GenericAllowanceConfig {
-                chain_id: handler.reader.chain_id,
-                accounts,
-                spenders: handler.reader.monitored_spenders.clone(),
-                tokens: handler.reader.tokens.clone(),
-                every_x_block: handler.reader.generic_allowance_every_x_block,
-            });
-            handler
-                .add_native_multicall_reader("generic_allowance", Box::new(allowance_reader))
-                .await;
-            info!(%venue, "registered generic allowance multicall");
+        for (venue, handler) in self.evm_readers.snapshot().await {
+            self.register_generic_evm_multicall_for(&venue, &handler).await;
         }
+    }
+
+    /// Register the generic balance / allowance multicalls for a single venue.
+    /// Re-run when a chain (and its executor) is added at runtime so the new
+    /// chain immediately tracks the executor's on-chain balances.
+    async fn register_generic_evm_multicall_for(&self, venue: &Venue, handler: &EvmReaderHandler) {
+        let mut accounts: Vec<EvmAddress> = handler.reader.monitored_accounts.clone();
+        for (account, executor) in &self.evm_executors {
+            if &account.venue == venue {
+                accounts.push(executor.monitored_address());
+            }
+        }
+        accounts.sort();
+        accounts.dedup();
+
+        if accounts.is_empty() {
+            info!(%venue, "no accounts to monitor; skipping generic evm multicalls");
+            return;
+        }
+
+        let balance_reader = GenericBalanceMulticall::new(GenericBalanceConfig {
+            chain_id: handler.reader.chain_id,
+            multicall_address: handler.reader.multicall_address,
+            accounts: accounts.clone(),
+            tokens: handler.reader.tokens.clone(),
+            every_x_block: handler.reader.generic_balance_every_x_block,
+        });
+        handler
+            .add_native_multicall_reader("generic_balance", Box::new(balance_reader))
+            .await;
+        info!(%venue, ?accounts, "registered generic balance multicall");
+
+        if handler.reader.monitored_spenders.is_empty() {
+            info!(%venue, "no monitored_spenders configured; skipping generic allowance reader");
+            return;
+        }
+
+        let allowance_reader = GenericAllowanceMulticall::new(GenericAllowanceConfig {
+            chain_id: handler.reader.chain_id,
+            accounts,
+            spenders: handler.reader.monitored_spenders.clone(),
+            tokens: handler.reader.tokens.clone(),
+            every_x_block: handler.reader.generic_allowance_every_x_block,
+        });
+        handler
+            .add_native_multicall_reader("generic_allowance", Box::new(allowance_reader))
+            .await;
+        info!(%venue, "registered generic allowance multicall");
     }
 
     async fn setup_exchanges(
@@ -892,7 +1021,7 @@ impl Engine {
         changes_tx: ChangesTx,
         state: Arc<RwLock<State>>,
         evm_readers_config: HashMap<Venue, EvmReaderConfig>,
-    ) -> HashMap<Venue, EvmReaderHandler> {
+    ) -> HashMap<Venue, Arc<EvmReaderHandler>> {
         let futures = evm_readers_config.into_iter().map(|(venue, config)| {
             let state = state.clone();
             let changes_tx = changes_tx.clone();
@@ -924,7 +1053,7 @@ impl Engine {
             match res {
                 Ok((venue, handler)) => {
                     info!(%venue, "evm reader initialized");
-                    handlers.insert(venue, handler);
+                    handlers.insert(venue, Arc::new(handler));
                 }
                 Err(err) => {
                     error!(?err, "couldn't initialize evm reader");
@@ -935,8 +1064,90 @@ impl Engine {
         handlers
     }
 
-    pub async fn evm_handler(&self, venue: Venue) -> Option<&EvmReaderHandler> {
-        self.evm_readers.get(&venue)
+    pub async fn evm_handler(&self, venue: Venue) -> Option<Arc<EvmReaderHandler>> {
+        self.evm_readers.get(&venue).await
+    }
+
+    /// Add a new EVM reader chain, or replace an existing one (same `venue`
+    /// overrides — whether it came from TOML or a prior dynamic add).
+    ///
+    /// Build-new-then-swap: the new handler is constructed first, which probes
+    /// the RPC via `EvmReaderHandler::try_new`; only on success is the old
+    /// handler swapped in and its tasks aborted. A dead RPC therefore fails
+    /// the call without disturbing the currently-running chain. The config is
+    /// persisted (DB row overrides TOML on the next boot) and the chain gets a
+    /// shared-signer EOA executor plus generic balance/allowance multicalls.
+    pub async fn add_or_update_evm_reader(
+        &mut self,
+        venue: Venue,
+        mut config: EvmReaderConfig,
+    ) -> Result<()> {
+        // Merge curated default tokens for this chain (mirrors boot wiring).
+        if config.use_default_tokens {
+            let defaults = DefaultTokens::load();
+            let known: HashSet<_> = config.tokens.iter().map(|t| t.address).collect();
+            for t in defaults.for_chain(config.chain_id) {
+                if !known.contains(&t.address) {
+                    config.tokens.push(t.clone());
+                }
+            }
+        }
+
+        let config_json =
+            serde_json::to_string(&config).context("serializing evm reader config")?;
+
+        // Construct the new handler first — `try_new` fetches the latest block
+        // and fails fast on a bad URL, before we touch the live map or DB.
+        let handler = EvmReaderHandler::try_new(
+            venue.clone(),
+            config,
+            self.state.clone(),
+            self.db.duckdb.clone(),
+            self.db.duckdb.clone(),
+            self.db.analytic_repo(),
+            self.changes_tx.clone(),
+        )
+        .await
+        .with_context(|| format!("building evm reader for {venue}"))?;
+        let handler = Arc::new(handler);
+
+        if let Some(old) = self.evm_readers.insert(venue.clone(), handler.clone()).await {
+            old.abort();
+        }
+
+        self.db
+            .duckdb
+            .upsert_evm_reader(EvmReaderDb {
+                venue: venue.to_string(),
+                config_json,
+            })
+            .await?;
+
+        // Auto-wire the shared-signer EOA executor, then (re-)register the
+        // generic balance/allowance multicalls so the new chain immediately
+        // tracks the executor's on-chain balances.
+        if let Some(key) = self.evm_shared_signer.clone() {
+            self.ensure_shared_executor(&venue, &key).await;
+        }
+        self.register_generic_evm_multicall_for(&venue, &handler)
+            .await;
+
+        info!(%venue, "evm reader added/updated at runtime");
+        Ok(())
+    }
+
+    /// Remove an EVM reader chain (and its auto-executor): abort the reader's
+    /// background tasks and delete the persisted row so it stays gone across
+    /// restarts.
+    pub async fn remove_evm_reader(&mut self, venue: Venue) -> Result<()> {
+        if let Some(old) = self.evm_readers.remove(&venue).await {
+            old.abort();
+        }
+        self.evm_executors
+            .remove(&Self::shared_executor_account(&venue));
+        self.db.duckdb.remove_evm_reader(venue.clone()).await?;
+        info!(%venue, "evm reader removed at runtime");
+        Ok(())
     }
 
     /// Clone of the internal `ChangesTx`. Integration tests use this to feed
@@ -1108,6 +1319,35 @@ impl Engine {
         let multicall_repo = db.duckdb.clone();
         let evm_logs_repo = db.duckdb.clone();
 
+        // Overlay DB-persisted (UI-added) EVM reader chains on top of the TOML
+        // defaults. A row keyed by the same venue overrides the TOML entry —
+        // exactly the "same name as config ⇒ override" semantics, and how
+        // UI-added chains survive a restart. Failure is non-fatal: a bad row
+        // shouldn't stop the engine booting on its TOML chains.
+        match db.duckdb.list_evm_readers().await {
+            Ok(rows) => {
+                for row in rows {
+                    match serde_json::from_str::<EvmReaderConfig>(&row.config_json) {
+                        Ok(cfg) => {
+                            info!(venue = %row.venue, "overlaying persisted evm reader");
+                            config.evm_readers.insert(row.venue.into(), cfg);
+                        }
+                        Err(err) => {
+                            warn!(venue = %row.venue, ?err, "skipping unparseable persisted evm reader")
+                        }
+                    }
+                }
+            }
+            Err(err) => warn!(?err, "failed to load persisted evm readers — using TOML only"),
+        }
+        // Re-merge curated default tokens so overlaid chains get them too
+        // (idempotent: dedup is by token address).
+        config.merge_default_tokens(&DefaultTokens::load());
+
+        // The single shared signer that drives auto-EOA executors on every
+        // chain. Resolve before `config.evm_executors` is moved below.
+        let evm_shared_signer = config.shared_evm_signer();
+
         let evm_readers = Self::setup_evm_readers(
             multicall_repo,
             evm_logs_repo,
@@ -1136,8 +1376,9 @@ impl Engine {
             spot_trades_exposures: TradesExposure::new(db.duckdb.clone()),
             handles: Default::default(),
             public_reader_handles: Default::default(),
-            evm_readers: Arc::new(evm_readers),
+            evm_readers: EvmReaders::from_map(evm_readers),
             evm_executors: Default::default(),
+            evm_shared_signer,
             save_public_trades,
             save_l2_book,
             db,
@@ -1947,6 +2188,22 @@ impl Engine {
                                     markets_to_enable,
                                 )
                                 .await;
+                            if let Err(err) = resp.send(result) {
+                                warn!(?err, "venue command response channel closed");
+                            }
+                        }
+                        VenueCommand::AddOrUpdateEvmReader {
+                            venue,
+                            config,
+                            resp,
+                        } => {
+                            let result = self.add_or_update_evm_reader(venue, config).await;
+                            if let Err(err) = resp.send(result) {
+                                warn!(?err, "venue command response channel closed");
+                            }
+                        }
+                        VenueCommand::RemoveEvmReader { venue, resp } => {
+                            let result = self.remove_evm_reader(venue).await;
                             if let Err(err) = resp.send(result) {
                                 warn!(?err, "venue command response channel closed");
                             }

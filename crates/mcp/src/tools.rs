@@ -1027,6 +1027,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
@@ -1047,6 +1048,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
@@ -1074,6 +1076,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
@@ -1094,6 +1097,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         reader
@@ -1106,7 +1110,13 @@ impl McpState {
 
     #[tool(description = "List every venue that currently has an EVM reader handler registered.")]
     async fn list_evm_venues(&self) -> Result<String, String> {
-        let venues: Vec<String> = self.evm_readers.keys().map(ToString::to_string).collect();
+        let venues: Vec<String> = self
+            .evm_readers
+            .venues()
+            .await
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         Ok(json_text(serde_json::json!({ "venues": venues })))
     }
 
@@ -1121,6 +1131,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<MultiCallInfo> =
@@ -1141,6 +1152,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<MultiCallInfo> =
@@ -1163,6 +1175,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<MultiCallInfo> =
@@ -1189,6 +1202,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
@@ -1208,6 +1222,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
@@ -1229,6 +1244,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let items: Vec<EvmLogInfo> = reader.list_evm_logs().await.map_err(|e| e.to_string())?;
@@ -1457,6 +1473,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let src = SourcePayload {
@@ -1501,6 +1518,7 @@ impl McpState {
         let reader = self
             .evm_readers
             .get(&venue_key)
+            .await
             .ok_or_else(|| format!("evm reader not found for venue: {}", params.venue))?;
 
         let src = SourcePayload {

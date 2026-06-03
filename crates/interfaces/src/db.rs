@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb, MultiCallDb,
-        Record, StrategyDb, TradeDb, TransformerDb,
+        EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
+        MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb,
     },
     Account, Decimal, Instrument, MultiCallId, Symbol, Venue,
 };
@@ -77,6 +77,20 @@ pub trait EvmLogsRepository: Send + Sync {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()>;
     async fn remove_evm_logs(&self, venue: Venue, name: String) -> Result<()>;
     async fn list_evm_logs(&self, venue: Venue) -> Result<Vec<EvmLogsDb>>;
+}
+
+/// Persistence for dynamically-added EVM reader chains. Rows here overlay the
+/// TOML `[evm_readers.*]` defaults at boot (DB wins on a venue collision) so
+/// chains added from the UI survive a restart. Executors are *not* persisted:
+/// every EVM chain auto-gets an executor from the single shared signer in
+/// config, so adding a reader is enough to get execution on that chain.
+#[async_trait::async_trait]
+#[mockall::automock]
+pub trait EvmReaderRepository: Send + Sync {
+    /// Insert or replace the reader config for a venue (keyed by venue).
+    async fn upsert_evm_reader(&self, reader: EvmReaderDb) -> Result<()>;
+    async fn remove_evm_reader(&self, venue: Venue) -> Result<()>;
+    async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>>;
 }
 
 #[async_trait::async_trait]

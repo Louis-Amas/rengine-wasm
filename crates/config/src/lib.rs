@@ -104,6 +104,15 @@ pub enum EvmExecutionConfig {
     },
 }
 
+/// The single shared EVM signer (`[evm_executor]`). Its `private_key` is the
+/// one and only signing key the engine uses to auto-build an EOA executor for
+/// every EVM chain. Resolved from `$ENV` at config-load.
+#[derive(Deserialize, Debug, Serialize, Clone)]
+pub struct EvmExecutorConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    pub private_key: String,
+}
+
 #[derive(Deserialize, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
@@ -212,14 +221,15 @@ impl DefaultTokens {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvmReaderConfig {
     #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub ws_url: String,
     #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub http_url: String,
-    #[serde(with = "duration_serde")]
+    #[serde(default = "default_idle_timeout", with = "duration_serde")]
     pub idle_timeout: Duration,
+    #[serde(default = "default_multicall_address")]
     pub multicall_address: Address,
     pub chain_id: u64,
     #[serde(default = "default_tx_timeout", with = "duration_serde")]
@@ -277,6 +287,15 @@ pub struct Config {
     pub readers: HashMap<Venue, ReaderExchangeConfig>,
     #[serde(default)]
     pub evm_readers: HashMap<Venue, EvmReaderConfig>,
+    /// Single shared EVM signer. When set, **every** configured EVM chain
+    /// (and every chain added later from the UI) automatically gets an EOA
+    /// executor built from this one `private_key`, keyed by the chain name as
+    /// prefix (`EvmAccount { venue=<chain>, account_id="default" }`). This is
+    /// the simple "one key for all chains" path — you never configure or
+    /// persist a key per chain. Explicit `[evm_executors.*]` entries below
+    /// still win for any account that needs a different key or a Safe.
+    #[serde(default)]
+    pub evm_executor: Option<EvmExecutorConfig>,
     #[serde(flatten)]
     pub mappings: MappingInner,
     #[serde(default = "default_http_api_port")]
@@ -293,6 +312,16 @@ const fn default_http_api_port() -> u16 {
 
 const fn default_tx_timeout() -> Duration {
     Duration::from_secs(60)
+}
+
+const fn default_idle_timeout() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// Canonical Multicall3, deployed at the same address on virtually every EVM
+/// chain. Used when a reader (e.g. one added from the UI) doesn't specify one.
+const fn default_multicall_address() -> Address {
+    alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11")
 }
 
 const fn default_tx_poll_interval() -> Duration {
@@ -319,6 +348,22 @@ impl Config {
         config.merge_default_tokens(&DefaultTokens::load());
         config.resolve_mappings().await;
         Ok(config)
+    }
+
+    /// The single shared signer key used to auto-build an EOA executor for
+    /// every EVM chain. Prefers the explicit `[evm_executor]` field; if that
+    /// is unset, falls back to the private key of any statically configured
+    /// `[evm_executors.*]` entry so existing single-key setups keep working
+    /// without adding the new field. Returns `None` when no signer is
+    /// configured at all (read-only deployment).
+    pub fn shared_evm_signer(&self) -> Option<String> {
+        if let Some(cfg) = &self.evm_executor {
+            return Some(cfg.private_key.clone());
+        }
+        self.evm_executors.values().next().map(|c| match c {
+            EvmExecutionConfig::Eoa { private_key }
+            | EvmExecutionConfig::Safe { private_key, .. } => private_key.clone(),
+        })
     }
 
     /// Extend each `EvmReaderConfig.tokens` with the curated defaults for

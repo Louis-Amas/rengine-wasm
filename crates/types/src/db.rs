@@ -366,6 +366,18 @@ pub struct EvmLogsDb {
     pub source: ComponentSource,
 }
 
+/// Persisted row for a dynamically-added EVM reader chain. The reader's
+/// `EvmReaderConfig` is serialized whole into `config_json` so the schema
+/// stays stable as new reader knobs are added; the engine deserializes it
+/// back at boot and overlays it on top of whatever the TOML declared (same
+/// `venue` ⇒ override).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvmReaderDb {
+    pub venue: String,
+    pub config_json: String,
+}
+
+
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CounterRow {
     #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]

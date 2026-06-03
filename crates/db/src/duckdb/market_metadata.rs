@@ -8,8 +8,6 @@ use duckdb::{
 };
 use rengine_types::{db::MarketMetadataDb, Instrument, MarketType, Venue};
 use rust_decimal::Decimal;
-use std::result::Result as StdResult;
-use tokio::sync::oneshot;
 
 // DECIMAL(28, 2): 26 digits before the decimal, 2 after. That's enough
 // for multi-trillion market caps and billions-of-tokens base volumes —
@@ -42,31 +40,18 @@ fn timestamp_as_text(t: Option<DateTime<Utc>>) -> Option<String> {
     t.map(|v| v.to_rfc3339())
 }
 
-pub(super) fn handle_upsert(
-    conn: &mut Connection,
-    rows: Vec<MarketMetadataDb>,
-    resp: oneshot::Sender<Result<()>>,
-) {
-    let tx = match conn.transaction() {
-        Ok(tx) => tx,
-        Err(e) => {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
-    };
+pub(super) fn upsert(conn: &mut Connection, rows: Vec<MarketMetadataDb>) -> Result<()> {
+    let tx = conn.transaction()?;
 
     // DuckDB's upsert: delete-then-insert keeps the handler symmetric with
     // market_selection and avoids relying on `ON CONFLICT` column-list
     // dialect quirks.
     for row in &rows {
-        if let Err(e) = tx.execute(
+        tx.execute(
             "DELETE FROM market_metadata WHERE venue = ?1 AND instrument = ?2;",
             params![row.venue.as_str(), row.instrument.as_str()],
-        ) {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
-        if let Err(e) = tx.execute(
+        )?;
+        tx.execute(
             r#"INSERT INTO market_metadata (
                     venue, instrument, market_type,
                     base_volume_24h, quote_volume_24h, open_interest,
@@ -84,90 +69,50 @@ pub(super) fn handle_upsert(
                 row.extra_json.as_str(),
                 row.updated_at.to_rfc3339(),
             ],
-        ) {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
+        )?;
     }
 
-    let _ = resp.send(tx.commit().map_err(Into::into));
+    tx.commit()?;
+    Ok(())
 }
 
-pub(super) fn handle_list(
-    conn: &Connection,
-    venue: Venue,
-    resp: oneshot::Sender<Result<Vec<MarketMetadataDb>>>,
-) {
-    let mut stmt = match conn.prepare(
+pub(super) fn list(conn: &Connection, venue: Venue) -> Result<Vec<MarketMetadataDb>> {
+    let mut stmt = conn.prepare(
         r#"SELECT venue, instrument, market_type,
                   base_volume_24h, quote_volume_24h, open_interest,
                   expiry, resolution_source, extra_json, updated_at
              FROM market_metadata WHERE venue = ?1;"#,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
-    };
-    let rows = stmt.query_map(params![venue.as_str()], map_row);
-    finish_many(rows, resp);
+    )?;
+    let rows = stmt.query_map(params![venue.as_str()], map_row)?;
+    Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
 }
 
-pub(super) fn handle_get(
+pub(super) fn get(
     conn: &Connection,
     venue: Venue,
     instrument: Instrument,
-    resp: oneshot::Sender<Result<Option<MarketMetadataDb>>>,
-) {
-    let mut stmt = match conn.prepare(
+) -> Result<Option<MarketMetadataDb>> {
+    let mut stmt = conn.prepare(
         r#"SELECT venue, instrument, market_type,
                   base_volume_24h, quote_volume_24h, open_interest,
                   expiry, resolution_source, extra_json, updated_at
              FROM market_metadata WHERE venue = ?1 AND instrument = ?2;"#,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
-    };
-    let res = stmt.query_row(params![venue.as_str(), instrument.as_str()], map_row);
-    match res {
-        Ok(row) => {
-            let _ = resp.send(Ok(Some(row)));
-        }
-        Err(duckdb::Error::QueryReturnedNoRows) => {
-            let _ = resp.send(Ok(None));
-        }
-        Err(e) => {
-            let _ = resp.send(Err(e.into()));
-        }
+    )?;
+    match stmt.query_row(params![venue.as_str(), instrument.as_str()], map_row) {
+        Ok(row) => Ok(Some(row)),
+        Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
-pub(super) fn handle_purge(
-    conn: &mut Connection,
-    venue: Venue,
-    keep: Vec<Instrument>,
-    resp: oneshot::Sender<Result<()>>,
-) {
-    let tx = match conn.transaction() {
-        Ok(tx) => tx,
-        Err(e) => {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
-    };
+pub(super) fn purge(conn: &mut Connection, venue: Venue, keep: Vec<Instrument>) -> Result<()> {
+    let tx = conn.transaction()?;
 
     if keep.is_empty() {
-        if let Err(e) = tx.execute(
+        tx.execute(
             "DELETE FROM market_metadata WHERE venue = ?1;",
             params![venue.as_str()],
-        ) {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
+        )?;
     } else {
         // Build an IN-list rather than running one delete per kept row —
         // instrument lists stay short (dozens to low thousands) so a single
@@ -184,13 +129,11 @@ pub(super) fn handle_purge(
         for s in &keep_strs {
             params_vec.push(s);
         }
-        if let Err(e) = tx.execute(&sql, params_vec.as_slice()) {
-            let _ = resp.send(Err(e.into()));
-            return;
-        }
+        tx.execute(&sql, params_vec.as_slice())?;
     }
 
-    let _ = resp.send(tx.commit().map_err(Into::into));
+    tx.commit()?;
+    Ok(())
 }
 
 fn opt_decimal(v: Value) -> duckdb::Result<Option<Decimal>> {
@@ -235,19 +178,3 @@ fn map_row(row: &duckdb::Row<'_>) -> duckdb::Result<MarketMetadataDb> {
     })
 }
 
-fn finish_many<I>(
-    rows: StdResult<I, duckdb::Error>,
-    resp: oneshot::Sender<Result<Vec<MarketMetadataDb>>>,
-) where
-    I: Iterator<Item = StdResult<MarketMetadataDb, duckdb::Error>>,
-{
-    match rows {
-        Ok(mapped) => {
-            let collected: StdResult<Vec<_>, duckdb::Error> = mapped.collect();
-            let _ = resp.send(collected.map_err(Into::into));
-        }
-        Err(err) => {
-            let _ = resp.send(Err(err.into()));
-        }
-    }
-}

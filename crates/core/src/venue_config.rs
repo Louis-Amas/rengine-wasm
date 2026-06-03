@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use rengine_config::ReaderKind;
+use rengine_config::{EvmReaderConfig, ReaderKind};
 use rengine_db::DuckDb;
 use rengine_interfaces::db::{MarketMetadataRepository, MarketSelectionRepository};
 use rengine_types::{
@@ -41,6 +41,22 @@ pub enum VenueCommand {
         mapping_fragment: MappingInner,
         metadata: Vec<MarketMetadataDb>,
         markets_to_enable: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    /// Add a new EVM reader chain, or replace an existing one (same `venue`
+    /// overrides — whether it was declared in TOML or added earlier from the
+    /// UI). The engine validates the RPC, swaps the live reader, persists the
+    /// config for restart-survival, and auto-wires the shared-signer executor.
+    /// "Update the RPC url" is just this command with the same venue and new
+    /// urls.
+    AddOrUpdateEvmReader {
+        venue: Venue,
+        config: EvmReaderConfig,
+        resp: oneshot::Sender<Result<()>>,
+    },
+    /// Tear down an EVM reader chain (and its auto-executor) and forget it.
+    RemoveEvmReader {
+        venue: Venue,
         resp: oneshot::Sender<Result<()>>,
     },
 }
@@ -188,6 +204,37 @@ impl VenueConfigurator {
                 mapping_fragment,
                 metadata,
                 markets_to_enable,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow!("engine venue-command channel closed"))?;
+        resp_rx.await?
+    }
+
+    /// Add or replace an EVM reader chain at runtime. Blocks on the engine's
+    /// response so the caller learns whether the RPC was reachable and the
+    /// chain actually went live. Same `venue` overrides the existing chain.
+    pub async fn add_or_update_evm_reader(
+        &self,
+        venue: Venue,
+        config: EvmReaderConfig,
+    ) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::AddOrUpdateEvmReader {
+                venue,
+                config,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow!("engine venue-command channel closed"))?;
+        resp_rx.await?
+    }
+
+    /// Remove an EVM reader chain (and its auto-executor) at runtime.
+    pub async fn remove_evm_reader(&self, venue: Venue) -> Result<()> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::RemoveEvmReader {
+                venue,
                 resp: resp_tx,
             })
             .map_err(|_| anyhow!("engine venue-command channel closed"))?;

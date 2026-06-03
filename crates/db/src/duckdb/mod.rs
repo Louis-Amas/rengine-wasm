@@ -1,4 +1,5 @@
 mod evm_logs;
+mod evm_readers;
 mod market_metadata;
 mod market_selection;
 mod multicalls;
@@ -7,41 +8,16 @@ mod trades;
 mod transformers;
 mod utils;
 
-use self::{
-    evm_logs::{handle_add_evm_logs, handle_list_evm_logs, handle_remove_evm_logs},
-    market_metadata::{
-        handle_get as handle_get_market_metadata, handle_list as handle_list_market_metadata,
-        handle_purge as handle_purge_market_metadata,
-        handle_upsert as handle_upsert_market_metadata,
-    },
-    market_selection::{handle_list_all_markets, handle_list_markets, handle_set_markets},
-    multicalls::{
-        handle_add_multicall, handle_list_multicalls, handle_remove_multicall,
-        handle_update_multicall_config,
-    },
-    strategies::{
-        handle_add_strategy, handle_list_strategies, handle_toggle_strategy,
-        handle_update_strategy_config,
-    },
-    trades::{
-        handle_add_trades, handle_delete_initial_cex_balance, handle_list_trades,
-        handle_load_exposures, handle_load_initial_cex_balances, handle_upsert_initial_cex_balance,
-    },
-    transformers::{
-        handle_add_transformer, handle_list_transformers, handle_toggle_transformer,
-        handle_update_transformer_config,
-    },
-};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    EvmLogsRepository, MarketMetadataRepository, MarketSelectionRepository, MultiCallRepository,
-    StrategyRepository, TradesRepository, TransformerRepository,
+    EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository, MarketSelectionRepository,
+    MultiCallRepository, StrategyRepository, TradesRepository, TransformerRepository,
 };
 use rengine_types::{
     db::{
-        EvmLogsDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb, MultiCallDb,
-        StrategyDb, TradeDb, TransformerDb,
+        EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
+        MultiCallDb, StrategyDb, TradeDb, TransformerDb,
     },
     Account, Instrument, MultiCallId, Symbol, Venue,
 };
@@ -55,134 +31,15 @@ use tokio::{
 };
 use tracing::error;
 
-enum DuckDbMessage {
-    AddStrategy {
-        strategy: StrategyDb,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    AddTransformer {
-        transformer: TransformerDb,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    AddMultiCall {
-        multicall: MultiCallDb,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    RemoveMultiCall {
-        venue: Venue,
-        name: MultiCallId,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    UpdateMulticallConfig {
-        venue: Venue,
-        name: MultiCallId,
-        config_toml: String,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListMulticall {
-        venue: Venue,
-        resp: oneshot::Sender<Result<Vec<MultiCallDb>>>,
-    },
-    ToggleStrategy {
-        name: String,
-        enabled: bool,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ToggleTransformer {
-        name: String,
-        enabled: bool,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    UpdateTransformerConfig {
-        name: String,
-        config_toml: String,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    UpdateStrategyConfig {
-        name: String,
-        config_toml: String,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListStrategies {
-        resp: oneshot::Sender<Result<Vec<StrategyDb>>>,
-    },
-    ListTransformers {
-        resp: oneshot::Sender<Result<Vec<TransformerDb>>>,
-    },
-    AddTrades {
-        trades: Vec<TradeDb>,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListTrades {
-        account: Account,
-        resp: oneshot::Sender<Result<Vec<TradeDb>>>,
-    },
-    LoadExposures {
-        account: Account,
-        resp: oneshot::Sender<Result<Vec<Exposure>>>,
-    },
-    UpsertInitialCexBalance {
-        account: Account,
-        symbol: Symbol,
-        amount: Decimal,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    LoadInitialCexBalances {
-        account: Account,
-        resp: oneshot::Sender<Result<Vec<InitialCexBalance>>>,
-    },
-    DeleteInitialCexBalance {
-        account: Account,
-        symbol: Symbol,
-        resp: oneshot::Sender<Result<bool>>,
-    },
-    AddEvmLogs {
-        evm_logs: EvmLogsDb,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    RemoveEvmLogs {
-        venue: Venue,
-        name: String,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListEvmLogs {
-        venue: Venue,
-        resp: oneshot::Sender<Result<Vec<EvmLogsDb>>>,
-    },
-    SetMarketSelection {
-        venue: Venue,
-        markets: Vec<MarketSelectionDb>,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListMarketSelection {
-        venue: Venue,
-        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
-    },
-    ListAllMarketSelection {
-        resp: oneshot::Sender<Result<Vec<MarketSelectionDb>>>,
-    },
-    UpsertMarketMetadata {
-        rows: Vec<MarketMetadataDb>,
-        resp: oneshot::Sender<Result<()>>,
-    },
-    ListMarketMetadata {
-        venue: Venue,
-        resp: oneshot::Sender<Result<Vec<MarketMetadataDb>>>,
-    },
-    GetMarketMetadata {
-        venue: Venue,
-        instrument: Instrument,
-        resp: oneshot::Sender<Result<Option<MarketMetadataDb>>>,
-    },
-    PurgeMarketMetadata {
-        venue: Venue,
-        keep: Vec<Instrument>,
-        resp: oneshot::Sender<Result<()>>,
-    },
-}
+/// A unit of work for the `DuckDB` actor: a closure that runs on the single
+/// connection-owning thread. Repository methods build one of these, hand it
+/// to the actor, and await the result over a `oneshot`. This replaces the
+/// former hand-written message enum + dispatch match — adding an operation is
+/// now just one repository method, no enum variant or dispatch arm.
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 async fn run_duckdb_actor(
-    mut rx: mpsc::UnboundedReceiver<DuckDbMessage>,
+    mut rx: mpsc::UnboundedReceiver<Job>,
     db_path: &str,
 ) -> Result<JoinHandle<()>> {
     let mut conn = Connection::open(db_path)?;
@@ -307,151 +164,40 @@ async fn run_duckdb_actor(
         [],
     )?;
 
+    // Dynamically-added EVM reader chains (UI-driven). The whole
+    // `EvmReaderConfig` is stored as JSON so the schema is forward-compatible
+    // with new reader knobs. Overlays TOML defaults at boot. Executors are
+    // NOT persisted: every EVM chain auto-gets an executor built from the
+    // single shared signer in config, so there is nothing chain-specific to
+    // store.
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS evm_reader (
+            venue       TEXT PRIMARY KEY,
+            config_json TEXT NOT NULL
+        );
+        "#,
+        [],
+    )?;
+
     let handle = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            dispatch_message(&mut conn, msg);
+        while let Some(job) = rx.recv().await {
+            job(&mut conn);
         }
-        error!("duckdb actor exited: message channel closed (all senders dropped)");
+        error!("duckdb actor exited: job channel closed (all senders dropped)");
     });
 
     Ok(handle)
 }
 
-fn dispatch_message(conn: &mut Connection, msg: DuckDbMessage) {
-    match msg {
-        DuckDbMessage::AddStrategy { strategy, resp } => {
-            handle_add_strategy(conn, strategy, resp);
-        }
-        DuckDbMessage::AddTransformer { transformer, resp } => {
-            handle_add_transformer(conn, transformer, resp);
-        }
-        DuckDbMessage::AddMultiCall { multicall, resp } => {
-            handle_add_multicall(conn, multicall, resp);
-        }
-        DuckDbMessage::RemoveMultiCall { venue, name, resp } => {
-            handle_remove_multicall(conn, venue, name, resp);
-        }
-        DuckDbMessage::UpdateMulticallConfig {
-            venue,
-            name,
-            config_toml,
-            resp,
-        } => {
-            handle_update_multicall_config(conn, venue, name, config_toml, resp);
-        }
-        DuckDbMessage::ListMulticall { venue, resp } => {
-            handle_list_multicalls(conn, venue, resp);
-        }
-        DuckDbMessage::ToggleStrategy {
-            name,
-            enabled,
-            resp,
-        } => {
-            handle_toggle_strategy(conn, name, enabled, resp);
-        }
-        DuckDbMessage::ToggleTransformer {
-            name,
-            enabled,
-            resp,
-        } => {
-            handle_toggle_transformer(conn, name, enabled, resp);
-        }
-        DuckDbMessage::UpdateTransformerConfig {
-            name,
-            config_toml,
-            resp,
-        } => {
-            handle_update_transformer_config(conn, name, config_toml, resp);
-        }
-        DuckDbMessage::UpdateStrategyConfig {
-            name,
-            config_toml,
-            resp,
-        } => {
-            handle_update_strategy_config(conn, name, config_toml, resp);
-        }
-        DuckDbMessage::ListStrategies { resp } => {
-            handle_list_strategies(conn, resp);
-        }
-        DuckDbMessage::ListTransformers { resp } => {
-            handle_list_transformers(conn, resp);
-        }
-        DuckDbMessage::AddTrades { trades, resp } => {
-            handle_add_trades(conn, trades, resp);
-        }
-        DuckDbMessage::ListTrades { account, resp } => {
-            handle_list_trades(conn, account, resp);
-        }
-        DuckDbMessage::LoadExposures { account, resp } => {
-            handle_load_exposures(conn, account, resp);
-        }
-        DuckDbMessage::UpsertInitialCexBalance {
-            account,
-            symbol,
-            amount,
-            resp,
-        } => {
-            handle_upsert_initial_cex_balance(conn, account, symbol, amount, resp);
-        }
-        DuckDbMessage::LoadInitialCexBalances { account, resp } => {
-            handle_load_initial_cex_balances(conn, account, resp);
-        }
-        DuckDbMessage::DeleteInitialCexBalance {
-            account,
-            symbol,
-            resp,
-        } => {
-            handle_delete_initial_cex_balance(conn, account, symbol, resp);
-        }
-        DuckDbMessage::AddEvmLogs { evm_logs, resp } => {
-            handle_add_evm_logs(conn, evm_logs, resp);
-        }
-        DuckDbMessage::RemoveEvmLogs { venue, name, resp } => {
-            handle_remove_evm_logs(conn, venue, name, resp);
-        }
-        DuckDbMessage::ListEvmLogs { venue, resp } => {
-            handle_list_evm_logs(conn, venue, resp);
-        }
-        DuckDbMessage::SetMarketSelection {
-            venue,
-            markets,
-            resp,
-        } => {
-            handle_set_markets(conn, venue, markets, resp);
-        }
-        DuckDbMessage::ListMarketSelection { venue, resp } => {
-            handle_list_markets(conn, venue, resp);
-        }
-        DuckDbMessage::ListAllMarketSelection { resp } => {
-            handle_list_all_markets(conn, resp);
-        }
-        DuckDbMessage::UpsertMarketMetadata { rows, resp } => {
-            handle_upsert_market_metadata(conn, rows, resp);
-        }
-        DuckDbMessage::ListMarketMetadata { venue, resp } => {
-            handle_list_market_metadata(conn, venue, resp);
-        }
-        DuckDbMessage::GetMarketMetadata {
-            venue,
-            instrument,
-            resp,
-        } => {
-            handle_get_market_metadata(conn, venue, instrument, resp);
-        }
-        DuckDbMessage::PurgeMarketMetadata { venue, keep, resp } => {
-            handle_purge_market_metadata(conn, venue, keep, resp);
-        }
-    }
-}
-
 pub struct DuckDb {
-    tx: mpsc::UnboundedSender<DuckDbMessage>,
+    tx: mpsc::UnboundedSender<Job>,
     handle: JoinHandle<()>,
 }
 
 impl DuckDb {
     pub async fn new(db_path: &str) -> Result<Self> {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = unbounded_channel::<Job>();
         let handle = run_duckdb_actor(rx, db_path).await?;
 
         Ok(Self { tx, handle })
@@ -460,35 +206,43 @@ impl DuckDb {
     pub fn stop(&self) {
         self.handle.abort();
     }
+
+    /// Run `f` against the actor-owned `Connection` and await its result. The
+    /// closure executes on the single DB thread, so every operation is
+    /// serialized and the (non-`Send`-friendly) `Connection` never leaves its
+    /// thread. This is the one chokepoint every repository method goes
+    /// through.
+    async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(Box::new(move |conn| {
+                let _ = resp_tx.send(f(conn));
+            }))
+            .map_err(|_| anyhow!("duckdb actor channel closed"))?;
+        resp_rx
+            .await
+            .map_err(|_| anyhow!("duckdb actor dropped the response"))?
+    }
 }
 
 #[async_trait::async_trait]
 impl TradesRepository for DuckDb {
-    async fn record_trades(&self, trades: Vec<TradeDb>) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::AddTrades {
-            trades,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+    async fn record_trades(&self, rows: Vec<TradeDb>) -> Result<()> {
+        self.call(move |conn| trades::add_trades(conn, rows)).await
     }
 
     async fn list_trades(&self, account: Account) -> Result<Vec<TradeDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ListTrades {
-            account,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| trades::list_trades(conn, account))
+            .await
     }
 
     async fn load_exposures(&self, account: Account) -> Result<Vec<Exposure>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::LoadExposures {
-            account,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| trades::load_exposures(conn, account))
+            .await
     }
 
     async fn upsert_initial_cex_balance(
@@ -497,141 +251,80 @@ impl TradesRepository for DuckDb {
         symbol: Symbol,
         amount: Decimal,
     ) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::UpsertInitialCexBalance {
-            account,
-            symbol,
-            amount,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| trades::upsert_initial_cex_balance(conn, account, symbol, amount))
+            .await
     }
 
     async fn load_initial_cex_balances(&self, account: Account) -> Result<Vec<InitialCexBalance>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::LoadInitialCexBalances {
-            account,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| trades::load_initial_cex_balances(conn, account))
+            .await
     }
 
     async fn delete_initial_cex_balance(&self, account: Account, symbol: Symbol) -> Result<bool> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::DeleteInitialCexBalance {
-            account,
-            symbol,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| trades::delete_initial_cex_balance(conn, account, symbol))
+            .await
     }
 }
 
 #[async_trait::async_trait]
 impl StrategyRepository for DuckDb {
     async fn add_strategy(&self, strategy: StrategyDb) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::AddStrategy {
-            strategy,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| strategies::add(conn, strategy)).await
     }
 
     async fn set_enable(&self, name: &str, enabled: bool) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ToggleStrategy {
-            name: name.to_string(),
-            enabled,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        let name = name.to_string();
+        self.call(move |conn| strategies::toggle(conn, name, enabled))
+            .await
     }
 
     async fn set_strategy_config(&self, name: &str, config_toml: &str) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::UpdateStrategyConfig {
-            name: name.to_string(),
-            config_toml: config_toml.to_string(),
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        let (name, config_toml) = (name.to_string(), config_toml.to_string());
+        self.call(move |conn| strategies::update_config(conn, name, config_toml))
+            .await
     }
 
     async fn list_strategies(&self) -> Result<Vec<StrategyDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(DuckDbMessage::ListStrategies { resp: resp_tx })?;
-        resp_rx.await?
+        self.call(|conn| strategies::list(conn)).await
     }
 }
 
 #[async_trait::async_trait]
 impl TransformerRepository for DuckDb {
     async fn add_transformer(&self, transformer: TransformerDb) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::AddTransformer {
-            transformer,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| transformers::add(conn, transformer))
+            .await
     }
 
     async fn set_transformer_enable(&self, name: &str, enabled: bool) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ToggleTransformer {
-            name: name.to_string(),
-            enabled,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        let name = name.to_string();
+        self.call(move |conn| transformers::toggle(conn, name, enabled))
+            .await
     }
 
     async fn set_transformer_config(&self, name: &str, config_toml: &str) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::UpdateTransformerConfig {
-            name: name.to_string(),
-            config_toml: config_toml.to_string(),
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        let (name, config_toml) = (name.to_string(), config_toml.to_string());
+        self.call(move |conn| transformers::update_config(conn, name, config_toml))
+            .await
     }
 
     async fn list_transformers(&self) -> Result<Vec<TransformerDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(DuckDbMessage::ListTransformers { resp: resp_tx })?;
-        resp_rx.await?
+        self.call(|conn| transformers::list(conn)).await
     }
 }
 
 #[async_trait::async_trait]
 impl MultiCallRepository for DuckDb {
     async fn add_multicall_reader(&self, multicall: MultiCallDb) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::AddMultiCall {
-            multicall,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| multicalls::add(conn, multicall)).await
     }
     async fn remove_multicall_reader(&self, venue: Venue, name: MultiCallId) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::RemoveMultiCall {
-            venue,
-            name,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| multicalls::remove(conn, venue, name))
+            .await
     }
 
     async fn list_multicall(&self, venue: Venue) -> Result<Vec<MultiCallDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ListMulticall {
-            venue,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| multicalls::list(conn, venue)).await
     }
 
     async fn set_multicall_config(
@@ -640,64 +333,40 @@ impl MultiCallRepository for DuckDb {
         name: MultiCallId,
         config_toml: &str,
     ) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::UpdateMulticallConfig {
-            venue,
-            name,
-            config_toml: config_toml.to_string(),
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        let config_toml = config_toml.to_string();
+        self.call(move |conn| multicalls::update_config(conn, venue, name, config_toml))
+            .await
     }
 }
 
 #[async_trait::async_trait]
 impl MarketSelectionRepository for DuckDb {
     async fn set_markets(&self, venue: Venue, markets: Vec<MarketSelectionDb>) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::SetMarketSelection {
-            venue,
-            markets,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_selection::set_markets(conn, venue, markets))
+            .await
     }
 
     async fn list_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ListMarketSelection {
-            venue,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_selection::list_markets(conn, venue))
+            .await
     }
 
     async fn list_all_markets(&self) -> Result<Vec<MarketSelectionDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(DuckDbMessage::ListAllMarketSelection { resp: resp_tx })?;
-        resp_rx.await?
+        self.call(|conn| market_selection::list_all_markets(conn))
+            .await
     }
 }
 
 #[async_trait::async_trait]
 impl MarketMetadataRepository for DuckDb {
     async fn upsert_market_metadata(&self, rows: Vec<MarketMetadataDb>) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::UpsertMarketMetadata {
-            rows,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_metadata::upsert(conn, rows))
+            .await
     }
 
     async fn list_market_metadata(&self, venue: Venue) -> Result<Vec<MarketMetadataDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ListMarketMetadata {
-            venue,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_metadata::list(conn, venue))
+            .await
     }
 
     async fn get_market_metadata(
@@ -705,54 +374,44 @@ impl MarketMetadataRepository for DuckDb {
         venue: Venue,
         instrument: Instrument,
     ) -> Result<Option<MarketMetadataDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::GetMarketMetadata {
-            venue,
-            instrument,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_metadata::get(conn, venue, instrument))
+            .await
     }
 
     async fn purge_market_metadata(&self, venue: Venue, keep: Vec<Instrument>) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::PurgeMarketMetadata {
-            venue,
-            keep,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| market_metadata::purge(conn, venue, keep))
+            .await
     }
 }
 
 #[async_trait::async_trait]
 impl EvmLogsRepository for DuckDb {
     async fn add_evm_logs(&self, evm_logs: EvmLogsDb) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::AddEvmLogs {
-            evm_logs,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| evm_logs::add(conn, evm_logs)).await
     }
 
     async fn remove_evm_logs(&self, venue: Venue, name: String) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::RemoveEvmLogs {
-            venue,
-            name,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| evm_logs::remove(conn, venue, name))
+            .await
     }
 
     async fn list_evm_logs(&self, venue: Venue) -> Result<Vec<EvmLogsDb>> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx.send(DuckDbMessage::ListEvmLogs {
-            venue,
-            resp: resp_tx,
-        })?;
-        resp_rx.await?
+        self.call(move |conn| evm_logs::list(conn, venue)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl EvmReaderRepository for DuckDb {
+    async fn upsert_evm_reader(&self, reader: EvmReaderDb) -> Result<()> {
+        self.call(move |conn| evm_readers::upsert(conn, reader)).await
+    }
+
+    async fn remove_evm_reader(&self, venue: Venue) -> Result<()> {
+        self.call(move |conn| evm_readers::remove(conn, venue)).await
+    }
+
+    async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>> {
+        self.call(|conn| evm_readers::list(conn)).await
     }
 }
 

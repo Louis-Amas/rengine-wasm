@@ -210,7 +210,7 @@ impl EvmReaderHandler {
 
         let ws_client = EvmWebsocketClient::new(reconnect_tx, latest_block_tx, config.idle_timeout);
         let ws_url = config.ws_url.clone();
-        tokio::spawn(async move {
+        let ws_handle = tokio::spawn(async move {
             ws_client.run(ws_url).await;
         });
 
@@ -250,7 +250,7 @@ impl EvmReaderHandler {
             venue,
             multicall_repo,
             evm_logs_repo,
-            handles: vec![handle],
+            handles: vec![handle, ws_handle],
             pending_tx_tx,
         };
 
@@ -258,6 +258,19 @@ impl EvmReaderHandler {
         handler.load_evm_logs().await?;
 
         Ok(handler)
+    }
+
+    /// Abort every background task this handler owns (the block-processing
+    /// loop and the `newHeads` WS pump). Called when a chain is replaced
+    /// (RPC-url update / override) or removed so the old reader's tasks don't
+    /// leak for the process lifetime. The spawned `log_readers` JoinHandles
+    /// are aborted via [`EvmReaderHandler::remove_log_reader`]'s drop path on
+    /// the next teardown; the block loop and WS pump are the long-lived ones
+    /// that must be killed explicitly here.
+    pub fn abort(&self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
     }
 
     async fn load_multicall(&self) -> Result<()> {

@@ -175,7 +175,7 @@ async fn add_multicall(
     let venue: Venue = venue.into();
     info!(%venue, %id, "add multicall");
 
-    let Some(reader) = state.evm_readers.get(&venue) else {
+    let Some(reader) = state.evm_readers.get(&venue).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -203,7 +203,7 @@ async fn remove_multicall(
     let venue: Venue = venue.into();
     info!(%venue, %id, "add multicall");
 
-    let Some(reader) = state.evm_readers.get(&venue) else {
+    let Some(reader) = state.evm_readers.get(&venue).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -311,7 +311,7 @@ async fn add_evm_logs(
     let venue: Venue = venue.into();
     info!(%venue, %id, "add evm logs");
 
-    let Some(reader) = state.evm_readers.get(&venue) else {
+    let Some(reader) = state.evm_readers.get(&venue).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -337,7 +337,7 @@ async fn remove_evm_logs(
     let venue: Venue = venue.into();
     info!(%venue, %id, "remove evm logs");
 
-    let Some(reader) = state.evm_readers.get(&venue) else {
+    let Some(reader) = state.evm_readers.get(&venue).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "evm reader not found" })),
@@ -347,6 +347,51 @@ async fn remove_evm_logs(
     let result = reader.remove_log_reader(id).await;
 
     match result {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// POST /components/evm/venues/:venue
+/// Add a new EVM reader chain, or replace an existing one (same venue
+/// overrides — including chains declared in TOML). Body is an
+/// [`rengine_config::EvmReaderConfig`]; only `ws_url`, `http_url` and
+/// `chain_id` are required (`multicall_address` defaults to canonical
+/// Multicall3, `idle_timeout` to 60s). "Update the RPC url" is this same call
+/// with the same venue and new urls. The shared-signer EOA executor is
+/// auto-wired; **no private key is ever accepted here.**
+async fn add_evm_reader(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+    Json(config): Json<rengine_config::EvmReaderConfig>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    info!(%venue, chain_id = config.chain_id, "add/update evm reader");
+    match state
+        .venue_configurator
+        .add_or_update_evm_reader(venue, config)
+        .await
+    {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// DELETE /components/evm/venues/:venue
+/// Tear down an EVM reader chain and its auto-executor.
+async fn remove_evm_reader(
+    AxumState(state): AxumState<AppState>,
+    Path(venue): Path<String>,
+) -> impl IntoResponse {
+    let venue: Venue = venue.into();
+    info!(%venue, "remove evm reader");
+    match state.venue_configurator.remove_evm_reader(venue).await {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1294,6 +1339,10 @@ pub fn build_router(state: AppState) -> Router {
             post(components::update_strategy_config),
         )
         .route("/components/evm/venues", get(components::list_evm_venues))
+        .route(
+            "/components/evm/venues/{venue}",
+            post(add_evm_reader).delete(remove_evm_reader),
+        )
         .route(
             "/components/evm/{venue}/multicalls",
             get(components::list_multicalls),

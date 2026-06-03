@@ -80,8 +80,13 @@ fetch_market_metadata_interval = "60s"
 # tested it end-to-end.
 
 
-[evm_executors."arbitrum|default"]
-kind = "eoa"
+# Single shared EVM signer. Every configured EVM chain — and every chain
+# added later from the UI — automatically gets an EOA executor built from this
+# one key, keyed by the chain name (e.g. `arbitrum|default`, `mezo|default`).
+# No per-chain executor config or per-chain key is needed. Add explicit
+# `[evm_executors."<chain>|<account>"]` blocks only for a chain that needs a
+# different key or a Gnosis Safe.
+[evm_executor]
 private_key = "$PRIVATE_KEY"
 
 [evm_readers.arbitrum]
@@ -93,10 +98,6 @@ chain_id          = 42161
 tx_timeout        = "60s"
 tx_poll_interval  = "3s"
 monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
-
-[evm_executors."mezo|default"]
-kind = "eoa"
-private_key = "$PRIVATE_KEY"
 
 [evm_readers.mezo]
 ws_url   = "wss://rpc-ws-internal.mezo.org"
