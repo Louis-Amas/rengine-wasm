@@ -90,8 +90,7 @@ const fn default_every_x_block() -> u64 {
 }
 
 fn parse_address(s: &str, field: &str) -> Address {
-    Address::from_str(s)
-        .unwrap_or_else(|_| panic!("mezo_clpool_multicall: invalid {field} `{s}`"))
+    Address::from_str(s).unwrap_or_else(|_| panic!("mezo_clpool_multicall: invalid {field} `{s}`"))
 }
 
 /// Convert `sqrtPriceX96` to `Decimal` without overflowing `U256`. See the
@@ -168,11 +167,10 @@ impl MulticallPlugin for MezoClpoolMulticall {
             return Err(format!("expected 4 results, got {}", results.len()));
         }
 
-        let slot0 = slot0Call::abi_decode_returns(&results[0].returnData)
-            .map_err(|err| err.to_string())?;
-        let liquidity_raw = U256::from(
-            u128::abi_decode(&results[1].returnData).map_err(|err| err.to_string())?,
-        );
+        let slot0 =
+            slot0Call::abi_decode_returns(&results[0].returnData).map_err(|err| err.to_string())?;
+        let liquidity_raw =
+            U256::from(u128::abi_decode(&results[1].returnData).map_err(|err| err.to_string())?);
         let token0_reserve_atomic =
             U256::abi_decode(&results[2].returnData).map_err(|err| err.to_string())?;
         let token1_reserve_atomic =
@@ -189,10 +187,8 @@ impl MulticallPlugin for MezoClpoolMulticall {
         let tick_i32 = i32::try_from(slot0.tick).unwrap_or_default();
         let tick = Decimal::from(i64::from(tick_i32));
         let liquidity = u256_to_decimal_with_scale(liquidity_raw, 0);
-        let token0_reserve =
-            u256_to_decimal_with_scale(token0_reserve_atomic, cfg.token0_decimals);
-        let token1_reserve =
-            u256_to_decimal_with_scale(token1_reserve_atomic, cfg.token1_decimals);
+        let token0_reserve = u256_to_decimal_with_scale(token0_reserve_atomic, cfg.token0_decimals);
+        let token1_reserve = u256_to_decimal_with_scale(token1_reserve_atomic, cfg.token1_decimals);
         let tvl_token1 = token1_reserve + token0_reserve * pool_price;
 
         let prefix = &cfg.indicator_prefix;

@@ -241,11 +241,10 @@ impl MulticallPlugin for MezoBtcMusdArbMulticall {
             return Err(format!("expected 4 results, got {}", results.len()));
         }
 
-        let slot0 = slot0Call::abi_decode_returns(&results[0].returnData)
-            .map_err(|err| err.to_string())?;
-        let liquidity_raw = U256::from(
-            u128::abi_decode(&results[1].returnData).map_err(|err| err.to_string())?,
-        );
+        let slot0 =
+            slot0Call::abi_decode_returns(&results[0].returnData).map_err(|err| err.to_string())?;
+        let liquidity_raw =
+            U256::from(u128::abi_decode(&results[1].returnData).map_err(|err| err.to_string())?);
         let btc_reserve_atomic =
             U256::abi_decode(&results[2].returnData).map_err(|err| err.to_string())?;
         let musd_reserve_atomic =
