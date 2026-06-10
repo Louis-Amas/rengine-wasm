@@ -19,9 +19,20 @@
 # Build context is the repo root (one dir up from this compose file).
 # Volume mounts are relative to this compose file, so `../config`, etc.
 
+# Cap every container's json-file log at max-size * max-file so a crash-loop
+# (e.g. trader hammering ERROR while ClickHouse is down) can never fill the
+# disk again. 100m * 5 = 500 MB hard ceiling per container, then it rotates.
+# Applied per-service below via `logging: *default-logging`.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "5"
+
 services:
   trader:
     image: rengine:latest
+    logging: *default-logging
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -53,6 +64,7 @@ services:
     restart: unless-stopped
 
   ui:
+    logging: *default-logging
     build:
       context: ../ui
       args:
@@ -69,6 +81,7 @@ services:
     restart: unless-stopped
 
   wasm-builder:
+    logging: *default-logging
     build:
       context: ..
       dockerfile: services/wasm-builder/Dockerfile
@@ -85,6 +98,7 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.8-alpine
+    logging: *default-logging
     # `container_name` left unset — the auto-name `rengine-clickhouse-1`
     # doesn't collide with mock's `rengine-mock-clickhouse-1` since the
     # compose project prefixes differ.

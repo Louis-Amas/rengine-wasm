@@ -27,8 +27,19 @@
 # Build context for the Rust services is the repo root (`..`); the
 # Dockerfile lives in `deploy/Dockerfile`. Volume mounts use paths
 # relative to this compose file (so `../config`, `../db`).
+# Cap every container's json-file log at max-size * max-file so a crash-loop
+# (e.g. trader hammering ERROR while ClickHouse is down) can never fill the
+# disk again. 100m * 5 = 500 MB hard ceiling per container, then it rotates.
+# Applied per-service below via `logging: *default-logging`.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "5"
+
 services:
   mock-exchange:
+    logging: *default-logging
     # Shares the main `rengine:latest` image — the Dockerfile's single
     # `cargo build --release -p trader -p mock-exchange-bin` produces both
     # binaries, so pointing this service at the same image here means docker
@@ -73,6 +84,7 @@ services:
     # retry on refused-connection, which covers the boot race naturally.
 
   mock-exchange-ui:
+    logging: *default-logging
     build:
       context: ../crates/mock-exchange/ui
       # The WS / HTTP host URLs are resolved at runtime from the browser's
@@ -95,6 +107,7 @@ services:
   # `demo_spot` (spot) and `demo_perp` (perp) — both pre-seeded by the mock.
   trader:
     image: rengine:latest
+    logging: *default-logging
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -122,6 +135,7 @@ services:
     restart: unless-stopped
 
   rengine-ui:
+    logging: *default-logging
     build:
       context: ../ui
       args:
@@ -150,6 +164,7 @@ services:
   # full rust toolchain at runtime (~1.3 GB image) because it has to
   # invoke `cargo build` against arbitrary user source.
   wasm-builder:
+    logging: *default-logging
     build:
       context: ..
       dockerfile: services/wasm-builder/Dockerfile
@@ -170,6 +185,7 @@ services:
   # alongside `docker-compose.yml` without colliding.
   clickhouse:
     image: clickhouse/clickhouse-server:25.8-alpine
+    logging: *default-logging
     ports:
       - "9017:8123" # HTTP
       - "9018:9000" # native TCP
