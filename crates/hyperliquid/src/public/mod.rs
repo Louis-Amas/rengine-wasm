@@ -154,7 +154,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn test_fetch_market_specs() {
-        let (tx, mut rx) = mpsc::channel(100);
+        let (tx, mut rx) = mpsc::unbounded_channel();
 
         let venue = "hyperliquid".into();
         let toml_str = r#"
@@ -197,7 +197,7 @@ mod tests {
         use crate::hyperliquid::MarketConfig;
         use rengine_types::MarketType;
 
-        let (tx, mut rx) = mpsc::channel(100);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let venue: Venue = "hyperliquid".into();
 
         let toml_str = r#"
@@ -261,7 +261,7 @@ mod tests {
         let symbol = env::var("HYPERLIQUID_HIP3_SYMBOL")
             .expect("set HYPERLIQUID_HIP3_SYMBOL (e.g. test:BTC)");
 
-        let (tx, mut rx) = mpsc::channel(100);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let venue: Venue = "hyperliquid".into();
 
         // Token mapping required by `map_symbol`; we map the HIP-3 symbol

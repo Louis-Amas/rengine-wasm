@@ -33,7 +33,7 @@ use types::{
     BinancePerpCreateOrderReq, BinanceWsRequest, ExtraData,
 };
 
-type ChangesTx = mpsc::Sender<Vec<Action>>;
+type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
 
 pub struct BinancePerpExecutor {
     api_key: String,
@@ -186,7 +186,7 @@ impl BinancePerpExecutor {
                     };
 
                     if let Some(action) = action {
-                        if let Err(e) = changes_tx.send(vec![action]).await {
+                        if let Err(e) = changes_tx.send(vec![action]) {
                             error!("Failed to send execution result: {}", e);
                         }
                     }
@@ -299,7 +299,7 @@ mod tests {
 
         let api_key = env::var("BINANCE_PERP_API_KEY").unwrap_or_default();
         let secret_key = env::var("BINANCE_PERP_SECRET_KEY").unwrap_or_default();
-        let (changes_tx, _) = mpsc::channel(100);
+        let (changes_tx, _) = mpsc::unbounded_channel();
         let executor = BinancePerpExecutor::new(api_key, secret_key, changes_tx).unwrap();
 
         let instrument = Instrument::from("BTCUSDT");

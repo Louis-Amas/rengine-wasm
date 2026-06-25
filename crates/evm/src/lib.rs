@@ -48,7 +48,7 @@ use tokio::{
 };
 use tracing::info;
 use wasm_runtime::{
-    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, Multicall, Runtime, RwLock,
+    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, FuelConfig, Multicall, Runtime, RwLock,
 };
 
 pub mod logs;
@@ -99,6 +99,11 @@ struct MulticallReaderWrapper {
     reader: Multicall,
     last_triggerd_block: Option<u64>,
     state: Vec<u8>,
+    /// Per-instance runtime (own `Store`, shared `Engine`). Holding the store
+    /// here means a redeploy / `update_multicall_config` drops the old wrapper
+    /// and reclaims its wasm memory, instead of stranding it in the handler's
+    /// shared store.
+    runtime: Runtime,
 }
 
 type Readers = Arc<TokioRwLock<HashMap<MultiCallId, MulticallReaderWrapper>>>;
@@ -305,13 +310,19 @@ impl EvmReaderHandler {
         config_toml: String,
     ) -> Result<()> {
         info!("adding multicall reader with id {id}");
-        let mut guard = self.reader.wasm_runtime.write().await;
-        let multicall = guard.instantiate_multicall_reader(&wasm)?;
-        let state = guard.execute_multicall_reader_init(&multicall, &config_toml)?;
+        // Build a sibling runtime (own Store, shared Engine) so this reader's
+        // wasm memory is reclaimed when the wrapper is dropped on the next
+        // redeploy / config update.
+        let (engine, wasm_state) = {
+            let g = self.reader.wasm_runtime.read().await;
+            (g.engine(), g.state())
+        };
+        let mut runtime = Runtime::new_with_engine(engine, wasm_state, FuelConfig::default())?;
+        let multicall = runtime.instantiate_multicall_reader(&wasm)?;
+        let state = runtime.execute_multicall_reader_init(&multicall, &config_toml)?;
 
-        let config = guard.execute_multicall_reader_config(&multicall)?;
-        let calls = guard.execute_multicall_reader_requests(&multicall)?;
-        drop(guard);
+        let config = runtime.execute_multicall_reader_config(&multicall)?;
+        let calls = runtime.execute_multicall_reader_requests(&multicall)?;
 
         info!(?config, ?calls, "decoded multicall config");
 
@@ -321,6 +332,7 @@ impl EvmReaderHandler {
             reader: multicall,
             last_triggerd_block: None,
             state,
+            runtime,
         };
 
         if self
@@ -375,12 +387,15 @@ impl EvmReaderHandler {
             .find(|m| id == m.name)
             .ok_or_else(|| anyhow!("multicall {id} not found for venue {}", self.venue))?;
 
-        let mut guard = self.reader.wasm_runtime.write().await;
-        let multicall = guard.instantiate_multicall_reader(&row.wasm)?;
-        let state = guard.execute_multicall_reader_init(&multicall, &config_toml)?;
-        let config = guard.execute_multicall_reader_config(&multicall)?;
-        let calls = guard.execute_multicall_reader_requests(&multicall)?;
-        drop(guard);
+        let (engine, wasm_state) = {
+            let g = self.reader.wasm_runtime.read().await;
+            (g.engine(), g.state())
+        };
+        let mut runtime = Runtime::new_with_engine(engine, wasm_state, FuelConfig::default())?;
+        let multicall = runtime.instantiate_multicall_reader(&row.wasm)?;
+        let state = runtime.execute_multicall_reader_init(&multicall, &config_toml)?;
+        let config = runtime.execute_multicall_reader_config(&multicall)?;
+        let calls = runtime.execute_multicall_reader_requests(&multicall)?;
 
         let wrapper = MulticallReaderWrapper {
             config,
@@ -388,6 +403,7 @@ impl EvmReaderHandler {
             reader: multicall,
             last_triggerd_block: None,
             state,
+            runtime,
         };
 
         self.reader
@@ -411,12 +427,18 @@ impl EvmReaderHandler {
     ) -> Result<()> {
         info!("adding log reader with id {id}");
 
-        let state = {
+        let (state, engine) = {
             let guard = self.reader.wasm_runtime.read().await;
-            guard.store.data().inner.state.clone()
+            (
+                guard.store.data().inner.state.clone(),
+                // Reuse the handler's existing Engine (cheap Arc clone) instead
+                // of standing up a brand-new Engine — with its own Cranelift
+                // init and code cache — for every log reader.
+                guard.engine.clone(),
+            )
         };
 
-        let mut runtime = Runtime::new(state)?;
+        let mut runtime = Runtime::new_with_engine(engine, state, FuelConfig::default())?;
         let evm_logs = runtime.instantiate_evm_logs(&wasm)?;
 
         let log_reader = logs::LogReader::new(evm_logs, runtime)?;
@@ -683,7 +705,6 @@ impl EvmReader {
             );
         }
 
-        let mut runtime = self.wasm_runtime.write().await;
         let mut wasm_readers = self.multicall_readers.write().await;
         let native_readers = self.native_multicall_readers.read().await;
 
@@ -693,7 +714,8 @@ impl EvmReader {
             match &entry.target {
                 PlanTarget::Wasm(id) => {
                     if let Some(wrapper) = wasm_readers.get_mut(id) {
-                        let (new_state, result) = runtime.execute_multicall_reader_handle(
+                        // Run on the reader's own runtime/store.
+                        let (new_state, result) = wrapper.runtime.execute_multicall_reader_handle(
                             &wrapper.reader,
                             &wrapper.state,
                             slice,
@@ -911,7 +933,7 @@ mod tests {
     use rengine_types::Timestamp;
     use rengine_utils::init_logging;
     use std::{sync::Arc, time::Duration};
-    use tokio::sync::{broadcast, mpsc::channel, watch};
+    use tokio::sync::{broadcast, mpsc::unbounded_channel, watch};
 
     /// Sanity test for the WebSocket client: it should stream `newHeads` from Anvil.
     #[tokio::test]
@@ -1009,7 +1031,7 @@ mod tests {
         // State for WASM runtime (assumes Default)
         let state = Arc::new(RwLock::new(State::default()));
 
-        let (tx, mut rx) = channel(10);
+        let (tx, mut rx) = unbounded_channel();
 
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo

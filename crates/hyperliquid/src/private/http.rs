@@ -469,12 +469,12 @@ mod test {
     use alloy::primitives::address;
     use rengine_interfaces::ExchangePrivateReader;
     use rengine_types::{Mapping, MappingInner};
-    use tokio::sync::mpsc::channel;
+    use tokio::sync::mpsc::unbounded_channel;
 
     #[tokio::test]
     #[ignore]
     async fn test_fetch_trades() {
-        let (tx, _rx) = channel(16);
+        let (tx, _rx) = unbounded_channel();
 
         let account = "hyperliquid|perp|account".parse().unwrap();
         let addr = address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6");
@@ -506,7 +506,7 @@ marketType = "spot"
     #[tokio::test]
     #[ignore]
     async fn test_fetch_balances() {
-        let (tx, _rx) = channel(16);
+        let (tx, _rx) = unbounded_channel();
 
         let account = "hyperliquid|perp|account".parse().unwrap();
         let addr = address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6");

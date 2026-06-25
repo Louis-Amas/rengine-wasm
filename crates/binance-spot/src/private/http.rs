@@ -169,7 +169,6 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
         if !actions.is_empty() {
             self.changes_tx
                 .send(actions)
-                .await
                 .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
         }
         Ok(())
@@ -343,7 +342,7 @@ marketType = "spot"
         let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
         let mapping = Mapping::new(mapping_inner);
 
-        let (changes_tx, mut changes_rx) = mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
 
         // Needs valid API Key for real test, but this is ignored.
         let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();

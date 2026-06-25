@@ -5,16 +5,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{
-    mpsc::{self, error::TrySendError, UnboundedReceiver, UnboundedSender},
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
     watch,
 };
 use tracing::error;
 
-pub type ChangesTx = mpsc::Sender<Vec<Action>>;
+/// Channel carrying engine `Action` batches from connectors/executors into the
+/// crank. It is **unbounded** on purpose: it multiplexes high-rate telemetry
+/// with must-not-lose private state (fills → `RecordTrades`, open-order
+/// add/remove, perp positions, `EndExecution` which clears the strategy
+/// pending-gate). A bounded `try_send` would, under a crank stall, silently
+/// drop those and leave exposures/gates permanently diverged until restart.
+/// FIFO ordering is preserved; the crank drains in batches, so steady-state
+/// depth stays shallow.
+pub type ChangesTx = UnboundedSender<Vec<Action>>;
+pub type ChangesRx = UnboundedReceiver<Vec<Action>>;
 
 pub fn send_changes(tx: &ChangesTx, actions: Vec<Action>) {
-    if let Err(TrySendError::Full(_msg)) = tx.try_send(actions) {
-        error!("couldn't send action channel full");
+    // `send` on an unbounded channel only fails if the receiver (the crank) is
+    // gone, i.e. during shutdown — nothing actionable, so just record it.
+    if tx.send(actions).is_err() {
+        error!("couldn't send actions: crank receiver dropped");
     }
 }
 

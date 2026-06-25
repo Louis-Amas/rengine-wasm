@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use tracing::warn;
 use wasm_runtime::{
     strategy::{LatencyIds, Strategy, StrategyRuntime},
-    Runtime,
+    FuelConfig, Runtime,
 };
 
 /// Runtime view of a strategy for the control UI.
@@ -34,6 +34,10 @@ pub struct StrategyInfo {
 
 struct StrategyWrapper {
     strategy: Strategy,
+    /// Per-instance runtime (own `Store`, shared `Engine`). Dropping this
+    /// wrapper on redeploy frees the instance's wasm linear memory instead of
+    /// leaving it stranded in a process-wide store.
+    runtime: Runtime,
     keys: HashSet<StateUpdateKey>,
     enabled: bool,
     interval: Option<Duration>,
@@ -51,6 +55,7 @@ impl StrategyWrapper {
     fn new(
         id: &StrategyId,
         strategy: Strategy,
+        runtime: Runtime,
         config: StrategyConfiguration,
         enabled: bool,
         source: Option<String>,
@@ -72,6 +77,7 @@ impl StrategyWrapper {
 
         Self {
             strategy,
+            runtime,
             keys: config.triggers_keys,
             enabled,
             interval,
@@ -89,7 +95,6 @@ impl StrategyWrapper {
     fn execute_with_filter(
         &mut self,
         updated_keys: &HashSet<StateUpdateKey>,
-        runtime: &mut Runtime,
         now: Instant,
         utc_now: DateTime<Utc>,
     ) -> Result<ExecutionRequestsWithLogs> {
@@ -146,7 +151,7 @@ impl StrategyWrapper {
         }
 
         if should_run {
-            runtime
+            self.runtime
                 .execute(&self.strategy, Some(&self.latency_ids))
                 .inspect(|_| {
                     self.last_execution = Some(now);
@@ -209,12 +214,19 @@ impl StrategiesHandler {
         config_toml: String,
     ) -> Result<()> {
         let mut lock = self.inner.write().await;
-        let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
-        let config = lock.runtime.subscriptions(&strategy, &config_toml)?;
+        // Build a sibling runtime (own Store, shared Engine) so this instance's
+        // memory is reclaimed when the wrapper is dropped on the next redeploy,
+        // rather than accumulating in a single process-wide store.
+        let mut runtime =
+            Runtime::new_with_engine(lock.runtime.engine(), lock.runtime.state(), FuelConfig::default())?;
+        let strategy = runtime.instantiate_strategy(wasm)?;
+
+        let config = runtime.subscriptions(&strategy, &config_toml)?;
         let strategy = StrategyWrapper::new(
             &id,
             strategy,
+            runtime,
             config,
             enabled,
             source.clone(),
@@ -260,7 +272,7 @@ impl StrategiesHandler {
         let mut lock = self.inner.write().await;
         let StrategiesHandlerInner {
             strategies,
-            runtime,
+            runtime: _,
             db,
         } = &mut *lock;
 
@@ -268,7 +280,10 @@ impl StrategiesHandler {
             .get_mut(&id)
             .ok_or_else(|| anyhow!("missing strategy with id {id}"))?;
 
-        let config = runtime.subscriptions(&strategy.strategy, &config_toml)?;
+        // Re-init on the instance's own runtime/store.
+        let config = strategy
+            .runtime
+            .subscriptions(&strategy.strategy, &config_toml)?;
 
         db.set_strategy_config(&id, &config_toml).await?;
 
@@ -325,7 +340,7 @@ impl StrategiesHandler {
         let time = Utc::now();
         let StrategiesHandlerInner {
             strategies,
-            runtime,
+            runtime: _,
             db: _,
         } = &mut *self.inner.write().await;
 
@@ -335,7 +350,7 @@ impl StrategiesHandler {
             }
 
             let strategy_start = Instant::now();
-            match strategy.execute_with_filter(&keys, runtime, now, time) {
+            match strategy.execute_with_filter(&keys, now, time) {
                 Ok(result) => {
                     record_latency(strategy.latency_ids.wasm_exec.clone(), strategy_start);
 

@@ -155,7 +155,7 @@ async fn build_hyperliquid_source(
     // `HyperLiquidPublic` still wants a rengine Action channel and a
     // market-data registry even though the live source only cares about
     // full depth — drain both so the underlying tasks stay alive.
-    let (changes_tx, _changes_rx) = mpsc::channel(1024);
+    let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
     let (md, _receivers) = MarketDataRegistry::new();
 
     // Core hyperliquid perps. HIP-3 builder-deployed markets are added below

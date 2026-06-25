@@ -3,7 +3,7 @@ use rengine_interfaces::db::TradesRepository;
 use rengine_types::{db::TradeDb, Account, BalanceKey, Side, Timestamp, Trade, TradeId};
 use rust_decimal::Decimal;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 use tokio::task;
@@ -13,6 +13,13 @@ fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Dec
     *map.entry(key).or_insert(Decimal::ZERO) += delta;
 }
 
+/// Upper bound on retained `(account, trade_id)` dedup entries. The dedup set
+/// only needs to cover the connectors' bounded replay window (`fetch_trades`
+/// re-polls a recent window); without a cap it grows for the whole process
+/// lifetime. 100k is far larger than any realistic replay window, so evicting
+/// the oldest ids past this point cannot resurrect an already-counted trade.
+const MAX_SEEN_TRADES: usize = 100_000;
+
 #[derive(Default, Debug, Clone)]
 struct State {
     /// Session-local dedup by `(account, trade_id)` — authoritative for "have
@@ -21,6 +28,9 @@ struct State {
     /// the key, otherwise a fill on one account would be silently dropped when
     /// its `trade_id` collides with an already-seen fill on another account.
     seen_trade: HashSet<(Account, TradeId)>,
+    /// Insertion-order companion to `seen_trade`, used to evict the oldest ids
+    /// once `seen_trade` exceeds [`MAX_SEEN_TRADES`], keeping memory bounded.
+    seen_trade_order: VecDeque<(Account, TradeId)>,
     /// One-time floor seeded from `load_exposures` at startup: the highest
     /// `emitted_at` already reflected in the persisted exposure for that key.
     /// Live trades whose timestamp is `<= initial_cutoff` are assumed to be
@@ -157,9 +167,14 @@ impl TradesExposure {
                 continue;
             }
 
-            self.state
-                .seen_trade
-                .insert((trade.account.clone(), trade.trade_id));
+            let seen_key = (trade.account.clone(), trade.trade_id);
+            self.state.seen_trade.insert(seen_key.clone());
+            self.state.seen_trade_order.push_back(seen_key);
+            while self.state.seen_trade_order.len() > MAX_SEEN_TRADES {
+                if let Some(evicted) = self.state.seen_trade_order.pop_front() {
+                    self.state.seen_trade.remove(&evicted);
+                }
+            }
             info!(?trade, "handle trade");
 
             let Some(notional) = trade.price.checked_mul(trade.size) else {

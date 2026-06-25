@@ -6,7 +6,11 @@ pub mod strategy;
 mod tests;
 mod types;
 
-pub use crate::{evm_logs::EvmLogs, multicall::Multicall, runtime::Runtime};
+pub use crate::{
+    evm_logs::EvmLogs,
+    multicall::Multicall,
+    runtime::{FuelConfig, Runtime},
+};
 pub use parking_lot::RwLock;
 
 #[cfg(test)]

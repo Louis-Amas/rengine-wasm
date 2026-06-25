@@ -215,7 +215,6 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
             synthetic_book_key,
             trade,
         )])])
-        .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     // Nudge the book so the SetTopBook trigger re-fires the strategy — the
@@ -235,7 +234,6 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
                 },
             },
         )])
-        .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     let eth_key = rengine_types::BalanceKey {
@@ -280,7 +278,6 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
                 },
             },
         )])
-        .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     sleep(Duration::from_millis(300)).await;
     assert!(

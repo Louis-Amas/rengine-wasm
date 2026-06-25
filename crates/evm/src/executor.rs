@@ -381,7 +381,7 @@ mod tests {
     };
     use rengine_types::State;
     use std::time::Duration;
-    use tokio::sync::mpsc::channel;
+    use tokio::sync::mpsc::unbounded_channel;
     use wasm_runtime::RwLock;
 
     #[tokio::test]
@@ -415,7 +415,7 @@ mod tests {
         };
 
         let state = Arc::new(RwLock::new(State::default()));
-        let (changes_tx, _changes_rx) = channel(100);
+        let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
             .expect_list_multicall()
@@ -514,7 +514,7 @@ mod tests {
         };
 
         let state = Arc::new(RwLock::new(State::default()));
-        let (changes_tx, _changes_rx) = channel(100);
+        let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
             .expect_list_multicall()
@@ -621,7 +621,7 @@ mod tests {
         };
 
         let state = Arc::new(RwLock::new(State::default()));
-        let (changes_tx, _changes_rx) = channel(100);
+        let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
             .expect_list_multicall()

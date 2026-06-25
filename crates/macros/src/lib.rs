@@ -10,7 +10,7 @@ pub fn derive_to_indicators(input: TokenStream) -> TokenStream {
     let mut prefix = String::new();
     for attr in &input.attrs {
         if attr.path().is_ident("indicator") {
-            let _ = attr.parse_nested_meta(|meta| {
+            if let Err(err) = attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("prefix") {
                     let content: syn::LitStr = meta.value()?.parse()?;
                     prefix = content.value();
@@ -18,7 +18,9 @@ pub fn derive_to_indicators(input: TokenStream) -> TokenStream {
                 } else {
                     Err(meta.error("unsupported attribute"))
                 }
-            });
+            }) {
+                return err.to_compile_error().into();
+            }
         }
     }
 
@@ -88,7 +90,7 @@ pub fn derive_from_indicators(input: TokenStream) -> TokenStream {
     let mut prefix = String::new();
     for attr in &input.attrs {
         if attr.path().is_ident("indicator") {
-            let _ = attr.parse_nested_meta(|meta| {
+            if let Err(err) = attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("prefix") {
                     let content: syn::LitStr = meta.value()?.parse()?;
                     prefix = content.value();
@@ -96,7 +98,9 @@ pub fn derive_from_indicators(input: TokenStream) -> TokenStream {
                 } else {
                     Err(meta.error("unsupported attribute"))
                 }
-            });
+            }) {
+                return err.to_compile_error().into();
+            }
         }
     }
 

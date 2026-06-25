@@ -37,7 +37,7 @@ use rengine_interfaces::db::{
     MarketSelectionRepository, MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
-use rengine_non_wasm_types::{send_changes, ChangesTx, MarketDataRegistry};
+use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
         BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
@@ -45,9 +45,10 @@ use rengine_types::{
         TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping, MappingInner,
-    MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults, PerpPosition,
-    PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue, VenueBookKey,
+    ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
+    MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults,
+    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue,
+    VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -61,7 +62,7 @@ use tokio::sync::broadcast;
 use tokio::sync::RwLock as TokioRwLock;
 use tokio::{
     sync::{
-        mpsc::{channel, unbounded_channel, Receiver, UnboundedReceiver, UnboundedSender},
+        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
         oneshot, watch,
     },
     task::JoinHandle,
@@ -139,31 +140,90 @@ fn millis_to_datetime(ms: u64) -> Option<DateTime<Utc>> {
 /// reference. `open_orders` is keyed by the external order id, so a
 /// `ClientOrderId` reference is resolved by scanning each book's
 /// `OrderInfo.client_order_id`. Returns whether an entry was removed.
+///
+/// Exchange order ids (and, in principle, client ids) are only unique within a
+/// single venue/account book. The cancel result that drives this carries no
+/// account/venue, so if the same id string is present in more than one book we
+/// cannot tell which one the cancel targeted. Rather than delete the first
+/// match in `HashMap` iteration order — which can purge an unrelated *live*
+/// order and make a strategy re-quote and double its real exposure — we refuse
+/// to guess: an ambiguous id is left in place (a ghost open order is the lesser
+/// evil) and logged. The unambiguous single-book case is unchanged.
 fn remove_open_order_by_reference(
     open_orders: &mut HashMap<BookKey, HashMap<String, OrderInfo>>,
     order_ref: &OrderReference,
 ) -> bool {
-    match order_ref {
-        OrderReference::ExternalOrderId(oid) => {
-            for orders in open_orders.values_mut() {
-                if orders.remove(oid.as_str()).is_some() {
-                    return true;
+    // First pass (immutable): collect every (book, stored-id) that matches.
+    let mut hits: Vec<(BookKey, String)> = Vec::new();
+    for (book_key, orders) in open_orders.iter() {
+        match order_ref {
+            OrderReference::ExternalOrderId(oid) => {
+                if orders.contains_key(oid.as_str()) {
+                    hits.push((book_key.clone(), oid.to_string()));
                 }
             }
-        }
-        OrderReference::ClientOrderId(cloid) => {
-            for orders in open_orders.values_mut() {
-                let matching = orders.iter().find_map(|(oid, info)| {
+            OrderReference::ClientOrderId(cloid) => {
+                if let Some(oid) = orders.iter().find_map(|(oid, info)| {
                     (info.client_order_id.as_deref() == Some(cloid.as_str())).then(|| oid.clone())
-                });
-                if let Some(oid) = matching {
-                    orders.remove(&oid);
-                    return true;
+                }) {
+                    hits.push((book_key.clone(), oid));
                 }
             }
         }
     }
-    false
+
+    match hits.as_slice() {
+        [] => false,
+        [(book_key, oid)] => open_orders
+            .get_mut(book_key)
+            .is_some_and(|orders| orders.remove(oid).is_some()),
+        _ => {
+            warn!(
+                ?order_ref,
+                books = hits.len(),
+                "order reference present in multiple books; refusing to guess which to remove"
+            );
+            false
+        }
+    }
+}
+
+/// RAII guard that guarantees an `EndExecution` is emitted for a pending EVM
+/// dispatch even if the dispatch task panics (or is dropped at shutdown) before
+/// it can settle. `pending_transactions[label]` is incremented before the task
+/// is spawned and is only ever decremented by an `EndExecution`; the success
+/// path defers that to the receipt poller and the failure path emits it
+/// inline. If the task instead unwinds, neither fires and the strategy's
+/// double-fire gate (`pending_transactions.contains_key`) stays stuck forever.
+/// The task `defuse()`s this once settlement responsibility has been handed off
+/// (inline emit on failure, or the poller on success); only an abnormal exit
+/// leaves it armed, in which case `Drop` emits the clearing `EndExecution`.
+struct PendingTxGuard {
+    changes_tx: ChangesTx,
+    label: ExecutionLabel,
+    chain_id: u64,
+    armed: bool,
+}
+
+impl PendingTxGuard {
+    const fn defuse(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingTxGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            warn!(
+                label = ?self.label,
+                "evm dispatch task exited without settling; emitting EndExecution to clear pending"
+            );
+            send_changes(
+                &self.changes_tx,
+                vec![Action::EndExecution(self.label.clone(), self.chain_id, 0)],
+            );
+        }
+    }
 }
 
 /// Live registry of EVM reader chains. A concurrent map (rather than the
@@ -232,7 +292,7 @@ pub struct Engine {
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     changes_tx: ChangesTx,
-    changes_rx: Receiver<Vec<Action>>,
+    changes_rx: ChangesRx,
     external_requests_rx: UnboundedReceiver<ExecutionRequest>,
     reader_exchanges: Exchanges,
     execution_exchanges: ExecutionExchanges,
@@ -865,6 +925,12 @@ impl Engine {
         state
             .market_specs
             .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
+        // L2 depth is exposed to strategies via the `orderbook` binding; drop
+        // it for deselected markets too, otherwise a strategy keeps reading the
+        // last (now frozen) L2 snapshot as if it were live.
+        state
+            .orderbooks
+            .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
     }
 
     /// Read the current persisted selection for `venue` straight from the DB.
@@ -1178,7 +1244,7 @@ impl Engine {
         mut config: Config,
         events_tx: LiveEventTx,
     ) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
-        let (tx, rx) = channel(Self::BUFFER_SIZE);
+        let (tx, rx) = unbounded_channel();
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
 
         let state: Arc<RwLock<State>> = Default::default();
@@ -1466,26 +1532,36 @@ impl Engine {
         time: DateTime<Utc>,
         mut venue_key: VenueBookKey,
         book: OrderBook,
-    ) -> Result<Record> {
+    ) -> Result<Option<Record>> {
         let instrument = self
             .mappings
             .map_instrument(&venue_key.venue, &venue_key.instrument)?;
         venue_key.instrument = instrument.key();
         let venue = venue_key.venue.clone();
         let sequence = book.sequence;
-        let book_json = serde_json::to_string(&book)?;
         updated_keys.insert(StateUpdateKey::SetOrderbook(venue_key.clone()));
+
+        // Only pay the JSON encode + String allocation when the snapshot is
+        // actually going to be persisted. This runs on the per-update hot path
+        // under the engine-wide `state.write()` lock, so doing it for nothing
+        // (the default `save_l2_book = false`) stalls every reader/strategy.
+        let record = if self.save_l2_book {
+            Some(Record::L2Book(L2BookDb {
+                received_at: time,
+                venue,
+                base: instrument.base,
+                quote: instrument.quote,
+                market_type: instrument.market_type.to_string(),
+                sequence,
+                book_json: serde_json::to_string(&book)?,
+            }))
+        } else {
+            None
+        };
+
         state.orderbooks.insert(venue_key, book);
 
-        Ok(Record::L2Book(L2BookDb {
-            received_at: time,
-            venue,
-            base: instrument.base,
-            quote: instrument.quote,
-            market_type: instrument.market_type.to_string(),
-            sequence,
-            book_json,
-        }))
+        Ok(record)
     }
 
     fn handle_set_top_book(
@@ -1648,30 +1724,38 @@ impl Engine {
         key.instrument = instrument.key();
         updated_keys.insert(StateUpdateKey::SetTradeFlow(key.clone()));
 
-        let records = trades
-            .data
-            .iter()
-            .filter_map(|trade| {
-                let Some(time) = millis_to_datetime(trade.time) else {
-                    warn!(
-                        time = trade.time,
-                        venue = %key.venue,
-                        "skipping public trade with out-of-range timestamp"
-                    );
-                    return None;
-                };
-                Some(Record::PublicTrade(PublicTradeDb {
-                    received_at: Utc::now(),
-                    venue: key.venue.clone(),
-                    instrument: key.instrument.clone(),
-                    price: trade.price,
-                    size: trade.size,
-                    side: trade.side.to_string(),
-                    time,
-                    trade_id: trade.trade_id.clone(),
-                }))
-            })
-            .collect();
+        // Public trade streams are among the highest-rate inputs and this runs
+        // under the engine-wide `state.write()` lock. Skip building the
+        // persisted rows entirely when persistence is off — the aggregated
+        // trade flow fed to transformers below is unaffected.
+        let records = if self.save_public_trades {
+            trades
+                .data
+                .iter()
+                .filter_map(|trade| {
+                    let Some(time) = millis_to_datetime(trade.time) else {
+                        warn!(
+                            time = trade.time,
+                            venue = %key.venue,
+                            "skipping public trade with out-of-range timestamp"
+                        );
+                        return None;
+                    };
+                    Some(Record::PublicTrade(PublicTradeDb {
+                        received_at: Utc::now(),
+                        venue: key.venue.clone(),
+                        instrument: key.instrument.clone(),
+                        price: trade.price,
+                        size: trade.size,
+                        side: trade.side.to_string(),
+                        time,
+                        trade_id: trade.trade_id.clone(),
+                    }))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Aggregate trades instead of overwriting
         aggregated_trades
@@ -1742,11 +1826,8 @@ impl Engine {
                         book_key,
                         book,
                     ) {
-                        Ok(record) => {
-                            if self.save_l2_book {
-                                records.push(record);
-                            }
-                        }
+                        Ok(Some(record)) => records.push(record),
+                        Ok(None) => {}
                         Err(err) => warn!("couldn't apply orderbook update {err}"),
                     }
                 }
@@ -1782,11 +1863,9 @@ impl Engine {
                         key,
                         trades,
                     ) {
-                        Ok(new_records) => {
-                            if self.save_public_trades {
-                                records.extend(new_records);
-                            }
-                        }
+                        // `new_records` is already empty unless `save_public_trades`
+                        // is on (gated inside `handle_set_trade_flow`).
+                        Ok(new_records) => records.extend(new_records),
                         Err(err) => warn!("couldn't set trade flow {err:?}"),
                     }
                 }
@@ -1930,6 +2009,16 @@ impl Engine {
                     let task_label = label.clone();
 
                     tokio::spawn(async move {
+                        // Armed until settlement responsibility is handed off
+                        // below; if this task unwinds before then, the guard's
+                        // Drop emits EndExecution so the strategy gate can't
+                        // wedge permanently.
+                        let mut pending_guard = PendingTxGuard {
+                            changes_tx: changes_tx.clone(),
+                            label: task_label.clone(),
+                            chain_id,
+                            armed: true,
+                        };
                         let result = executor.execute(task_label.clone(), tx_bytes).await;
                         // Did the tx actually reach the chain? If not, the
                         // receipt poller will never emit `EndExecution`, so
@@ -1960,6 +2049,13 @@ impl Engine {
                                 vec![Action::EndExecution(task_label.clone(), chain_id, 0)],
                             );
                         }
+
+                        // Settlement responsibility handed off: the failure
+                        // path emitted EndExecution just now, the success path
+                        // leaves it to the receipt poller. Disarm so the guard
+                        // only fires on an abnormal (panic) exit. A panic in the
+                        // persist below then can't double-clear pending.
+                        pending_guard.defuse();
 
                         // Persist the per-tx record (success or failed) on
                         // its own. The crank loop's batch-insert at the end
@@ -2168,9 +2264,32 @@ impl Engine {
                             }
                         }
                         VenueCommand::RefreshMarketMetadata { venue, resp } => {
-                            let result = self.refresh_market_metadata(venue).await;
-                            if let Err(err) = resp.send(result) {
-                                warn!(?err, "venue command response channel closed");
+                            // Run the fetch + upsert off the crank so an explicit
+                            // refresh doesn't stall trading for the HTTP/DB round
+                            // trip; the reply still goes back on `resp` from the
+                            // spawned task.
+                            match self.reader_exchanges.public_reader(&venue) {
+                                Some(reader) => {
+                                    let duckdb = self.db.duckdb.clone();
+                                    tokio::spawn(async move {
+                                        let result = async {
+                                            let rows = reader.fetch_market_metadata().await?;
+                                            let count = rows.len();
+                                            if !rows.is_empty() {
+                                                duckdb.upsert_market_metadata(rows).await?;
+                                            }
+                                            Ok::<usize, anyhow::Error>(count)
+                                        }
+                                        .await;
+                                        if resp.send(result).is_err() {
+                                            warn!("venue command response channel closed");
+                                        }
+                                    });
+                                }
+                                None => {
+                                    let _ = resp
+                                        .send(Err(anyhow!("no public reader for venue {venue}")));
+                                }
                             }
                         }
                         VenueCommand::ExtendAndEnable {

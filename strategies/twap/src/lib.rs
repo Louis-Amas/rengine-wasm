@@ -142,7 +142,10 @@ impl Plugin for Twap {
             "{}|{}|{}|{}",
             account.venue, account.market_type, account.account_id, config.base,
         );
-        let current_exposure = get_spot_exposure(&exposure_key).unwrap_or(Decimal::ZERO);
+        // Propagate a read error rather than swallowing it as 0 — a swallowed
+        // error would latch a bogus 0 as the fill baseline and corrupt
+        // `remaining` for the whole parent order. A flat key returns Ok(0).
+        let current_exposure = get_spot_exposure(&exposure_key)?;
         let baseline = *state.baseline.get_or_insert(current_exposure);
 
         let filled = match config.side {

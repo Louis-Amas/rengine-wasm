@@ -24,7 +24,7 @@ use rengine_interfaces::db::{
 };
 use rengine_types::{Action, State};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc::channel;
+use tokio::sync::mpsc::unbounded_channel;
 use wasm_runtime::RwLock;
 
 #[tokio::test]
@@ -59,7 +59,7 @@ async fn evm_executor_emits_end_execution_with_label() {
     };
 
     let state = Arc::new(RwLock::new(State::default()));
-    let (changes_tx, mut changes_rx) = channel(100);
+    let (changes_tx, mut changes_rx) = unbounded_channel();
 
     let mut mock_repo = MockMultiCallRepository::default();
     mock_repo

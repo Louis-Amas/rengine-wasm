@@ -34,7 +34,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::error;
 
-type ChangesTx = mpsc::Sender<Vec<Action>>;
+type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
 
 pub struct BinanceSpotExecutor {
     api_key: String,
@@ -177,7 +177,7 @@ impl BinanceSpotExecutor {
                     };
 
                     if let Some(action) = action {
-                        if let Err(e) = changes_tx.send(vec![action]).await {
+                        if let Err(e) = changes_tx.send(vec![action]) {
                             error!("Failed to send execution result: {}", e);
                         }
                     }
@@ -300,7 +300,7 @@ mod tests {
 
         let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();
         let secret_key = env::var("BINANCE_SECRET_KEY").unwrap_or_default();
-        let (changes_tx, _) = mpsc::channel(100);
+        let (changes_tx, _) = mpsc::unbounded_channel();
         let executor = BinanceSpotExecutor::new(api_key, secret_key, changes_tx).unwrap();
 
         let instrument = Instrument::from("BTCUSDC");
@@ -330,7 +330,7 @@ mod tests {
 
         let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();
         let secret_key = env::var("BINANCE_SECRET_KEY").unwrap_or_default();
-        let (changes_tx, _) = mpsc::channel(100);
+        let (changes_tx, _) = mpsc::unbounded_channel();
         let executor = BinanceSpotExecutor::new(api_key, secret_key, changes_tx).unwrap();
 
         let instrument = Instrument::from("BTCUSDC");
