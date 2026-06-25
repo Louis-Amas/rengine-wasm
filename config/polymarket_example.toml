@@ -24,6 +24,18 @@ type = "polymarket"
 # clob_base_url  = "https://clob.polymarket.com"
 max_markets = 200
 
+# Auto-track recurring series. Each rule Gamma-searches `query` and subscribes
+# to the matches, re-resolving every 30s so it follows each new window as the
+# market rolls over (the instrument key changes every window). `slug_contains`
+# narrows by the Gamma event slug, where the cadence lives — the 5m / 15m / 4h
+# / daily BTC up/down variants all share the title "Bitcoin Up or Down …", so
+# the slug is the only way to isolate the 5-minute series. A strategy finds the
+# current window with the `list-books` host import, e.g.
+# `list_books("bitcoin up or down")`.
+[[readers.polymarket.track]]
+query = "bitcoin up or down"
+slug_contains = "btc-updown-5m"
+
 # Polling cadence.
 [readers.polymarket.public_exchange_polling_config]
 fetch_book_interval            = "30s"

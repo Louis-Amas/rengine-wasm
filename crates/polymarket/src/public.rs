@@ -75,7 +75,7 @@ pub struct PolymarketPublicHttp {
     /// Instrument → CLOB token id. Populated on the first metadata poll
     /// and refreshed whenever `fetch_market_metadata` runs.
     token_index: RwLock<HashMap<Instrument, String>>,
-    /// Instrument → CLOB token id for markets matched by `config.track_queries`
+    /// Instrument → CLOB token id for markets matched by `config.track` rules
     /// (resolved via Gamma search). Kept separate from `token_index` because
     /// the metadata poll rebuilds `token_index` from the volume top-N and
     /// would otherwise wipe a tracked market that ranks below it. Refreshed on
@@ -140,24 +140,39 @@ impl PolymarketPublicHttp {
         set
     }
 
-    /// Resolve `config.track_queries` to live markets via Gamma search and
+    /// Resolve `config.track` rules to live markets via Gamma search and
     /// rebuild [`tracked_token_index`]. Search (rather than filtering the
     /// volume-ranked discovery) is what makes low-volume, short-duration
     /// markets findable. Rebuilt wholesale each call so an expired window
     /// drops out and the freshly opened one takes its place.
     pub(crate) async fn refresh_tracked_index(&self) -> Result<()> {
-        if self.config.track_queries.is_empty() {
+        if self.config.track.is_empty() {
             return Ok(());
         }
         let mut next: HashMap<Instrument, String> = HashMap::new();
-        for query in &self.config.track_queries {
-            match self.gamma.search_outcomes(query, self.config.max_markets).await {
-                Ok(outcomes) => {
-                    for outcome in outcomes {
+        for rule in &self.config.track {
+            let slug_needle = rule
+                .slug_contains
+                .as_deref()
+                .map(str::to_ascii_lowercase);
+            match self
+                .gamma
+                .search_outcomes_tagged(&rule.query, self.config.max_markets)
+                .await
+            {
+                Ok(tagged) => {
+                    for (slug, outcome) in tagged {
+                        // Narrow by event slug — that's where the cadence lives
+                        // (e.g. keep only `btc-updown-5m-…`, not 15m/4h/daily).
+                        if let Some(needle) = &slug_needle {
+                            if !slug.to_ascii_lowercase().contains(needle.as_str()) {
+                                continue;
+                            }
+                        }
                         next.insert(outcome.instrument.clone(), outcome.token_id.0.to_string());
                     }
                 }
-                Err(err) => warn!(?err, %query, "polymarket: tracked search failed"),
+                Err(err) => warn!(?err, query = %rule.query, "polymarket: tracked search failed"),
             }
         }
         *self.tracked_token_index.write() = next;
@@ -251,7 +266,7 @@ impl PolymarketPublicHttp {
             .markets
             .as_deref()
             .is_some_and(|m| !m.is_empty())
-            || !self.config.track_queries.is_empty()
+            || !self.config.track.is_empty()
     }
 
     pub(crate) const fn md_registry(&self) -> &MarketDataRegistry {
@@ -437,8 +452,10 @@ fn level_from_clob(l: ClobLevel) -> Option<Level> {
 #[cfg(test)]
 mod tracking_tests {
     use super::*;
+    use crate::config::TrackRule;
     use rengine_non_wasm_types::MarketDataRegistry;
-    use tokio::sync::mpsc;
+    use std::{env, time::Instant};
+    use tokio::{sync::mpsc, time::sleep};
 
     fn http_with(config: PolymarketPublicConfig) -> PolymarketPublicHttp {
         let (changes_tx, _rx) = mpsc::unbounded_channel();
@@ -453,7 +470,10 @@ mod tracking_tests {
     fn snapshot_merges_allow_list_and_tracked() {
         let config = PolymarketPublicConfig {
             markets: Some(vec!["manual-mkt".into()]),
-            track_queries: vec!["bitcoin up or down".into()],
+            track: vec![TrackRule {
+                query: "bitcoin up or down".into(),
+                slug_contains: Some("btc-updown-5m".into()),
+            }],
             ..Default::default()
         };
         let http = http_with(config);
@@ -481,18 +501,123 @@ mod tracking_tests {
         );
     }
 
-    /// `track_queries` alone (no manual `markets`) is enough to keep the
+    /// A `track` rule alone (no manual `markets`) is enough to keep the
     /// streamer active.
     #[test]
-    fn track_queries_enable_streamer() {
+    fn track_rule_enables_streamer() {
         let only_tracked = PolymarketPublicConfig {
             markets: None,
-            track_queries: vec!["bitcoin up or down".into()],
+            track: vec![TrackRule {
+                query: "bitcoin up or down".into(),
+                slug_contains: Some("btc-updown-5m".into()),
+            }],
             ..Default::default()
         };
         assert!(http_with(only_tracked).has_configured_markets());
 
         let neither = PolymarketPublicConfig::default();
         assert!(!http_with(neither).has_configured_markets());
+    }
+
+    /// Live soak test against the real Polymarket Gamma API. Configures a
+    /// `track` rule for the 5-minute BTC up/down series and drives the same
+    /// `refresh_tracked_index` the streamer uses, on a 30s cadence, for
+    /// `POLYMARKET_TRACK_TEST_SECS` (default 600 = 10 min). Asserts the rule
+    /// (a) finds the live series and (b) rolls over — new windows appear as
+    /// old ones expire. Network + slow, hence `#[ignore]`. Run with:
+    ///
+    /// ```text
+    /// DYLD_LIBRARY_PATH=/opt/duckdb cargo test -p polymarket --lib \
+    ///   live_btc_updown_5m_tracks_and_rolls_over -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "live network, ~10 min — run explicitly with --ignored"]
+    async fn live_btc_updown_5m_tracks_and_rolls_over() {
+        let secs: u64 = env::var("POLYMARKET_TRACK_TEST_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(600);
+
+        let config = PolymarketPublicConfig {
+            track: vec![TrackRule {
+                query: "bitcoin up or down".into(),
+                slug_contains: Some("btc-updown-5m".into()),
+            }],
+            ..Default::default()
+        };
+        let http = http_with(config);
+
+        let start = Instant::now();
+        let budget = Duration::from_secs(secs);
+        let mut first_seen: Option<HashSet<Instrument>> = None;
+        let mut all_seen: HashSet<Instrument> = HashSet::new();
+        let mut appeared: HashSet<Instrument> = HashSet::new(); // new since the first poll
+        let mut disappeared: HashSet<Instrument> = HashSet::new(); // gone since the first poll
+        let mut polls = 0usize;
+
+        loop {
+            http.refresh_tracked_index()
+                .await
+                .expect("refresh_tracked_index failed");
+            let snap: HashSet<Instrument> =
+                http.tracked_token_index.read().keys().cloned().collect();
+            polls += 1;
+            for inst in &snap {
+                all_seen.insert(inst.clone());
+            }
+            if let Some(first) = &first_seen {
+                // Rollover = the live set drifts from the first observation:
+                // a new window opened, or an old one expired out. Either one
+                // is what forces the streamer to resubscribe.
+                for inst in &snap {
+                    if !first.contains(inst) {
+                        appeared.insert(inst.clone());
+                    }
+                }
+                for inst in first {
+                    if !snap.contains(inst) {
+                        disappeared.insert(inst.clone());
+                    }
+                }
+            }
+            eprintln!(
+                "[{:>3}s poll {polls}] live 5m markets: {} | +{} new / -{} expired since first | cumulative {}",
+                start.elapsed().as_secs(),
+                snap.len(),
+                appeared.len(),
+                disappeared.len(),
+                all_seen.len(),
+            );
+            if first_seen.is_none() && !snap.is_empty() {
+                for inst in &snap {
+                    eprintln!("        {inst}");
+                }
+                first_seen = Some(snap);
+            }
+            if start.elapsed() + Duration::from_secs(30) >= budget {
+                break;
+            }
+            sleep(Duration::from_secs(30)).await;
+        }
+
+        let first = first_seen.expect(
+            "never matched any btc-updown-5m market — is the 5-min series live right now, \
+             and does the Gamma title search still return it?",
+        );
+        assert!(!first.is_empty(), "found no 5m markets");
+        let rollovers = appeared.len() + disappeared.len();
+        assert!(
+            rollovers > 0,
+            "no rollover in {secs}s: the live 5m set never drifted from the initial {} markets — \
+             expected a window to open or expire",
+            first.len(),
+        );
+        eprintln!(
+            "OK: {polls} polls; first set {} markets; {} appeared + {} expired since then; {} distinct total",
+            first.len(),
+            appeared.len(),
+            disappeared.len(),
+            all_seen.len(),
+        );
     }
 }

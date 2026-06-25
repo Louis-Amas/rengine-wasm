@@ -148,6 +148,24 @@ impl GammaClient {
         query: &str,
         limit: usize,
     ) -> Result<Vec<PredictionOutcome>> {
+        Ok(self
+            .search_outcomes_tagged(query, limit)
+            .await?
+            .into_iter()
+            .map(|(_slug, outcome)| outcome)
+            .collect())
+    }
+
+    /// Like [`search_outcomes`] but tags each outcome with its Gamma event
+    /// slug (e.g. `btc-updown-5m-1782389700`). The slug — not the title —
+    /// carries the series/cadence, so `track` rules use it to isolate, say,
+    /// the 5-minute BTC up/down series from the 15m / 4h / daily ones that
+    /// share the title "Bitcoin Up or Down …".
+    pub async fn search_outcomes_tagged(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, PredictionOutcome)>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -175,8 +193,9 @@ impl GammaClient {
         let parsed: GammaSearchResponse = serde_json::from_str(&body)
             .with_context(|| format!("decode gamma search ({} bytes)", body.len()))?;
 
-        let mut out: Vec<PredictionOutcome> = Vec::new();
+        let mut out: Vec<(String, PredictionOutcome)> = Vec::new();
         for event in parsed.events.unwrap_or_default() {
+            let slug = event.slug.unwrap_or_default();
             for market in event.markets.unwrap_or_default() {
                 // Skip resolved/closed and resolution-pending markets —
                 // they're noisy in search and not actionable.
@@ -186,11 +205,15 @@ impl GammaClient {
                 if is_in_resolution(&market) {
                     continue;
                 }
-                if let Err(err) = push_outcomes(&market, &mut out) {
+                let mut market_outcomes: Vec<PredictionOutcome> = Vec::new();
+                if let Err(err) = push_outcomes(&market, &mut market_outcomes) {
                     warn!(?err, market = %market.condition_id.as_deref().unwrap_or("?"), "skipping unparseable gamma search market");
                 }
-                if out.len() >= limit {
-                    return Ok(out);
+                for outcome in market_outcomes {
+                    out.push((slug.clone(), outcome));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -346,6 +369,10 @@ struct GammaSearchResponse {
 
 #[derive(Debug, Deserialize)]
 struct GammaSearchEvent {
+    /// Event slug, e.g. `btc-updown-5m-1782389700`. The series + cadence live
+    /// here, not in the (human) title, so it's what `track` rules filter on.
+    #[serde(default)]
+    slug: Option<String>,
     #[serde(default)]
     markets: Option<Vec<GammaMarket>>,
 }

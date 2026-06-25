@@ -43,7 +43,7 @@ pub const DEFAULT_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const EMPTY_RETRY_DELAY: Duration = Duration::from_secs(10);
-/// How often the streamer re-resolves `track_queries` and, if the matched set
+/// How often the streamer re-resolves `track` rules and, if the matched set
 /// changed (a short-duration market rolled over), reconnects to resubscribe.
 /// Short enough to pick up a new 5-min window within a fraction of its life.
 const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(30);
@@ -167,7 +167,7 @@ impl PolymarketPublicStreamer {
                 sleep(RECONNECT_BACKOFF).await;
                 continue;
             }
-            // Best-effort: resolve `track_queries` to the current live markets.
+            // Best-effort: resolve `track` rules to the current live markets.
             // A failure just leaves the previous tracked set in place.
             if let Err(err) = self.http.refresh_tracked_index().await {
                 warn!(?err, "[polymarket-ws] tracked index refresh failed");

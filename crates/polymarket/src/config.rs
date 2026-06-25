@@ -71,15 +71,36 @@ pub struct PolymarketPublicConfig {
     /// reconciles it from `DuckDB` before spawning the reader.
     #[serde(default)]
     pub pinned_condition_ids: Vec<String>,
-    /// Free-text title queries that are auto-tracked: any active Polymarket
-    /// market whose title matches one is subscribed and kept current as the
-    /// underlying market rolls over — e.g. `["bitcoin up or down"]` follows
-    /// each new short-duration window, even though each window is a fresh
-    /// `condition_id`/instrument. Resolved via Gamma search on a timer, so it
-    /// works for markets outside the `max_markets` volume top-N. Independent
-    /// of the manual `markets` allow-list; both are subscribed.
+    /// Auto-tracked series. Each rule does a Gamma title search and subscribes
+    /// to the matches, keeping them current as the underlying markets roll over
+    /// (each window is a fresh `condition_id`/instrument). Works for markets
+    /// outside the `max_markets` volume top-N, and is independent of the manual
+    /// `markets` allow-list (both are subscribed).
     #[serde(default)]
-    pub track_queries: Vec<String>,
+    pub track: Vec<TrackRule>,
+}
+
+/// One auto-track rule. `query` finds candidate markets via Gamma title
+/// search; the optional `slug_contains` narrows them by event slug, which is
+/// where the series/cadence actually lives.
+///
+/// Example — follow only the 5-minute BTC up/down series (the 5m / 15m / 4h /
+/// daily variants all share the title "Bitcoin Up or Down …", but their slugs
+/// are `btc-updown-5m-…` / `btc-updown-15m-…` / …):
+///
+/// ```toml
+/// [[readers.polymarket.track]]
+/// query = "bitcoin up or down"
+/// slug_contains = "btc-updown-5m"
+/// ```
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TrackRule {
+    /// Gamma title search term used to find candidate markets.
+    pub query: String,
+    /// Optional case-insensitive substring the Gamma event slug must contain
+    /// for a candidate to be kept. Omit to keep every search hit.
+    #[serde(default)]
+    pub slug_contains: Option<String>,
 }
 
 impl Default for PolymarketPublicConfig {
@@ -94,7 +115,7 @@ impl Default for PolymarketPublicConfig {
             ws_disabled: false,
             ws_idle_timeout: default_ws_idle_timeout(),
             pinned_condition_ids: Vec::new(),
-            track_queries: Vec::new(),
+            track: Vec::new(),
         }
     }
 }

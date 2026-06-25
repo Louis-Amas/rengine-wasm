@@ -538,7 +538,7 @@ mod tests {
     }
 
     /// A batch with duplicate `(venue, instrument)` keys must not abort the
-    /// upsert (DuckDB rejects delete-then-reinsert of the same key inside one
+    /// upsert (`DuckDB` rejects delete-then-reinsert of the same key inside one
     /// transaction). The reader can hand us repeats — e.g. polymarket Gamma
     /// pagination over a drifting `volume24hr` order. We keep the last row.
     #[tokio::test]
