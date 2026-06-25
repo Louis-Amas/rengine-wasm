@@ -75,6 +75,13 @@ pub struct PolymarketPublicHttp {
     /// Instrument → CLOB token id. Populated on the first metadata poll
     /// and refreshed whenever `fetch_market_metadata` runs.
     token_index: RwLock<HashMap<Instrument, String>>,
+    /// Instrument → CLOB token id for markets matched by `config.track_queries`
+    /// (resolved via Gamma search). Kept separate from `token_index` because
+    /// the metadata poll rebuilds `token_index` from the volume top-N and
+    /// would otherwise wipe a tracked market that ranks below it. Refreshed on
+    /// a timer so rolling short-duration markets (e.g. 5-min BTC up/down) stay
+    /// current as each window opens and the previous one expires.
+    tracked_token_index: RwLock<HashMap<Instrument, String>>,
 }
 
 impl PolymarketPublicHttp {
@@ -97,6 +104,7 @@ impl PolymarketPublicHttp {
             client,
             gamma,
             token_index: RwLock::new(HashMap::new()),
+            tracked_token_index: RwLock::new(HashMap::new()),
         }
     }
 
@@ -116,10 +124,44 @@ impl PolymarketPublicHttp {
     /// superset to pick from, but we must not silently poll every one of
     /// them.
     fn target_instruments(&self) -> Vec<Instrument> {
-        self.config
+        let mut set: Vec<Instrument> = self
+            .config
             .markets
             .as_deref()
-            .map_or_else(Vec::new, <[_]>::to_vec)
+            .map_or_else(Vec::new, <[_]>::to_vec);
+        // Auto-tracked markets are streamed by the WS path; include them here
+        // too so the HTTP book poller (the slower safety net) covers them when
+        // the socket is down.
+        for instrument in self.tracked_token_index.read().keys() {
+            if !set.contains(instrument) {
+                set.push(instrument.clone());
+            }
+        }
+        set
+    }
+
+    /// Resolve `config.track_queries` to live markets via Gamma search and
+    /// rebuild [`tracked_token_index`]. Search (rather than filtering the
+    /// volume-ranked discovery) is what makes low-volume, short-duration
+    /// markets findable. Rebuilt wholesale each call so an expired window
+    /// drops out and the freshly opened one takes its place.
+    pub(crate) async fn refresh_tracked_index(&self) -> Result<()> {
+        if self.config.track_queries.is_empty() {
+            return Ok(());
+        }
+        let mut next: HashMap<Instrument, String> = HashMap::new();
+        for query in &self.config.track_queries {
+            match self.gamma.search_outcomes(query, self.config.max_markets).await {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        next.insert(outcome.instrument.clone(), outcome.token_id.0.to_string());
+                    }
+                }
+                Err(err) => warn!(?err, %query, "polymarket: tracked search failed"),
+            }
+        }
+        *self.tracked_token_index.write() = next;
+        Ok(())
     }
 
     pub(crate) async fn refresh_token_index(&self) -> Result<()> {
@@ -163,6 +205,9 @@ impl PolymarketPublicHttp {
         if let Some(id) = self.token_index.read().get(instrument).cloned() {
             return Some(id);
         }
+        if let Some(id) = self.tracked_token_index.read().get(instrument).cloned() {
+            return Some(id);
+        }
         if let Err(err) = self.refresh_token_index().await {
             warn!(?err, "polymarket: token index refresh failed");
         }
@@ -178,19 +223,22 @@ impl PolymarketPublicHttp {
     /// silently stream every Polymarket market. This mirrors
     /// [`target_instruments`] on the HTTP side.
     pub(crate) fn asset_to_instrument_snapshot(&self) -> HashMap<String, Instrument> {
-        let Some(allow) = self.config.markets.as_deref() else {
-            return HashMap::new();
-        };
-        if allow.is_empty() {
-            return HashMap::new();
-        }
-        let allow: HashSet<&Instrument> = allow.iter().collect();
-        self.token_index
+        let allow: HashSet<&Instrument> =
+            self.config.markets.as_deref().unwrap_or(&[]).iter().collect();
+        // Manual allow-list ∩ discovered token_index, plus everything in the
+        // auto-tracked index (already query-filtered). A token id can serve
+        // both; the map dedups by asset id.
+        let mut out: HashMap<String, Instrument> = self
+            .token_index
             .read()
             .iter()
             .filter(|(instrument, _)| allow.contains(instrument))
             .map(|(instrument, token)| (token.clone(), instrument.clone()))
-            .collect()
+            .collect();
+        for (instrument, token) in self.tracked_token_index.read().iter() {
+            out.insert(token.clone(), instrument.clone());
+        }
+        out
     }
 
     /// Whether the reader is configured with a non-empty markets allow-list.
@@ -203,6 +251,7 @@ impl PolymarketPublicHttp {
             .markets
             .as_deref()
             .is_some_and(|m| !m.is_empty())
+            || !self.config.track_queries.is_empty()
     }
 
     pub(crate) const fn md_registry(&self) -> &MarketDataRegistry {
@@ -383,4 +432,67 @@ fn level_from_clob(l: ClobLevel) -> Option<Level> {
     let price = Decimal::from_str(&l.price).ok()?;
     let size = Decimal::from_str(&l.size).ok()?;
     Some(Level { price, size })
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::*;
+    use rengine_non_wasm_types::MarketDataRegistry;
+    use tokio::sync::mpsc;
+
+    fn http_with(config: PolymarketPublicConfig) -> PolymarketPublicHttp {
+        let (changes_tx, _rx) = mpsc::unbounded_channel();
+        let (md, _receivers) = MarketDataRegistry::new();
+        PolymarketPublicHttp::new("polymarket".into(), config, changes_tx, md)
+    }
+
+    /// The WS subscription snapshot must include both the manual allow-list
+    /// (intersected with the discovered token index) and everything in the
+    /// auto-tracked index, while excluding discovered-but-unselected markets.
+    #[test]
+    fn snapshot_merges_allow_list_and_tracked() {
+        let config = PolymarketPublicConfig {
+            markets: Some(vec!["manual-mkt".into()]),
+            track_queries: vec!["bitcoin up or down".into()],
+            ..Default::default()
+        };
+        let http = http_with(config);
+
+        {
+            let mut idx = http.token_index.write();
+            idx.insert("manual-mkt".into(), "tok-manual".to_string());
+            idx.insert("other-mkt".into(), "tok-other".to_string());
+        }
+        http.tracked_token_index
+            .write()
+            .insert("bitcoin-up-or-down-up-abc".into(), "tok-btc".to_string());
+
+        let snap = http.asset_to_instrument_snapshot();
+
+        assert_eq!(snap.get("tok-manual").map(|i| i.as_str()), Some("manual-mkt"));
+        assert_eq!(
+            snap.get("tok-btc").map(|i| i.as_str()),
+            Some("bitcoin-up-or-down-up-abc"),
+            "auto-tracked market must be subscribed"
+        );
+        assert!(
+            !snap.contains_key("tok-other"),
+            "discovered-but-unselected market must not be subscribed"
+        );
+    }
+
+    /// `track_queries` alone (no manual `markets`) is enough to keep the
+    /// streamer active.
+    #[test]
+    fn track_queries_enable_streamer() {
+        let only_tracked = PolymarketPublicConfig {
+            markets: None,
+            track_queries: vec!["bitcoin up or down".into()],
+            ..Default::default()
+        };
+        assert!(http_with(only_tracked).has_configured_markets());
+
+        let neither = PolymarketPublicConfig::default();
+        assert!(!http_with(neither).has_configured_markets());
+    }
 }

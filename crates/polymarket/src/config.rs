@@ -71,6 +71,15 @@ pub struct PolymarketPublicConfig {
     /// reconciles it from `DuckDB` before spawning the reader.
     #[serde(default)]
     pub pinned_condition_ids: Vec<String>,
+    /// Free-text title queries that are auto-tracked: any active Polymarket
+    /// market whose title matches one is subscribed and kept current as the
+    /// underlying market rolls over — e.g. `["bitcoin up or down"]` follows
+    /// each new short-duration window, even though each window is a fresh
+    /// `condition_id`/instrument. Resolved via Gamma search on a timer, so it
+    /// works for markets outside the `max_markets` volume top-N. Independent
+    /// of the manual `markets` allow-list; both are subscribed.
+    #[serde(default)]
+    pub track_queries: Vec<String>,
 }
 
 impl Default for PolymarketPublicConfig {
@@ -85,6 +94,7 @@ impl Default for PolymarketPublicConfig {
             ws_disabled: false,
             ws_idle_timeout: default_ws_idle_timeout(),
             pinned_condition_ids: Vec::new(),
+            track_queries: Vec::new(),
         }
     }
 }

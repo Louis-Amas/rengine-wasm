@@ -16,6 +16,13 @@ world strategy {
   /// venue-wide map. A market with no trades this tick yields an empty list.
   import trade-flow-by-key: func(key: string) -> result<list<u8>, string>;
   import market-spec: func(key: string) -> result<list<u8>, string>;
+  /// Current top-of-book keys (`venue|instrument` form) whose string contains
+  /// `contains`. Whitespace in `contains` is normalized to hyphens so a query
+  /// like "bitcoin up or down" matches slug-form instruments. Empty `contains`
+  /// returns all keys. Lets a strategy locate a rolling market whose
+  /// instrument key rotates each window (e.g. a recurring BTC up/down market)
+  /// then read it with `book` / `orderbook`.
+  import list-books: func(contains: string) -> list<string>;
   /// Count of in-flight EVM transactions for an execution label.
   /// Returns 0 when nothing is pending. Used to chain dependent txs
   /// (e.g. wait for an `approve` to mine before submitting `supply`).

@@ -43,6 +43,10 @@ pub const DEFAULT_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const EMPTY_RETRY_DELAY: Duration = Duration::from_secs(10);
+/// How often the streamer re-resolves `track_queries` and, if the matched set
+/// changed (a short-duration market rolled over), reconnects to resubscribe.
+/// Short enough to pick up a new 5-min window within a fraction of its life.
+const RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Subscription handshake — Polymarket accepts the full asset list in a
 /// single JSON message sent immediately after the socket opens.
@@ -163,6 +167,11 @@ impl PolymarketPublicStreamer {
                 sleep(RECONNECT_BACKOFF).await;
                 continue;
             }
+            // Best-effort: resolve `track_queries` to the current live markets.
+            // A failure just leaves the previous tracked set in place.
+            if let Err(err) = self.http.refresh_tracked_index().await {
+                warn!(?err, "[polymarket-ws] tracked index refresh failed");
+            }
 
             let asset_to_instrument = self.http.asset_to_instrument_snapshot();
             if asset_to_instrument.is_empty() {
@@ -207,11 +216,34 @@ impl PolymarketPublicStreamer {
         // Skip the immediate first tick so we don't ping before the server
         // has had a chance to acknowledge the subscription.
         ping.tick().await;
+        let mut resubscribe = time::interval(RESUBSCRIBE_INTERVAL);
+        resubscribe.tick().await; // skip the immediate tick
 
         loop {
             select! {
                 _ = &mut idle => {
                     bail!("idle timeout after {:?}", self.idle_timeout);
+                }
+                _ = resubscribe.tick() => {
+                    // Re-resolve tracked queries; if the matched asset set
+                    // changed (a short-duration market rolled over), end this
+                    // connection so the outer loop resubscribes to the new set.
+                    // Polymarket sends full books on subscribe, so a reconnect
+                    // is a clean way to swap the subscription.
+                    if let Err(err) = self.http.refresh_tracked_index().await {
+                        warn!(?err, "[polymarket-ws] tracked index refresh failed");
+                    }
+                    let next = self.http.asset_to_instrument_snapshot();
+                    let changed = next.len() != asset_to_instrument.len()
+                        || next.keys().any(|k| !asset_to_instrument.contains_key(k));
+                    if changed {
+                        info!(
+                            prev = asset_to_instrument.len(),
+                            next = next.len(),
+                            "[polymarket-ws] tracked subscription set changed, reconnecting"
+                        );
+                        return Ok(());
+                    }
                 }
                 _ = ping.tick() => {
                     if let Err(err) = stream.send(WsMessage::text("PING")).await {

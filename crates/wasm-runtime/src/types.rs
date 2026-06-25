@@ -157,6 +157,26 @@ macro_rules! impl_imports_for {
                 borsh::to_vec(value).map_err(|err| err.to_string())
             }
 
+            fn list_books(&mut self, contains: String) -> Vec<String> {
+                // Normalize the needle to slug form (lower-case, whitespace ->
+                // hyphen) so callers can pass "bitcoin up or down" and match a
+                // "bitcoin-up-or-down-...-up-<hash>" instrument.
+                let needle: String = contains
+                    .trim()
+                    .to_ascii_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("-");
+
+                let state = self.inner.state.read();
+                state
+                    .book
+                    .keys()
+                    .map(std::string::ToString::to_string)
+                    .filter(|key| needle.is_empty() || key.to_ascii_lowercase().contains(&needle))
+                    .collect()
+            }
+
             fn trace(&mut self, value: String) {
                 self.inner.logs.push(value);
             }

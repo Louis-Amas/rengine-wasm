@@ -90,6 +90,16 @@ pub fn get_trade_flow_for(key: &str) -> Result<Vec<PublicTrade>, String> {
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
+/// Current top-of-book keys (`venue|instrument`) whose string contains
+/// `contains` (whitespace in the needle is normalized to hyphens to match
+/// slug-form instruments; empty returns all). Use to locate a rolling market
+/// whose instrument key rotates each window — e.g.
+/// `list_books("bitcoin up or down")` — then read it with [`get_book`] /
+/// [`get_orderbook`] and post orders on the returned key.
+pub fn list_books(contains: &str) -> Vec<String> {
+    bindings::list_books(contains)
+}
+
 /// Get the market specification for a trading instrument.
 /// The key format is "venue|instrument" (e.g., "hyperliquid|eth/usdc-perp").
 /// Returns contract size, price precision, minimum price, etc.
