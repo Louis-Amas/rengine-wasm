@@ -113,6 +113,26 @@ static MIGRATIONS: &[(&str, &str)] = &[
         "0024_l2_book.sql",
         include_str!("../clickhouse_migrations/0024_l2_book.sql"),
     ),
+    (
+        "0025_limit_parts_top_book.sql",
+        include_str!("../clickhouse_migrations/0025_limit_parts_top_book.sql"),
+    ),
+    (
+        "0026_limit_parts_trade.sql",
+        include_str!("../clickhouse_migrations/0026_limit_parts_trade.sql"),
+    ),
+    (
+        "0027_limit_parts_indicator.sql",
+        include_str!("../clickhouse_migrations/0027_limit_parts_indicator.sql"),
+    ),
+    (
+        "0028_limit_parts_public_trade.sql",
+        include_str!("../clickhouse_migrations/0028_limit_parts_public_trade.sql"),
+    ),
+    (
+        "0029_limit_parts_l2_book.sql",
+        include_str!("../clickhouse_migrations/0029_limit_parts_l2_book.sql"),
+    ),
 ];
 
 impl Migration {
