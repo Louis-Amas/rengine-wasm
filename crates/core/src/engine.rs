@@ -774,6 +774,7 @@ impl Engine {
                     config.clone(),
                     self.changes_tx.clone(),
                     md,
+                    self.mappings.clone(),
                 );
                 for h in &exchange.handles {
                     self.reader_exchanges

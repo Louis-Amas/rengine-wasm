@@ -627,7 +627,13 @@ mod tests {
             ..PolymarketPublicConfig::default()
         };
 
-        let public = PolymarketPublic::new(venue.clone(), config, changes_tx, md.clone());
+        let public = PolymarketPublic::new(
+            venue.clone(),
+            config,
+            changes_tx,
+            md.clone(),
+            rengine_types::Mapping::default(),
+        );
         assert!(
             !public.handles.is_empty(),
             "expected at least one background handle for the WS streamer"

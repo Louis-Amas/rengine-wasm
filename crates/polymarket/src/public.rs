@@ -1,15 +1,54 @@
 use crate::{config::PolymarketPublicConfig, gamma::GammaClient, ws::PolymarketPublicStreamer};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
-use prediction_markets::{mapping_and_metadata_from_outcomes, PredictionMarketReader};
+use prediction_markets::{
+    mapping_and_metadata_from_outcomes, slugify, PredictionMarketReader, PredictionOutcome,
+};
 use rengine_interfaces::PublicExchangeReader;
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
 use rengine_types::{
-    db::MarketMetadataDb, Action, Instrument, Level, MarketSpec, MarketType, OrderBook, Symbol,
-    TopBookUpdate, Venue, VenueBookKey,
+    db::MarketMetadataDb, Action, Instrument, Level, Mapping, MarketSpec, MarketType, OrderBook,
+    Symbol, TopBookUpdate, Venue, VenueBookKey,
 };
+
+/// Parse a Polymarket recurring-series slug (`"<prefix>-<unix>"`, e.g.
+/// `btc-updown-5m-1782389700`) into its series prefix and window start time.
+/// Returns `None` when the slug doesn't end in a unix timestamp.
+fn parse_series_slug(slug: &str) -> Option<(&str, DateTime<Utc>)> {
+    let (prefix, ts) = slug.rsplit_once('-')?;
+    let unix: i64 = ts.parse().ok()?;
+    // Guard against trailing numbers that aren't timestamps — e.g. the daily
+    // slug `bitcoin-up-or-down-on-june-25-2026` ends in `-2026`, which would
+    // otherwise parse as 1970. Require a plausible recent unix time (> 2001).
+    if unix < 1_000_000_000 {
+        return None;
+    }
+    let start = DateTime::<Utc>::from_timestamp(unix, 0)?;
+    Some((prefix, start))
+}
+
+/// Text-sortable compact UTC stamp used in the tracked alias key, e.g.
+/// `20260625t121500z`. Lexicographic order == chronological order.
+fn compact_stamp(dt: DateTime<Utc>) -> String {
+    dt.format("%Y%m%dt%H%M%Sz").to_string()
+}
+
+/// Stable, time-encoded instrument base for a tracked recurring-market outcome:
+/// `"<prefix>-<compact-stamp>-<outcome>"`, e.g.
+/// `btc-updown-5m-20260625t121500z-up`. Derived from the event slug's window
+/// start (not the title hash), so every window of a series shares one greppable
+/// prefix and sorts chronologically — books/trades/metadata become directly
+/// queryable by time. Returns `None` if the slug carries no parseable start.
+fn time_alias_base(slug: &str, outcome_label: &str) -> Option<String> {
+    let (prefix, start) = parse_series_slug(slug)?;
+    Some(format!(
+        "{prefix}-{}-{}",
+        compact_stamp(start),
+        slugify(outcome_label, 16)
+    ))
+}
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::{
@@ -19,7 +58,7 @@ use std::{
     time::Duration,
 };
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Read-only Polymarket connector. Owns the Gamma + CLOB HTTP clients and
 /// caches the `token_id` → instrument mapping so book polls don't have to
@@ -39,6 +78,7 @@ impl PolymarketPublic {
         config: PolymarketPublicConfig,
         changes_tx: ChangesTx,
         md_registry: MarketDataRegistry,
+        mapping: Mapping,
     ) -> Self {
         let ws_disabled = config.ws_disabled;
         let ws_url = config.ws_base_url.clone();
@@ -48,6 +88,7 @@ impl PolymarketPublic {
             config,
             changes_tx,
             md_registry,
+            mapping,
         ));
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
         if !ws_disabled {
@@ -82,6 +123,14 @@ pub struct PolymarketPublicHttp {
     /// a timer so rolling short-duration markets (e.g. 5-min BTC up/down) stay
     /// current as each window opens and the previous one expires.
     tracked_token_index: RwLock<HashMap<Instrument, String>>,
+    /// Shared engine instrument mapping. Tracked markets are injected here as
+    /// they're discovered so `handle_set_orderbook`'s `map_instrument` resolves
+    /// their books (it hard-errors on unmapped instruments). Cloneable handle
+    /// over an `ArcSwap`, so writes are visible to the engine immediately.
+    mapping: Mapping,
+    /// Alias instruments already merged into `mapping`, so we only pay the
+    /// (whole-map) `Mapping::extend` clone when a genuinely new window opens.
+    injected_aliases: RwLock<HashSet<Instrument>>,
 }
 
 impl PolymarketPublicHttp {
@@ -90,6 +139,7 @@ impl PolymarketPublicHttp {
         config: PolymarketPublicConfig,
         changes_tx: ChangesTx,
         md_registry: MarketDataRegistry,
+        mapping: Mapping,
     ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -105,6 +155,8 @@ impl PolymarketPublicHttp {
             gamma,
             token_index: RwLock::new(HashMap::new()),
             tracked_token_index: RwLock::new(HashMap::new()),
+            mapping,
+            injected_aliases: RwLock::new(HashSet::new()),
         }
     }
 
@@ -150,6 +202,7 @@ impl PolymarketPublicHttp {
             return Ok(());
         }
         let mut next: HashMap<Instrument, String> = HashMap::new();
+        let mut outcomes: Vec<PredictionOutcome> = Vec::new();
         for rule in &self.config.track {
             let slug_needle = rule
                 .slug_contains
@@ -161,7 +214,7 @@ impl PolymarketPublicHttp {
                 .await
             {
                 Ok(tagged) => {
-                    for (slug, outcome) in tagged {
+                    for (slug, mut outcome) in tagged {
                         // Narrow by event slug — that's where the cadence lives
                         // (e.g. keep only `btc-updown-5m-…`, not 15m/4h/daily).
                         if let Some(needle) = &slug_needle {
@@ -169,13 +222,49 @@ impl PolymarketPublicHttp {
                                 continue;
                             }
                         }
+                        // Re-key by a stable, time-encoded alias from the slug's
+                        // window start so books / DB rows are queryable by time
+                        // (`btc-updown-5m-20260625t121500z-up`). Fall back to the
+                        // original key if the slug has no parseable timestamp.
+                        if let Some(alias) = time_alias_base(&slug, &outcome.outcome_label) {
+                            outcome.instrument = alias.into();
+                        }
                         next.insert(outcome.instrument.clone(), outcome.token_id.0.to_string());
+                        outcomes.push(outcome);
                     }
                 }
                 Err(err) => warn!(?err, query = %rule.query, "polymarket: tracked search failed"),
             }
         }
         *self.tracked_token_index.write() = next;
+
+        // Inject newly-seen tracked instruments into the shared engine mapping
+        // so their books resolve — `handle_set_orderbook` errors on unmapped
+        // keys. Gated on the injected set: `Mapping::extend` clones the whole
+        // map, so we only pay it when a window genuinely opens. NOTE: the
+        // mapping is append-only, so it grows by the tracked window count over
+        // the process lifetime (cleared on restart); a prune is a follow-up.
+        let fresh: Vec<PredictionOutcome> = {
+            let injected = self.injected_aliases.read();
+            outcomes
+                .into_iter()
+                .filter(|o| !injected.contains(&o.instrument))
+                .collect()
+        };
+        if !fresh.is_empty() {
+            let (fragment, _metadata) =
+                mapping_and_metadata_from_outcomes(self.venue.clone(), &fresh);
+            self.mapping.extend(fragment);
+            let mut injected = self.injected_aliases.write();
+            for outcome in &fresh {
+                injected.insert(outcome.instrument.clone());
+            }
+            info!(
+                venue = %self.venue,
+                count = fresh.len(),
+                "polymarket: injected tracked markets into mapping",
+            );
+        }
         Ok(())
     }
 
@@ -460,7 +549,36 @@ mod tracking_tests {
     fn http_with(config: PolymarketPublicConfig) -> PolymarketPublicHttp {
         let (changes_tx, _rx) = mpsc::unbounded_channel();
         let (md, _receivers) = MarketDataRegistry::new();
-        PolymarketPublicHttp::new("polymarket".into(), config, changes_tx, md)
+        PolymarketPublicHttp::new(
+            "polymarket".into(),
+            config,
+            changes_tx,
+            md,
+            Mapping::default(),
+        )
+    }
+
+    /// The slug's trailing unix ts becomes a text-sortable, time-encoded
+    /// instrument base; the outcome label is slugified onto the end.
+    #[test]
+    fn time_alias_encodes_window_start() {
+        // 1782389700 == 2026-06-25 12:15:00 UTC.
+        assert_eq!(
+            time_alias_base("btc-updown-5m-1782389700", "Up").as_deref(),
+            Some("btc-updown-5m-20260625t121500z-up"),
+        );
+        assert_eq!(
+            time_alias_base("btc-updown-5m-1782390000", "Down").as_deref(),
+            Some("btc-updown-5m-20260625t122000z-down"),
+        );
+        // Consecutive windows sort chronologically as plain strings.
+        assert!(
+            time_alias_base("btc-updown-5m-1782389700", "Up")
+                < time_alias_base("btc-updown-5m-1782390000", "Up")
+        );
+        // A slug with no trailing timestamp yields no alias (caller keeps the
+        // original key).
+        assert_eq!(time_alias_base("bitcoin-up-or-down-on-june-25-2026", "Yes"), None);
     }
 
     /// The WS subscription snapshot must include both the manual allow-list
@@ -517,6 +635,50 @@ mod tracking_tests {
 
         let neither = PolymarketPublicConfig::default();
         assert!(!http_with(neither).has_configured_markets());
+    }
+
+    /// Live: one `refresh_tracked_index` against real Gamma, then assert every
+    /// tracked 5m market got a time-encoded alias AND was injected into the
+    /// shared mapping (so its books would resolve in `handle_set_orderbook`).
+    /// Quick (~one HTTP round-trip), so a fast end-to-end check of the whole
+    /// search → alias → mapping path. Run with:
+    ///
+    /// ```text
+    /// DYLD_LIBRARY_PATH=/opt/duckdb cargo test -p polymarket --lib \
+    ///   live_tracked_injects_time_aliases_into_mapping -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn live_tracked_injects_time_aliases_into_mapping() {
+        let config = PolymarketPublicConfig {
+            track: vec![TrackRule {
+                query: "bitcoin up or down".into(),
+                slug_contains: Some("btc-updown-5m".into()),
+            }],
+            ..Default::default()
+        };
+        let http = http_with(config);
+        http.refresh_tracked_index().await.expect("refresh failed");
+
+        let venue: Venue = "polymarket".into();
+        let tracked: Vec<Instrument> = http.tracked_token_index.read().keys().cloned().collect();
+        assert!(!tracked.is_empty(), "no 5m markets tracked");
+        for inst in &tracked {
+            let s = inst.as_str();
+            assert!(s.starts_with("btc-updown-5m-"), "not series-prefixed: {s}");
+            assert!(
+                s.contains("z-up") || s.contains("z-down"),
+                "alias missing time-stamp + outcome suffix: {s}"
+            );
+            // Must resolve in the shared mapping, else its books get dropped.
+            http.mapping
+                .map_instrument(&venue, inst)
+                .unwrap_or_else(|e| panic!("tracked alias {s} not injected into mapping: {e}"));
+        }
+        eprintln!(
+            "OK: {} tracked 5m aliases, all time-encoded and resolvable in the mapping",
+            tracked.len()
+        );
     }
 
     /// Live soak test against the real Polymarket Gamma API. Configures a
