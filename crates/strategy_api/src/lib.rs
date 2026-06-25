@@ -80,6 +80,16 @@ pub fn get_trade_flow() -> Result<HashMap<VenueBookKey, Vec<PublicTrade>>, Strin
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
+/// Trade flow for a single market (`VenueBookKey` string form). Prefer this
+/// over [`get_trade_flow`] when only one market is consumed: the host
+/// serializes just that market's tape instead of the whole venue-wide map.
+/// Returns an empty `Vec` when the market saw no trades this tick.
+pub fn get_trade_flow_for(key: &str) -> Result<Vec<PublicTrade>, String> {
+    let value = bindings::trade_flow_by_key(key)?;
+
+    borsh::from_slice(&value).map_err(|err| err.to_string())
+}
+
 /// Get the market specification for a trading instrument.
 /// The key format is "venue|instrument" (e.g., "hyperliquid|eth/usdc-perp").
 /// Returns contract size, price precision, minimum price, etc.

@@ -92,7 +92,7 @@ impl LiveBookSource for HyperliquidLiveSource {
         // wants somewhere to push `Action::SetTradeFlow` etc. We grab those
         // ourselves so we can fan trade events into the per-market `LiveBookEvent`
         // streams. Buffer is generous because trade bursts arrive in HL chunks.
-        let (internal_changes_tx, internal_changes_rx) = mpsc::channel::<Vec<Action>>(4096);
+        let (internal_changes_tx, internal_changes_rx) = mpsc::unbounded_channel::<Vec<Action>>();
 
         let config = HyperLiquidPublicConfig {
             markets: market_configs,
@@ -125,7 +125,7 @@ impl LiveBookSource for HyperliquidLiveSource {
 /// Other action variants are dropped — the mock only cares about trade flow
 /// at this layer.
 async fn route_trade_actions(
-    mut rx: mpsc::Receiver<Vec<Action>>,
+    mut rx: mpsc::UnboundedReceiver<Vec<Action>>,
     senders: HashMap<VenueBookKey, mpsc::UnboundedSender<LiveBookEvent>>,
 ) -> Result<()> {
     while let Some(actions) = rx.recv().await {

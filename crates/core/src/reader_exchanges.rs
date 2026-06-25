@@ -99,8 +99,26 @@ impl Exchanges {
         self.public_readers.insert(venue.clone(), reader.clone());
         let label_key = venue.to_string();
 
-        if let Err(err) = reader.fetch_market_specs().await {
-            error!("failed to fetch market specs on init: {:?}", err);
+        let bucket = self.public_venue_handles.entry(venue.clone()).or_default();
+
+        // Initial market-specs fetch, spawned off the crank instead of awaited
+        // inline. Awaiting here stalled the whole engine for the HTTP
+        // round-trip on every market-selection edit; the polling tasks below
+        // are already spawned, so the one-shot init fetch follows suit. Tracked
+        // via abort + join handles so `stop_public_venue` tears it down on
+        // respawn.
+        {
+            let reader = reader.clone();
+            let h = tokio::spawn(async move {
+                if let Err(err) = reader.fetch_market_specs().await {
+                    error!("failed to fetch market specs on init: {err:?}");
+                }
+            });
+            bucket.push(h.abort_handle());
+            self.public_venue_join_handles
+                .entry(venue.clone())
+                .or_default()
+                .push(h);
         }
 
         let bucket = self.public_venue_handles.entry(venue.clone()).or_default();
@@ -138,21 +156,36 @@ impl Exchanges {
         }
 
         if let Some(repo) = metadata_repo {
-            // Always do a one-shot fetch at registration so the DB is
-            // populated well before the first scheduled tick fires (the
-            // default interval is several minutes). `fetch_market_specs`
-            // above already follows the same pattern.
-            match reader.fetch_market_metadata().await {
-                Ok(rows) if rows.is_empty() => {}
-                Ok(rows) => {
-                    let count = rows.len();
-                    if let Err(err) = repo.upsert_market_metadata(rows).await {
-                        error!(venue = %venue, ?err, "initial market_metadata upsert failed");
-                    } else {
-                        info!(venue = %venue, count, "market_metadata seeded");
+            // One-shot metadata fetch at registration so the DB is populated
+            // well before the first scheduled poll fires (the default interval
+            // is several minutes). Spawned rather than awaited so it doesn't
+            // stall the crank; the polling task below still skips its first
+            // immediate tick, which this seed covers.
+            {
+                let reader = reader.clone();
+                let repo = repo.clone();
+                let venue_dbg = venue.clone();
+                let h = tokio::spawn(async move {
+                    match reader.fetch_market_metadata().await {
+                        Ok(rows) if rows.is_empty() => {}
+                        Ok(rows) => {
+                            let count = rows.len();
+                            if let Err(err) = repo.upsert_market_metadata(rows).await {
+                                error!(venue = %venue_dbg, ?err, "initial market_metadata upsert failed");
+                            } else {
+                                info!(venue = %venue_dbg, count, "market_metadata seeded");
+                            }
+                        }
+                        Err(err) => {
+                            error!(venue = %venue_dbg, ?err, "initial fetch_market_metadata failed")
+                        }
                     }
-                }
-                Err(err) => error!(venue = %venue, ?err, "initial fetch_market_metadata failed"),
+                });
+                bucket.push(h.abort_handle());
+                self.public_venue_join_handles
+                    .entry(venue.clone())
+                    .or_default()
+                    .push(h);
             }
 
             if let Some(interval) = config.fetch_market_metadata_interval {
@@ -160,12 +193,12 @@ impl Exchanges {
                     label_key,
                     venue.clone(),
                     interval,
-                    reader.clone(),
+                    reader,
                     repo,
                 );
                 bucket.push(h.abort_handle());
                 self.public_venue_join_handles
-                    .entry(venue.clone())
+                    .entry(venue)
                     .or_default()
                     .push(h);
             }

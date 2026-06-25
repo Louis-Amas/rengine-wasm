@@ -233,7 +233,7 @@ impl PolymarketPublicHttp {
         // action so persisted analytics / UI stay in sync.
         let _ = self
             .changes_tx
-            .try_send(vec![Action::SetOrderbook(key, book)]);
+            .send(vec![Action::SetOrderbook(key, book)]);
     }
 }
 
@@ -304,7 +304,7 @@ impl PublicExchangeReader for PolymarketPublicHttp {
             };
             let _ = self
                 .changes_tx
-                .try_send(vec![Action::SetMarketSpec(key, spec)]);
+                .send(vec![Action::SetMarketSpec(key, spec)]);
         }
         Ok(())
     }

@@ -36,7 +36,7 @@ pub struct BinancePerpPrivateReader {
     api_key: String,
     signer: Option<SigningKey>,
     account: Account,
-    changes_tx: mpsc::Sender<Vec<Action>>,
+    changes_tx: mpsc::UnboundedSender<Vec<Action>>,
     mapping: Mapping,
     /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
     /// merged against the last full REST snapshot. Each subsequent REST poll
@@ -49,7 +49,7 @@ impl BinancePerpPrivateReader {
         api_key: String,
         secret_key: String,
         account: Account,
-        changes_tx: mpsc::Sender<Vec<Action>>,
+        changes_tx: mpsc::UnboundedSender<Vec<Action>>,
         mapping: Mapping,
     ) -> Result<Self> {
         let http = Client::builder().build()?;
@@ -223,7 +223,6 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
         if !actions.is_empty() {
             self.changes_tx
                 .send(actions)
-                .await
                 .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
         }
         Ok(())
@@ -396,7 +395,6 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
         if !actions.is_empty() {
             self.changes_tx
                 .send(actions)
-                .await
                 .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
         }
         Ok(())
@@ -524,7 +522,7 @@ mod tests {
             venue: "binance_perp".into(),
             market_type: MarketType::Perp,
         };
-        let (changes_tx, _rx) = mpsc::channel(100);
+        let (changes_tx, _rx) = mpsc::unbounded_channel();
         let mapping = Mapping::new(MappingInner::default());
 
         let reader =

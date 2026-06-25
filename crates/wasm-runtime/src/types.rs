@@ -5,8 +5,17 @@ use std::{collections::HashMap, sync::Arc};
 pub struct WasmStateWrapper {
     pub state: Arc<RwLock<State>>,
     pub logs: Vec<String>,
-    /// Aggregated trade flows passed to transformers for this execution cycle
-    pub aggregated_trade_flows: HashMap<VenueBookKey, Vec<PublicTrade>>,
+    /// Aggregated trade flows passed to transformers for this execution cycle.
+    /// Behind an `Arc` so the per-tick map is built once and shared (cheap
+    /// clone) across every transformer's own store, rather than deep-cloned
+    /// into each.
+    pub aggregated_trade_flows: Arc<HashMap<VenueBookKey, Vec<PublicTrade>>>,
+    /// Borsh encoding of `aggregated_trade_flows`, memoized for the current
+    /// execution cycle. The `trade-flow` import is unkeyed, so every
+    /// transformer that reads trade flow would otherwise re-serialize the
+    /// entire venue-wide map; caching it makes the per-tick cost O(1) encodes
+    /// instead of O(transformers). Invalidated whenever the map is set/cleared.
+    pub trade_flow_encoded: Option<Vec<u8>>,
 }
 
 #[macro_export]
@@ -91,22 +100,47 @@ macro_rules! impl_imports_for {
             }
 
             fn spot_exposure(&mut self, key: String) -> Result<Vec<u8>, String> {
+                // A malformed key is a real error (Err); a key that simply has
+                // no recorded exposure yet is *flat*, so return zero rather than
+                // an error. Collapsing both into Err forces strategies into an
+                // `unwrap_or(0)` that can't tell "flat" from "misconfigured key"
+                // — a misconfigured key then reads as 0 forever and can drive a
+                // runaway taker loop.
                 let key =
                     rengine_types::BalanceKey::from_str(&key).map_err(|err| err.to_string())?;
 
                 let state = self.inner.state.read();
 
-                let value = state
-                    .spot_exposures
-                    .get(&key)
-                    .ok_or_else(|| format!("missing spot exposure  {key}"))?;
+                let value = state.spot_exposures.get(&key).copied().unwrap_or_default();
 
-                borsh::to_vec(value).map_err(|err| err.to_string())
+                borsh::to_vec(&value).map_err(|err| err.to_string())
             }
 
             fn trade_flow(&mut self) -> Result<Vec<u8>, String> {
-                // Return all aggregated trade flows as HashMap<VenueBookKey, Vec<PublicTrade>>
-                borsh::to_vec(&self.inner.aggregated_trade_flows).map_err(|err| err.to_string())
+                // Return all aggregated trade flows as HashMap<VenueBookKey, Vec<PublicTrade>>.
+                // Memoize the encode for the cycle so N transformers don't each
+                // re-serialize the whole map.
+                if let Some(bytes) = &self.inner.trade_flow_encoded {
+                    return Ok(bytes.clone());
+                }
+                let bytes = borsh::to_vec(self.inner.aggregated_trade_flows.as_ref())
+                    .map_err(|err| err.to_string())?;
+                self.inner.trade_flow_encoded = Some(bytes.clone());
+                Ok(bytes)
+            }
+
+            fn trade_flow_by_key(&mut self, key: String) -> Result<Vec<u8>, String> {
+                // Serialize only the requested market's tape. A malformed key is
+                // an error; a market with no trades this tick is an empty list
+                // (normal), not an error.
+                let key = rengine_types::VenueBookKey::from_str(&key)?;
+                let empty: Vec<rengine_types::PublicTrade> = Vec::new();
+                let trades = self
+                    .inner
+                    .aggregated_trade_flows
+                    .get(&key)
+                    .unwrap_or(&empty);
+                borsh::to_vec(trades).map_err(|err| err.to_string())
             }
 
             fn market_spec(&mut self, key: String) -> Result<Vec<u8>, String> {

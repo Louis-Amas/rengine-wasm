@@ -332,7 +332,7 @@ impl PolymarketPublicStreamer {
         let _ = self
             .http
             .changes_tx()
-            .try_send(vec![Action::SetOrderbook(key, book)]);
+            .send(vec![Action::SetOrderbook(key, book)]);
     }
 }
 
@@ -577,7 +577,7 @@ mod tests {
         use std::time::Duration;
         use tokio::{sync::mpsc, time::timeout};
 
-        let (changes_tx, _changes_rx) = mpsc::channel(1024);
+        let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
         let (md, mut receivers) = MarketDataRegistry::new();
         let venue: rengine_types::Venue = "polymarket".into();
 

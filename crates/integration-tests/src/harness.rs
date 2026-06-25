@@ -185,7 +185,6 @@ impl PreEngineHarness {
         if !initial_actions.is_empty() {
             changes_tx
                 .send(initial_actions)
-                .await
                 .map_err(|err| anyhow!("failed to seed initial actions: {err:?}"))?;
         }
 

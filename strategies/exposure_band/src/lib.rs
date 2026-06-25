@@ -127,7 +127,11 @@ impl Plugin for ExposureBand {
             account.venue, account.market_type, account.account_id, config.base,
         );
 
-        let exposure = get_spot_exposure(&exposure_key).unwrap_or(Decimal::ZERO);
+        // Propagate a read error (e.g. a misconfigured exposure key) instead of
+        // silently treating it as flat — a swallowed error reads 0 forever and
+        // drives a repeated taker buy toward `target`. A genuinely flat key
+        // returns Ok(0) from the host.
+        let exposure = get_spot_exposure(&exposure_key)?;
         let target = config
             .target
             .unwrap_or_else(|| (config.lower_bound + config.upper_bound) / dec!(2));

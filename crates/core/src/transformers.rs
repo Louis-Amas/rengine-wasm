@@ -29,11 +29,14 @@ use tokio::sync::RwLock;
 use tracing::warn;
 use wasm_runtime::{
     strategy::{LatencyIds, Strategy, StrategyRuntime},
-    Runtime,
+    FuelConfig, Runtime,
 };
 
 struct TransformerWrapper {
     strategy: Strategy,
+    /// Per-instance runtime (own `Store`, shared `Engine`); dropping the
+    /// wrapper on redeploy frees the instance's wasm linear memory.
+    runtime: Runtime,
     keys: HashSet<StateUpdateKey>,
     enabled: bool,
     interval: Option<Duration>,
@@ -52,6 +55,7 @@ impl TransformerWrapper {
     fn new(
         id: &TransformerId,
         strategy: Strategy,
+        runtime: Runtime,
         config: StrategyConfiguration,
         enabled: bool,
         source: Option<String>,
@@ -73,6 +77,7 @@ impl TransformerWrapper {
 
         Self {
             strategy,
+            runtime,
             keys: config.triggers_keys,
             enabled,
             interval,
@@ -90,7 +95,6 @@ impl TransformerWrapper {
     fn execute_with_filter(
         &mut self,
         updated_keys: &HashSet<StateUpdateKey>,
-        runtime: &mut Runtime,
         now: Instant,
         utc_now: DateTime<Utc>,
     ) -> Result<ExecutionRequestsWithLogs> {
@@ -147,7 +151,7 @@ impl TransformerWrapper {
         }
 
         if should_run {
-            runtime
+            self.runtime
                 .execute(&self.strategy, Some(&self.latency_ids))
                 .inspect(|_| {
                     self.last_execution = Some(now);
@@ -210,12 +214,18 @@ impl TransformersHandler {
         config_toml: String,
     ) -> Result<()> {
         let mut lock = self.inner.write().await;
-        let strategy = lock.runtime.instantiate_strategy(wasm)?;
 
-        let config = lock.runtime.subscriptions(&strategy, &config_toml)?;
+        // Sibling runtime (own Store, shared Engine) so the instance's memory is
+        // freed when this wrapper is dropped on the next redeploy.
+        let mut runtime =
+            Runtime::new_with_engine(lock.runtime.engine(), lock.runtime.state(), FuelConfig::default())?;
+        let strategy = runtime.instantiate_strategy(wasm)?;
+
+        let config = runtime.subscriptions(&strategy, &config_toml)?;
         let transformer = TransformerWrapper::new(
             &id,
             strategy,
+            runtime,
             config,
             enabled,
             source.clone(),
@@ -276,7 +286,7 @@ impl TransformersHandler {
         let mut lock = self.inner.write().await;
         let TransformersHandlerInner {
             transformers,
-            runtime,
+            runtime: _,
             db,
         } = &mut *lock;
 
@@ -284,7 +294,9 @@ impl TransformersHandler {
             .get_mut(&id)
             .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
 
-        let config = runtime.subscriptions(&transformer.strategy, &config_toml)?;
+        let config = transformer
+            .runtime
+            .subscriptions(&transformer.strategy, &config_toml)?;
 
         db.set_transformer_config(&id, &config_toml).await?;
 
@@ -317,20 +329,29 @@ impl TransformersHandler {
         let time = Utc::now();
         let TransformersHandlerInner {
             transformers,
-            runtime,
+            runtime: _,
             db: _,
         } = &mut *self.inner.write().await;
 
-        // Set the aggregated trades for all transformer executions (takes ownership)
-        runtime.set_aggregated_trade_flows(aggregated_trades);
+        // Each transformer now has its own store; share this tick's trade map
+        // behind an `Arc` (one allocation) and hand a cheap clone to each
+        // instance rather than deep-cloning the whole tape per transformer.
+        let aggregated_trades = Arc::new(aggregated_trades);
 
         for (transformer_id, transformer) in transformers {
             if !transformer.enabled {
                 continue;
             }
 
+            // Set the current tick's flows (possibly empty) on this instance's
+            // store; setting every tick prevents a non-trade tick from reading
+            // last tick's tape.
+            transformer
+                .runtime
+                .set_aggregated_trade_flows(aggregated_trades.clone());
+
             let transformer_start = Instant::now();
-            match transformer.execute_with_filter(keys, runtime, now, time) {
+            match transformer.execute_with_filter(keys, now, time) {
                 Ok(result) => {
                     record_latency(transformer.latency_ids.wasm_exec.clone(), transformer_start);
 
@@ -345,9 +366,6 @@ impl TransformersHandler {
                 Err(err) => warn!("error in transformer {err}"),
             }
         }
-
-        // Clear after all executions
-        runtime.clear_aggregated_trade_flows();
 
         results
     }

@@ -264,7 +264,7 @@ mod tests {
         use rengine_types::MappingInner;
 
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, mut changes_rx) = mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
 
         let toml_str = r#"
 [instrument_mapping."binance-perp".BTCUSDT]
@@ -328,7 +328,7 @@ marketType = "perp"
     #[ignore]
     async fn test_book_ticker_stream() {
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, _changes_rx) = mpsc::channel(100);
+        let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
         let mapping = Mapping::default();
         let (md, mut receivers) = MarketDataRegistry::new();
 
@@ -370,7 +370,7 @@ marketType = "perp"
         use rengine_types::MappingInner;
 
         let venue: Venue = "binance-perp".into();
-        let (changes_tx, mut changes_rx) = mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
 
         let toml_str = r#"
 [instrument_mapping."binance-perp".BTCUSDT]

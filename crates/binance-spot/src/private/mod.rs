@@ -337,7 +337,7 @@ async fn process_messages(
         }
 
         if !actions.is_empty() {
-            if let Err(e) = changes_tx.send(actions).await {
+            if let Err(e) = changes_tx.send(actions) {
                 error!("Failed to send actions: {}", e);
             }
         }
@@ -380,7 +380,7 @@ marketType = "spot"
         let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
         let mapping = Mapping::new(mapping_inner);
 
-        let (changes_tx, mut changes_rx) = mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
 
         // Needs valid API Key for real test, but this is ignored.
         let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();

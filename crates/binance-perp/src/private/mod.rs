@@ -40,7 +40,7 @@ use tracing::error;
 
 static PARSER: JsonParser<BinancePrivateMessage> = JsonParser::new();
 
-type ChangesTx = mpsc::Sender<Vec<Action>>;
+type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
 type State = frunk::HList![ForwarderState<BinancePrivateMessage>, ContextState];
 
 struct KeyState {
@@ -144,7 +144,7 @@ impl BinancePerpPrivate {
                         };
 
                         if !actions.is_empty() {
-                            if let Err(e) = changes_tx.send(actions).await {
+                            if let Err(e) = changes_tx.send(actions) {
                                 error!("Failed to send changes: {}", e);
                             }
                         }
@@ -346,7 +346,7 @@ mod tests {
         let api_key = env::var("BINANCE_PERP_API_KEY").expect("BINANCE_PERP_API_KEY not set");
         let secret_key = env::var("BINANCE_PERP_SECRET_KEY").expect("BINANCE_SECRET_KEY not set");
 
-        let (changes_tx, mut changes_rx) = mpsc::channel(100);
+        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
         let account = Account {
             venue: "binance_perp".into(),
             market_type: MarketType::Perp,

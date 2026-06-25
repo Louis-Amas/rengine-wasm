@@ -44,7 +44,7 @@ async fn live_hyperliquid_perp_eth_replays_into_mock() -> Result<()> {
     // `HyperLiquidPublic` still wants a rengine Action channel and a
     // market-data registry even when we only care about full depth.
     // Drain them to keep the tasks alive.
-    let (changes_tx, _changes_rx) = mpsc::channel(1024);
+    let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
     let (md, _receivers) = MarketDataRegistry::new();
 
     let source: Box<dyn LiveBookSource> = Box::new(HyperliquidLiveSource::new(
