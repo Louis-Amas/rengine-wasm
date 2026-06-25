@@ -10,7 +10,7 @@ use prediction_markets::{
 use rengine_types::Instrument;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use std::{cmp, str::FromStr, time::Duration};
+use std::{cmp, collections::HashSet, str::FromStr, time::Duration};
 use tracing::warn;
 
 #[derive(Debug)]
@@ -78,6 +78,13 @@ impl GammaClient {
             }
             offset += fetched;
         }
+
+        // Gamma orders by `volume24hr`, which drifts between page fetches, so
+        // offset pagination can surface the same market on two pages. Dedup by
+        // instrument (keeping the first, highest-volume occurrence) so we don't
+        // carry duplicate outcomes into the mapping / token index / metadata.
+        let mut seen = HashSet::with_capacity(out.len());
+        out.retain(|o| seen.insert(o.instrument.clone()));
 
         Ok(out)
     }

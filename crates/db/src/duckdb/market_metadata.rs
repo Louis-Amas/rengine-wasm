@@ -8,6 +8,7 @@ use duckdb::{
 };
 use rengine_types::{db::MarketMetadataDb, Instrument, MarketType, Venue};
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 
 // DECIMAL(28, 2): 26 digits before the decimal, 2 after. That's enough
 // for multi-trillion market caps and billions-of-tokens base volumes —
@@ -41,6 +42,24 @@ fn timestamp_as_text(t: Option<DateTime<Utc>>) -> Option<String> {
 }
 
 pub(super) fn upsert(conn: &mut Connection, rows: Vec<MarketMetadataDb>) -> Result<()> {
+    // Collapse duplicate primary keys within the batch, keeping the last
+    // occurrence (freshest data). A caller can legitimately hand us repeats —
+    // e.g. the polymarket Gamma reader paginates a `volume24hr`-ordered list
+    // whose ordering drifts between page fetches, so the same market can land
+    // on two pages. The delete-then-insert loop below runs in ONE transaction,
+    // and DuckDB rejects deleting then re-inserting the same key inside a
+    // single transaction ("Duplicate key violates primary key constraint"),
+    // which would abort the whole upsert and persist nothing. Deduping first
+    // keeps each `(venue, instrument)` to a single insert.
+    let rows: Vec<MarketMetadataDb> = {
+        let mut by_key: HashMap<(Venue, Instrument), MarketMetadataDb> =
+            HashMap::with_capacity(rows.len());
+        for row in rows {
+            by_key.insert((row.venue.clone(), row.instrument.clone()), row);
+        }
+        by_key.into_values().collect()
+    };
+
     let tx = conn.transaction()?;
 
     // DuckDB's upsert: delete-then-insert keeps the handler symmetric with

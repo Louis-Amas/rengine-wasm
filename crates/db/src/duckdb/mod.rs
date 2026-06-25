@@ -537,6 +537,46 @@ mod tests {
         assert!(db.list_market_metadata(venue).await.unwrap().is_empty());
     }
 
+    /// A batch with duplicate `(venue, instrument)` keys must not abort the
+    /// upsert (DuckDB rejects delete-then-reinsert of the same key inside one
+    /// transaction). The reader can hand us repeats — e.g. polymarket Gamma
+    /// pagination over a drifting `volume24hr` order. We keep the last row.
+    #[tokio::test]
+    async fn market_metadata_upsert_dedups_duplicate_keys_in_batch() {
+        use rengine_interfaces::db::MarketMetadataRepository;
+        use rengine_types::db::MarketMetadataDb;
+
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let venue: Venue = "polymarket".into();
+        let now = Utc::now();
+        let mk = |vol: rust_decimal::Decimal| MarketMetadataDb {
+            venue: venue.clone(),
+            instrument: "will-australia-win-yes".into(),
+            market_type: MarketType::Prediction,
+            base_volume_24h: None,
+            quote_volume_24h: Some(vol),
+            open_interest: None,
+            expiry: None,
+            resolution_source: None,
+            extra_json: String::new(),
+            updated_at: now,
+        };
+
+        // Same key twice in one batch — would otherwise raise
+        // "Duplicate key violates primary key constraint".
+        db.upsert_market_metadata(vec![mk(dec!(1)), mk(dec!(2))])
+            .await
+            .expect("duplicate-key batch must not abort the upsert");
+
+        let listed = db.list_market_metadata(venue.clone()).await.unwrap();
+        assert_eq!(listed.len(), 1, "duplicate keys collapse to one row");
+        assert_eq!(
+            listed[0].quote_volume_24h,
+            Some(dec!(2)),
+            "last occurrence wins"
+        );
+    }
+
     #[tokio::test]
     async fn market_selection_rejects_cross_venue_rows() {
         let db = DuckDb::new(":memory:").await.unwrap();
