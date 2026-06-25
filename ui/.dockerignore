@@ -1,0 +1,13 @@
+# Keep the build context hermetic: never copy host build artifacts or deps
+# into the image. The Dockerfile's `deps` stage installs node_modules and the
+# `build` stage runs `next build` from clean source — copying a stale host
+# `.next` (e.g. left over from a different branch) otherwise leaks old chunks
+# into the served bundle.
+node_modules
+.next
+.git
+*.tsbuildinfo
+npm-debug.log*
+.env*.local
+Dockerfile
+.dockerignore
