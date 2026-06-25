@@ -62,10 +62,23 @@ pub struct ClickHouseConfig {
     pub password: String,
     #[serde(with = "duration_serde")]
     pub metrics_interval: Duration,
+    /// How often buffered analytic records (top books, trades, indicators,
+    /// l2 books, …) are flushed to `ClickHouse` as one batch. Each flush is a
+    /// single `MergeTree` part per table, so this is what keeps part counts
+    /// bounded. Writing per-crank — the behaviour before this knob was wired
+    /// up — created tens-to-hundreds of parts per second and, under any merge
+    /// backlog, piled them up until the filesystem ran out of inodes and
+    /// `ClickHouse` crashed. Defaults to 5s.
+    #[serde(default = "default_offload_interval", with = "duration_serde")]
+    pub offload_interval: Duration,
     #[serde(default)]
     pub save_public_trade: bool,
     #[serde(default)]
     pub save_l2_book: bool,
+}
+
+const fn default_offload_interval() -> Duration {
+    Duration::from_secs(5)
 }
 
 #[derive(Deserialize, Debug, Serialize)]
