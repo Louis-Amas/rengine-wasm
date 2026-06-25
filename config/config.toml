@@ -69,6 +69,14 @@ hip3_dexes = ["xyz"]
 type = "polymarket"
 max_markets = 200
 
+# Auto-track the recurring 5-minute BTC up/down series. The reader Gamma-
+# searches the title, keeps only `btc-updown-5m-*` slugs, subscribes to each
+# live window, and re-keys them by interval start
+# (`btc-updown-5m-20260625t121500z-up`) so books are queryable by time.
+[[readers.polymarket.track]]
+query = "bitcoin up or down"
+slug_contains = "btc-updown-5m"
+
 # Polling cadence.
 [readers.polymarket.public_exchange_polling_config]
 fetch_book_interval = "30s"
