@@ -45,12 +45,14 @@ use rengine_types::{
         MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
         TransformerLogsDb,
     },
-    bridge::{pending_bridge_indicator_key, BridgeStatus, PendingBridge, PendingOperation},
+    bridge::{
+        pending_bridge_indicator_key, BridgeRequest, BridgeStatus, PendingBridge, PendingOperation,
+    },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
-    MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults,
-    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, Timestamp, TopBookUpdate,
-    Venue, VenueBookKey,
+    ExecutionLabel, ExecutionRequest, ExecutionResult, IndicatorKey, Instrument,
+    InstrumentDetails, Mapping, MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo,
+    OrderReference, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State,
+    StateUpdateKey, Timestamp, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -223,6 +225,41 @@ impl Drop for PendingTxGuard {
             send_changes(
                 &self.changes_tx,
                 vec![Action::EndExecution(self.label.clone(), self.chain_id, 0)],
+            );
+        }
+    }
+}
+
+/// RAII companion to a spawned bridge-dispatch task, mirroring
+/// [`PendingTxGuard`]: if the task unwinds (panic) before `run_bridge`
+/// returns, `Drop` emits the clearing `EndOperation` so the operation hold
+/// and the destination reservation can't wedge forever. `run_bridge`'s
+/// normal exits (completion, pre-mine failure with its own `EndOperation`,
+/// deliberate leave-pending after the deposit mined) all `defuse()` first —
+/// and a post-deposit panic that fires this is healed by the next restore
+/// pass, which re-derives the operation from the durable deposit row.
+struct EndOperationGuard {
+    changes_tx: ChangesTx,
+    label: ExecutionLabel,
+    armed: bool,
+}
+
+impl EndOperationGuard {
+    const fn defuse(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EndOperationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            warn!(
+                label = ?self.label,
+                "bridge dispatch task exited abnormally; emitting EndOperation to clear pending"
+            );
+            send_changes(
+                &self.changes_tx,
+                vec![Action::EndOperation(self.label.clone())],
             );
         }
     }
@@ -1984,12 +2021,7 @@ impl Engine {
                 }
                 Action::EndExecution(label, chain_id, block_number) => {
                     info!(?label, chain_id, block_number, "execution ended");
-                    if let Some(count) = state.pending_transactions.get_mut(&label) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            state.pending_transactions.remove(&label);
-                        }
-                    }
+                    Self::release_pending_transaction(&mut state, &label);
                 }
                 Action::SetPendingOperation(label, op) => {
                     Self::apply_pending_operation(&mut state, &mut updated_keys, &label, op);
@@ -2001,6 +2033,29 @@ impl Engine {
         }
 
         Ok((records, updated_keys, aggregated_trades))
+    }
+
+    /// Tx-level release driven by the receipt poller's `EndExecution`.
+    ///
+    /// While a multi-step operation owns `label` (an entry in
+    /// `pending_operations`), the counter is the *operation hold* taken in
+    /// [`Self::apply_pending_operation`]: per-tx settlements must NOT consume
+    /// it — a bridge submits several source txs (approve, deposit) whose
+    /// receipts each fire an `EndExecution`, and the strategy gate has to
+    /// stay up until the cross-chain leg finishes (`EndOperation`).
+    /// Corollary: don't reuse a live operation's label for plain
+    /// `ExecutionRequest::EvmTx` dispatches — their tx-level release would
+    /// be swallowed by this guard until the operation ends.
+    fn release_pending_transaction(state: &mut State, label: &ExecutionLabel) {
+        if state.pending_operations.contains_key(label) {
+            return;
+        }
+        if let Some(count) = state.pending_transactions.get_mut(label) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.pending_transactions.remove(label);
+            }
+        }
     }
 
     /// Insert (or status-update) an in-flight operation. First insert for a
@@ -2073,8 +2128,8 @@ impl Engine {
     /// half-resolved operation.
     async fn build_bridge_ctx(
         &self,
-        request: &rengine_types::bridge::BridgeRequest,
-    ) -> Option<(BridgeCtx, rengine_types::IndicatorKey)> {
+        request: &BridgeRequest,
+    ) -> Option<(BridgeCtx, IndicatorKey)> {
         let bridge = self.bridge.as_ref()?;
         let Some(src_executor) = self.evm_executors.get(&request.src).cloned() else {
             error!(account = %request.src, "no evm executor for bridge source");
@@ -2132,7 +2187,7 @@ impl Engine {
     async fn dispatch_bridge(
         &self,
         label: ExecutionLabel,
-        request: rengine_types::bridge::BridgeRequest,
+        request: BridgeRequest,
         dispatched: &mut HashSet<ExecutionLabel>,
     ) {
         if dispatched.contains(&label)
@@ -2172,8 +2227,18 @@ impl Engine {
             )],
         );
 
+        let changes_tx = self.changes_tx.clone();
         tokio::spawn(async move {
-            if let Err(err) = rengine_bridge::run_bridge(ctx, label.clone(), pending).await {
+            let mut guard = EndOperationGuard {
+                changes_tx,
+                label: label.clone(),
+                armed: true,
+            };
+            let result = rengine_bridge::run_bridge(ctx, label.clone(), pending).await;
+            // Normal return (success, handled failure, or deliberate
+            // leave-pending) — only a panic above may fire the guard.
+            guard.defuse();
+            if let Err(err) = result {
                 error!(?label, ?err, "bridge failed");
             }
         });
@@ -2206,7 +2271,7 @@ impl Engine {
         let deposits = bridge.repo.pending_bridge_deposits().await?;
         for deposit in deposits {
             let label: ExecutionLabel = deposit.label.as_str().into();
-            let request: rengine_types::bridge::BridgeRequest =
+            let request: BridgeRequest =
                 match deposit.request_json.as_deref().map(serde_json::from_str) {
                     Some(Ok(req)) => req,
                     Some(Err(err)) => {
@@ -2766,7 +2831,46 @@ mod helper_tests {
         assert!(state.pending_transactions.is_empty());
     }
 
-    /// EndOperation for an unknown label must be a no-op (restore races,
+    /// The receipt poller fires `EndExecution` for every mined bridge source
+    /// tx (approve, deposit) under the operation's label. Those tx-level
+    /// releases must not consume the operation hold — the strategy gate has
+    /// to stay up until `EndOperation` — while plain tx labels keep the old
+    /// decrement behaviour.
+    #[test]
+    fn end_execution_does_not_consume_operation_hold() {
+        let mut state = State::default();
+        let mut keys = HashSet::new();
+        let label: ExecutionLabel = "bridge:hold".into();
+
+        Engine::apply_pending_operation(
+            &mut state,
+            &mut keys,
+            &label,
+            pending_bridge(None, dec!(1)),
+        );
+        assert_eq!(state.pending_transactions[&label], 1);
+
+        // approve + deposit receipts both settle → two EndExecutions.
+        Engine::release_pending_transaction(&mut state, &label);
+        Engine::release_pending_transaction(&mut state, &label);
+        assert_eq!(
+            state.pending_transactions[&label], 1,
+            "operation hold must survive per-tx settlements"
+        );
+
+        Engine::end_pending_operation(&mut state, &mut keys, &label);
+        assert!(state.pending_transactions.is_empty());
+
+        // A plain (non-operation) label still releases per tx.
+        let plain: ExecutionLabel = "plain".into();
+        state.pending_transactions.insert(plain.clone(), 2);
+        Engine::release_pending_transaction(&mut state, &plain);
+        assert_eq!(state.pending_transactions[&plain], 1);
+        Engine::release_pending_transaction(&mut state, &plain);
+        assert!(!state.pending_transactions.contains_key(&plain));
+    }
+
+    /// `EndOperation` for an unknown label must be a no-op (restore races,
     /// double completion) rather than corrupting counters.
     #[test]
     fn end_unknown_operation_is_noop() {

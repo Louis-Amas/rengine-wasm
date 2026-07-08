@@ -11,8 +11,8 @@ use polymarket::{config::DEFAULT_GAMMA_BASE_URL, gamma::GammaClient};
 use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_interfaces::db::TradesRepository;
 use rengine_types::{
-    db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument, MarketType,
-    OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
+    bridge::BridgeRequest, db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument,
+    MarketType, OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
 };
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
@@ -616,7 +616,7 @@ async fn get_state_market_specs(
     (StatusCode::OK, Json(serde_json::json!(entries)))
 }
 
-/// GET /state/pending_operations
+/// GET `/state/pending_operations`
 ///
 /// In-flight multi-step operations (cross-chain bridges) keyed by execution
 /// label, with full lifecycle payload — protocol, endpoints, amounts,
@@ -645,7 +645,7 @@ struct TriggerBridgeRequest {
     /// Execution label the operation is tracked under. One in-flight
     /// operation per label; a duplicate is rejected by the engine.
     label: String,
-    request: rengine_types::bridge::BridgeRequest,
+    request: BridgeRequest,
 }
 
 /// POST /bridge

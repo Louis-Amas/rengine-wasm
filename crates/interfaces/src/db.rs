@@ -104,7 +104,7 @@ pub trait EvmReaderRepository: Send + Sync {
 pub trait BridgeRepository: Send + Sync {
     async fn insert_bridge_event(&self, event: BridgeEventDb) -> Result<()>;
     /// Backfill the durable cross-chain correlation id (CCTP nonce /
-    /// LayerZero guid) on a deposit row once the attestation/scan surfaces it.
+    /// `LayerZero` guid) on a deposit row once the attestation/scan surfaces it.
     async fn set_bridge_transfer_id(
         &self,
         protocol: BridgeProtocol,

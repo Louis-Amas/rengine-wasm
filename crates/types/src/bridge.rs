@@ -19,6 +19,7 @@ use crate::{
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
 
 /// Bridge protocols the engine can execute. Mirrors the set the legacy
 /// engine actually used for inventory rebalancing (M0-specific protocols
@@ -31,9 +32,9 @@ use serde::{Deserialize, Serialize};
 pub enum BridgeProtocol {
     /// Circle CCTP v2 burn/mint (USDC only).
     Cctp,
-    /// Stargate v2 over LayerZero.
+    /// Stargate v2 over `LayerZero`.
     Stargate,
-    /// LayerZero OFT (omnichain fungible token) `send`.
+    /// `LayerZero` OFT (omnichain fungible token) `send`.
     Oft,
 }
 
@@ -47,13 +48,13 @@ impl BridgeProtocol {
     }
 }
 
-impl std::fmt::Display for BridgeProtocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BridgeProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl std::str::FromStr for BridgeProtocol {
+impl FromStr for BridgeProtocol {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -99,7 +100,7 @@ pub enum BridgeStatus {
     /// Source txs handed to the executor, not yet mined.
     Submitted,
     /// Source tx mined; waiting on the cross-chain leg (attestation /
-    /// LayerZero delivery).
+    /// `LayerZero` delivery).
     SourceConfirmed,
     /// CCTP only: attestation fetched, redeem in flight on the destination.
     Attested,
@@ -121,7 +122,7 @@ pub struct PendingBridge {
     pub status: BridgeStatus,
     /// Source-chain transaction hash (`0x…`), set once mined.
     pub src_tx_hash: Option<String>,
-    /// Durable cross-chain correlation id: CCTP nonce / LayerZero guid.
+    /// Durable cross-chain correlation id: CCTP nonce / `LayerZero` guid.
     pub transfer_id: Option<String>,
     /// `evm-pending-bridge-*` indicator the engine reserved
     /// `expected_amount_out` on when the operation was inserted. Resolved

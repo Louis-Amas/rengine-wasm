@@ -1,5 +1,5 @@
 //! `[bridge]` config section: per-chain contracts and token parameters for
-//! the cross-chain bridge protocols (CCTP v2, Stargate v2, LayerZero OFT).
+//! the cross-chain bridge protocols (CCTP v2, Stargate v2, `LayerZero` OFT).
 //!
 //! Everything is keyed by the EVM reader *venue* name (`arbitrum`, `base`,
 //! …) so a [`crate::EvmReaderConfig`] and its bridge parameters line up.
@@ -26,7 +26,7 @@ pub struct BridgeConfig {
     /// Stargate v2 per-chain parameters, keyed by EVM venue.
     #[serde(default)]
     pub stargate: HashMap<Venue, StargateChainConfig>,
-    /// LayerZero OFT per-chain parameters, keyed by EVM venue.
+    /// `LayerZero` OFT per-chain parameters, keyed by EVM venue.
     #[serde(default)]
     pub oft: HashMap<Venue, OftChainConfig>,
 }
@@ -93,7 +93,7 @@ pub struct BridgeTokenConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StargateChainConfig {
-    /// LayerZero `chainKey` used by the transfer/scan APIs (usually the
+    /// `LayerZero` `chainKey` used by the transfer/scan APIs (usually the
     /// venue name: `arbitrum`, `base`, …).
     pub chain_key: String,
     /// Bridgeable tokens on this chain, keyed by lowercase token key.
@@ -121,7 +121,7 @@ const fn default_lzreceive_gas() -> u64 {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OftChainConfig {
-    /// LayerZero v2 endpoint id (`eid`) of this chain.
+    /// `LayerZero` v2 endpoint id (`eid`) of this chain.
     pub eid: u32,
     #[serde(default)]
     pub tokens: HashMap<Symbol, OftTokenConfig>,

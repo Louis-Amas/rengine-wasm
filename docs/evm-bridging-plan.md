@@ -184,6 +184,12 @@ Semantics centralised in `Engine::handle_actions` (single writer):
 - `EndOperation`: remove op; decrement the destination indicator by the op's
   `expected_amount_out` (remove entry at ≤ 0); release the operation hold
   (decrement `pending_transactions[label]`).
+- `EndExecution` (the receipt poller's per-tx settlement) must NOT decrement
+  `pending_transactions[label]` while `label` has a pending operation: a
+  bridge submits several source txs (approve, deposit) under the operation's
+  label and each settles through the poller — without this guard the
+  operation hold would be consumed long before funds arrive. Corollary:
+  never reuse a live operation's label for plain `EvmTx` dispatches.
 
 This replaces the legacy destination-chain-gated `EndExecution` with an
 explicit, un-overloaded action. `Action::EndExecution` keeps its current
@@ -355,20 +361,22 @@ async fn pending_bridge_deposits(&self) -> Result<Vec<BridgeEventDb>>;
 - `Engine` gains `bridge: Option<BridgeSubsystem>` holding `Arc<BridgeConfig>`
   + `Arc<dyn BridgeRepository>` + restore-task handle.
 - `handle_requests` gains a `Bridge((label, req))` arm modeled on the `EvmTx`
-  arm: busy-lock check → resolve src/dst executors + dst reader provider →
-  emit `SetPendingOperation` → spawn the protocol handler with an RAII guard
-  (like `PendingTxGuard`) that emits `EndOperation` if the task dies before
-  the source tx lands.
+  arm: busy-lock check (state + a same-batch local set) → resolve src/dst
+  executors + both reader providers + the destination indicator key → emit
+  `SetPendingOperation` through `changes_tx` (FIFO with the task's own later
+  updates) → spawn `run_bridge` wrapped in an RAII `EndOperationGuard`
+  (mirrors `PendingTxGuard`) that emits `EndOperation` only if the task
+  panics; a post-deposit panic is healed by the next restore pass.
 - `handle_actions` gains the `SetPendingOperation` / `EndOperation` arms with
   the indicator + operation-hold bookkeeping of §3.2.
-- **Boot restore** (in `Engine::new`, after DB init): read
-  `pending_bridge_deposits()`; for each row rebuild `PendingBridge`
-  (`request_json`) and send `SetPendingOperation` through `changes_tx` (first
-  crank batch applies it), then spawn the per-protocol restore future.
-  A periodic restore loop (`restore_interval`) re-scans for rows whose
-  restore future failed transiently.
-- Teardown/ordering: restore tasks are plain `tokio` tasks tracked in
-  `Engine.handles`.
+- **Restore** is crank-timer driven (no extra channel or task): the crank's
+  10 ms tick calls `maybe_restore_bridges`, which runs at most every
+  `restore_interval`. The first pass right after boot doubles as crash
+  recovery: read `pending_bridge_deposits()`, rebuild each `PendingBridge`
+  from `request_json`, re-insert via `SetPendingOperation` (only when the
+  label isn't already live), and spawn `restore_bridge`; the `ActiveBridges`
+  registry makes later passes idempotent against monitors that are still
+  running.
 
 ### 3.10 API — `crates/api`
 

@@ -480,7 +480,7 @@ pub struct BridgeEventDb {
     /// For `receive`/`failed` rows: the deposit tx they settle. This is the
     /// join key that derives "pending".
     pub deposit_tx_hash: Option<String>,
-    /// Durable cross-chain correlation id: CCTP nonce / LayerZero guid.
+    /// Durable cross-chain correlation id: CCTP nonce / `LayerZero` guid.
     /// Backfilled on the deposit row once known.
     pub transfer_id: Option<String>,
     /// Serialized [`crate::bridge::BridgeRequest`] (JSON) on deposit rows so
