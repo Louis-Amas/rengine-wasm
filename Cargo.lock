@@ -3222,6 +3222,7 @@ name = "evm-types"
 version = "0.0.1"
 dependencies = [
  "alloy",
+ "anyhow",
  "borsh",
  "rengine-types",
  "rust_decimal",

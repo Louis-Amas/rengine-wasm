@@ -7,7 +7,7 @@
 //! tracking is the shared `LayerZero` scan poller.
 
 use crate::{
-    abi::approveCall, amounts::to_base_units, lzscan::complete_via_lzscan, BridgeCtx, DstOutcome,
+    abi::approveCall, lzscan::complete_via_lzscan, BridgeCtx, DstOutcome,
 };
 use alloy::{
     primitives::{Address, Bytes, U256},
@@ -204,7 +204,10 @@ pub(crate) async fn send_source(
     pending: &PendingBridge,
 ) -> Result<TxSettlement> {
     let resolved = resolve(ctx, pending)?;
-    let amount_ld = to_base_units(pending.request.amount, resolved.src_token.decimals)?;
+    let amount_ld = evm_types::decimal_to_u256_with_scale(
+        pending.request.amount,
+        u32::from(resolved.src_token.decimals),
+    )?;
     let min_amount = min_amount_ld(amount_ld, pending.request.max_slippage_bps)?;
 
     let send_param = build_send_param(

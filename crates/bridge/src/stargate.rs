@@ -7,7 +7,7 @@
 //! the source executor's `execute_confirmed`; the last step's settlement is
 //! the deposit tx. Delivery tracking is the shared `LayerZero` scan poller.
 
-use crate::{amounts::to_base_units, lzscan::complete_via_lzscan, BridgeCtx, DstOutcome};
+use crate::{lzscan::complete_via_lzscan, BridgeCtx, DstOutcome};
 use alloy::{
     primitives::{Address, Bytes, U256},
     sol_types::SolValue,
@@ -303,7 +303,10 @@ pub(crate) async fn send_source(
     pending: &PendingBridge,
 ) -> Result<TxSettlement> {
     let resolved = resolve(ctx, pending)?;
-    let amount = to_base_units(pending.request.amount, resolved.src_token.decimals)?;
+    let amount = evm_types::decimal_to_u256_with_scale(
+        pending.request.amount,
+        u32::from(resolved.src_token.decimals),
+    )?;
 
     let client = StargateClient::new(ctx.http.clone(), TRANSFER_API_BASE_URL);
     let body = quote_request(

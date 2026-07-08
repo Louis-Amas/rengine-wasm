@@ -6,7 +6,7 @@
 //! same rule), bailing hard on FAILED. Exponential backoff from 10 s capped
 //! at 60 s, ~75 min total budget.
 
-use crate::{amounts::from_base_units, received_amount, BridgeCtx, DstOutcome};
+use crate::{received_amount, BridgeCtx, DstOutcome};
 use alloy::primitives::{Address, B256};
 use anyhow::{bail, Result};
 use rengine_types::PendingBridge;
@@ -179,16 +179,9 @@ pub(crate) async fn complete_via_lzscan(
 
     let recipient = ctx.dst_executor.monitored_address();
     let received = match delivery.dst_tx_hash.parse::<B256>() {
-        Ok(hash) => match received_amount(&ctx.dst_provider, hash, dst_token, recipient).await {
-            Some(units) => match from_base_units(units, dst_decimals) {
-                Ok(amount) => Some(amount),
-                Err(e) => {
-                    warn!("received amount conversion failed: {e:#}");
-                    None
-                }
-            },
-            None => None,
-        },
+        Ok(hash) => received_amount(&ctx.dst_provider, hash, dst_token, recipient)
+            .await
+            .map(|units| evm_types::u256_to_decimal_with_scale(units, u32::from(dst_decimals))),
         Err(e) => {
             warn!(dst_tx_hash = %delivery.dst_tx_hash, "unparseable destination tx hash: {e}");
             None

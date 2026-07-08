@@ -144,6 +144,38 @@ struct DefaultCctpChain {
     usdc_address: Address,
 }
 
+/// Curated Stargate v2 defaults keyed by EVM chain id, imported from the
+/// legacy engine's `tokens.json` (token addresses + `token_key` vocabulary).
+#[derive(Debug, Deserialize)]
+struct DefaultStargateFile {
+    #[serde(flatten)]
+    chains: HashMap<String, DefaultStargateChain>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DefaultStargateChain {
+    chain_id: u64,
+    chain_key: String,
+    #[serde(default)]
+    tokens: HashMap<Symbol, BridgeTokenConfig>,
+}
+
+/// Curated `LayerZero` OFT defaults keyed by EVM chain id, imported from the
+/// legacy engine's `tokens.json` (`oft_contract` / `dst_lzreceive_gas`).
+#[derive(Debug, Deserialize)]
+struct DefaultOftFile {
+    #[serde(flatten)]
+    chains: HashMap<String, DefaultOftChain>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DefaultOftChain {
+    chain_id: u64,
+    eid: u32,
+    #[serde(default)]
+    tokens: HashMap<Symbol, OftTokenConfig>,
+}
+
 impl BridgeConfig {
     /// On-chain address of `symbol` on `venue` for the given protocol, or
     /// `None` when the tuple isn't configured. CCTP only ever bridges USDC.
@@ -194,9 +226,19 @@ impl BridgeConfig {
         }
     }
 
+    /// Fill in curated per-chain defaults (CCTP, Stargate, OFT — the data
+    /// imported from the legacy engine's `tokens.json` and Circle's docs)
+    /// for every configured EVM reader whose `chain_id` matches. Explicit
+    /// `[bridge.*]` sections always win over the curated files.
+    pub fn merge_defaults(&mut self, evm_readers: &HashMap<Venue, crate::EvmReaderConfig>) {
+        self.merge_default_cctp(evm_readers);
+        self.merge_default_stargate(evm_readers);
+        self.merge_default_oft(evm_readers);
+    }
+
     /// Fill in CCTP entries for every EVM reader whose `chain_id` matches a
     /// curated Circle-supported chain. User-declared entries always win.
-    pub fn merge_default_cctp(&mut self, evm_readers: &HashMap<Venue, crate::EvmReaderConfig>) {
+    fn merge_default_cctp(&mut self, evm_readers: &HashMap<Venue, crate::EvmReaderConfig>) {
         const FILE: &str = include_str!("../default_cctp.toml");
         let parsed: DefaultCctpFile =
             toml::from_str(FILE).expect("default_cctp.toml failed to parse");
@@ -226,5 +268,136 @@ impl BridgeConfig {
                 },
             );
         }
+    }
+
+    fn merge_default_stargate(&mut self, evm_readers: &HashMap<Venue, crate::EvmReaderConfig>) {
+        const FILE: &str = include_str!("../default_stargate.toml");
+        let parsed: DefaultStargateFile =
+            toml::from_str(FILE).expect("default_stargate.toml failed to parse");
+        let by_chain_id: HashMap<u64, &DefaultStargateChain> = parsed
+            .chains
+            .values()
+            .map(|c| (c.chain_id, c))
+            .collect();
+
+        for (venue, reader) in evm_readers {
+            if self.stargate.contains_key(venue) {
+                continue;
+            }
+            let Some(default) = by_chain_id.get(&reader.chain_id) else {
+                continue;
+            };
+            info!(
+                %venue,
+                chain_id = reader.chain_id,
+                chain_key = %default.chain_key,
+                tokens = default.tokens.len(),
+                "merged default Stargate config"
+            );
+            self.stargate.insert(
+                venue.clone(),
+                StargateChainConfig {
+                    chain_key: default.chain_key.clone(),
+                    tokens: default.tokens.clone(),
+                },
+            );
+        }
+    }
+
+    fn merge_default_oft(&mut self, evm_readers: &HashMap<Venue, crate::EvmReaderConfig>) {
+        const FILE: &str = include_str!("../default_oft.toml");
+        let parsed: DefaultOftFile =
+            toml::from_str(FILE).expect("default_oft.toml failed to parse");
+        let by_chain_id: HashMap<u64, &DefaultOftChain> = parsed
+            .chains
+            .values()
+            .map(|c| (c.chain_id, c))
+            .collect();
+
+        for (venue, reader) in evm_readers {
+            if self.oft.contains_key(venue) {
+                continue;
+            }
+            let Some(default) = by_chain_id.get(&reader.chain_id) else {
+                continue;
+            };
+            info!(
+                %venue,
+                chain_id = reader.chain_id,
+                eid = default.eid,
+                tokens = default.tokens.len(),
+                "merged default OFT config"
+            );
+            self.oft.insert(
+                venue.clone(),
+                OftChainConfig {
+                    eid: default.eid,
+                    tokens: default.tokens.clone(),
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rengine_types::BridgeProtocol;
+
+    fn readers_for(chain_id: u64) -> HashMap<Venue, crate::EvmReaderConfig> {
+        let toml_str = format!(
+            r#"
+            ws_url = "ws://dummy"
+            http_url = "http://dummy"
+            chain_id = {chain_id}
+            "#
+        );
+        let cfg: crate::EvmReaderConfig = toml::from_str(&toml_str).expect("reader cfg");
+        HashMap::from([(Venue::from("testchain"), cfg)])
+    }
+
+    #[test]
+    fn defaults_merge_for_known_chain() {
+        let mut bridge = BridgeConfig::default();
+        bridge.merge_defaults(&readers_for(42161));
+
+        let venue: Venue = "testchain".into();
+        // CCTP: arbitrum is Circle domain 3.
+        assert_eq!(bridge.cctp[&venue].domain_id, 3);
+        // Stargate: usdc + usdt0 imported from the legacy tokens.json.
+        assert_eq!(bridge.stargate[&venue].chain_key, "arbitrum");
+        assert!(bridge
+            .token_address(BridgeProtocol::Stargate, &venue, &"usdt0".into())
+            .is_some());
+        // OFT: usdt0 with its dedicated OFT contract.
+        assert_eq!(bridge.oft[&venue].eid, 30110);
+        let usdt0 = &bridge.oft[&venue].tokens[&Symbol::from("usdt0")];
+        assert_ne!(usdt0.oft_contract, usdt0.address);
+        assert_eq!(
+            bridge.token_decimals(BridgeProtocol::Oft, &venue, &"usdt0".into()),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn defaults_skip_unknown_chain_and_respect_user_entries() {
+        let mut bridge = BridgeConfig::default();
+        bridge.merge_defaults(&readers_for(424242));
+        assert!(bridge.cctp.is_empty());
+        assert!(bridge.stargate.is_empty());
+        assert!(bridge.oft.is_empty());
+
+        // A user-declared entry must not be overwritten by the curated file.
+        let venue: Venue = "testchain".into();
+        let mut bridge = BridgeConfig::default();
+        bridge.stargate.insert(
+            venue.clone(),
+            StargateChainConfig {
+                chain_key: "custom".into(),
+                tokens: HashMap::new(),
+            },
+        );
+        bridge.merge_defaults(&readers_for(42161));
+        assert_eq!(bridge.stargate[&venue].chain_key, "custom");
     }
 }

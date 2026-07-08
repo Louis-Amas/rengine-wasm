@@ -8,7 +8,6 @@
 
 use crate::{
     abi::approveCall,
-    amounts::{from_base_units, to_base_units},
     iris::{IrisClient, IRIS_BASE_URL},
     received_amount, BridgeCtx, DstOutcome,
 };
@@ -84,7 +83,10 @@ pub(crate) async fn send_source(
     pending: &PendingBridge,
 ) -> Result<TxSettlement> {
     let (src_cfg, dst_cfg) = resolve(ctx, pending)?;
-    let amount = to_base_units(pending.request.amount, src_cfg.usdc_decimals)?;
+    let amount = evm_types::decimal_to_u256_with_scale(
+        pending.request.amount,
+        u32::from(src_cfg.usdc_decimals),
+    )?;
 
     let iris = IrisClient::new(ctx.http.clone(), IRIS_BASE_URL);
     let bps = iris
@@ -194,23 +196,14 @@ pub(crate) async fn complete(
     info!(%label, redeem_tx = %format_args!("{:#x}", settlement.tx_hash), "CCTP redeem mined");
 
     let recipient = ctx.dst_executor.monitored_address();
-    let received = match received_amount(
+    let received = received_amount(
         &ctx.dst_provider,
         settlement.tx_hash,
         dst_cfg.usdc_address,
         recipient,
     )
     .await
-    {
-        Some(units) => match from_base_units(units, dst_cfg.usdc_decimals) {
-            Ok(amount) => Some(amount),
-            Err(e) => {
-                warn!("received amount conversion failed: {e:#}");
-                None
-            }
-        },
-        None => None,
-    };
+    .map(|units| evm_types::u256_to_decimal_with_scale(units, u32::from(dst_cfg.usdc_decimals)));
 
     Ok(DstOutcome {
         dst_tx_hash: format!("{:#x}", settlement.tx_hash),

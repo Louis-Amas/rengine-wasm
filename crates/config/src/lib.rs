@@ -375,7 +375,7 @@ impl Config {
         config
             .bridge
             .get_or_insert_with(BridgeConfig::default)
-            .merge_default_cctp(&config.evm_readers);
+            .merge_defaults(&config.evm_readers);
         config.resolve_mappings().await;
         Ok(config)
     }

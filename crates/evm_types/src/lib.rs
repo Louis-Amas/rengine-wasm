@@ -1,7 +1,8 @@
 use alloy::primitives::U256;
 #[cfg(feature = "providers")]
 pub use alloy::providers::bindings::IMulticall3::{Call3, Result};
-use rust_decimal::Decimal;
+use anyhow::{bail, Context};
+use rust_decimal::{prelude::ToPrimitive, Decimal, MathematicalOps};
 use std::str::FromStr;
 
 pub fn u256_to_decimal(value: U256) -> Decimal {
@@ -57,6 +58,32 @@ pub fn u256_to_decimal_with_scale(value: U256, scale: u32) -> Decimal {
     Decimal::from_str(&formatted).unwrap_or(Decimal::MAX)
 }
 
+/// Inverse of [`u256_to_decimal_with_scale`]: convert a human amount into
+/// token base units (`amount * 10^scale`, truncated toward zero — you can
+/// never send fractional wei).
+///
+/// Unlike the read-side conversion above, which is best-effort (state
+/// ingestion must never panic), this write-side conversion is checked:
+/// errors on negative amounts, on `scale` beyond `Decimal` precision, and on
+/// overflow — an amount you are about to *send* must convert exactly or not
+/// at all. No floats, no truncating casts.
+pub fn decimal_to_u256_with_scale(amount: Decimal, scale: u32) -> anyhow::Result<U256> {
+    if amount.is_sign_negative() {
+        bail!("amount must be non-negative, got {amount}");
+    }
+    let factor = Decimal::TEN
+        .checked_powu(u64::from(scale))
+        .with_context(|| format!("10^{scale} exceeds Decimal range"))?;
+    let scaled = amount
+        .checked_mul(factor)
+        .with_context(|| format!("{amount} * 10^{scale} overflows Decimal"))?
+        .trunc();
+    let units = scaled
+        .to_u128()
+        .with_context(|| format!("{scaled} does not fit in u128"))?;
+    Ok(U256::from(units))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +93,42 @@ mod tests {
     fn zero_round_trips() {
         assert_eq!(u256_to_decimal_with_scale(U256::ZERO, 18), Decimal::ZERO);
         assert_eq!(u256_to_decimal_with_scale(U256::ZERO, 0), Decimal::ZERO);
+    }
+
+    #[test]
+    fn decimal_to_u256_round_trips_common_amounts() {
+        for (amount, scale) in [
+            (dec!(1.5), 6u32),
+            (dec!(0.000001), 6),
+            (dec!(1234.567891), 6),
+            (dec!(1.234567890123456789), 18),
+            (dec!(0), 18),
+        ] {
+            let units = decimal_to_u256_with_scale(amount, scale).expect("to");
+            let back = u256_to_decimal_with_scale(units, scale);
+            assert_eq!(back.normalize(), amount.normalize(), "amount={amount}");
+        }
+    }
+
+    #[test]
+    fn decimal_to_u256_truncates_excess_precision() {
+        // 1.2345678 at 6 decimals: the trailing 8 is sub-base-unit dust.
+        let units = decimal_to_u256_with_scale(dec!(1.2345678), 6).expect("to");
+        assert_eq!(units, U256::from(1_234_567u64));
+        // Truncation is toward zero, never rounding up.
+        let units = decimal_to_u256_with_scale(dec!(0.9999999), 6).expect("to");
+        assert_eq!(units, U256::from(999_999u64));
+    }
+
+    #[test]
+    fn decimal_to_u256_rejects_negative() {
+        assert!(decimal_to_u256_with_scale(dec!(-1), 6).is_err());
+    }
+
+    #[test]
+    fn decimal_to_u256_overflow_errors() {
+        // Decimal::MAX * 10^18 cannot be represented.
+        assert!(decimal_to_u256_with_scale(Decimal::MAX, 18).is_err());
     }
 
     #[test]
