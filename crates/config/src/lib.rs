@@ -1,3 +1,10 @@
+pub mod bridge;
+
+pub use bridge::{
+    BridgeConfig, BridgeTokenConfig, CctpChainConfig, OftChainConfig, OftTokenConfig,
+    StargateChainConfig,
+};
+
 use alloy::primitives::Address;
 use anyhow::Result;
 use binance_perp::{
@@ -309,6 +316,12 @@ pub struct Config {
     /// still win for any account that needs a different key or a Safe.
     #[serde(default)]
     pub evm_executor: Option<EvmExecutorConfig>,
+    /// Cross-chain bridge protocol parameters (CCTP / Stargate / OFT). When
+    /// absent the engine still accepts `ExecutionRequest::Bridge` but every
+    /// request fails resolution. Curated CCTP defaults are merged in for
+    /// every configured EVM reader chain at load time.
+    #[serde(default)]
+    pub bridge: Option<BridgeConfig>,
     #[serde(flatten)]
     pub mappings: MappingInner,
     #[serde(default = "default_http_api_port")]
@@ -359,6 +372,10 @@ impl Config {
     pub async fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut config = Self::config_from_file(path)?;
         config.merge_default_tokens(&DefaultTokens::load());
+        config
+            .bridge
+            .get_or_insert_with(BridgeConfig::default)
+            .merge_default_cctp(&config.evm_readers);
         config.resolve_mappings().await;
         Ok(config)
     }

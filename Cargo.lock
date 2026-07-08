@@ -6241,6 +6241,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rengine-bridge"
+version = "0.0.1"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "chrono",
+ "evm",
+ "evm-types",
+ "parking_lot",
+ "rengine-config",
+ "rengine-interfaces",
+ "rengine-non-wasm-types",
+ "rengine-types",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rengine-config"
 version = "0.0.1"
 dependencies = [
@@ -6281,12 +6304,14 @@ dependencies = [
  "parking_lot",
  "polymarket",
  "prediction-markets",
+ "rengine-bridge",
  "rengine-config",
  "rengine-db",
  "rengine-interfaces",
  "rengine-metrics",
  "rengine-non-wasm-types",
  "rengine-types",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

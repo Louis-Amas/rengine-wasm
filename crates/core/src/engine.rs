@@ -27,14 +27,15 @@ use hyperliquid::{
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
+use rengine_bridge::{ActiveBridges, BridgeCtx};
 use rengine_config::{
-    Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
+    BridgeConfig, Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
     ReaderExchangeConfig, ReaderKind,
 };
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
-    AnalyticRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
-    MarketSelectionRepository, MultiCallRepository, TradesRepository,
+    AnalyticRepository, BridgeRepository, EvmLogsRepository, EvmReaderRepository,
+    MarketMetadataRepository, MarketSelectionRepository, MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
@@ -44,11 +45,12 @@ use rengine_types::{
         MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
         TransformerLogsDb,
     },
+    bridge::{pending_bridge_indicator_key, BridgeStatus, PendingBridge, PendingOperation},
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
     MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults,
-    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue,
-    VenueBookKey,
+    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, Timestamp, TopBookUpdate,
+    Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -226,6 +228,19 @@ impl Drop for PendingTxGuard {
     }
 }
 
+/// Shared plumbing for the cross-chain bridge protocols. Built once at boot
+/// from the `[bridge]` config section; per-request context (`BridgeCtx`) is
+/// assembled from it plus the src/dst executors and reader providers at
+/// dispatch time.
+pub(crate) struct BridgeSubsystem {
+    config: Arc<BridgeConfig>,
+    repo: Arc<dyn BridgeRepository>,
+    http: reqwest::Client,
+    /// Deposit tx hashes with a live destination-leg monitor, so the periodic
+    /// restore pass never double-drives a bridge.
+    active: ActiveBridges,
+}
+
 /// Live registry of EVM reader chains. A concurrent map (rather than the
 /// former immutable `Arc<HashMap>`) so chains can be added / updated / removed
 /// at runtime from the UI while the HTTP and MCP layers — which hold a clone —
@@ -306,6 +321,11 @@ pub struct Engine {
     /// process lifetime. Abort on teardown is driven by the per-venue
     /// `AbortHandle`s the reader already tracks via `track_public_handle`.
     public_reader_handles: HashMap<Venue, Vec<JoinHandle<Result<()>>>>,
+    /// `[bridge]` subsystem; `None` when the config section is absent, in
+    /// which case `ExecutionRequest::Bridge` dispatches are rejected.
+    bridge: Option<BridgeSubsystem>,
+    /// Last time the periodic bridge-restore pass ran (crank timer driven).
+    last_bridge_restore: Option<Instant>,
     save_public_trades: bool,
     save_l2_book: bool,
     top_book_streams: StreamMap<VenueBookKey, WatchStream<TopBookUpdate>>,
@@ -1429,6 +1449,16 @@ impl Engine {
         let (md_registry, md_receivers) = MarketDataRegistry::new();
         let (venue_cmd_tx, venue_cmd_rx) = unbounded_channel::<VenueCommand>();
 
+        // Cross-chain bridge subsystem. The DuckDB actor doubles as the
+        // durable bridge-event log; in-flight bridges found there are
+        // restored by the first crank-timer restore pass.
+        let bridge = config.bridge.take().map(|cfg| BridgeSubsystem {
+            config: Arc::new(cfg),
+            repo: db.duckdb.clone() as Arc<dyn BridgeRepository>,
+            http: reqwest::Client::new(),
+            active: ActiveBridges::default(),
+        });
+
         let mut engine = Self {
             state: state.clone(),
             strategies_handler: StrategiesHandler::new(state.clone(), db.duckdb.clone()).await?,
@@ -1443,6 +1473,8 @@ impl Engine {
             spot_trades_exposures: TradesExposure::new(db.duckdb.clone()),
             handles: Default::default(),
             public_reader_handles: Default::default(),
+            bridge,
+            last_bridge_restore: None,
             evm_readers: EvmReaders::from_map(evm_readers),
             evm_executors: Default::default(),
             evm_shared_signer,
@@ -1959,10 +1991,269 @@ impl Engine {
                         }
                     }
                 }
+                Action::SetPendingOperation(label, op) => {
+                    Self::apply_pending_operation(&mut state, &mut updated_keys, &label, op);
+                }
+                Action::EndOperation(label) => {
+                    Self::end_pending_operation(&mut state, &mut updated_keys, &label);
+                }
             }
         }
 
         Ok((records, updated_keys, aggregated_trades))
+    }
+
+    /// Insert (or status-update) an in-flight operation. First insert for a
+    /// label reserves `expected_amount_out` on the destination
+    /// `evm-pending-bridge-*` indicator and takes a `pending_transactions`
+    /// hold so WASM strategies can gate on the existing
+    /// `pending-transactions` import for the whole operation lifetime. A
+    /// re-`Set` for a live label only swaps the payload (status transition) —
+    /// `dst_indicator_key` / `expected_amount_out` are treated as immutable
+    /// so the release in [`Self::end_pending_operation`] always balances.
+    fn apply_pending_operation(
+        state: &mut State,
+        updated_keys: &mut HashSet<StateUpdateKey>,
+        label: &ExecutionLabel,
+        op: PendingOperation,
+    ) {
+        if !state.pending_operations.contains_key(label) {
+            let PendingOperation::Bridge(bridge) = &op;
+            if let Some(key) = &bridge.dst_indicator_key {
+                let reserved = state.indicators.entry(key.clone()).or_default();
+                *reserved += bridge.expected_amount_out;
+                updated_keys.insert(StateUpdateKey::SetIndicator(key.clone()));
+            }
+            *state
+                .pending_transactions
+                .entry(label.clone())
+                .or_insert(0) += 1;
+        }
+        state.pending_operations.insert(label.clone(), op);
+        updated_keys.insert(StateUpdateKey::SetPendingOperation(label.clone()));
+    }
+
+    /// Terminal for an operation: drop it, release the destination indicator
+    /// reservation (entry removed at ≤ 0) and the `pending_transactions`
+    /// hold taken at insert.
+    fn end_pending_operation(
+        state: &mut State,
+        updated_keys: &mut HashSet<StateUpdateKey>,
+        label: &ExecutionLabel,
+    ) {
+        let Some(op) = state.pending_operations.remove(label) else {
+            warn!(?label, "EndOperation for unknown pending operation");
+            return;
+        };
+        let PendingOperation::Bridge(bridge) = &op;
+        if let Some(key) = &bridge.dst_indicator_key {
+            if let Some(reserved) = state.indicators.get_mut(key) {
+                *reserved -= bridge.expected_amount_out;
+                if *reserved <= Decimal::ZERO {
+                    state.indicators.remove(key);
+                }
+                updated_keys.insert(StateUpdateKey::SetIndicator(key.clone()));
+            }
+        }
+        if let Some(count) = state.pending_transactions.get_mut(label) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.pending_transactions.remove(label);
+            }
+        }
+        updated_keys.insert(StateUpdateKey::EndOperation(label.clone()));
+    }
+
+    /// Resolve everything a bridge protocol driver needs for `request`:
+    /// executors on both chains, both reader providers, and the destination
+    /// reservation indicator key (mirrors the generic balance reader's
+    /// `evm-balance-{chain_id}-{account}-{token}` shape so strategies can
+    /// pair the two). Logs and returns `None` when any piece is missing —
+    /// dispatch/restore then reject the request instead of stranding a
+    /// half-resolved operation.
+    async fn build_bridge_ctx(
+        &self,
+        request: &rengine_types::bridge::BridgeRequest,
+    ) -> Option<(BridgeCtx, rengine_types::IndicatorKey)> {
+        let bridge = self.bridge.as_ref()?;
+        let Some(src_executor) = self.evm_executors.get(&request.src).cloned() else {
+            error!(account = %request.src, "no evm executor for bridge source");
+            return None;
+        };
+        let Some(dst_executor) = self.evm_executors.get(&request.dst).cloned() else {
+            error!(account = %request.dst, "no evm executor for bridge destination");
+            return None;
+        };
+        let Some(src_reader) = self.evm_readers.get(&request.src.venue).await else {
+            error!(venue = %request.src.venue, "no evm reader for bridge source");
+            return None;
+        };
+        let Some(dst_reader) = self.evm_readers.get(&request.dst.venue).await else {
+            error!(venue = %request.dst.venue, "no evm reader for bridge destination");
+            return None;
+        };
+        let Some(dst_token) =
+            bridge
+                .config
+                .token_address(request.protocol, &request.dst.venue, &request.symbol)
+        else {
+            error!(
+                protocol = %request.protocol,
+                venue = %request.dst.venue,
+                symbol = %request.symbol,
+                "bridge token not configured on destination"
+            );
+            return None;
+        };
+
+        let dst_indicator_key = pending_bridge_indicator_key(
+            dst_executor.chain_id(),
+            &dst_executor.monitored_address().to_string(),
+            &dst_token.to_string(),
+        );
+        let ctx = BridgeCtx {
+            config: bridge.config.clone(),
+            src_executor,
+            dst_executor,
+            src_provider: src_reader.reader.provider.clone(),
+            dst_provider: dst_reader.reader.provider.clone(),
+            changes_tx: self.changes_tx.clone(),
+            repo: bridge.repo.clone(),
+            http: bridge.http.clone(),
+            active: bridge.active.clone(),
+        };
+        Some((ctx, dst_indicator_key))
+    }
+
+    /// Dispatch one `ExecutionRequest::Bridge`: busy-lock, resolve, insert
+    /// the pending operation (through `changes_tx` so the reservation/hold
+    /// bookkeeping runs in `apply_pending_operation` on the crank), spawn
+    /// the protocol driver.
+    async fn dispatch_bridge(
+        &self,
+        label: ExecutionLabel,
+        request: rengine_types::bridge::BridgeRequest,
+        dispatched: &mut HashSet<ExecutionLabel>,
+    ) {
+        if dispatched.contains(&label)
+            || self.state.read().pending_operations.contains_key(&label)
+        {
+            warn!(?label, "bridge request ignored: operation already pending");
+            return;
+        }
+        if self.bridge.is_none() {
+            error!(?label, "bridge request but no [bridge] config section");
+            return;
+        }
+        let Some((ctx, dst_indicator_key)) = self.build_bridge_ctx(&request).await else {
+            error!(?label, "bridge request rejected: resolution failed");
+            return;
+        };
+
+        let pending = PendingBridge {
+            request: request.clone(),
+            // The reservation approximates arrival with the input amount;
+            // fees make the real amount slightly smaller, which only errs
+            // toward suppressing duplicate bridges a touch harder.
+            expected_amount_out: request.amount,
+            status: BridgeStatus::Submitted,
+            src_tx_hash: None,
+            transfer_id: None,
+            dst_indicator_key: Some(dst_indicator_key),
+            started_at: Timestamp::now(),
+        };
+
+        dispatched.insert(label.clone());
+        send_changes(
+            &self.changes_tx,
+            vec![Action::SetPendingOperation(
+                label.clone(),
+                PendingOperation::Bridge(pending.clone()),
+            )],
+        );
+
+        tokio::spawn(async move {
+            if let Err(err) = rengine_bridge::run_bridge(ctx, label.clone(), pending).await {
+                error!(?label, ?err, "bridge failed");
+            }
+        });
+    }
+
+    /// Crank-timer driven: run the periodic restore pass when due. The first
+    /// pass (right after boot) rebuilds `pending_operations` from the durable
+    /// deposit log and re-drives every unfinished destination leg; later
+    /// passes catch monitors that died (the `ActiveBridges` registry keeps
+    /// them idempotent).
+    async fn maybe_restore_bridges(&mut self) {
+        let Some(bridge) = &self.bridge else { return };
+        let interval = bridge.config.restore_interval;
+        if self
+            .last_bridge_restore
+            .is_some_and(|at| at.elapsed() < interval)
+        {
+            return;
+        }
+        self.last_bridge_restore = Some(Instant::now());
+        if let Err(err) = self.restore_pending_bridges().await {
+            error!(?err, "bridge restore pass failed");
+        }
+    }
+
+    async fn restore_pending_bridges(&self) -> Result<()> {
+        let Some(bridge) = &self.bridge else {
+            return Ok(());
+        };
+        let deposits = bridge.repo.pending_bridge_deposits().await?;
+        for deposit in deposits {
+            let label: ExecutionLabel = deposit.label.as_str().into();
+            let request: rengine_types::bridge::BridgeRequest =
+                match deposit.request_json.as_deref().map(serde_json::from_str) {
+                    Some(Ok(req)) => req,
+                    Some(Err(err)) => {
+                        warn!(?label, ?err, "unparseable bridge deposit request_json; manual settlement required");
+                        continue;
+                    }
+                    None => {
+                        warn!(?label, "bridge deposit without request_json; manual settlement required");
+                        continue;
+                    }
+                };
+            let Some((ctx, dst_indicator_key)) = self.build_bridge_ctx(&request).await else {
+                warn!(?label, "bridge deposit no longer resolvable; manual settlement required");
+                continue;
+            };
+
+            let pending = PendingBridge {
+                request,
+                expected_amount_out: deposit.expected_out.unwrap_or(deposit.amount),
+                status: BridgeStatus::SourceConfirmed,
+                src_tx_hash: Some(deposit.tx_hash.clone()),
+                transfer_id: deposit.transfer_id.clone(),
+                dst_indicator_key: Some(dst_indicator_key),
+                started_at: deposit.created_at.into(),
+            };
+
+            // Re-insert only when absent: a live operation's status must not
+            // be clobbered by this stale snapshot while its monitor runs.
+            if !self.state.read().pending_operations.contains_key(&label) {
+                send_changes(
+                    &self.changes_tx,
+                    vec![Action::SetPendingOperation(
+                        label.clone(),
+                        PendingOperation::Bridge(pending.clone()),
+                    )],
+                );
+            }
+
+            tokio::spawn(async move {
+                if let Err(err) =
+                    rengine_bridge::restore_bridge(ctx, label.clone(), pending, deposit).await
+                {
+                    warn!(?label, ?err, "bridge restore attempt failed; will retry next pass");
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Dispatch each request and return immediately. EVM submissions get
@@ -1978,9 +2269,18 @@ impl Engine {
         I: Iterator<Item = ExecutionRequest>,
     {
         let records = Vec::new();
+        // Same-batch busy-lock for bridge dispatches: the state insert flows
+        // through `changes_tx` (FIFO, applied next crank pass), so two
+        // requests with one label in a single batch would otherwise both
+        // pass the `pending_operations` check.
+        let mut dispatched_bridges: HashSet<ExecutionLabel> = HashSet::new();
 
         for request in requests {
             match request {
+                ExecutionRequest::Bridge((label, request)) => {
+                    self.dispatch_bridge(label, request, &mut dispatched_bridges)
+                        .await;
+                }
                 ExecutionRequest::EvmTx((label, account, tx)) => {
                     // EVM dispatch awaits `eth_estimateGas` + `eth_sendRawTransaction`
                     // RPC roundtrips, which used to block the engine crank
@@ -2345,6 +2645,9 @@ impl Engine {
                     if let Err(err) = self.handle_changes(0, &mut actions).await {
                         error!(?err, "couldn't handle changes");
                     }
+                    // Periodic bridge restore (first pass doubles as the
+                    // boot-time recovery of in-flight bridges from the DB).
+                    self.maybe_restore_bridges().await;
                 }
             }
             record_latency(LatencyId::OuterCrankLoop, outer_instant);
@@ -2358,8 +2661,122 @@ impl Engine {
 #[cfg(test)]
 mod helper_tests {
     use super::*;
-    use rengine_types::{Level, Side, TimeInForce};
+    use rengine_types::{bridge::BridgeProtocol, bridge::BridgeRequest, Level, Side, TimeInForce};
     use rust_decimal_macros::dec;
+
+    fn pending_bridge(dst_key: Option<&str>, expected_out: Decimal) -> PendingOperation {
+        PendingOperation::Bridge(PendingBridge {
+            request: BridgeRequest {
+                protocol: BridgeProtocol::Cctp,
+                src: EvmAccount {
+                    venue: "arbitrum".into(),
+                    account_id: "default".into(),
+                },
+                dst: EvmAccount {
+                    venue: "base".into(),
+                    account_id: "default".into(),
+                },
+                symbol: "usdc".into(),
+                amount: expected_out,
+                max_slippage_bps: 30,
+            },
+            expected_amount_out: expected_out,
+            status: BridgeStatus::Submitted,
+            src_tx_hash: None,
+            transfer_id: None,
+            dst_indicator_key: dst_key.map(Into::into),
+            started_at: Timestamp::now(),
+        })
+    }
+
+    /// Insert reserves the destination indicator + takes the strategy-gate
+    /// hold; a status re-`Set` is idempotent on both; `EndOperation`
+    /// releases everything and cleans up zeroed entries.
+    #[test]
+    fn pending_operation_bookkeeping_balances() {
+        let mut state = State::default();
+        let mut keys = HashSet::new();
+        let label: ExecutionLabel = "bridge:test".into();
+        let ind: &str = "evm-pending-bridge-8453-0xacc-0xtok";
+
+        // First insert: reservation + hold.
+        Engine::apply_pending_operation(
+            &mut state,
+            &mut keys,
+            &label,
+            pending_bridge(Some(ind), dec!(1000)),
+        );
+        assert_eq!(state.indicators[ind], dec!(1000));
+        assert_eq!(state.pending_transactions[&label], 1);
+        assert!(keys.contains(&StateUpdateKey::SetPendingOperation(label.clone())));
+
+        // Status transition: no double reservation, no double hold.
+        Engine::apply_pending_operation(
+            &mut state,
+            &mut keys,
+            &label,
+            pending_bridge(Some(ind), dec!(1000)),
+        );
+        assert_eq!(state.indicators[ind], dec!(1000));
+        assert_eq!(state.pending_transactions[&label], 1);
+
+        // A pre-existing reservation from another op on the same key stacks.
+        let label2: ExecutionLabel = "bridge:test2".into();
+        Engine::apply_pending_operation(
+            &mut state,
+            &mut keys,
+            &label2,
+            pending_bridge(Some(ind), dec!(500)),
+        );
+        assert_eq!(state.indicators[ind], dec!(1500));
+
+        // End first op: partial release, entry stays for the second op.
+        Engine::end_pending_operation(&mut state, &mut keys, &label);
+        assert_eq!(state.indicators[ind], dec!(500));
+        assert!(!state.pending_transactions.contains_key(&label));
+        assert!(!state.pending_operations.contains_key(&label));
+        assert!(keys.contains(&StateUpdateKey::EndOperation(label.clone())));
+
+        // End second op: full release removes the zeroed indicator entry.
+        Engine::end_pending_operation(&mut state, &mut keys, &label2);
+        assert!(!state.indicators.contains_key(ind));
+        assert!(state.pending_operations.is_empty());
+        assert!(state.pending_transactions.is_empty());
+    }
+
+    /// An operation without a resolvable indicator key reserves nothing and
+    /// releases nothing — but the strategy-gate hold still applies.
+    #[test]
+    fn pending_operation_without_indicator_key() {
+        let mut state = State::default();
+        let mut keys = HashSet::new();
+        let label: ExecutionLabel = "bridge:nokey".into();
+
+        Engine::apply_pending_operation(
+            &mut state,
+            &mut keys,
+            &label,
+            pending_bridge(None, dec!(42)),
+        );
+        assert!(state.indicators.is_empty());
+        assert_eq!(state.pending_transactions[&label], 1);
+
+        Engine::end_pending_operation(&mut state, &mut keys, &label);
+        assert!(state.indicators.is_empty());
+        assert!(state.pending_transactions.is_empty());
+    }
+
+    /// EndOperation for an unknown label must be a no-op (restore races,
+    /// double completion) rather than corrupting counters.
+    #[test]
+    fn end_unknown_operation_is_noop() {
+        let mut state = State::default();
+        let mut keys = HashSet::new();
+        Engine::end_pending_operation(&mut state, &mut keys, &"nope".into());
+        assert!(state.pending_operations.is_empty());
+        assert!(state.pending_transactions.is_empty());
+        assert!(state.indicators.is_empty());
+    }
 
     fn acc() -> Account {
         Account {

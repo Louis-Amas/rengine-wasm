@@ -1,10 +1,10 @@
 use anyhow::Result;
 use rengine_types::{
     db::{
-        EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
-        MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb,
+        BridgeEventDb, EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb,
+        MarketSelectionDb, MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb,
     },
-    Account, Decimal, Instrument, MultiCallId, Symbol, Venue,
+    Account, BridgeProtocol, Decimal, Instrument, MultiCallId, Symbol, Venue,
 };
 
 #[async_trait::async_trait]
@@ -91,6 +91,29 @@ pub trait EvmReaderRepository: Send + Sync {
     async fn upsert_evm_reader(&self, reader: EvmReaderDb) -> Result<()>;
     async fn remove_evm_reader(&self, venue: Venue) -> Result<()>;
     async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>>;
+}
+
+/// Durable log of cross-chain bridge operations. Bridges are persisted as
+/// *events* (a `deposit` row when the source tx mines, a `receive`/`failed`
+/// row when the destination leg settles); "pending" is derived — deposits
+/// without a matching settlement row — so in-flight bridges survive engine
+/// restarts and are rebuilt into `State::pending_operations` + completed by
+/// the restore tasks at boot.
+#[async_trait::async_trait]
+#[mockall::automock]
+pub trait BridgeRepository: Send + Sync {
+    async fn insert_bridge_event(&self, event: BridgeEventDb) -> Result<()>;
+    /// Backfill the durable cross-chain correlation id (CCTP nonce /
+    /// LayerZero guid) on a deposit row once the attestation/scan surfaces it.
+    async fn set_bridge_transfer_id(
+        &self,
+        protocol: BridgeProtocol,
+        tx_hash: String,
+        transfer_id: String,
+    ) -> Result<()>;
+    /// Deposit rows from the last 48h with no matching `receive`/`failed`
+    /// row — the in-flight set to restore on boot.
+    async fn pending_bridge_deposits(&self) -> Result<Vec<BridgeEventDb>>;
 }
 
 #[async_trait::async_trait]

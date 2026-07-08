@@ -1,5 +1,6 @@
 use crate::{
     book::{OrderBook, TopBookUpdate},
+    bridge::PendingOperation,
     config::MarketSpec,
     execution::ExecutionResult,
     identifiers::{BalanceKey, BookKey, VenueBookKey},
@@ -37,6 +38,17 @@ pub struct State {
     /// `pending_transactions.contains_key(&label)` as a guard against
     /// double-firing.
     pub pending_transactions: HashMap<ExecutionLabel, u32>,
+    /// In-flight multi-step operations (cross-chain bridges, …) keyed by
+    /// execution label — one operation per label at a time. Unlike
+    /// `pending_transactions` (a bare per-label tx count), entries carry the
+    /// full operation payload and lifecycle status, are persisted as
+    /// `bridge_event` rows, and are restored across restarts. Inserted via
+    /// `Action::SetPendingOperation`, cleared only by `Action::EndOperation`
+    /// once funds arrived (or the operation failed before anything left the
+    /// source chain). While an operation is pending the engine also holds
+    /// `pending_transactions[label] >= 1` so WASM strategies can gate on the
+    /// existing `pending-transactions` import without a WIT change.
+    pub pending_operations: HashMap<ExecutionLabel, PendingOperation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
@@ -62,6 +74,20 @@ pub enum Action {
     /// matching entry in `State.pending_transactions`. Carries the chain id
     /// and last observed block number for telemetry.
     EndExecution(ExecutionLabel, u64, u64),
+    /// Insert (or status-update) an in-flight multi-step operation. On first
+    /// insert for a label the engine reserves the expected destination amount
+    /// on the `evm-pending-bridge-*` indicator and takes a
+    /// `pending_transactions` hold; a re-`Set` for an existing label only
+    /// replaces the payload (status transition).
+    ///
+    /// New variants are appended (never reordered): borsh enum tags are
+    /// positional and already-compiled WASM components must keep decoding.
+    SetPendingOperation(ExecutionLabel, PendingOperation),
+    /// Terminal for an operation: funds arrived on the destination (or the
+    /// operation failed before anything left the source). Removes the
+    /// operation, releases the destination indicator reservation and the
+    /// `pending_transactions` hold.
+    EndOperation(ExecutionLabel),
 }
 
 #[derive(
@@ -104,6 +130,10 @@ pub enum StateUpdateKey {
         interval: Duration,
     },
     None,
+    /// Appended after `None` to preserve borsh tag positions for
+    /// already-compiled WASM components.
+    SetPendingOperation(ExecutionLabel),
+    EndOperation(ExecutionLabel),
 }
 
 impl From<&Action> for StateUpdateKey {
@@ -120,6 +150,8 @@ impl From<&Action> for StateUpdateKey {
             Action::SetTradeFlow(key, _) => Self::SetTradeFlow(key.clone()),
             Action::SetMarketSpec(key, _) => Self::SetMarketSpec(key.clone()),
             Action::SetStorage(key, _) => Self::SetStorage(key.clone()),
+            Action::SetPendingOperation(label, _) => Self::SetPendingOperation(label.clone()),
+            Action::EndOperation(label) => Self::EndOperation(label.clone()),
             Action::RecordTrades(_)
             | Action::HandleExecutionResult(_)
             | Action::EndExecution(..) => Self::None,

@@ -447,6 +447,48 @@ pub struct Exposure {
     pub latest_emitted_at: Timestamp,
 }
 
+/// One event in a cross-chain bridge's life, persisted in `DuckDB`'s
+/// `bridge_event` table. A bridge produces a `deposit` row when its source
+/// tx mines and a `receive` (or `failed`) row when the destination leg
+/// settles; "pending" is *derived* — deposits without a matching
+/// receive/failed row — so in-flight bridges survive restarts and are
+/// completed by the restore tasks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeEventDb {
+    /// Execution label the operation is keyed by in
+    /// `State::pending_operations`.
+    pub label: String,
+    /// `cctp` | `stargate` | `oft`.
+    pub protocol: String,
+    /// `deposit` | `receive` | `failed`.
+    pub event_type: String,
+    pub src_venue: String,
+    pub dst_venue: String,
+    pub src_chain_id: u64,
+    pub dst_chain_id: u64,
+    /// Lowercase token key, e.g. `usdc`.
+    pub symbol: String,
+    /// Human units. For `deposit`: amount sent; for `receive`: amount that
+    /// arrived.
+    pub amount: Decimal,
+    /// Quoted destination amount recorded on the deposit row (used to rebuild
+    /// the indicator reservation on restore).
+    pub expected_out: Option<Decimal>,
+    /// The event's own transaction hash (`0x…`). Empty for `failed` rows
+    /// that never produced a destination tx.
+    pub tx_hash: String,
+    /// For `receive`/`failed` rows: the deposit tx they settle. This is the
+    /// join key that derives "pending".
+    pub deposit_tx_hash: Option<String>,
+    /// Durable cross-chain correlation id: CCTP nonce / LayerZero guid.
+    /// Backfilled on the deposit row once known.
+    pub transfer_id: Option<String>,
+    /// Serialized [`crate::bridge::BridgeRequest`] (JSON) on deposit rows so
+    /// restore can rebuild the full pending operation.
+    pub request_json: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Manual deposit / withdrawal that should NOT count as trade-driven exposure.
 ///
 /// Loaded at engine startup and subtracted from the seed produced by

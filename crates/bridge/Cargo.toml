@@ -1,0 +1,40 @@
+[package]
+name = "rengine-bridge"
+description = "cross-chain inventory bridging (Circle CCTP v2, Stargate v2, LayerZero OFT)"
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rengine-types = { workspace = true, features = ["clickhouse"] }
+rengine-config.workspace = true
+rengine-interfaces.workspace = true
+rengine-non-wasm-types.workspace = true
+evm.workspace = true
+evm-types.workspace = true
+
+alloy = { workspace = true, features = [
+  "rpc",
+  "rpc-types-json",
+  "rpc-client",
+  "providers",
+  "reqwest",
+  "sol-types",
+] }
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true

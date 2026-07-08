@@ -72,6 +72,20 @@ impl AnyEvmExecutor {
         }
     }
 
+    /// Submit and block until the receipt poller settles the tx. Multi-step
+    /// flows (bridge legs) use this so each on-chain step is mined before
+    /// the next one is built.
+    pub async fn execute_confirmed(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<executor::TxSettlement> {
+        match self {
+            Self::Eoa(executor) => executor.execute_evm_tx_confirmed(label, tx).await,
+            Self::Safe(executor) => executor.execute_evm_tx_confirmed(label, tx).await,
+        }
+    }
+
     /// On-chain address whose balance should be monitored for this account.
     /// For an EOA executor that's the signer address; for a Safe executor
     /// that's the Safe contract itself (the EOA only forwards signatures).
@@ -890,7 +904,10 @@ impl EvmReader {
                                     }
 
                                     if receipt.status() {
-                                         let _ = tx.result_sender.send(Ok(()));
+                                         let _ = tx.result_sender.send(Ok(executor::TxSettlement {
+                                             tx_hash: tx.hash,
+                                             block_number: last_block,
+                                         }));
                                     } else {
                                          let _ = tx.result_sender.send(Err(anyhow::anyhow!("tx reverted")));
                                     }

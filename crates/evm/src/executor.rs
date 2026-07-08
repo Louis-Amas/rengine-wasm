@@ -22,6 +22,16 @@ use std::sync::{
 use tokio::sync::{mpsc::Sender, oneshot};
 use tracing::warn;
 
+/// Outcome of a mined transaction, delivered by the receipt poller once the
+/// receipt is observed. Multi-step consumers (bridges) key their follow-up
+/// legs on the hash (Circle Iris / LayerZero scan look ups are by source tx
+/// hash) and on the mined block.
+#[derive(Debug, Clone, Copy)]
+pub struct TxSettlement {
+    pub tx_hash: B256,
+    pub block_number: u64,
+}
+
 #[derive(Debug)]
 pub struct PendingTx {
     pub hash: B256,
@@ -33,7 +43,7 @@ pub struct PendingTx {
     pub max_fee_per_gas: Option<u128>,
     pub max_priority_fee_per_gas: Option<u128>,
     pub data: Bytes,
-    pub result_sender: oneshot::Sender<Result<()>>,
+    pub result_sender: oneshot::Sender<Result<TxSettlement>>,
     /// Label that the strategy used to correlate this tx with its own
     /// pending-tx tracking. Forwarded to `Action::EndExecution` once the
     /// receipt poller settles the transaction.
@@ -169,6 +179,42 @@ impl EvmExecutor {
         &self,
         label: ExecutionLabel,
         tx: Vec<u8>,
+    ) -> Result<Option<Record>> {
+        self.execute_evm_tx_watched(label, tx, None).await
+    }
+
+    /// Submit the tx and block until the receipt poller settles it. Errors on
+    /// pre-broadcast failure (gas estimation / send), revert, or timeout —
+    /// the callers that need this (bridge legs) treat all three the same.
+    pub async fn execute_evm_tx_confirmed(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<TxSettlement> {
+        let (watch_tx, watch_rx) = oneshot::channel();
+        if let Some(Record::EvmTx(db)) = self
+            .execute_evm_tx_watched(label, tx, Some(watch_tx))
+            .await?
+        {
+            // The tx never reached the chain; no PendingTx was enqueued so
+            // the watcher will never fire.
+            return Err(anyhow!(
+                "evm tx failed before broadcast: {}",
+                db.error.unwrap_or_default()
+            ));
+        }
+        watch_rx
+            .await
+            .map_err(|_| anyhow!("tx monitor channel dropped"))?
+    }
+
+    /// Core submission pipeline. `watcher`, when provided, receives the
+    /// receipt poller's settlement after the internal nonce bookkeeping ran.
+    async fn execute_evm_tx_watched(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+        watcher: Option<oneshot::Sender<Result<TxSettlement>>>,
     ) -> Result<Option<Record>> {
         let req = EvmTxRequest::abi_decode(&tx)
             .map_err(|e| anyhow!("failed to decode evm tx request: {e}"))?;
@@ -331,30 +377,28 @@ impl EvmExecutor {
             .await
             .map_err(|_| anyhow!("failed to send pending tx to monitor"))?;
 
-        // Spawn a task to wait for the result and handle nonce reset
+        // Spawn a task to wait for the result and handle nonce reset. It is
+        // the single consumer of the poller's oneshot; the caller-provided
+        // watcher (if any) gets the settlement forwarded after the nonce
+        // bookkeeping ran.
         let provider = self.provider.clone();
         let from = self.from;
         let nonce_manager = self.nonce_manager.clone();
         let venue = self.venue.clone();
         tokio::spawn(async move {
-            match tx_receiver.await {
-                Ok(Ok(())) => {
-                    increment_counter(format!("{}|evm", venue));
+            let result = match tx_receiver.await {
+                Ok(result) => result,
+                Err(e) => Err(anyhow!("transaction monitor channel closed: {e}")),
+            };
+            increment_counter(format!("{}|evm", venue));
+            if let Err(e) = &result {
+                warn!("transaction failed, resetting nonce: {e}");
+                if let Ok(nonce) = provider.get_transaction_count(from).await {
+                    nonce_manager.reset(nonce);
                 }
-                Ok(Err(e)) => {
-                    increment_counter(format!("{}|evm", venue));
-                    warn!("transaction failed, resetting nonce: {e}");
-                    if let Ok(nonce) = provider.get_transaction_count(from).await {
-                        nonce_manager.reset(nonce);
-                    }
-                }
-                Err(e) => {
-                    increment_counter(format!("{}|evm", venue));
-                    warn!("transaction monitor channel closed, resetting nonce: {e}");
-                    if let Ok(nonce) = provider.get_transaction_count(from).await {
-                        nonce_manager.reset(nonce);
-                    }
-                }
+            }
+            if let Some(watcher) = watcher {
+                let _ = watcher.send(result);
             }
         });
         Ok(None)

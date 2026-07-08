@@ -11,7 +11,10 @@
 //! nonce). We cache it locally and re-fetch from chain on failure, mirroring
 //! the engine's approach.
 
-use crate::{executor::PendingTx, revert};
+use crate::{
+    executor::{PendingTx, TxSettlement},
+    revert,
+};
 use alloy::{
     network::EthereumWallet,
     primitives::{Address, Bytes, U256},
@@ -245,7 +248,7 @@ impl SafeExecutor {
         &self,
         label: ExecutionLabel,
         safe_tx: SafeTransaction,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
+    ) -> Result<oneshot::Receiver<Result<TxSettlement>>> {
         let client = self.safe_client();
         let hash = client
             .get_transaction_hash(&safe_tx)
@@ -353,7 +356,7 @@ impl SafeExecutor {
         to: Address,
         value: U256,
         data: Bytes,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
+    ) -> Result<oneshot::Receiver<Result<TxSettlement>>> {
         self.initialize_safe_nonce().await?;
         let nonce = U256::from(self.safe_nonce.get_and_increment());
         let safe_tx = self.build_single_call_tx(to, value, data, nonce);
@@ -366,10 +369,23 @@ impl SafeExecutor {
         &self,
         label: ExecutionLabel,
         tx: Vec<u8>,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
+    ) -> Result<oneshot::Receiver<Result<TxSettlement>>> {
         let req = EvmTxRequest::abi_decode(&tx)
             .map_err(|e| anyhow!("failed to decode evm tx request: {e}"))?;
         self.execute_call(label, req.to, req.value, req.data).await
+    }
+
+    /// Submit through the Safe and block until the receipt poller settles
+    /// the wrapping `execTransaction`. Same contract as
+    /// [`crate::executor::EvmExecutor::execute_evm_tx_confirmed`].
+    pub async fn execute_evm_tx_confirmed(
+        &self,
+        label: ExecutionLabel,
+        tx: Vec<u8>,
+    ) -> Result<TxSettlement> {
+        let rx = self.execute_evm_tx(label, tx).await?;
+        rx.await
+            .map_err(|_| anyhow!("tx monitor channel dropped"))?
     }
 
     /// Convenience: execute a [`SafeTxRequest`] (possibly batched via `MultiSend`).
@@ -377,7 +393,7 @@ impl SafeExecutor {
         &self,
         label: ExecutionLabel,
         req: &SafeTxRequest,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
+    ) -> Result<oneshot::Receiver<Result<TxSettlement>>> {
         self.initialize_safe_nonce().await?;
         let nonce = match req.nonce {
             Some(n) => n,
