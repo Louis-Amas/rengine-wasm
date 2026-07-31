@@ -62,32 +62,6 @@ type = "hyperliquid"
 # populated before any market selection is applied.
 hip3_dexes = ["xyz"]
 
-## Public-reader side: pulls the Polymarket catalogue and orderbooks.
-## Reads (Gamma catalogue, CLOB book polling, WSS stream) work directly
-## from France, so no proxy needed here.
-[readers.polymarket]
-type = "polymarket"
-max_markets = 200
-
-# Auto-track the recurring 5-minute BTC up/down series. The reader Gamma-
-# searches the title, keeps only `btc-updown-5m-*` slugs, subscribes to each
-# live window, and re-keys them by interval start
-# (`btc-updown-5m-20260625t121500z-up`) so books are queryable by time.
-[[readers.polymarket.track]]
-query = "bitcoin up or down"
-slug_contains = "btc-updown-5m"
-
-# Polling cadence.
-[readers.polymarket.public_exchange_polling_config]
-fetch_book_interval = "30s"
-fetch_market_metadata_interval = "60s"
-
-# Execution-side (CLOB order signing) is intentionally not configured —
-# the signer adapter exists in code but has never been exercised in prod.
-# Add `[exchanges."polymarket|prediction|<id>"]` back here when you've
-# tested it end-to-end.
-
-
 # Single shared EVM signer. Every configured EVM chain — and every chain
 # added later from the UI — automatically gets an EOA executor built from this
 # one key, keyed by the chain name (e.g. `arbitrum|default`, `mezo|default`).
