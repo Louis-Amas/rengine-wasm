@@ -56,6 +56,17 @@ flowchart LR
     ST --> API & MCP
 ```
 
+
+### Details
+
+| Step | Code | Notes |
+|---|---|---|
+| Readers | `crates/relay/src/sql/mod.rs::PostgresRelaySource`, `crates/relay/src/chain/evm.rs::EvmRelayReader`, `crates/relay/src/chain/solana.rs::SolanaRelayReader`, `crates/relay/src/chain/evm/multicall.rs::RelayBalanceMulticall` | every reader implements `RelayChainReader` (`crates/relay/src/chain.rs`) or `RelaySource` (`crates/relay/src/source.rs`) |
+| Orchestration | `crates/relay/src/tracker.rs::RelayTracker::start` spawns one tokio task per concern | `OrderPoller`, `LedgerPoller`, `solana_balance_tick`, `ActivityPoller`, `FinalityPoller` |
+| Engine hand-off | `Engine::handle_actions` arm `Action::Relay` in `crates/core/src/engine.rs` | `state.relay.apply(action, now)` returns only the events that changed something |
+| Persistence | `Engine::persist_relay_events` → FIFO channel → `RelayRepository::upsert_relay_events` (`crates/db/src/duckdb/relay.rs`); `Record::RelayEvent(RelayEventDb)` → ClickHouse `relay_event` | DuckDB is the recovery store, ClickHouse the append-only history |
+| Read surfaces | `crates/api/src/relay.rs` (`/relay/summary`, `/relay/holdings`, `/relay/executions`, `/relay/orders/{id}`, `/relay/internal`, `/relay/coverage`, `/relay/reconciliation`), `relay_summary` in `crates/mcp/src/tools.rs` | read-only, amounts as fixed-scale strings |
+
 ## 2. Startup and recovery
 
 Recovery runs before any reader starts, so restored cursors and executions
@@ -79,6 +90,15 @@ flowchart TD
     L --> M[pollers start at persisted cursor − overlap<br/>or first-boot lookback]
 ```
 
+
+### Details
+
+* `Engine::setup_relay` (`crates/core/src/engine.rs`) runs after the EVM readers and executors exist and is guarded by `config.relay`; every failure logs, records a `CoverageGap(Source(..))` where possible, and leaves the engine running without Relay tracking.
+* Restore: `restore_from_repository` (`crates/relay/src/recovery.rs`) loads all `relay_*` rows in the order `RelayState::restore_event` needs (assets, wallets, checkpoints by block, executions, movements, orders, internal events by id, baselines, claims, coverage, reconciliations, cursors). `pre_baseline` is re-derived on restore, and the opening is the lowest-block pinned checkpoint, so restored state equals the live state regardless of arrival order.
+* Cursor rewind (`recovery.rs`): `order_start` (`relay:orders` = `<rfc3339 ns>|<request_id>`, first boot `now − order_lookback`, restart `updated_at − recovery_overlap`), `balance_event_start` (`relay:balance_events`, restart `id − 1000`), `claim_start` (`relay:claims`, `updated_at − recovery_overlap`), `activity_start` (`relay:activity:<chain>:<wallet>`, EVM `block − 256`, Solana signature passed through). An unparseable cursor is a first boot plus a gap.
+* Queue seeding: `FetchQueue::seed_from_orders` re-queues every restored order leg without a `Final` execution, `FetchQueue::seed_from_claims` every claim with a `tx` but no `payout_execution`.
+* Shutdown: `Engine::stop` aborts the tracker, drops the persist sender, waits up to 10 s for the persist task to drain, then stops DuckDB.
+
 ## 3. Money: from raw integers to exact amounts
 
 Decimals live in exactly one place. Nothing on the Relay path uses floats,
@@ -94,6 +114,15 @@ flowchart LR
     ARITH -- overflow or scale mismatch --> AGAP[AccountingError gap<br/>reconciliation Unverifiable]
     AMT --> OUT[serialized as fixed-scale string<br/>"1.500000"]
 ```
+
+
+### Details
+
+* Types: `RawUnits`, `RawDelta`, `Amount`, `AmountError` in `crates/types/src/relay/amount.rs`; `AssetRegistry`, `AssetStatus`, `UnsupportedReason`, `ConversionError` in `registry.rs`.
+* `Amount::from_raw` parses the digits into an `i128` mantissa and calls `Decimal::try_from_i128_with_scale`; anything above the 96-bit mantissa or `decimals > 28` is `Unrepresentable` / `DecimalsOutOfRange`. There is no rounding path.
+* `Amount::checked_add/sub` operate on mantissas with the same scale only; `ScaleMismatch` and `Overflow` are errors the caller turns into `GapKind::AccountingError`.
+* Registry rows come from `currencies` (+ `swap_currencies`) via `load_registry` (`crates/relay/src/metadata.rs`); a configured `native_decimals` becomes a `MetadataSource::Config` row so a disagreement with the DB is a conflict, not a silent choice. The registry is immutable for the process; new metadata takes effect on restart.
+* Boundary decoders: EVM `u256_to_raw` (`derive.rs`), Solana token `amount` strings (never `uiAmount`), SQL `NUMERIC::text` (`queries.rs`).
 
 ## 4. Orders: Relay request → chain evidence
 
@@ -113,6 +142,15 @@ flowchart TD
     J --> L[RelayState links execution ↔ orders ↔ claims]
     E --> M[SetCursor relay:orders after the page]
 ```
+
+
+### Details
+
+* SQL: `ORDERS_UPDATED_SINCE` (keyset over `(updated_at, request_id)`, tracked chains only, `LIMIT` = `sql_page_size`) and `ORDER_ENTRIES` in `crates/relay/src/sql/queries.rs`; `inTxs`/`outTxs` are projected in Rust (`sql/decode.rs::tx_refs`) to `{chainId, hash, status, fee, refundLeg}`; undecodable elements land in `OrderRow.malformed_tx_refs`.
+* Mapping: `map_order` (`crates/relay/src/tracker/orders.rs`) builds `OrderLink` legs with `LegRole` (`Deposit`, `Fill`, `Refund`, `FailedAttempt`, `Execute`); hashes are parsed per VM with `TxId::parse`, so a Relay `request_id` can never be mistaken for a transaction.
+* Fetching: `FetchQueue` (`tracker.rs`) holds at most one entry per `ExecutionId`, merges roles and order refs, rotates so stuck entries cannot starve others, and spends at most `MAX_FETCHES_PER_TICK = 200` real fetches per tick; unknown transactions get a `LateCommit` gap and are dropped after `MAX_FETCH_ATTEMPTS = 120` with a final gap.
+* Paging: `MAX_PAGES_PER_TICK = 20` SQL pages per tick; the order cursor is emitted after each page, and restart safety comes from queue seeding plus the overlap.
+* Linking in state: `RelayState::apply_execution` back-links orders (legs referencing the execution) and claims (`tx` match); `apply_order` links executions that already exist.
 
 ## 5. Balances, movements and reconciliation
 
@@ -142,6 +180,16 @@ flowchart TD
     DIFF -- no --> DISC[Discrepancy<br/>difference preserved + caveats from gaps]
 ```
 
+
+### Details
+
+* Checkpoints: EVM via `RelayBalanceMulticall::handle_at_block` (one `getEthBalance` + one `balanceOf` per tracked asset per wallet, `ChainPoint{number: trigger_block, pinned}`), Solana via `SolanaRelayReader::observe_balances` (`getMultipleAccounts`, returned `context.slot`, sum over all token accounts of an (owner, mint), WSOL counted as the token only, token-account listing repeated after the snapshot to detect drift).
+* `RelayState::apply_checkpoint`: unpinned → `Unpinned` gap and `latest` only; pinned and lower than the current opening (or no opening) → becomes the opening and `refresh_pre_baseline` re-flags movements; newer → `latest`; then `reconcile`.
+* Movements: `MovementId = chain|tx|source|wallet`; sources are `EvmLog{log_index}`, `EvmCallValue`, `EvmInternalCall{trace_path}`, `EvmGasFee`, `SvmLamports{i}`, `SvmToken{i}`, `SvmFee`. A fee movement is rejected (`EvidenceGap::FeeDoubleCountPrevented`) when `fee_included_in_movements` is set (Solana: the payer's lamport diff already includes the fee).
+* EVM derivation (`derive.rs::derive_execution`): fee = `gas_used × effective_gas_price` (+ blob fee, + `l1Fee` from the raw receipt), failed transactions keep only the fee movement, transfer logs produce one movement per tracked side, traces skip reverted frames and zero values.
+* Solana derivation (`chain/solana/evidence.rs::derive_execution`): pre/post lamport and token balance diffs per account index, `RentReserve`/`RentRefund`/`Wrap`/`Unwrap` kinds, versioned account-key ordering (static, loaded writable, loaded readonly).
+* `reconcile`: needs a pinned opening and a pinned latest; covered movements are those in `(opening_block, observed_block]`, not `pre_baseline`, not on a `Reorged` execution; `Reconciliation.caveats` lists coverage gaps on the holding, wallet or asset.
+
 ## 6. Reorgs and finality
 
 ```mermaid
@@ -153,6 +201,14 @@ flowchart LR
     RD --> Y[balance observations at/above block dropped<br/>reconciliation Unverifiable until a fresh pinned checkpoint]
     RD --> W[re-observed on canonical chain → Final again,<br/>reconciliation recomputed]
 ```
+
+
+### Details
+
+* `FinalityPoller` (`tracker.rs`) continues after the last processed `ExecutionId` and wraps, so a large backlog cannot starve later executions; a `Reorged` execution the chain no longer knows is refreshed at most `MAX_REORG_REFRESH_ATTEMPTS = 60` times, then reported once more and left alone.
+* `RelayState::apply_reorg`: marks executions at or above `from_block` on that chain `Reorged`, drops `openings`/`latest` observations at or above the block, marks their reconciliations `Unverifiable("balance observation in reorged range")`, records `GapKind::ReorgDetected{from_block}`, and recomputes touched holdings.
+* Re-observation: `apply_execution` detects a block or finality change on a known execution, moves its movements to the new block, recomputes `pre_baseline`, and recomputes the reconciliations of every holding the execution touches.
+* Discovery lag: EVM activity pages stop at `head − finality_confirmations` (`discovery.rs::page_bounds`) so a reorg cannot insert a transaction into an already-scanned block.
 
 ## 7. Internal ledger (Relay obligations, kept apart from holdings)
 
@@ -168,6 +224,15 @@ flowchart TD
     PAY -- no --> PEND[pending claim]
     MAP -. amounts via AssetRegistry .-> GAPS[unsupported asset or oversize value → gap, never zero]
 ```
+
+
+### Details
+
+* SQL: `BALANCE_EVENTS_AFTER` (`id > $1`, `wallet = ANY($2::bytea[])`, ascending by id), `BALANCES_FOR`, `APP_FEE_CLAIMS_FOR` (`wallet = ANY($1::text[])`, lowercased EVM text at the source).
+* Mapping (`crates/relay/src/tracker/ledger.rs`): `map_balance_event` takes the request id from the column, else from `context_data->>'requestId'` (`RequestIdSource`), and classifies `context` into `LedgerSemantics` with `Certainty::Inferred` (`set-pending-amount` → Reservation, `unset/reset-pending-amount` → Release, `pay-fees` → FeeCredit, `claim` → Claim, `execute-transaction-request` → SponsorDebit, accounting contexts → Adjustment, else Unknown).
+* `RelayState::derive_reservation` folds debits and releases per `(request_id, holding)`; a lifecycle is `Released` only when every debited holding has a release of at least the same size; arithmetic failures become `GapKind::AccountingError` on the order scope.
+* Claims: `Claim.payout_execution` is set from either direction (claim first or execution first); the payout is fetched with `DiscoverySource::RelayClaim`.
+* Everything here is Relay's *internal* view and never enters physical-holding reconciliation.
 
 ## 8. Activity discovery (order-independent)
 
@@ -191,6 +256,14 @@ flowchart TD
     PAGE --> G[gaps forwarded:<br/>MissingHistory, TraceUnavailable,<br/>ClosedAccountUnrecoverable, ...]
 ```
 
+
+### Details
+
+* `ActivityPoller::tick` (`tracker.rs`) keeps a `WalletCursor { committed, pending }` per wallet: a discovered page becomes `pending`, its txs enter the `FetchQueue`, and `SetCursor` is emitted only when none of the page's txs is still queued; at most `MAX_ACTIVITY_PAGES_PER_TICK = 50` pages per wallet per tick.
+* EVM (`chain/evm.rs::discover_activity`, `discovery.rs`): two `eth_getLogs` queries per chunk (wallet as `topics[1]` and `topics[2]`), adaptive range halving on result-cap errors, `trace_filter` for native activity when the mode allows and the endpoint offers it; `next_cursor` = last scanned block.
+* Solana (`chain/solana/activity.rs`): backward `getSignaturesForAddress` walks over the owner and every known token account, an opaque JSON cursor with per-account `until`/`before` bounds and a slot floor, truncation detected with a one-signature probe.
+* Gap kinds emitted here: `MissingHistory{from,to}`, `TraceUnavailable`, `ClosedAccountUnrecoverable`, `RpcError`, and `Other` for `scan_token_accounts = false`.
+
 ## 9. Persistence path
 
 ```mermaid
@@ -212,3 +285,10 @@ sequenceDiagram
     P->>D: upsert_relay_events (one transaction per batch)
     Note over D: replaying a batch is a no-op<br/>keys: chain+tx, chain+tx+position+wallet, holding+block, ...
 ```
+
+### Details
+
+* Batching: the crank calls `handle_actions` per batch of actions; `RelayState::apply` runs under the state write lock and does no I/O.
+* DuckDB (`crates/db/src/duckdb/relay.rs`): one table per `RelayEvent` variant, typed key columns plus `payload_json` (the exact serde form of the event), amounts as `VARCHAR`, `INSERT … ON CONFLICT DO UPDATE` per row inside one transaction per batch; duplicate keys within a batch keep the last occurrence.
+* ClickHouse (`crates/db/clickhouse_migrations/0033_relay_event.sql`, inserter in `crates/db/src/clickhouse.rs`): append-only, `amount String`, `payload_json String`; goes through the existing offload sink so no part is created per crank.
+* Ordering: a single persist task drains the channel FIFO, so a checkpoint and the reconciliation it produced land in the same order they were applied.
