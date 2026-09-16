@@ -3,6 +3,7 @@ mod evm_readers;
 mod market_metadata;
 mod market_selection;
 mod multicalls;
+mod relay;
 mod strategies;
 mod trades;
 mod transformers;
@@ -12,13 +13,15 @@ use anyhow::{anyhow, Result};
 use duckdb::Connection;
 use rengine_interfaces::db::{
     EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository, MarketSelectionRepository,
-    MultiCallRepository, StrategyRepository, TradesRepository, TransformerRepository,
+    MultiCallRepository, RelayRepository, StrategyRepository, TradesRepository,
+    TransformerRepository,
 };
 use rengine_types::{
     db::{
         EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
         MultiCallDb, StrategyDb, TradeDb, TransformerDb,
     },
+    relay::RelayEvent,
     Account, Instrument, MultiCallId, Symbol, Venue,
 };
 use rust_decimal::Decimal;
@@ -179,6 +182,10 @@ async fn run_duckdb_actor(
         "#,
         [],
     )?;
+
+    // Relay tracking recovery store: one table per `RelayEvent` variant,
+    // amounts as exact decimal text. See `relay.rs`.
+    relay::create_tables(&conn)?;
 
     let handle = tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
@@ -412,6 +419,20 @@ impl EvmReaderRepository for DuckDb {
 
     async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>> {
         self.call(|conn| evm_readers::list(conn)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RelayRepository for DuckDb {
+    async fn upsert_relay_events(&self, events: Vec<RelayEvent>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.call(move |conn| relay::upsert(conn, events)).await
+    }
+
+    async fn load_relay_events(&self) -> Result<Vec<RelayEvent>> {
+        self.call(|conn| relay::load(conn)).await
     }
 }
 

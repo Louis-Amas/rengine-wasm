@@ -1,0 +1,47 @@
+{
+  "inTxs": [
+    {
+      "type": "onchain",
+      "chainId": 8453,
+      "hash": "0x8f3c0d1a0c5b2fbb8a4d3f2e1c0b9a8f7e6d5c4b3a2918070605040302010f0e",
+      "status": "success",
+      "timestamp": 1756720740,
+      "fee": "21000000000000",
+      "feeUsd": "0.0912"
+    }
+  ],
+  "outTxs": [
+    {
+      "type": "onchain",
+      "chainId": 792703809,
+      "hash": "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW",
+      "status": "success",
+      "timestamp": 1756720760,
+      "fee": "5000",
+      "feeUsd": "0.0011"
+    }
+  ],
+  "paidAppFees": [
+    {
+      "recipient": "0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2",
+      "amount": "25000",
+      "amountUsd": "0.025",
+      "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "bps": 25,
+      "isRevenueShare": false
+    }
+  ],
+  "subsidizedFee": {
+    "origin": {
+      "amount": "12000000000000",
+      "address": "0x0000000000000000000000000000000000000000",
+      "chainId": 8453
+    },
+    "sponsor": {
+      "amount": "12000000000000",
+      "address": "0x0000000000000000000000000000000000000000",
+      "chainId": 8453
+    },
+    "amountUsd": "0.05"
+  }
+}

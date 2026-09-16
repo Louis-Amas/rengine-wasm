@@ -142,6 +142,8 @@ wasm-runtime = { path = "crates/wasm-runtime" }
 prediction-markets = { path = "crates/prediction-markets" }
 polymarket = { path = "crates/polymarket" }
 safe-wallet = { path = "crates/safe_wallet" }
+relay = { path = "crates/relay" }
+solana = { path = "crates/solana" }
 
 alloy = { version = "1.0.9", features = ["eip712"], default-features = false }
 arc-swap = "1.7"
@@ -210,3 +212,6 @@ rmcp = { version = "1", features = [
   "macros",
 ] }
 tokio-util = "0.7"
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+postgres-native-tls = "0.5"
+native-tls = "0.2"

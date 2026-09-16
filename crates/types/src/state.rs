@@ -6,6 +6,7 @@ use crate::{
     keys::{ExecutionLabel, IndicatorKey, StorageKey},
     order::{OpenOrder, OrderInfo},
     position::PerpPosition,
+    relay::{RelayAction, RelayState},
     trade::Trade,
     PublicTrades,
 };
@@ -37,6 +38,11 @@ pub struct State {
     /// `pending_transactions.contains_key(&label)` as a guard against
     /// double-firing.
     pub pending_transactions: HashMap<ExecutionLabel, u32>,
+    /// Relay tracking working state: checkpointed balances, executions and
+    /// movements, order links, internal fee ledger, coverage and
+    /// reconciliation. Fed by `Action::Relay`; see
+    /// [`crate::relay::state`] for the ownership and dedup rules.
+    pub relay: RelayState,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
@@ -62,6 +68,9 @@ pub enum Action {
     /// matching entry in `State.pending_transactions`. Carries the chain id
     /// and last observed block number for telemetry.
     EndExecution(ExecutionLabel, u64, u64),
+    /// Relay tracking update from the Relay SQL / EVM / Solana readers.
+    /// Applied by `State.relay` which returns the events to persist.
+    Relay(RelayAction),
 }
 
 #[derive(
@@ -122,7 +131,8 @@ impl From<&Action> for StateUpdateKey {
             Action::SetStorage(key, _) => Self::SetStorage(key.clone()),
             Action::RecordTrades(_)
             | Action::HandleExecutionResult(_)
-            | Action::EndExecution(..) => Self::None,
+            | Action::EndExecution(..)
+            | Action::Relay(_) => Self::None,
         }
     }
 }

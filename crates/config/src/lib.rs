@@ -22,6 +22,9 @@ use std::{
 };
 use tracing::{info, warn};
 
+pub mod relay;
+pub use relay::{RelayChainConfig, RelayConfig, TraceMode};
+
 /// Reader config for an in-process `mock-exchange`.
 ///
 /// The adapter builds a single `MockExchangeAdapter` that owns the WS pump
@@ -278,6 +281,13 @@ pub struct EvmReaderConfig {
     /// multicall. Defaults to 1 (every block).
     #[serde(default = "default_every_x_block")]
     pub generic_allowance_every_x_block: u64,
+    /// Execute the per-block `aggregate3` read against the trigger block
+    /// (`eth_call` with an explicit block number) instead of `latest`, so
+    /// native multicall readers receive results tied to an exact block.
+    /// Required for Relay balance checkpoints. Off by default: some
+    /// load-balanced RPCs reject calls pinned to a head they have not seen.
+    #[serde(default)]
+    pub pin_multicall_to_trigger_block: bool,
 }
 
 const fn default_every_x_block() -> u64 {
@@ -317,6 +327,10 @@ pub struct Config {
     pub mcp_port: Option<u16>,
     /// URL of the wasm-builder service (e.g. `http://localhost:3001`). If not set, build/check tools are disabled.
     pub wasm_builder_url: Option<String>,
+    /// Relay tracking (`[relay]`). Absent means the Relay readers are not
+    /// started; every other subsystem is unaffected.
+    #[serde(default)]
+    pub relay: Option<RelayConfig>,
 }
 
 const fn default_http_api_port() -> u16 {
@@ -1072,6 +1086,7 @@ marketType = "perp"
             monitored_spenders: vec![],
             generic_balance_every_x_block: default_every_x_block(),
             generic_allowance_every_x_block: default_every_x_block(),
+            pin_multicall_to_trigger_block: false,
         }
     }
 

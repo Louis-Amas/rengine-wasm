@@ -1,0 +1,218 @@
+//! Validation of `[relay]` config into typed identities.
+
+use anyhow::{anyhow, bail, Context, Result};
+use rengine_config::{RelayChainConfig, RelayConfig, TraceMode};
+use rengine_types::relay::{Address, AssetId, ChainId, VmKind, WalletAddress};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+#[derive(Clone, Debug)]
+pub struct ResolvedChain {
+    /// rengine venue name (`[evm_readers.<venue>]` for EVM).
+    pub venue: String,
+    pub chain_id: ChainId,
+    pub vm: VmKind,
+    pub rpc_url: Option<String>,
+    pub native_symbol: Option<String>,
+    pub native_decimals: Option<u8>,
+    pub wallets: BTreeSet<WalletAddress>,
+    pub tokens: BTreeSet<AssetId>,
+    pub every_x_block: u64,
+    pub trace_mode: TraceMode,
+    pub finality_confirmations: u64,
+    pub commitment: String,
+    pub scan_token_accounts: bool,
+}
+
+impl ResolvedChain {
+    /// Native asset plus configured tokens.
+    pub fn checkpoint_assets(&self) -> BTreeSet<AssetId> {
+        let mut assets = self.tokens.clone();
+        assets.insert(AssetId::native(self.chain_id));
+        assets
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedRelayConfig {
+    pub database_url: String,
+    pub load_swap_currencies: bool,
+    pub internal_accounts: BTreeSet<Address>,
+    pub order_poll_interval: Duration,
+    pub order_lookback: Duration,
+    pub fee_poll_interval: Duration,
+    pub balance_poll_interval: Duration,
+    pub activity_poll_interval: Duration,
+    pub recovery_overlap: Duration,
+    pub sql_page_size: i64,
+    pub chains: BTreeMap<ChainId, ResolvedChain>,
+}
+
+impl ResolvedRelayConfig {
+    pub fn resolve(config: &RelayConfig) -> Result<Self> {
+        if config.database_url.trim().is_empty() {
+            bail!("[relay].database_url is empty");
+        }
+        if config.sql_page_size <= 0 {
+            bail!("[relay].sql_page_size must be positive");
+        }
+        let internal_accounts = config
+            .internal_accounts
+            .iter()
+            .map(|text| {
+                Address::infer(text)
+                    .with_context(|| format!("[relay].internal_accounts entry `{text}`"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+
+        let mut chains = BTreeMap::new();
+        for (venue, chain) in &config.chains {
+            let resolved =
+                resolve_chain(venue, chain).with_context(|| format!("[relay.chains.{venue}]"))?;
+            if chains.insert(resolved.chain_id, resolved).is_some() {
+                bail!("[relay.chains] chain id {} declared twice", chain.chain_id);
+            }
+        }
+
+        Ok(Self {
+            database_url: config.database_url.clone(),
+            load_swap_currencies: config.load_swap_currencies,
+            internal_accounts,
+            order_poll_interval: config.order_poll_interval,
+            order_lookback: config.order_lookback,
+            fee_poll_interval: config.fee_poll_interval,
+            balance_poll_interval: config.balance_poll_interval,
+            activity_poll_interval: config.activity_poll_interval,
+            recovery_overlap: config.recovery_overlap,
+            sql_page_size: config.sql_page_size,
+            chains,
+        })
+    }
+
+    pub fn chain_vms(&self) -> BTreeMap<ChainId, VmKind> {
+        self.chains.iter().map(|(id, c)| (*id, c.vm)).collect()
+    }
+
+    pub fn chain_ids(&self) -> Vec<i64> {
+        self.chains
+            .keys()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .collect()
+    }
+}
+
+fn resolve_chain(venue: &str, chain: &RelayChainConfig) -> Result<ResolvedChain> {
+    if chain.vm == VmKind::Svm && chain.rpc_url.as_deref().is_none_or(str::is_empty) {
+        bail!("svm chains need `rpc_url`");
+    }
+    if chain.every_x_block == 0 {
+        bail!("`every_x_block` must be at least 1");
+    }
+    let wallets = chain
+        .wallets
+        .iter()
+        .map(|text| Address::parse(chain.vm, text).map_err(|e| anyhow!("wallet `{text}`: {e}")))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let tokens = chain
+        .tokens
+        .iter()
+        .map(|text| {
+            Address::parse(chain.vm, text)
+                .map(|address| AssetId::token(chain.chain_id, address))
+                .map_err(|e| anyhow!("token `{text}`: {e}"))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if tokens
+        .iter()
+        .any(|t| t.asset.token().is_some_and(Address::is_zero))
+    {
+        bail!("use the native asset implicitly; do not list the zero address as a token");
+    }
+    Ok(ResolvedChain {
+        venue: venue.to_string(),
+        chain_id: chain.chain_id,
+        vm: chain.vm,
+        rpc_url: chain.rpc_url.clone(),
+        native_symbol: chain.native_symbol.clone(),
+        native_decimals: chain.native_decimals,
+        wallets,
+        tokens,
+        every_x_block: chain.every_x_block,
+        trace_mode: chain.trace_internal_transfers,
+        finality_confirmations: chain.finality_confirmations,
+        commitment: chain.commitment.clone(),
+        scan_token_accounts: chain.scan_token_accounts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> RelayConfig {
+        toml::from_str(
+            r#"
+database_url = "postgres://ro@localhost/relay"
+internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+
+[chains.arbitrum]
+chain_id = 42161
+vm = "evm"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+tokens = ["0xaf88d065e77c8cC2239327C5EDb3A432268e5831"]
+
+[chains.solana]
+chain_id = 792703809
+vm = "svm"
+rpc_url = "https://rpc"
+wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
+tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolves_addresses_per_vm() {
+        let resolved = ResolvedRelayConfig::resolve(&base()).unwrap();
+        let arb = &resolved.chains[&42161];
+        assert_eq!(arb.venue, "arbitrum");
+        assert_eq!(
+            arb.wallets.iter().next().unwrap().as_str(),
+            "0x95dd8db1c0c066eba8c37cd1c6b4c895500b20f2"
+        );
+        assert_eq!(arb.checkpoint_assets().len(), 2);
+        let sol = &resolved.chains[&792703809];
+        assert_eq!(
+            sol.tokens.iter().next().unwrap().to_string(),
+            "792703809:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        );
+        assert_eq!(resolved.chain_ids().len(), 2);
+        assert_eq!(resolved.internal_accounts.len(), 1);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let mut cfg = base();
+        cfg.chains.get_mut("solana").unwrap().rpc_url = None;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+
+        let mut cfg = base();
+        cfg.chains.get_mut("arbitrum").unwrap().wallets = vec!["0x1234".into()];
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+
+        let mut cfg = base();
+        cfg.chains.get_mut("arbitrum").unwrap().tokens =
+            vec!["0x0000000000000000000000000000000000000000".into()];
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+
+        let mut cfg = base();
+        cfg.chains.get_mut("arbitrum").unwrap().chain_id = 792703809;
+        assert!(
+            ResolvedRelayConfig::resolve(&cfg).is_err(),
+            "duplicate chain id"
+        );
+    }
+}

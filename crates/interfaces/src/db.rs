@@ -4,6 +4,7 @@ use rengine_types::{
         EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
         MultiCallDb, Record, StrategyDb, TradeDb, TransformerDb,
     },
+    relay::RelayEvent,
     Account, Decimal, Instrument, MultiCallId, Symbol, Venue,
 };
 
@@ -126,4 +127,21 @@ pub trait MarketSelectionRepository: Send + Sync {
     async fn set_markets(&self, venue: Venue, markets: Vec<MarketSelectionDb>) -> Result<()>;
     async fn list_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>>;
     async fn list_all_markets(&self) -> Result<Vec<MarketSelectionDb>>;
+}
+
+/// Recovery store for Relay tracking (`DuckDB`). Every [`RelayEvent`] variant
+/// maps to one table with the upsert key documented on its payload type
+/// (execution: chain+tx; movement: chain+tx+position; checkpoint:
+/// holding+block; order: request id; internal event: `balance_events.id`;
+/// claim: claim id; coverage: scope+kind; reconciliation/baseline: holding;
+/// cursor: name). Replaying the same event is a no-op.
+#[async_trait::async_trait]
+#[mockall::automock]
+pub trait RelayRepository: Send + Sync {
+    async fn upsert_relay_events(&self, events: Vec<RelayEvent>) -> Result<()>;
+    /// Every persisted event, ordered so `RelayState::restore_event` can
+    /// rebuild the working state (assets, wallets, checkpoints, executions,
+    /// movements, orders, internal ledger, claims, coverage,
+    /// reconciliations, cursors).
+    async fn load_relay_events(&self) -> Result<Vec<RelayEvent>>;
 }

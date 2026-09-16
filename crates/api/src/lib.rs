@@ -27,6 +27,7 @@ use tracing::info;
 
 mod components;
 pub mod events;
+mod relay;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -1367,6 +1368,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/components/check", post(components::proxy_check))
         .route("/components/test", post(components::test_component))
         .route("/events/stream", get(events::stream))
+        // Read-only Relay tracking views (`docs/relay-tracking.md`).
+        .merge(relay::routes())
         .layer(CorsLayer::permissive())
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(state)

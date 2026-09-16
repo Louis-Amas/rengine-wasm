@@ -144,6 +144,9 @@ pub struct EvmReader {
     pub monitored_spenders: Vec<Address>,
     pub generic_balance_every_x_block: u64,
     pub generic_allowance_every_x_block: u64,
+    /// Pin the per-block `aggregate3` call to the trigger block so native
+    /// readers get results with an exact block reference.
+    pub pin_multicall_to_trigger_block: bool,
 }
 
 pub struct EvmReaderHandler {
@@ -241,6 +244,7 @@ impl EvmReaderHandler {
             monitored_spenders: config.monitored_spenders,
             generic_balance_every_x_block: config.generic_balance_every_x_block,
             generic_allowance_every_x_block: config.generic_allowance_every_x_block,
+            pin_multicall_to_trigger_block: config.pin_multicall_to_trigger_block,
         };
 
         let reader_clone = reader.clone();
@@ -679,14 +683,49 @@ impl EvmReader {
         (aggregate3Call { calls }, plan)
     }
 
-    async fn do_call(&self, call: aggregate3Call) -> Result<Vec<MultiCallResult>> {
+    /// Issue the aggregate call. When `pin_multicall_to_trigger_block` is
+    /// set the `eth_call` is executed against `trigger_block`; if the node
+    /// rejects that (e.g. a load-balanced RPC that has not seen the head
+    /// yet) we fall back to `latest` and report `pinned = false` so readers
+    /// that need an exact observation boundary can flag the result.
+    ///
+    /// Returns the results and whether they are pinned to `trigger_block`.
+    async fn do_call(
+        &self,
+        call: aggregate3Call,
+        trigger_block: u64,
+    ) -> Result<(Vec<MultiCallResult>, bool)> {
         let bytes = Bytes::from(call.abi_encode());
         let tx_request = TransactionRequest::default()
             .to(self.multicall_address)
             .input(bytes.into());
 
+        if self.pin_multicall_to_trigger_block {
+            match self
+                .provider
+                .call(tx_request.clone())
+                .block(BlockId::number(trigger_block))
+                .await
+            {
+                Ok(res) => {
+                    let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
+                    return Ok((decoded, true));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        venue = %self.venue,
+                        chain_id = self.chain_id,
+                        trigger_block,
+                        ?err,
+                        "pinned multicall failed; retrying unpinned"
+                    );
+                }
+            }
+        }
+
         let res = self.provider.call(tx_request).await?;
-        <Array<MultiCallResult> as SolType>::abi_decode(&res).map_err(Into::into)
+        let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
+        Ok((decoded, false))
     }
 
     // Map results back to each reader using the plan, routing to either the
@@ -695,6 +734,8 @@ impl EvmReader {
         &self,
         results: Vec<MultiCallResult>,
         plan: &DispatchPlan,
+        trigger_block: u64,
+        pinned: bool,
     ) -> Result<()> {
         let expected: usize = plan.iter().map(|e| e.len).sum();
         if expected != results.len() {
@@ -728,7 +769,7 @@ impl EvmReader {
                 }
                 PlanTarget::Native(id) => {
                     if let Some(wrapper) = native_readers.get(id) {
-                        match wrapper.reader.handle(slice) {
+                        match wrapper.reader.handle_at_block(trigger_block, pinned, slice) {
                             Ok(actions) => changes.extend(actions),
                             Err(err) => {
                                 tracing::error!(venue = %self.venue, chain_id = self.chain_id, reader_id = ?id, ?err, "native multicall reader failed");
@@ -775,10 +816,13 @@ impl EvmReader {
                     return true;
                 }
 
-                match self.do_call(call).await {
-                    Ok(results) => {
+                match self.do_call(call, latest_block_number).await {
+                    Ok((results, pinned)) => {
                         increment_counter(format!("{}|evm", self.venue));
-                        if let Err(err) = self.dispatch_results(results, &plan).await {
+                        if let Err(err) = self
+                            .dispatch_results(results, &plan, latest_block_number, pinned)
+                            .await
+                        {
                             tracing::error!(venue = %self.venue, chain_id = self.chain_id, ?err, "error dispatching multicall results");
                         }
                     }
@@ -1026,6 +1070,7 @@ mod tests {
             monitored_spenders: vec![],
             generic_balance_every_x_block: 1,
             generic_allowance_every_x_block: 1,
+            pin_multicall_to_trigger_block: false,
         };
 
         // State for WASM runtime (assumes Default)

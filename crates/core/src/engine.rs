@@ -27,32 +27,42 @@ use hyperliquid::{
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
 use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
+use relay::{
+    chain::{
+        evm::{EvmRelayReader, RelayBalanceMulticall},
+        solana::SolanaRelayReader,
+        RelayChainReader, TrackedSet,
+    },
+    load_registry, restore_from_repository, PostgresRelaySource, RelaySource, RelayTracker,
+    RelayTrackerDeps, ResolvedRelayConfig,
+};
 use rengine_config::{
     Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
-    ReaderExchangeConfig, ReaderKind,
+    ReaderExchangeConfig, ReaderKind, RelayConfig,
 };
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
     AnalyticRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
-    MarketSelectionRepository, MultiCallRepository, TradesRepository,
+    MarketSelectionRepository, MultiCallRepository, RelayRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
         BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
-        MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
-        TransformerLogsDb,
+        MarketSelectionDb, PositionDb, PublicTradeDb, Record, RelayEventDb, StorageDb,
+        StrategyLogsDb, TopBookDb, TransformerLogsDb,
     },
+    relay::{ChainId, CoverageGap, CoverageScope, GapKind, RelayAction, RelayEvent, VmKind},
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
     MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults,
-    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue,
-    VenueBookKey,
+    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, Timestamp, TopBookUpdate,
+    Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     iter, mem,
     sync::Arc,
     time::{Duration, Instant},
@@ -279,10 +289,14 @@ impl EvmReaders {
         self.0.write().await.remove(venue)
     }
 }
+/// `(records, updated keys, aggregated public trades, relay recovery events)`.
+/// The Relay events come from `State.relay.apply` and are forwarded in order
+/// to the `DuckDB` persist task (`relay_persist_tx`).
 type ActionResult = (
     Vec<Record>,
     HashSet<StateUpdateKey>,
     HashMap<VenueBookKey, Vec<PublicTrade>>,
+    Vec<RelayEvent>,
 );
 
 use crate::events::{LiveEvent, LiveEventTx};
@@ -343,10 +357,24 @@ pub struct Engine {
     // why: one shared ws connection per trading address; multiple HyperLiquidPrivate
     // instances on the same wallet (spot + perp) reuse it instead of double-connecting.
     hyperliquid_ws_hub: HyperliquidWsHub,
+    /// FIFO hand-off of Relay recovery events to the single `DuckDB` persist
+    /// task, so upserts keep action order without blocking the crank.
+    /// `None` when `[relay]` is not configured.
+    relay_persist_tx: Option<UnboundedSender<Vec<RelayEvent>>>,
+    /// The persist task itself. It exits once `relay_persist_tx` is dropped
+    /// and the channel is drained; `stop()` awaits it (bounded) *before*
+    /// closing the database so queued recovery batches are not discarded.
+    relay_persist_task: Option<JoinHandle<()>>,
+    /// Relay tracker tasks (`[relay]`); aborted in `stop()`. `None` when
+    /// Relay tracking is not configured or its setup failed.
+    relay_tracker: Option<RelayTracker>,
 }
 
 impl Engine {
     const BUFFER_SIZE: usize = 2048;
+    /// How long `stop()` waits for the Relay persist task to flush the
+    /// recovery batches already queued before the database is closed.
+    const RELAY_PERSIST_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     #[cfg(test)]
     pub async fn new_test() -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let config = Config::default();
@@ -477,7 +505,8 @@ impl Engine {
     /// `monitored_spenders` to avoid issuing empty multicalls.
     async fn register_generic_evm_multicalls(&self) {
         for (venue, handler) in self.evm_readers.snapshot().await {
-            self.register_generic_evm_multicall_for(&venue, &handler).await;
+            self.register_generic_evm_multicall_for(&venue, &handler)
+                .await;
         }
     }
 
@@ -1178,7 +1207,11 @@ impl Engine {
         .with_context(|| format!("building evm reader for {venue}"))?;
         let handler = Arc::new(handler);
 
-        if let Some(old) = self.evm_readers.insert(venue.clone(), handler.clone()).await {
+        if let Some(old) = self
+            .evm_readers
+            .insert(venue.clone(), handler.clone())
+            .await
+        {
             old.abort();
         }
 
@@ -1265,6 +1298,9 @@ impl Engine {
 
         let db_config = mem::take(&mut config.db);
         let db = Db::new(db_config).await?;
+        // Taken before the other `config` fields are moved below; wired after
+        // the EVM readers/executors exist (`setup_relay`).
+        let relay_config = config.relay.take();
 
         // Hydrate dynamic market selection from DuckDB before we spawn the
         // public readers. Persisted selection takes precedence over whatever
@@ -1405,7 +1441,10 @@ impl Engine {
                     }
                 }
             }
-            Err(err) => warn!(?err, "failed to load persisted evm readers — using TOML only"),
+            Err(err) => warn!(
+                ?err,
+                "failed to load persisted evm readers — using TOML only"
+            ),
         }
         // Re-merge curated default tokens so overlaid chains get them too
         // (idempotent: dedup is by token address).
@@ -1460,10 +1499,16 @@ impl Engine {
             venue_cmd_rx,
             events_tx,
             hyperliquid_ws_hub: HyperliquidWsHub::new(),
+            relay_persist_tx: None,
+            relay_persist_task: None,
+            relay_tracker: None,
         };
 
         engine.setup_evm_executors(config.evm_executors).await?;
         engine.register_generic_evm_multicalls().await;
+        if let Some(relay_config) = relay_config {
+            engine.setup_relay(relay_config).await;
+        }
         engine
             .setup_exchanges(config.exchanges, config.readers)
             .await?;
@@ -1489,6 +1534,26 @@ impl Engine {
     }
 
     pub async fn stop(&mut self) {
+        // Relay: stop producing first, then let the persist task drain what
+        // the crank already handed it, and only then close the database.
+        if let Some(tracker) = self.relay_tracker.take() {
+            tracker.abort();
+        }
+        drop(self.relay_persist_tx.take());
+        if let Some(task) = self.relay_persist_task.take() {
+            let abort = task.abort_handle();
+            match time::timeout(Self::RELAY_PERSIST_DRAIN_TIMEOUT, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => error!(?err, "relay persist task failed while draining"),
+                Err(_) => {
+                    abort.abort();
+                    error!(
+                        timeout = ?Self::RELAY_PERSIST_DRAIN_TIMEOUT,
+                        "relay persist task did not drain in time; remaining recovery batches dropped"
+                    );
+                }
+            }
+        }
         self.db.stop().await;
         self.reader_exchanges.stop();
 
@@ -1500,6 +1565,219 @@ impl Engine {
                 handle.abort();
             }
         }
+    }
+
+    /// Wire Relay tracking (`[relay]`): restore the recovery store into
+    /// `state.relay`, start the single `DuckDB` persist task, connect the
+    /// Relay SQL source, build the asset registry and one chain reader per
+    /// configured chain (EVM chains reuse the venue's RPC provider and get
+    /// the pinned `relay_balance` multicall), then start the tracker tasks.
+    /// Every failure logs and leaves the engine running without Relay
+    /// tracking; what could not be set up is recorded as a coverage gap.
+    async fn setup_relay(&mut self, config: RelayConfig) {
+        let resolved = match ResolvedRelayConfig::resolve(&config) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                error!(
+                    ?err,
+                    "invalid [relay] configuration; relay tracking disabled"
+                );
+                return;
+            }
+        };
+
+        match restore_from_repository(self.db.duckdb.as_ref(), &self.state).await {
+            Ok(report) => info!(
+                events = report.events,
+                executions = report.executions,
+                movements = report.movements,
+                orders = report.orders,
+                cursors = report.cursors,
+                "restored relay state from duckdb"
+            ),
+            Err(err) => warn!(
+                ?err,
+                "couldn't restore relay state from duckdb; relay pollers start from their lookback"
+            ),
+        }
+
+        // One FIFO persist task: DuckDB upserts keep action order and the
+        // crank never waits on the database. It ends when every sender is
+        // gone and the channel is empty (`stop()` relies on that to drain).
+        let (persist_tx, mut persist_rx) = unbounded_channel::<Vec<RelayEvent>>();
+        let duckdb = self.db.duckdb.clone();
+        self.relay_persist_task = Some(tokio::spawn(async move {
+            while let Some(events) = persist_rx.recv().await {
+                if let Err(err) = duckdb.upsert_relay_events(events).await {
+                    error!(?err, "couldn't persist relay events to duckdb");
+                }
+            }
+        }));
+        self.relay_persist_tx = Some(persist_tx);
+
+        let source: Arc<dyn RelaySource> =
+            match PostgresRelaySource::connect(&resolved.database_url).await {
+                Ok(source) => Arc::new(source),
+                Err(err) => {
+                    error!(
+                        ?err,
+                        "couldn't connect to the Relay database; relay tracking disabled"
+                    );
+                    self.relay_gap(
+                        CoverageScope::Source("relay_sql".into()),
+                        GapKind::RpcError,
+                        format!("relay database connect failed: {err:#}; relay tracking disabled"),
+                    );
+                    return;
+                }
+            };
+        let registry = match load_registry(source.as_ref(), &resolved).await {
+            Ok(registry) => Arc::new(registry),
+            Err(err) => {
+                error!(
+                    ?err,
+                    "couldn't load the Relay asset registry; relay tracking disabled"
+                );
+                self.relay_gap(
+                    CoverageScope::Source("relay_sql".into()),
+                    GapKind::RpcError,
+                    format!("asset registry load failed: {err:#}; relay tracking disabled"),
+                );
+                return;
+            }
+        };
+        info!(
+            assets = registry.supported_len(),
+            conflicts = registry.conflicts().count(),
+            out_of_range = registry.out_of_range().count(),
+            "relay asset registry loaded"
+        );
+
+        let mut chains: BTreeMap<ChainId, Arc<dyn RelayChainReader>> = BTreeMap::new();
+        for (chain_id, chain) in &resolved.chains {
+            let chain_id = *chain_id;
+            match chain.vm {
+                VmKind::Evm => {
+                    let venue: Venue = chain.venue.as_str().into();
+                    let scope = CoverageScope::Source(format!("evm:{venue}").into());
+                    let Some(handler) = self.evm_readers.get(&venue).await else {
+                        error!(
+                            %venue,
+                            chain_id,
+                            "[relay.chains] venue has no [evm_readers] entry; chain skipped"
+                        );
+                        self.relay_gap(
+                            scope,
+                            GapKind::Other,
+                            "no [evm_readers.<venue>] reader for this chain; executions and balances cannot be verified".to_string(),
+                        );
+                        continue;
+                    };
+                    if handler.reader.chain_id != chain_id {
+                        error!(
+                            %venue,
+                            reader_chain_id = handler.reader.chain_id,
+                            relay_chain_id = chain_id,
+                            "evm reader and [relay.chains] disagree on the chain id; chain skipped"
+                        );
+                        self.relay_gap(
+                            scope,
+                            GapKind::Other,
+                            format!(
+                                "evm reader chain id {} differs from [relay.chains] chain id {chain_id}; chain skipped",
+                                handler.reader.chain_id
+                            ),
+                        );
+                        continue;
+                    }
+                    if !handler.reader.pin_multicall_to_trigger_block {
+                        warn!(%venue, "pin_multicall_to_trigger_block = false: relay balance checkpoints will be unpinned");
+                        self.relay_gap(
+                            scope,
+                            GapKind::Unpinned,
+                            "pin_multicall_to_trigger_block = false: balance checkpoints are not pinned to their trigger block, reconciliations stay unverifiable".to_string(),
+                        );
+                    }
+                    let tracked = TrackedSet {
+                        chain_id,
+                        vm: VmKind::Evm,
+                        wallets: chain.wallets.clone(),
+                        assets: chain.checkpoint_assets(),
+                        registry: registry.clone(),
+                    };
+                    handler
+                        .add_native_multicall_reader(
+                            "relay_balance",
+                            Box::new(RelayBalanceMulticall::new(
+                                handler.reader.multicall_address,
+                                tracked,
+                                chain.every_x_block,
+                            )),
+                        )
+                        .await;
+                    chains.insert(
+                        chain_id,
+                        Arc::new(EvmRelayReader::new(
+                            handler.reader.provider.clone(),
+                            chain.clone(),
+                            registry.clone(),
+                        )),
+                    );
+                    info!(%venue, chain_id, "relay evm reader attached");
+                }
+                VmKind::Svm => {
+                    let scope = CoverageScope::Source(format!("solana:{}", chain.venue).into());
+                    let Some(rpc_url) = chain.rpc_url.as_deref() else {
+                        error!(venue = %chain.venue, chain_id, "svm chain without rpc_url; chain skipped");
+                        self.relay_gap(
+                            scope,
+                            GapKind::Other,
+                            "svm chain without rpc_url".to_string(),
+                        );
+                        continue;
+                    };
+                    match SolanaRelayReader::new(rpc_url, chain.clone(), registry.clone()) {
+                        Ok(reader) => {
+                            chains.insert(chain_id, Arc::new(reader));
+                            info!(venue = %chain.venue, chain_id, "relay solana reader attached");
+                        }
+                        Err(err) => {
+                            error!(venue = %chain.venue, chain_id, ?err, "couldn't build the relay solana reader; chain skipped");
+                            self.relay_gap(
+                                scope,
+                                GapKind::RpcError,
+                                format!("solana reader setup failed: {err:#}; chain skipped"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let tracker = RelayTracker::start(RelayTrackerDeps {
+            config: resolved,
+            source,
+            registry,
+            chains,
+            changes_tx: self.changes_tx.clone(),
+            state: self.state.clone(),
+        });
+        info!(tasks = tracker.task_count(), "relay tracking started");
+        self.relay_tracker = Some(tracker);
+    }
+
+    /// Record a coverage gap from the wiring layer through the same
+    /// `Action::Relay` path every reader uses.
+    fn relay_gap(&self, scope: CoverageScope, kind: GapKind, detail: String) {
+        send_changes(
+            &self.changes_tx,
+            vec![Action::Relay(RelayAction::CoverageGap(CoverageGap::new(
+                scope,
+                kind,
+                detail,
+                Timestamp::now(),
+            )))],
+        );
     }
 
     fn handle_set_balance(
@@ -1771,6 +2049,7 @@ impl Engine {
         let mut state = self.state.write();
         let mut records = Vec::new();
         let mut aggregated_trades: HashMap<VenueBookKey, Vec<PublicTrade>> = HashMap::new();
+        let mut relay_events: Vec<RelayEvent> = Vec::new();
 
         let mut updated_keys: HashSet<StateUpdateKey> = <_>::default();
 
@@ -1959,10 +2238,42 @@ impl Engine {
                         }
                     }
                 }
+                Action::Relay(action) => {
+                    // `RelayState::apply` owns dedup and reconciliation; it
+                    // returns exactly the events that changed something. Each
+                    // one becomes an analytic `relay_event` row and a DuckDB
+                    // recovery upsert (via `relay_persist_tx`).
+                    let events = state.relay.apply(action, now.into());
+                    records.extend(
+                        events
+                            .iter()
+                            .map(|event| Record::RelayEvent(RelayEventDb::from_event(event, now))),
+                    );
+                    relay_events.extend(events);
+                }
             }
         }
 
-        Ok((records, updated_keys, aggregated_trades))
+        Ok((records, updated_keys, aggregated_trades, relay_events))
+    }
+
+    /// Hand Relay recovery events to the persist task. Dropped (with a log)
+    /// when Relay tracking is not configured or the task is gone.
+    fn persist_relay_events(&self, events: Vec<RelayEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        match &self.relay_persist_tx {
+            Some(tx) => {
+                if tx.send(events).is_err() {
+                    error!("relay persist task gone; recovery events dropped");
+                }
+            }
+            None => warn!(
+                count = events.len(),
+                "relay events produced without [relay] persistence configured"
+            ),
+        }
     }
 
     /// Dispatch each request and return immediately. EVM submissions get
@@ -2098,7 +2409,9 @@ impl Engine {
         let instant = Instant::now();
         let actions: Vec<Action> = actions.drain(..size).flatten().collect();
 
-        let (mut records, mut updated_keys, aggregated_trades) = self.handle_actions(actions)?;
+        let (mut records, mut updated_keys, aggregated_trades, relay_events) =
+            self.handle_actions(actions)?;
+        self.persist_relay_events(relay_events);
         record_latency(LatencyId::HandleChanges, instant);
 
         let mut all_requests = vec![];
@@ -2137,7 +2450,9 @@ impl Engine {
         }
 
         if !transformer_actions.is_empty() {
-            let (new_records, new_keys, _) = self.handle_actions(transformer_actions)?;
+            let (new_records, new_keys, _, relay_events) =
+                self.handle_actions(transformer_actions)?;
+            self.persist_relay_events(relay_events);
             records.extend(new_records);
             updated_keys.extend(new_keys);
         }

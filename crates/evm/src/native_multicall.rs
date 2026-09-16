@@ -27,4 +27,21 @@ pub trait NativeMulticallReader: Send + Sync {
 
     /// Translate the matching result slice into `Action`s.
     fn handle(&self, results: &[MulticallResult]) -> Result<Vec<Action>>;
+
+    /// Block-aware variant used by the dispatcher. `block_number` is the
+    /// trigger block the batch was issued for; `pinned` is true only when
+    /// the `eth_call` was actually executed against that block (see
+    /// `EvmReaderConfig::pin_multicall_to_trigger_block`). Readers that
+    /// need an explicit observation boundary (Relay balance checkpoints)
+    /// override this; the default ignores the block and delegates to
+    /// [`Self::handle`].
+    fn handle_at_block(
+        &self,
+        block_number: u64,
+        pinned: bool,
+        results: &[MulticallResult],
+    ) -> Result<Vec<Action>> {
+        let _ = (block_number, pinned);
+        self.handle(results)
+    }
 }

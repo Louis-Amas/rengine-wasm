@@ -117,6 +117,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         monitored_spenders: vec![],
         generic_balance_every_x_block: 1,
         generic_allowance_every_x_block: 1,
+        pin_multicall_to_trigger_block: false,
     };
 
     let state = Arc::new(RwLock::new(State::default()));

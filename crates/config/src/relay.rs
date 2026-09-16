@@ -1,0 +1,203 @@
+//! `[relay]` configuration: Relay `PostgreSQL` access plus the chains, wallets
+//! and assets to track. Addresses are kept as text here and validated per VM
+//! by the `relay` crate at startup (`relay::config::ResolvedRelayConfig`).
+
+use rengine_types::relay::VmKind;
+use rengine_utils::duration_serde;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, time::Duration};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RelayConfig {
+    /// Relay `PostgreSQL` connection string (a read-only role is sufficient).
+    /// `$VAR` is resolved from the environment at config-load time.
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    pub database_url: String,
+    /// Also load `swap_currencies` (in addition to `currencies`) into the
+    /// asset registry. Conflicting decimals across the two make the asset
+    /// unsupported rather than picking one.
+    #[serde(default = "default_true")]
+    pub load_swap_currencies: bool,
+    /// Wallets whose Relay-internal ledger (`balances`, `balance_events`,
+    /// `app_fee_claims`) is tracked: app-fee recipients, sponsors, users
+    /// with off-chain balances. Text per VM convention (EVM hex or base58).
+    #[serde(default)]
+    pub internal_accounts: Vec<String>,
+    /// Poll cadence for `processed_requests` / `processed_request_entries`.
+    #[serde(default = "default_order_poll", with = "duration_serde")]
+    pub order_poll_interval: Duration,
+    /// How far back the order cursor starts on the very first boot.
+    #[serde(default = "default_order_lookback", with = "duration_serde")]
+    pub order_lookback: Duration,
+    /// Poll cadence for `balance_events` / `balances` / `app_fee_claims`.
+    #[serde(default = "default_fee_poll", with = "duration_serde")]
+    pub fee_poll_interval: Duration,
+    /// Poll cadence for Solana balance checkpoints (EVM checkpoints ride the
+    /// multicall block cadence, see `every_x_block`).
+    #[serde(default = "default_balance_poll", with = "duration_serde")]
+    pub balance_poll_interval: Duration,
+    /// Poll cadence for order-independent activity discovery (wallet
+    /// signature history, transfer-log scans).
+    #[serde(default = "default_activity_poll", with = "duration_serde")]
+    pub activity_poll_interval: Duration,
+    /// After a restart, re-read this much history behind every persisted
+    /// cursor. Cursors alone are not proof of completeness; dedup makes the
+    /// overlap harmless.
+    #[serde(default = "default_recovery_overlap", with = "duration_serde")]
+    pub recovery_overlap: Duration,
+    /// Rows per SQL page.
+    #[serde(default = "default_page_size")]
+    pub sql_page_size: i64,
+    /// Chains to track. For EVM the key **must** equal the venue of an
+    /// `[evm_readers.<venue>]` entry — the tracker reuses that reader's RPC
+    /// provider and block feed. For Solana the key is free-form.
+    #[serde(default)]
+    pub chains: HashMap<String, RelayChainConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RelayChainConfig {
+    /// Relay chain id (`currencies.chain_id`). Solana is `792703809`.
+    pub chain_id: u64,
+    pub vm: VmKind,
+    /// JSON-RPC endpoint. Required for `svm`; ignored for `evm` (the venue's
+    /// `[evm_readers.<venue>].http_url` is used).
+    #[serde(
+        default,
+        deserialize_with = "rengine_utils::env_string::option::deserialize"
+    )]
+    pub rpc_url: Option<String>,
+    /// Display symbol for the native asset when Relay metadata lacks a
+    /// native row.
+    #[serde(default)]
+    pub native_symbol: Option<String>,
+    /// Native-asset decimals. Optional: Relay `currencies` normally carries
+    /// a native-sentinel row; when both exist they must agree. If neither is
+    /// available the native asset is reported unsupported — never assumed.
+    #[serde(default)]
+    pub native_decimals: Option<u8>,
+    /// Wallets whose holdings and activity are tracked on this chain.
+    #[serde(default)]
+    pub wallets: Vec<String>,
+    /// Token contracts / mints to checkpoint for every wallet. Movements in
+    /// other tokens are still recorded when observed, but only these get
+    /// balance checkpoints and reconciliation.
+    #[serde(default)]
+    pub tokens: Vec<String>,
+    /// EVM: balance checkpoint every N blocks via the pinned multicall.
+    #[serde(default = "default_every_x_block")]
+    pub every_x_block: u64,
+    /// EVM: how to read internal native transfers.
+    #[serde(default)]
+    pub trace_internal_transfers: TraceMode,
+    /// Blocks (EVM) or slots (Solana) after which an execution is treated
+    /// as final.
+    #[serde(default = "default_finality")]
+    pub finality_confirmations: u64,
+    /// Solana commitment for balance and transaction reads.
+    #[serde(default = "default_commitment")]
+    pub commitment: String,
+    /// Solana: also scan token-account histories (not only the owner's) so
+    /// movements on closed / historical token accounts are recovered.
+    #[serde(default = "default_true")]
+    pub scan_token_accounts: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceMode {
+    /// Try `debug_traceTransaction` (callTracer); record a coverage gap if
+    /// the endpoint refuses.
+    #[default]
+    Auto,
+    /// Never trace; internal native transfers are reported as a gap.
+    Off,
+    DebugTrace,
+    TraceFilter,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_order_poll() -> Duration {
+    Duration::from_secs(30)
+}
+
+const fn default_order_lookback() -> Duration {
+    Duration::from_secs(24 * 60 * 60)
+}
+
+const fn default_fee_poll() -> Duration {
+    Duration::from_secs(60)
+}
+
+const fn default_balance_poll() -> Duration {
+    Duration::from_secs(60)
+}
+
+const fn default_activity_poll() -> Duration {
+    Duration::from_secs(60)
+}
+
+const fn default_recovery_overlap() -> Duration {
+    Duration::from_secs(2 * 60 * 60)
+}
+
+const fn default_page_size() -> i64 {
+    500
+}
+
+const fn default_every_x_block() -> u64 {
+    10
+}
+
+const fn default_finality() -> u64 {
+    32
+}
+
+fn default_commitment() -> String {
+    "finalized".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_example_section() {
+        let toml_str = r#"
+database_url = "postgres://ro:pw@localhost:5432/relay"
+internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+order_poll_interval = "15s"
+
+[chains.arbitrum]
+chain_id = 42161
+vm = "evm"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+tokens = ["0xaf88d065e77c8cC2239327C5EDb3A432268e5831"]
+every_x_block = 5
+
+[chains.solana]
+chain_id = 792703809
+vm = "svm"
+rpc_url = "https://api.mainnet-beta.solana.com"
+native_symbol = "SOL"
+native_decimals = 9
+wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
+"#;
+        let cfg: RelayConfig = toml::from_str(toml_str).unwrap();
+        assert!(cfg.load_swap_currencies);
+        assert_eq!(cfg.order_poll_interval, Duration::from_secs(15));
+        assert_eq!(cfg.order_lookback, Duration::from_secs(86_400));
+        let arb = &cfg.chains["arbitrum"];
+        assert_eq!(arb.vm, VmKind::Evm);
+        assert_eq!(arb.every_x_block, 5);
+        assert_eq!(arb.trace_internal_transfers, TraceMode::Auto);
+        assert!(arb.native_decimals.is_none(), "no default decimals");
+        let sol = &cfg.chains["solana"];
+        assert_eq!(sol.vm, VmKind::Svm);
+        assert_eq!(sol.native_decimals, Some(9));
+        assert_eq!(sol.commitment, "finalized");
+    }
+}

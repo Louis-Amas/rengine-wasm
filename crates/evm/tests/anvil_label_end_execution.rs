@@ -56,6 +56,7 @@ async fn evm_executor_emits_end_execution_with_label() {
         monitored_spenders: vec![],
         generic_balance_every_x_block: 1,
         generic_allowance_every_x_block: 1,
+        pin_multicall_to_trigger_block: false,
     };
 
     let state = Arc::new(RwLock::new(State::default()));

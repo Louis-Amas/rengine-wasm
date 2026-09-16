@@ -1,0 +1,54 @@
+{
+  "inTxs": [
+    {
+      "type": "onchain",
+      "chainId": 792703809,
+      "hash": "3VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQB2",
+      "status": "success",
+      "timestamp": 1756721000,
+      "fee": "5000",
+      "feeUsd": "0.0011"
+    }
+  ],
+  "outTxs": [
+    {
+      "type": "onchain",
+      "chainId": 8453,
+      "hash": "0xfa11ed00aa0000000000000000000000000000000000000000000000000000b1",
+      "status": "failure",
+      "timestamp": 1756721020,
+      "fee": "31000000000000",
+      "feeUsd": "0.1347"
+    },
+    {
+      "type": "onchain",
+      "chainId": 792703809,
+      "hash": "2VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkRF2",
+      "status": "success",
+      "timestamp": 1756721100,
+      "fee": "5000",
+      "feeUsd": "0.0011",
+      "metadata": {
+        "refundLeg": "solver-to-depositor",
+        "reorg": { "action": "refund" }
+      }
+    }
+  ],
+  "failedTxHash": "0xfa11ed00aa0000000000000000000000000000000000000000000000000000b1",
+  "failedTxBlockNumber": 35812345,
+  "failedCallData": "0xdeadbeef",
+  "failReason": "execution reverted: ERC20: transfer amount exceeds balance",
+  "refundFailReason": null,
+  "refundChainId": 792703809,
+  "refundCurrencyData": {
+    "chainId": 792703809,
+    "address": "11111111111111111111111111111111",
+    "symbol": "SOL",
+    "decimals": 9
+  },
+  "manualRefundReview": {
+    "solverRefundTxHash": "4VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkMR2",
+    "reviewedBy": "ops"
+  },
+  "slowRefundStatus": "completed"
+}

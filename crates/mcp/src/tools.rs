@@ -532,6 +532,16 @@ impl McpState {
         Ok(json_text(serde_json::Value::Object(entries)))
     }
 
+    #[tool(
+        description = "Relay tracking summary (read-only): tracked wallets/assets, execution, movement and order counts, internal ledger events, open reservations, reconciliation discrepancies, coverage gaps, per-holding opening/latest balances with reconciliation status, and poller cursors. Monetary values are exact decimal strings. Equivalent of HTTP GET /relay/summary."
+    )]
+    async fn relay_summary(&self) -> Result<String, String> {
+        let summary = self.state.read().relay.summary();
+        serde_json::to_value(summary)
+            .map(json_text)
+            .map_err(|e| format!("serialization error: {e}"))
+    }
+
     #[tool(description = "Get all open positions (one entry per account+instrument).")]
     async fn get_positions(&self) -> Result<String, String> {
         let state = self.state.read();

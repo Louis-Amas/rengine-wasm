@@ -5,8 +5,8 @@ use rengine_config::ClickHouseConfig;
 use rengine_interfaces::db::AnalyticRepository;
 use rengine_types::db::{
     BalanceDb, CounterRow, EvmTxDb, ExposureDb, IndicatorDb, L2BookDb, LatencySnapshotRow,
-    OpenOrderDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb, TradeDb,
-    TransformerLogsDb,
+    OpenOrderDb, PositionDb, PublicTradeDb, Record, RelayEventDb, StorageDb, StrategyLogsDb,
+    TopBookDb, TradeDb, TransformerLogsDb,
 };
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
@@ -78,6 +78,7 @@ struct Batch<'a> {
     storage: Inserter<StorageDb>,
     evm_tx: Inserter<EvmTxDb>,
     l2_book: Inserter<L2BookDb>,
+    relay_event: Inserter<RelayEventDb>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -111,6 +112,9 @@ impl Batch<'_> {
             storage: client.inserter::<StorageDb>("storage").with_period(p),
             evm_tx: client.inserter::<EvmTxDb>("evm_tx").with_period(p),
             l2_book: client.inserter::<L2BookDb>("l2_book").with_period(p),
+            relay_event: client
+                .inserter::<RelayEventDb>("relay_event")
+                .with_period(p),
             _marker: PhantomData,
         }
     }
@@ -132,6 +136,7 @@ impl Batch<'_> {
             Record::PublicTrade(v) => self.public_trade.write(&v).await,
             Record::EvmTx(v) => self.evm_tx.write(&v).await,
             Record::L2Book(v) => self.l2_book.write(&v).await,
+            Record::RelayEvent(v) => self.relay_event.write(&v).await,
         }
         .context("ClickHouse write")?;
         Ok(())
@@ -156,11 +161,13 @@ impl Batch<'_> {
             self.storage.end(),
             self.evm_tx.end(),
             self.l2_book.end(),
+            self.relay_event.end(),
         );
 
         let results = [
             results.0, results.1, results.2, results.3, results.4, results.5, results.6, results.7,
             results.8, results.9, results.10, results.11, results.12, results.13, results.14,
+            results.15,
         ];
         for r in results {
             r.context("ClickHouse commit")?;

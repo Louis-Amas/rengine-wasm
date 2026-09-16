@@ -53,6 +53,7 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
         monitored_spenders: vec![],
         generic_balance_every_x_block: 1,
         generic_allowance_every_x_block: 1,
+        pin_multicall_to_trigger_block: false,
     };
 
     let state = Arc::new(RwLock::new(State::default()));

@@ -30,6 +30,7 @@ fn reader_cfg(http_url: String, ws_url: String, multicall: alloy::primitives::Ad
         monitored_spenders: vec![],
         generic_balance_every_x_block: 1,
         generic_allowance_every_x_block: 1,
+        pin_multicall_to_trigger_block: false,
     }
 }
 

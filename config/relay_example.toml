@@ -1,0 +1,99 @@
+# Example: Relay tracking on Arbitrum + Base + Solana with DuckDB recovery
+# and ClickHouse analytics. Copy the `[relay]` section into your config.
+# Full description of sources, conversions, recovery, coverage limits and
+# the read-only API/MCP surface: docs/relay-tracking.md.
+#
+# Strings starting with `$` resolve from the environment at load time:
+#   RELAY_DATABASE_URL   read-only Postgres role on the Relay DB
+#   ARBITRUM_HTTP_URL / ARBITRUM_WS_URL / BASE_HTTP_URL / BASE_WS_URL
+#   SOLANA_RPC_URL       an RPC with getSignaturesForAddress history
+
+http_api_port = 8080
+mcp_port = 9521
+
+[db]
+duckDbPath = "/db/rengine.duckdb"
+
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+offload_interval = "5s"
+metrics_interval = "5s"
+
+# EVM readers the Relay tracker attaches to. Keys must match
+# `[relay.chains.<venue>]` below. `pin_multicall_to_trigger_block` makes the
+# per-block `aggregate3` read execute against the trigger block so balance
+# checkpoints carry an exact block reference.
+[evm_readers.arbitrum]
+ws_url   = "$ARBITRUM_WS_URL"
+http_url = "$ARBITRUM_HTTP_URL"
+chain_id = 42161
+pin_multicall_to_trigger_block = true
+monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+
+[evm_readers.base]
+ws_url   = "$BASE_WS_URL"
+http_url = "$BASE_HTTP_URL"
+chain_id = 8453
+pin_multicall_to_trigger_block = true
+monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+
+[relay]
+# Read-only role is enough; the session is forced read-only anyway.
+database_url = "$RELAY_DATABASE_URL"
+load_swap_currencies = true
+# Wallets whose Relay-internal ledger (balances / balance_events /
+# app_fee_claims) is tracked: app-fee recipients, sponsors, users with
+# off-chain balances.
+internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+order_poll_interval    = "30s"   # processed_requests / processed_request_entries
+order_lookback         = "24h"   # first boot: orders updated since now - lookback
+fee_poll_interval      = "60s"   # balance_events / balances / app_fee_claims
+balance_poll_interval  = "60s"   # Solana checkpoints (EVM ones ride every_x_block)
+activity_poll_interval = "60s"   # wallet history / log scans + finality refresh
+recovery_overlap       = "2h"    # restart: re-read this much behind each cursor
+sql_page_size          = 500
+
+[relay.chains.arbitrum]
+chain_id = 42161
+vm = "evm"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+# USDC, USDT, WETH on Arbitrum. Must exist in Relay `currencies`.
+tokens = [
+  "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+  "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+  "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+]
+every_x_block = 10
+trace_internal_transfers = "auto"
+finality_confirmations = 64
+
+[relay.chains.base]
+chain_id = 8453
+vm = "evm"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+tokens = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
+every_x_block = 10
+# `auto` tries debug_traceTransaction (callTracer) for internal native
+# transfers and records a TraceUnavailable coverage gap when the RPC refuses;
+# `off` skips tracing and always records the gap.
+trace_internal_transfers = "auto"
+finality_confirmations = 64
+
+[relay.chains.solana]
+chain_id = 792703809
+vm = "svm"
+rpc_url = "$SOLANA_RPC_URL"
+native_symbol = "SOL"
+native_decimals = 9
+commitment = "finalized"
+wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
+# USDC and wrapped SOL mints.
+tokens = [
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "So11111111111111111111111111111111111111112",
+]
+scan_token_accounts = true
+finality_confirmations = 32
