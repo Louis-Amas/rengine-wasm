@@ -1565,6 +1565,12 @@ impl Engine {
                 handle.abort();
             }
         }
+        // EVM readers own their own block loop and WS pump; stop them too so an
+        // in-process restart (tests, embedded use) does not leave readers of
+        // the old engine emitting into a dropped crank.
+        for (_, handler) in self.evm_readers.snapshot().await {
+            handler.abort();
+        }
     }
 
     /// Wire Relay tracking (`[relay]`): restore the recovery store into

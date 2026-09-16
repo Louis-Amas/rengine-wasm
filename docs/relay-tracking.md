@@ -458,6 +458,35 @@ Relay tracking is optional: without `[relay]` nothing is spawned. Setup
 failures (bad config, unreachable database, missing venue reader) log,
 record a coverage gap where possible, and leave the engine running.
 
+### End-to-end fleet test
+
+`crates/integration-tests/tests/relay_fleet_e2e` is rengine's own Relay
+fleet: two fresh anvil chains (31337 / 31338) with our own token pair (RLA 18
+decimals, RLB 6 decimals) at deterministic addresses, one Postgres snapshot
+(`crates/integration-tests/fixtures/relay_fleet_snapshot.sql`: the Solver
+schema subset plus the `currencies` rows), a solver simulator that performs
+real transactions and writes the rows the Relay solver writes
+(`processed_requests`, `processed_request_entries`, `balance_events`,
+`balances`, `app_fee_claims`), and the real engine with `[relay]` enabled.
+It asserts, exactly: openings equal chain balances; every scripted transaction
+is one execution with the right roles (a fill shared by two orders counts
+once); movements are exact including both sides of a transfer between two
+tracked wallets and the gas of a failed transaction; `opening + Σ movements ==
+observed` for all 12 holdings; an unobservable balance change becomes a
+`Discrepancy` of exactly that amount; the reservation is released, the fee
+credit present, the claim linked to its real payout; a restart changes
+nothing that is counted; a reverted fill is excluded after a reorg.
+
+```bash
+# needs anvil (~/.foundry/bin or FOUNDRY_BIN), docker (postgres:16-alpine or
+# RELAY_TEST_PG_IMAGE=<repo>:<tag>) and, on this machine, libduckdb:
+export DUCKDB_LIB_DIR=~/.local/duckdb/1.4.4 DUCKDB_INCLUDE_DIR=$DUCKDB_LIB_DIR \
+       DYLD_LIBRARY_PATH=$DUCKDB_LIB_DIR DYLD_FALLBACK_LIBRARY_PATH=$DUCKDB_LIB_DIR
+cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
+```
+
+Runtime is about 30 s. No Solana leg yet (no local validator in the fleet).
+
 ### HTTP API (read-only, exact decimal strings)
 
 | route | content |
