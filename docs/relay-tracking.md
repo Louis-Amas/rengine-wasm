@@ -11,6 +11,8 @@ the resulting `RelayEvent`s are persisted to DuckDB (recovery) and
 ClickHouse (analytics). There is no second engine, event framework or state
 system.
 
+A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-tracking-flow.md).
+
 Source of truth for the code paths named below:
 
 | concern | crate / module |
