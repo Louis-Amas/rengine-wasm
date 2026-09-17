@@ -51,7 +51,7 @@ internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 order_poll_interval    = "30s"   # processed_requests / processed_request_entries
 order_lookback         = "24h"   # first boot: orders updated since now - lookback
 fee_poll_interval      = "60s"   # balance_events / balances / app_fee_claims
-balance_poll_interval  = "60s"   # Solana checkpoints (EVM ones ride every_x_block)
+balance_poll_interval  = "1s"   # Solana checkpoints (EVM ones ride every_x_block)
 activity_poll_interval = "60s"   # wallet history / log scans + finality refresh
 recovery_overlap       = "2h"    # restart: re-read this much behind each cursor
 sql_page_size          = 500
@@ -59,6 +59,8 @@ sql_page_size          = 500
 [relay.chains.arbitrum]
 chain_id = 42161
 vm = "evm"
+# Example only: set this to the expected interval of your chain.
+block_time = "1s"
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 # USDC, USDT, WETH on Arbitrum. Must exist in Relay `currencies`.
 tokens = [
@@ -66,16 +68,18 @@ tokens = [
   "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
   "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
 ]
-every_x_block = 10
+every_x_block = 1
 trace_internal_transfers = "auto"
 finality_confirmations = 64
 
 [relay.chains.base]
 chain_id = 8453
 vm = "evm"
+# Example only: set this to the expected interval of your chain.
+block_time = "1s"
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 tokens = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
-every_x_block = 10
+every_x_block = 1
 # `auto` tries debug_traceTransaction (callTracer) for internal native
 # transfers and records a TraceUnavailable coverage gap when the RPC refuses;
 # `off` skips tracing and always records the gap.
@@ -85,6 +89,8 @@ finality_confirmations = 64
 [relay.chains.solana]
 chain_id = 792703809
 vm = "svm"
+# Example only: set this to the expected slot interval.
+block_time = "1s"
 rpc_url = "$SOLANA_RPC_URL"
 native_symbol = "SOL"
 native_decimals = 9

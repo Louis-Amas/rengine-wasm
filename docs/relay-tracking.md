@@ -508,9 +508,52 @@ resolves `$VAR` values from the environment. Key points:
 * `order_lookback` (first boot), `recovery_overlap` (restart),
   `sql_page_size` and the four poll intervals tune load.
 
-Relay tracking is optional: without `[relay]` nothing is spawned. Setup
-failures (bad config, unreachable database, missing venue reader) log,
-record a coverage gap where possible, and leave the engine running.
+Relay tracking is optional: without `[relay]` nothing is spawned. When it is
+configured, setup is mandatory. Invalid configuration, a failed recovery load
+(including a corrupt exposure-reset cursor), unreachable database/metadata, or
+missing/mismatched required readers fail engine startup and stop started tasks.
+Recovery errors never silently establish a new opening balance.
+
+### Trade exposure, manual zero and TTL
+
+`GET /relay/exposure` sums successful, non-orphaned Relay trade movements:
+deposits minus fills/refunds, per holding and per chain/address asset. It counts
+an execution once even when several orders link to it. Opening balances,
+unlinked treasury transfers, claim payouts, gas, rent and wrapping movements
+are excluded. Embedded Solana gas is added back once. This is trade exposure,
+not wallet inventory or mark-to-market risk. It includes observed provisional
+trades; existing execution/reconciliation finality semantics are unchanged.
+
+`POST /relay/exposure/reset` zeroes that ledger by persisting an inclusive
+block boundary for every configured chain. It returns `at` and
+`through_blocks` only after the reset is durable. Subsequent exposure counts
+executions strictly after those boundaries; delayed older trades stay excluded.
+The boundary is the greatest observed checkpoint/execution block per chain,
+not a claim to have fetched a new head at the instant the request arrived.
+A reset requires fresh balances on every chain. Existing trades, balances,
+reconciliation openings and recovery evidence are retained. The latest reset
+and an audit cursor for each reset are persisted in DuckDB.
+
+Each chain now requires `block_time = "..."` (duration; milliseconds supported).
+Set this to the chain's expected block/slot interval: there is no guessed
+chain-ID default. TTL is exactly three times that interval; at the boundary,
+the data is expired. EVM checkpoints default to every block; only cadences of
+one or two blocks are accepted. Solana's balance poll cadence defaults to one
+second and must be shorter than its TTL (the poller has a one-second minimum).
+
+A missing, unpinned or expired configured holding excludes its entire chain
+from public holdings, reconciliation views and exposure totals. Summary and
+exposure responses include `stale_chains` and `complete`; partial sums must not
+be interpreted as complete totals. Exposure also provides `expires_at` for
+client caches. Re-reading the same block does not renew the TTL. A new block
+with fresh observations restores the chain automatically. Raw state retains
+all observations and trades for audit/recovery; TTL never deletes the ledger.
+
+The live fleet uses the same trade ledger, maps assets to fixture currency IDs,
+and applies the same reset boundaries to its expected comparison. The UI has
+a **Zero exposure ledger** button independent of the full fleet reset. Live
+anvils produce one-second blocks even while replay is paused. Cached exposure
+is removed at its expiry and never replaced by fixture-mode totals.
 
 ### End-to-end fleet test
 
@@ -531,19 +574,25 @@ observed` for all 12 holdings (coverage remains incomplete with tracing disabled
 credit present, the claim linked to its real payout; a restart changes
 nothing that is counted; a reverted fill is excluded after a reorg.
 
-After the scripted scenario the test replays ten minutes of real Relay
-trades (`crates/integration-tests/fixtures/relay_trades_last_10m.jsonl`,
-captured read-only from the Solver's production `processed_requests` by
-`scripts/relay_capture_trades.sh`; EVM legs in the fleet's asset classes:
-native ETH, WETH, USDC / USDC.e, USDT with 6 or 18 decimals). Each trade is
-mapped onto the fleet (origin → chain A, destination → chain B; ETH at the zero
-address → ETH, otherwise 6 decimals → RLB, 18 decimals → RLA) and performed with its exact
-amounts and leg shapes: deposits, fills, refunds of `failure|fallback` rows,
-reverting attempts. Every replayed transaction must become one execution with
-the role its trade implies, linked to its request id, with the exact solver
-deltas, and the balance sheet must close again for all holdings. Re-capture
-with the script (VPN + `aws sso login --profile 861784505873_ViewOnlyAccess`);
-`RELAY_FLEET_TRADE_LIMIT=<n>` replays only the first `n` trades.
+A second test in the same binary, `relay_fleet_replay_real_trades`, replays
+ten minutes of real Relay trades on a fleet of the **real chains**: one anvil
+per chain id in the capture (37), the solver-side tokens installed at their
+real addresses, the real `currencies` rows
+(`crates/integration-tests/fixtures/relay_trades_last_10m.jsonl`, captured
+read-only from the Solver's production `processed_requests` and
+`accumulation_buckets_events` by `scripts/relay_capture_trades.sh`). Each leg
+is performed at the amount accumulation booked for it (else the realized
+on-chain amount, else the quote): deposits, fills, refunds of
+`failure|fallback` rows, reverting attempts. Every replayed transaction must
+become one execution with the role its trade implies, linked to its request
+id, with the exact solver deltas; per holding the net movement must equal the
+plan's totals; the balance sheet must close for every holding; and every
+accumulation hedge leg must equal the performed amount, so the solver's
+exposure per currency id computed from the fleet equals accumulation's. The
+test prints the exposure per currency, the pairs, the fee report (relayer
+fee identity, `feesV2` components, app fees vs `internal_hedge`, fleet vs real
+gas) and the per-holding totals. `RELAY_FLEET_CHAINS=<ids>` and
+`RELAY_FLEET_TRADE_LIMIT=<n>` restrict a run.
 
 ```bash
 # needs anvil (~/.foundry/bin or FOUNDRY_BIN), docker (postgres:16-alpine or
@@ -553,8 +602,51 @@ export DUCKDB_LIB_DIR=~/.local/duckdb/1.4.4 DUCKDB_INCLUDE_DIR=$DUCKDB_LIB_DIR \
 cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
 ```
 
-Runtime is about 30 s. No Solana leg yet (no local validator in the fleet).
+Runtime is about 30 s for the scripted test and about 95 s for the replay on
+all 37 chains (about 10 s with `RELAY_FLEET_CHAINS=4663,5042`); run them one
+at a time with `--test-threads=1`, each boots its own anvils and Postgres. No Solana leg yet (no local validator in the fleet).
 Diagrams of exactly what the test covers: [`relay-fleet-e2e.md`](relay-fleet-e2e.md).
+
+### Live fleet service and UI
+
+`cargo run -p relay-fleet` (`crates/relay-fleet`, the same harness and replay
+the e2e tests use, as a library) boots one anvil per chain of the capture,
+the Relay Postgres with the real `currencies` rows and the real engine with
+`[relay]`, then serves on `127.0.0.1:5184` (`RELAY_FLEET_PORT`):
+
+* the production HTTP API, built with `rengine_api::build_router` from the
+  same `AppState` `bin/trader` constructs: `/relay/summary`,
+  `/relay/holdings`, `/relay/executions`, `/relay/orders/{id}`,
+  `/relay/reconciliation`, ...;
+* `/fleet/*` control routes: `GET /fleet/status`, `GET /fleet/trades`,
+  `POST /fleet/step?count=1` (perform the next trades on the anvils, which
+  mine one-second blocks, write the Relay rows, mine the
+  confirmation blocks, wait until the engine holds their executions as final,
+  return the executions and movements the engine derived),
+  `POST /fleet/step_to?index=n`, `POST /fleet/reset` (tear everything down,
+  engine, anvils and containers, and boot again from scratch; the port is
+  unavailable for a few seconds), `GET /fleet/exposure` (trade movements since the manual reset
+  per solver holding from the engine state, grouped by Relay currency id and
+  per chain, next to what the performed trades imply and the gas they burnt).
+
+The service also starts a `ClickHouse` container (`clickhouse/clickhouse-server:25.8-alpine`,
+`RELAY_FLEET_CLICKHOUSE=0` to skip) and configures the engine's analytic
+offload to it, so every Relay event lands in `relay_event` every 2 s exactly
+as in production. `GET /fleet/clickhouse` returns the connection info, rows
+per event kind and the solver's movement sums per asset recomputed exactly
+from the text amounts; `GET /fleet/clickhouse/query?sql=SELECT ...` is a
+read-only passthrough (`FORMAT PrettyCompact` / `JSONEachRow`). Executions
+appear once per emission (provisional, then final), so count distinct
+`tx_id` for "how many transactions".
+
+Stop the service with Ctrl-C or SIGTERM so it drops its anvils and containers;
+a SIGKILL leaves the `postgres:16-alpine` / `clickhouse-server` containers
+running (`docker ps --filter label=org.testcontainers=true` finds them).
+`RELAY_FLEET_CHAINS` / `RELAY_FLEET_TRADE_LIMIT` restrict the fleet as in the
+test. The viewer in `ui/relay-exposure` (Bun + React, `bun run dev`) detects
+the service and switches to live mode: Next performs a trade through
+`/fleet/step` and the exposure shown is the engine's, with the fixture's
+expectation beside it; without the service it folds the fixture client-side.
 
 ### HTTP API (read-only, exact decimal strings)
 

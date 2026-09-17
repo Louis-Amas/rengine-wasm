@@ -81,6 +81,7 @@ fn chain(scan_token_accounts: bool) -> ResolvedChain {
         native_decimals: Some(9),
         wallets: BTreeSet::from([svm(WALLET)]),
         tokens: BTreeSet::from([token(USDC)]),
+        block_time: std::time::Duration::from_secs(1),
         every_x_block: 1,
         trace_mode: TraceMode::Off,
         finality_confirmations: 32,

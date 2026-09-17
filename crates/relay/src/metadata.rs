@@ -283,6 +283,7 @@ database_url = "postgres://ro@localhost/relay"
 [chains.base]
 chain_id = 8453
 vm = "evm"
+block_time = "1s"
 {base_decimals}
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 tokens = ["{BASE_USDC}"]
@@ -290,6 +291,7 @@ tokens = ["{BASE_USDC}"]
 [chains.solana]
 chain_id = 792703809
 vm = "svm"
+block_time = "1s"
 rpc_url = "https://rpc.invalid"
 native_symbol = "SOL"
 native_decimals = 9

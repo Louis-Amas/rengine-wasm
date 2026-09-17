@@ -1,7 +1,9 @@
-//! Read-only Relay tracking routes. Everything is served straight from
+//! Relay tracking routes. Read views are served straight from
 //! `State.relay` under a short read lock; monetary values are exact
 //! fixed-scale decimal strings (`Amount`'s serde form).
 //!
+//! * `GET /relay/exposure`                        — trade ledger totals, excluding stale chains
+//! * `POST /relay/exposure/reset`                 — persist a new ledger boundary
 //! * `GET /relay/summary`                         — `RelayState::summary()`
 //! * `GET /relay/holdings?chain_id=&wallet=`       — per-holding opening / latest / reconciliation
 //! * `GET /relay/executions?chain_id=&wallet=&limit=` — executions (newest block first) with movements
@@ -15,7 +17,7 @@ use axum::{
     extract::{Path, Query, State as AxumState},
     http::StatusCode,
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use rengine_types::relay::{
@@ -31,6 +33,8 @@ const MAX_EXECUTION_LIMIT: usize = 1_000;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/relay/summary", get(summary))
+        .route("/relay/exposure", get(exposure))
+        .route("/relay/exposure/reset", post(reset_exposure))
         .route("/relay/holdings", get(holdings))
         .route("/relay/executions", get(executions))
         .route("/relay/orders/{request_id}", get(order))
@@ -298,12 +302,13 @@ async fn reconciliation(
             ))
         }
     };
-    let rows: Vec<_> = state
-        .state
-        .read()
+    let guard = state.state.read();
+    let now = rengine_types::Timestamp::now();
+    let rows: Vec<_> = guard
         .relay
         .reconciliations
         .values()
+        .filter(|r| guard.relay.chain_is_fresh(r.key.chain_id(), now))
         .filter(|reconciliation| {
             wanted.is_none_or(|w| {
                 w == match reconciliation.status {
@@ -316,4 +321,31 @@ async fn reconciliation(
         .cloned()
         .collect();
     ok(&rows)
+}
+
+/// Trade-only totals; stale chains are explicitly excluded, never replaced with zero.
+async fn exposure(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    match state
+        .state
+        .read()
+        .relay
+        .trade_exposure(rengine_types::Timestamp::now())
+    {
+        Ok(view) => ok(&view),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error.to_string()})),
+        ),
+    }
+}
+
+/// Acknowledged only after the reset is committed to the recovery store.
+async fn reset_exposure(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    match state.venue_configurator.reset_relay_exposure().await {
+        Ok(reset) => ok(&reset),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error.to_string()})),
+        ),
+    }
 }

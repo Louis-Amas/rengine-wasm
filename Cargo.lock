@@ -4435,11 +4435,13 @@ dependencies = [
  "chrono",
  "evm",
  "evm-types",
+ "futures",
  "hyperliquid",
  "mock-exchange",
  "mock-exchange-adapter",
  "parking_lot",
  "relay",
+ "relay-fleet",
  "rengine-api",
  "rengine-config",
  "rengine-core",
@@ -6414,6 +6416,35 @@ dependencies = [
  "tokio-postgres",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "relay-fleet"
+version = "0.0.1"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "axum",
+ "evm",
+ "evm-types",
+ "futures",
+ "mock-exchange",
+ "parking_lot",
+ "relay",
+ "rengine-api",
+ "rengine-config",
+ "rengine-core",
+ "rengine-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "testcontainers",
+ "tokio",
+ "tokio-postgres",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

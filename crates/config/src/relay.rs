@@ -60,6 +60,10 @@ pub struct RelayChainConfig {
     /// Relay chain id (`currencies.chain_id`). Solana is `792703809`.
     pub chain_id: u64,
     pub vm: VmKind,
+    /// Expected chain block/slot interval. Balances expire after three intervals.
+    /// Required explicitly; chain IDs alone do not define a stable cadence.
+    #[serde(with = "duration_serde")]
+    pub block_time: Duration,
     /// JSON-RPC endpoint. Required for `svm`; ignored for `evm` (the venue's
     /// `[evm_readers.<venue>].http_url` is used).
     #[serde(
@@ -133,7 +137,7 @@ const fn default_fee_poll() -> Duration {
 }
 
 const fn default_balance_poll() -> Duration {
-    Duration::from_secs(60)
+    Duration::from_secs(1)
 }
 
 const fn default_activity_poll() -> Duration {
@@ -149,7 +153,7 @@ const fn default_page_size() -> i64 {
 }
 
 const fn default_every_x_block() -> u64 {
-    10
+    1
 }
 
 const fn default_finality() -> u64 {
@@ -174,13 +178,15 @@ order_poll_interval = "15s"
 [chains.arbitrum]
 chain_id = 42161
 vm = "evm"
+block_time = "1s"
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 tokens = ["0xaf88d065e77c8cC2239327C5EDb3A432268e5831"]
-every_x_block = 5
+every_x_block = 1
 
 [chains.solana]
 chain_id = 792703809
 vm = "svm"
+block_time = "1s"
 rpc_url = "https://api.mainnet-beta.solana.com"
 native_symbol = "SOL"
 native_decimals = 9
@@ -192,7 +198,7 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
         assert_eq!(cfg.order_lookback, Duration::from_secs(86_400));
         let arb = &cfg.chains["arbitrum"];
         assert_eq!(arb.vm, VmKind::Evm);
-        assert_eq!(arb.every_x_block, 5);
+        assert_eq!(arb.every_x_block, 1);
         assert_eq!(arb.trace_internal_transfers, TraceMode::Auto);
         assert!(arb.native_decimals.is_none(), "no default decimals");
         let sol = &cfg.chains["solana"];

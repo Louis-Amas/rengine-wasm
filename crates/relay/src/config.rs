@@ -14,6 +14,7 @@ pub struct ResolvedChain {
     pub venue: String,
     pub chain_id: ChainId,
     pub vm: VmKind,
+    pub block_time: Duration,
     pub rpc_url: Option<String>,
     pub native_symbol: Option<String>,
     pub native_decimals: Option<u8>,
@@ -76,6 +77,14 @@ impl ResolvedRelayConfig {
             }
         }
 
+        if chains.is_empty() {
+            bail!("[relay.chains] must configure at least one required chain");
+        }
+        for chain in chains.values().filter(|chain| chain.vm == VmKind::Svm) {
+            if config.balance_poll_interval.max(Duration::from_secs(1)) >= chain.block_time * 3 {
+                bail!("Solana balance poll interval must be shorter than three block times");
+            }
+        }
         Ok(Self {
             database_url: config.database_url.clone(),
             load_swap_currencies: config.load_swap_currencies,
@@ -107,14 +116,22 @@ fn resolve_chain(venue: &str, chain: &RelayChainConfig) -> Result<ResolvedChain>
     if chain.vm == VmKind::Svm && chain.rpc_url.as_deref().is_none_or(str::is_empty) {
         bail!("svm chains need `rpc_url`");
     }
-    if chain.every_x_block == 0 {
-        bail!("`every_x_block` must be at least 1");
+    if chain.block_time.as_millis() == 0 || chain.block_time.as_millis() > (i64::MAX / 3) as u128 {
+        bail!(
+            "`block_time` must be positive, at least 1ms, and representable as a three-block TTL"
+        );
+    }
+    if chain.every_x_block == 0 || chain.every_x_block >= 3 {
+        bail!("`every_x_block` must be 1 or 2 to stay below the three-block TTL");
     }
     let wallets = chain
         .wallets
         .iter()
         .map(|text| Address::parse(chain.vm, text).map_err(|e| anyhow!("wallet `{text}`: {e}")))
         .collect::<Result<BTreeSet<_>>>()?;
+    if wallets.is_empty() {
+        bail!("required Relay chain must have at least one wallet");
+    }
     let tokens = chain
         .tokens
         .iter()
@@ -134,6 +151,7 @@ fn resolve_chain(venue: &str, chain: &RelayChainConfig) -> Result<ResolvedChain>
         venue: venue.to_string(),
         chain_id: chain.chain_id,
         vm: chain.vm,
+        block_time: chain.block_time,
         rpc_url: chain.rpc_url.clone(),
         native_symbol: chain.native_symbol.clone(),
         native_decimals: chain.native_decimals,
@@ -160,12 +178,14 @@ internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 [chains.arbitrum]
 chain_id = 42161
 vm = "evm"
+block_time = "1s"
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 tokens = ["0xaf88d065e77c8cC2239327C5EDb3A432268e5831"]
 
 [chains.solana]
 chain_id = 792703809
 vm = "svm"
+block_time = "1s"
 rpc_url = "https://rpc"
 wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
 tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
@@ -191,6 +211,22 @@ tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
         );
         assert_eq!(resolved.chain_ids().len(), 2);
         assert_eq!(resolved.internal_accounts.len(), 1);
+    }
+
+    #[test]
+    fn rejects_cadence_that_would_always_expire_and_empty_tracking() {
+        let mut cfg = base();
+        cfg.chains.get_mut("arbitrum").unwrap().every_x_block = 3;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        let mut cfg = base();
+        cfg.chains.get_mut("arbitrum").unwrap().block_time = Duration::ZERO;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        let mut cfg = base();
+        cfg.balance_poll_interval = Duration::from_secs(3);
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        let mut cfg = base();
+        cfg.chains.clear();
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
     }
 
     #[test]

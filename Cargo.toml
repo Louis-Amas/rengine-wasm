@@ -143,6 +143,7 @@ prediction-markets = { path = "crates/prediction-markets" }
 polymarket = { path = "crates/polymarket" }
 safe-wallet = { path = "crates/safe_wallet" }
 relay = { path = "crates/relay" }
+relay-fleet = { path = "crates/relay-fleet" }
 solana = { path = "crates/solana" }
 
 alloy = { version = "1.0.9", features = ["eip712"], default-features = false }

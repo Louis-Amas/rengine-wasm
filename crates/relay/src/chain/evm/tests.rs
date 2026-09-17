@@ -214,6 +214,7 @@ fn resolved_chain(trace_mode: TraceMode) -> ResolvedChain {
         native_decimals: Some(18),
         wallets: BTreeSet::from([evm(WALLET)]),
         tokens: BTreeSet::from([token(USDC)]),
+        block_time: std::time::Duration::from_secs(1),
         every_x_block: 10,
         trace_mode,
         finality_confirmations: 32,

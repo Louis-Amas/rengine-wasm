@@ -1155,6 +1155,9 @@ impl Caveats {
 /// directly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayState {
+    /// Runtime TTL configuration; reinstalled from config after recovery.
+    #[serde(default)]
+    pub balance_policies: BTreeMap<ChainId, super::ChainBalancePolicy>,
     pub assets: BTreeMap<AssetId, AssetMetaAction>,
     pub wallets: BTreeMap<WalletKey, TrackedWallet>,
     /// First checkpoint per holding: the opening balance.
@@ -1387,32 +1390,32 @@ impl RelayState {
                 })
         };
         let mut caveats = Caveats::default();
-        for gap in self
-            .coverage
-            .values()
-            .filter(|gap| match gap.kind {
-                GapKind::MissingHistory {
-                    from: start,
-                    to: end,
-                } => end > from && start <= to,
-                // These describe old observations, not missing movements.
-                // Current pinning/canonicality is checked independently.
-                GapKind::Unpinned | GapKind::ReorgDetected { .. } => false,
-                _ => true,
-            })
-            .filter(|gap| match &gap.scope {
-                CoverageScope::Holding(h) => h == key,
-                CoverageScope::Wallet(w) => w == &wallet_key,
-                CoverageScope::Asset(a) => a == &key.asset,
-                CoverageScope::Execution(id) => affects_execution(id),
-                CoverageScope::Order(id) => self.orders.get(id).is_none_or(|o| {
-                    o.legs.iter().any(|l| affects_execution(&l.execution_id()))
-                }),
-                CoverageScope::Source(source) => source
-                    .strip_prefix("chain:")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .is_none_or(|chain| chain == key.chain_id()),
-            })
+        for gap in
+            self.coverage
+                .values()
+                .filter(|gap| match gap.kind {
+                    GapKind::MissingHistory {
+                        from: start,
+                        to: end,
+                    } => end > from && start <= to,
+                    // These describe old observations, not missing movements.
+                    // Current pinning/canonicality is checked independently.
+                    GapKind::Unpinned | GapKind::ReorgDetected { .. } => false,
+                    _ => true,
+                })
+                .filter(|gap| match &gap.scope {
+                    CoverageScope::Holding(h) => h == key,
+                    CoverageScope::Wallet(w) => w == &wallet_key,
+                    CoverageScope::Asset(a) => a == &key.asset,
+                    CoverageScope::Execution(id) => affects_execution(id),
+                    CoverageScope::Order(id) => self.orders.get(id).is_none_or(|o| {
+                        o.legs.iter().any(|l| affects_execution(&l.execution_id()))
+                    }),
+                    CoverageScope::Source(source) => source
+                        .strip_prefix("chain:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_none_or(|chain| chain == key.chain_id()),
+                })
         {
             caveats.push(
                 format!("{:?}: {}", gap.kind, gap.detail),
@@ -1434,10 +1437,7 @@ impl RelayState {
             .filter(|e| affects_execution(&e.id))
         {
             if execution.finality != Finality::Final && contributing.contains(&execution.id) {
-                caveats.push(
-                    format!("{}: execution is provisional", execution.id),
-                    true,
-                );
+                caveats.push(format!("{}: execution is provisional", execution.id), true);
             }
             for gap in &execution.gaps {
                 // Undecoded evidence can hide a movement of this holding
@@ -1541,7 +1541,10 @@ impl RelayState {
                 caveats: self.caveats_for(key).all,
                 computed_at: now,
             };
-            return self.store_reconciliation(reconciliation).into_iter().collect();
+            return self
+                .store_reconciliation(reconciliation)
+                .into_iter()
+                .collect();
         };
 
         let mut events = Vec::new();
@@ -1611,7 +1614,7 @@ impl RelayState {
 
     fn apply_checkpoint(
         &mut self,
-        checkpoint: BalanceCheckpoint,
+        mut checkpoint: BalanceCheckpoint,
         now: Timestamp,
     ) -> Vec<RelayEvent> {
         let key = checkpoint.key.clone();
@@ -1626,6 +1629,13 @@ impl RelayState {
             )));
         }
 
+        // Re-reading a stalled block must not renew its TTL.
+        if let Some(previous) = self.latest.get(&key) {
+            if previous.at.number == checkpoint.at.number && previous.at.hash == checkpoint.at.hash
+            {
+                checkpoint.observed_at = previous.observed_at;
+            }
+        }
         events.push(RelayEvent::Checkpoint(checkpoint.clone()));
 
         // The opening is the *pinned* checkpoint with the lowest chain point.
@@ -2138,9 +2148,14 @@ impl RelayState {
 
     /// Compact read-only view for reporting.
     pub fn summary(&self) -> RelaySummary {
+        self.summary_at(Timestamp::now())
+    }
+
+    pub fn summary_at(&self, now: Timestamp) -> RelaySummary {
         let holdings = self
             .latest
             .iter()
+            .filter(|(key, _)| self.chain_is_fresh(key.chain_id(), now))
             .map(|(key, latest)| HoldingSummary {
                 key: key.clone(),
                 symbol: self.assets.get(&key.asset).map(|a| a.symbol.clone()),
@@ -2151,6 +2166,8 @@ impl RelayState {
             })
             .collect();
         RelaySummary {
+            stale_chains: self.stale_chains(now),
+            complete: !self.balance_policies.is_empty() && self.stale_chains(now).is_empty(),
             tracked_wallets: self.wallets.len(),
             assets: self.assets.len(),
             executions: self.executions.len(),
@@ -2193,6 +2210,8 @@ pub struct HoldingSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySummary {
+    pub stale_chains: Vec<ChainId>,
+    pub complete: bool,
     pub tracked_wallets: usize,
     pub assets: usize,
     pub executions: usize,
@@ -3363,7 +3382,8 @@ mod tests {
         let mut state = RelayState::default();
         state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
         state.apply(RelayAction::BalanceObserved(checkpoint(120, "1250")), now());
-        let summary = state.summary();
+        configure_ttl(&mut state);
+        let summary = state.summary_at(now());
         assert_eq!(summary.discrepancies, 1);
         assert_eq!(summary.holdings.len(), 1);
         let json = serde_json::to_string(&summary).unwrap();
@@ -3372,5 +3392,191 @@ mod tests {
             json.contains("\"difference\":\"0.000000000000000250\""),
             "{json}"
         );
+    }
+
+    fn configure_ttl(state: &mut RelayState) {
+        state.balance_policies.insert(
+            1,
+            super::super::ChainBalancePolicy {
+                ttl_ms: 3_000,
+                holdings: BTreeSet::from([holding()]),
+            },
+        );
+    }
+
+    fn after_ms(ms: i64) -> Timestamp {
+        (chrono::DateTime::<Utc>::from(now()) + chrono::TimeDelta::milliseconds(ms)).into()
+    }
+
+    fn trade_action(tx: &str, block: u64, delta: Amount) -> RelayAction {
+        let mut exec = execution(tx, block, ExecutionStatus::Success, "1");
+        exec.roles.insert(LegRole::Fill);
+        exec.order_refs.insert("trade".into());
+        RelayAction::ExecutionObserved {
+            execution: exec,
+            movements: vec![
+                movement(
+                    tx,
+                    MovementSource::EvmCallValue,
+                    delta,
+                    MovementKind::Transfer,
+                ),
+                movement(tx, MovementSource::EvmGasFee, neg("1"), MovementKind::Fee),
+            ],
+        }
+    }
+
+    #[test]
+    fn ttl_expires_at_three_blocks_without_deleting_or_refreshing_old_evidence() {
+        let mut state = RelayState::default();
+        configure_ttl(&mut state);
+        state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
+        state.apply(trade_action(TX_A, 99, amt("10")), now());
+        assert_eq!(
+            state.trade_exposure(now()).unwrap().assets[0].net,
+            amt("10"),
+            "trade history is independent of opening inventory"
+        );
+        assert!(state.chain_is_fresh(1, after_ms(2999)));
+        let mut repeated = checkpoint(100, "1000");
+        repeated.observed_at = after_ms(2900);
+        state.apply(RelayAction::BalanceObserved(repeated), after_ms(2900));
+        let expired = state.trade_exposure(after_ms(3000)).unwrap();
+        assert!(!expired.complete);
+        assert_eq!(expired.stale_chains, vec![1]);
+        assert!(expired.assets.is_empty());
+        assert!(state.summary_at(after_ms(3000)).holdings.is_empty());
+        assert_eq!(state.movements.len(), 2);
+        assert_eq!(state.latest.len(), 1);
+        assert!(state.prepare_exposure_reset(after_ms(3000)).is_err());
+        let mut fresh = checkpoint(101, "1000");
+        fresh.observed_at = after_ms(4000);
+        state.apply(RelayAction::BalanceObserved(fresh), after_ms(4000));
+        assert_eq!(
+            state.trade_exposure(after_ms(4000)).unwrap().assets[0].net,
+            amt("10")
+        );
+    }
+
+    #[test]
+    fn exposure_reset_survives_restore_excludes_late_history_and_counts_new_trades_once() {
+        let mut state = RelayState::default();
+        configure_ttl(&mut state);
+        let mut events = state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
+        events.extend(state.apply(trade_action(TX_A, 100, amt("10")), now()));
+        let cursor = state.prepare_exposure_reset(now()).unwrap();
+        events.push(RelayEvent::Cursor(cursor));
+        let mut restored = RelayState::default();
+        configure_ttl(&mut restored);
+        for event in events {
+            restored.restore_event(event);
+        }
+        assert!(restored.trade_exposure(now()).unwrap().assets.is_empty());
+        restored.apply(trade_action(TX_B, 99, amt("500")), now());
+        assert!(
+            restored.trade_exposure(now()).unwrap().assets.is_empty(),
+            "late pre-reset trade stays excluded"
+        );
+        let new = trade_action(
+            "0x00000000000000000000000000000000000000000000000000000000000000cc",
+            101,
+            amt("500"),
+        );
+        restored.apply(new.clone(), now());
+        restored.apply(new, now());
+        assert_eq!(
+            restored.trade_exposure(now()).unwrap().assets[0].net,
+            amt("500")
+        );
+        restored.apply(
+            RelayAction::ReorgDetected {
+                chain_id: 1,
+                from_block: 101,
+            },
+            now(),
+        );
+        assert!(
+            restored.trade_exposure(now()).unwrap().assets.is_empty(),
+            "orphaned trades no longer count"
+        );
+    }
+
+    #[test]
+    fn exposure_excludes_treasury_transfers_and_failed_trades_and_removes_embedded_gas() {
+        let mut state = RelayState::default();
+        configure_ttl(&mut state);
+        state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
+        let mut treasury = execution(TX_A, 99, ExecutionStatus::Success, "1");
+        treasury.roles.insert(LegRole::Unlinked);
+        state.apply(
+            RelayAction::ExecutionObserved {
+                execution: treasury,
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    amt("900"),
+                    MovementKind::Transfer,
+                )],
+            },
+            now(),
+        );
+        assert!(state.trade_exposure(now()).unwrap().assets.is_empty());
+        let RelayAction::ExecutionObserved {
+            mut execution,
+            mut movements,
+        } = trade_action(TX_B, 100, neg("11"))
+        else {
+            unreachable!()
+        };
+        execution.fee_included_in_movements = true;
+        movements.retain(|m| m.kind != MovementKind::Fee);
+        state.apply(
+            RelayAction::ExecutionObserved {
+                execution: execution.clone(),
+                movements: movements.clone(),
+            },
+            now(),
+        );
+        assert_eq!(
+            state.trade_exposure(now()).unwrap().assets[0].net,
+            neg("10")
+        );
+        execution.status = ExecutionStatus::Failed;
+        // Fresh canonical replacement in a different block.
+        execution.block = 101;
+        state.apply(
+            RelayAction::ExecutionObserved {
+                execution,
+                movements: vec![],
+            },
+            now(),
+        );
+        assert!(state.trade_exposure(now()).unwrap().assets.is_empty());
+    }
+
+    #[test]
+    fn missing_holding_excludes_entire_chain_and_corrupt_reset_is_an_error() {
+        let mut state = RelayState::default();
+        configure_ttl(&mut state);
+        state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
+        state
+            .balance_policies
+            .get_mut(&1)
+            .unwrap()
+            .holdings
+            .insert(HoldingKey {
+                wallet: Address::evm(OTHER).unwrap(),
+                asset: eth(),
+            });
+        assert!(!state.chain_is_fresh(1, now()));
+        state.cursors.insert(
+            super::super::EXPOSURE_RESET_CURSOR.into(),
+            Cursor {
+                name: super::super::EXPOSURE_RESET_CURSOR.into(),
+                value: "broken".into(),
+                updated_at: now(),
+            },
+        );
+        assert!(state.trade_exposure(now()).is_err());
     }
 }

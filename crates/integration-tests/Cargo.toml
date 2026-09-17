@@ -67,3 +67,5 @@ relay.workspace = true
 wasm-runtime.workspace = true
 testcontainers.workspace = true
 tokio-postgres.workspace = true
+futures.workspace = true
+relay-fleet.workspace = true

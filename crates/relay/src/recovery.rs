@@ -270,6 +270,21 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_restore_leaves_existing_ledger_untouched() {
+        let mut repo = rengine_interfaces::db::MockRelayRepository::new();
+        repo.expect_load_relay_events()
+            .return_once(|| Box::pin(async { anyhow::bail!("corrupt recovery store") }));
+        let mut initial = State::default();
+        initial
+            .relay
+            .cursors
+            .insert("sentinel".into(), cursor("sentinel", "keep"));
+        let state = RwLock::new(initial.clone());
+        assert!(restore_from_repository(&repo, &state).await.is_err());
+        assert_eq!(state.read().relay, initial.relay);
+    }
+
     #[test]
     fn order_cursor_round_trips_microseconds_and_request_id() {
         let original = OrderCursor {

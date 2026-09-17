@@ -83,18 +83,21 @@ sql_page_size = 100
 [chains.arbitrum]
 chain_id = {ARBITRUM}
 vm = "evm"
+block_time = "1s"
 wallets = ["{SOLVER}"]
 tokens = ["{USDC_ARB}", "{UNKNOWN_TOKEN}"]
 
 [chains.base]
 chain_id = {BASE}
 vm = "evm"
+block_time = "1s"
 wallets = ["{SOLVER}"]
 tokens = ["{USDC_BASE}"]
 
 [chains.solana]
 chain_id = {SOLANA_CHAIN_ID}
 vm = "svm"
+block_time = "1s"
 rpc_url = "https://rpc.invalid"
 native_decimals = 9
 wallets = ["{SOL_WALLET}"]

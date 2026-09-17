@@ -201,6 +201,7 @@ internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2", "{SOL_WALLET}
 [chains.base]
 chain_id = 8453
 vm = "evm"
+block_time = "1s"
 native_decimals = 18
 wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 tokens = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
@@ -208,6 +209,7 @@ tokens = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
 [chains.solana]
 chain_id = 792703809
 vm = "svm"
+block_time = "1s"
 rpc_url = "https://rpc.invalid"
 native_symbol = "SOL"
 native_decimals = 9

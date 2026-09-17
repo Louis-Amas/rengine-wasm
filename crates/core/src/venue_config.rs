@@ -13,6 +13,10 @@ use tokio::sync::{mpsc, oneshot};
 /// from `ExecutionRequest` so venue-config plumbing doesn't pollute the hot
 /// trading path.
 pub enum VenueCommand {
+    /// Persist a new trade-ledger boundary without deleting historical evidence.
+    ResetRelayExposure {
+        resp: oneshot::Sender<Result<rengine_types::relay::ExposureReset>>,
+    },
     SetEnabledMarkets {
         venue: Venue,
         markets: Vec<MarketSelectionDb>,
@@ -73,6 +77,15 @@ pub struct VenueConfigurator {
 }
 
 impl VenueConfigurator {
+    pub async fn reset_relay_exposure(&self) -> Result<rengine_types::relay::ExposureReset> {
+        let (resp, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::ResetRelayExposure { resp })
+            .map_err(|_| anyhow!("engine command channel is closed"))?;
+        rx.await
+            .map_err(|_| anyhow!("engine stopped before acknowledging exposure reset"))?
+    }
+
     pub fn new(
         reader_kinds: HashMap<Venue, ReaderKind>,
         mappings: Mapping,

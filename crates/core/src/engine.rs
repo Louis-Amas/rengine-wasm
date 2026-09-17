@@ -45,7 +45,7 @@ use rengine_config::{
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
     AnalyticRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
-    MarketSelectionRepository, MultiCallRepository, TradesRepository,
+    MarketSelectionRepository, MultiCallRepository, RelayRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
@@ -1509,7 +1509,10 @@ impl Engine {
         engine.setup_evm_executors(config.evm_executors).await?;
         engine.register_generic_evm_multicalls().await;
         if let Some(relay_config) = relay_config {
-            engine.setup_relay(relay_config).await;
+            if let Err(error) = engine.setup_relay(relay_config).await {
+                engine.stop().await;
+                return Err(error.context("required Relay tracking could not start"));
+            }
         }
         engine
             .setup_exchanges(config.exchanges, config.readers)
@@ -1580,33 +1583,51 @@ impl Engine {
     /// Relay SQL source, build the asset registry and one chain reader per
     /// configured chain (EVM chains reuse the venue's RPC provider and get
     /// the pinned `relay_balance` multicall), then start the tracker tasks.
-    /// Every failure logs and leaves the engine running without Relay
-    /// tracking; what could not be set up is recorded as a coverage gap.
-    async fn setup_relay(&mut self, config: RelayConfig) {
-        let resolved = match ResolvedRelayConfig::resolve(&config) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                error!(
-                    ?err,
-                    "invalid [relay] configuration; relay tracking disabled"
-                );
-                return;
-            }
-        };
+    /// Relay is required when configured: any setup or restore failure aborts startup.
+    async fn setup_relay(&mut self, config: RelayConfig) -> Result<()> {
+        let resolved =
+            ResolvedRelayConfig::resolve(&config).context("invalid [relay] configuration")?;
+        let report = restore_from_repository(self.db.duckdb.as_ref(), &self.state)
+            .await
+            .context("could not restore Relay ledger; refusing to reset its baseline")?;
+        info!(
+            events = report.events,
+            executions = report.executions,
+            movements = report.movements,
+            "restored relay state from duckdb"
+        );
 
-        match restore_from_repository(self.db.duckdb.as_ref(), &self.state).await {
-            Ok(report) => info!(
-                events = report.events,
-                executions = report.executions,
-                movements = report.movements,
-                orders = report.orders,
-                cursors = report.cursors,
-                "restored relay state from duckdb"
-            ),
-            Err(err) => warn!(
-                ?err,
-                "couldn't restore relay state from duckdb; relay pollers start from their lookback"
-            ),
+        {
+            let mut state = self.state.write();
+            state
+                .relay
+                .exposure_reset()
+                .context("cannot recover exposure baseline")?;
+            state.relay.balance_policies = resolved
+                .chains
+                .iter()
+                .map(|(id, chain)| {
+                    let holdings = chain
+                        .wallets
+                        .iter()
+                        .flat_map(|wallet| {
+                            chain.checkpoint_assets().into_iter().map(move |asset| {
+                                rengine_types::relay::HoldingKey {
+                                    wallet: wallet.clone(),
+                                    asset,
+                                }
+                            })
+                        })
+                        .collect();
+                    (
+                        *id,
+                        rengine_types::relay::ChainBalancePolicy {
+                            ttl_ms: (chain.block_time.as_millis() * 3) as u64,
+                            holdings,
+                        },
+                    )
+                })
+                .collect();
         }
 
         // One FIFO persist task: DuckDB upserts keep action order and the
@@ -1621,37 +1642,16 @@ impl Engine {
         )));
         self.relay_persist_tx = Some(persist_tx);
 
-        let source: Arc<dyn RelaySource> =
-            match PostgresRelaySource::connect(&resolved.database_url).await {
-                Ok(source) => Arc::new(source),
-                Err(err) => {
-                    error!(
-                        ?err,
-                        "couldn't connect to the Relay database; relay tracking disabled"
-                    );
-                    self.relay_gap(
-                        CoverageScope::Source("relay_sql".into()),
-                        GapKind::RpcError,
-                        format!("relay database connect failed: {err:#}; relay tracking disabled"),
-                    );
-                    return;
-                }
-            };
-        let registry = match load_registry(source.as_ref(), &resolved).await {
-            Ok(registry) => Arc::new(registry),
-            Err(err) => {
-                error!(
-                    ?err,
-                    "couldn't load the Relay asset registry; relay tracking disabled"
-                );
-                self.relay_gap(
-                    CoverageScope::Source("relay_sql".into()),
-                    GapKind::RpcError,
-                    format!("asset registry load failed: {err:#}; relay tracking disabled"),
-                );
-                return;
-            }
-        };
+        let source: Arc<dyn RelaySource> = Arc::new(
+            PostgresRelaySource::connect(&resolved.database_url)
+                .await
+                .context("could not connect to required Relay database")?,
+        );
+        let registry = Arc::new(
+            load_registry(source.as_ref(), &resolved)
+                .await
+                .context("could not load required Relay asset registry")?,
+        );
         info!(
             assets = registry.supported_len(),
             conflicts = registry.conflicts().count(),
@@ -1666,36 +1666,14 @@ impl Engine {
                 VmKind::Evm => {
                     let venue: Venue = chain.venue.as_str().into();
                     let scope = CoverageScope::Source(format!("evm:{venue}").into());
-                    let Some(handler) = self.evm_readers.get(&venue).await else {
-                        error!(
-                            %venue,
-                            chain_id,
-                            "[relay.chains] venue has no [evm_readers] entry; chain skipped"
-                        );
-                        self.relay_gap(
-                            scope,
-                            GapKind::Other,
-                            "no [evm_readers.<venue>] reader for this chain; executions and balances cannot be verified".to_string(),
-                        );
-                        continue;
-                    };
-                    if handler.reader.chain_id != chain_id {
-                        error!(
-                            %venue,
-                            reader_chain_id = handler.reader.chain_id,
-                            relay_chain_id = chain_id,
-                            "evm reader and [relay.chains] disagree on the chain id; chain skipped"
-                        );
-                        self.relay_gap(
-                            scope,
-                            GapKind::Other,
-                            format!(
-                                "evm reader chain id {} differs from [relay.chains] chain id {chain_id}; chain skipped",
-                                handler.reader.chain_id
-                            ),
-                        );
-                        continue;
-                    }
+                    let handler = self.evm_readers.get(&venue).await.with_context(|| {
+                        format!("required Relay chain {chain_id} has no EVM reader {venue}")
+                    })?;
+                    anyhow::ensure!(
+                        handler.reader.chain_id == chain_id,
+                        "Relay chain {chain_id} disagrees with EVM reader {venue} chain {}",
+                        handler.reader.chain_id
+                    );
                     if !handler.reader.pin_multicall_to_trigger_block {
                         warn!(%venue, "pin_multicall_to_trigger_block = false: relay balance checkpoints will be unpinned");
                         self.relay_gap(
@@ -1732,30 +1710,15 @@ impl Engine {
                     info!(%venue, chain_id, "relay evm reader attached");
                 }
                 VmKind::Svm => {
-                    let scope = CoverageScope::Source(format!("solana:{}", chain.venue).into());
-                    let Some(rpc_url) = chain.rpc_url.as_deref() else {
-                        error!(venue = %chain.venue, chain_id, "svm chain without rpc_url; chain skipped");
-                        self.relay_gap(
-                            scope,
-                            GapKind::Other,
-                            "svm chain without rpc_url".to_string(),
-                        );
-                        continue;
-                    };
-                    match SolanaRelayReader::new(rpc_url, chain.clone(), registry.clone()) {
-                        Ok(reader) => {
-                            chains.insert(chain_id, Arc::new(reader));
-                            info!(venue = %chain.venue, chain_id, "relay solana reader attached");
-                        }
-                        Err(err) => {
-                            error!(venue = %chain.venue, chain_id, ?err, "couldn't build the relay solana reader; chain skipped");
-                            self.relay_gap(
-                                scope,
-                                GapKind::RpcError,
-                                format!("solana reader setup failed: {err:#}; chain skipped"),
-                            );
-                        }
-                    }
+                    let rpc_url = chain
+                        .rpc_url
+                        .as_deref()
+                        .context("required Solana chain has no RPC URL")?;
+                    let reader = SolanaRelayReader::new(rpc_url, chain.clone(), registry.clone())
+                        .with_context(|| {
+                        format!("could not build required Solana reader {}", chain.venue)
+                    })?;
+                    chains.insert(chain_id, Arc::new(reader));
                 }
             }
         }
@@ -1770,6 +1733,39 @@ impl Engine {
         });
         info!(tasks = tracker.task_count(), "relay tracking started");
         self.relay_tracker = Some(tracker);
+        Ok(())
+    }
+
+    async fn reset_relay_exposure(&mut self) -> Result<rengine_types::relay::ExposureReset> {
+        anyhow::ensure!(
+            self.relay_tracker.is_some(),
+            "Relay tracking is not running"
+        );
+        let cursor = self
+            .state
+            .read()
+            .relay
+            .prepare_exposure_reset(Timestamp::now())?;
+        let event = RelayEvent::Cursor(cursor.clone());
+        // This command runs on the crank, so two resets cannot race. Persist
+        // before publishing or acknowledging it; failures leave the ledger unchanged.
+        let mut audit = cursor.clone();
+        audit.name = format!(
+            "relay:exposure_reset:{}",
+            DateTime::<Utc>::from(cursor.updated_at).to_rfc3339()
+        )
+        .into();
+        self.db
+            .duckdb
+            .upsert_relay_events(vec![event.clone(), RelayEvent::Cursor(audit)])
+            .await
+            .context("could not persist exposure reset")?;
+        let mut state = self.state.write();
+        state.relay.restore_event(event);
+        state
+            .relay
+            .exposure_reset()?
+            .context("missing committed reset")
     }
 
     /// Record a coverage gap from the wiring layer through the same
@@ -2579,6 +2575,10 @@ impl Engine {
                 }
                 Some(cmd) = self.venue_cmd_rx.recv() => {
                     match cmd {
+                        VenueCommand::ResetRelayExposure { resp } => {
+                            let result = self.reset_relay_exposure().await;
+                            let _ = resp.send(result);
+                        }
                         VenueCommand::SetEnabledMarkets { venue, markets, resp } => {
                             let result = self.set_enabled_markets(venue, markets).await;
                             if let Err(err) = resp.send(result) {

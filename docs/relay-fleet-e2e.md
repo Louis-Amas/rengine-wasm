@@ -85,6 +85,108 @@ sequenceDiagram
 `fee` = `gas_used × effective_gas_price` recomputed by the test from each
 receipt. Exactly these 8 executions exist, no more.
 
+## 3b. Second test: ten minutes of real Relay trades on the real chains
+
+`relay_fleet_replay_real_trades` is a separate test in the same binary. It
+boots **one anvil per chain in the capture, with the real chain id**, installs
+the solver-side tokens **at their real addresses** (mock ERC-20 code, solver
+balance written to storage before the engine boots), inserts the **real
+`currencies` rows**, and uses a fresh Postgres and engine. Nothing from the
+scripted scenario touches it: every execution, movement, exposure and fee
+figure it reports comes from the replay alone.
+
+`fixtures/relay_trades_last_10m.jsonl` (v2, `scripts/relay_capture_trades.sh`,
+read-only against the Solver's production database) holds every
+`processed_requests` row updated in a ten-minute window whose two chains are
+EVM: 37 chains, 80 currencies, 1158 trades. Per trade: the four legs of the
+quote (`user_in`, `solver_recv`, `solver_pay`, `user_out`, each with currency
+id, address, decimals and exact base-unit amount), the realized solver-side
+balance change of every tx (`fill_data.*Txs[].stateChanges`), the gas each
+tx burnt, `relayerFee`, `feesV2.actual` (gas / fixed / price / app / gateway /
+platform in the fee currency) and the request's `accumulation_buckets_events`
+(`hedge`, `internal_hedge`). No hashes, calldata or user addresses.
+
+```mermaid
+flowchart LR
+    subgraph real["one real trade"]
+        RT["user_in → solver_recv (origin)<br/>solver_pay → user_out (destination)<br/>status · types · fees · hedges · realized"]
+    end
+    subgraph fleet["fleet of real chains"]
+        A["anvil chain_id = origin<br/>tokens at real addresses"]
+        B["anvil chain_id = destination<br/>tokens at real addresses"]
+    end
+    subgraph perform["what the solver simulator performs"]
+        D["inTx → U→S transfer of solver_recv<br/>amount = hedge leg, else realized, else quote"]
+        F["outTx → S→U transfer of solver_pay<br/>same precedence"]
+        R["failure|fallback last outTx or refundLeg<br/>→ S→U refund of solver_recv on the origin"]
+        X["tx status failure → reverting transaction (gas only)"]
+        DB["processed_requests + processed_request_entries<br/>real chain ids, status, failReason, refundLeg"]
+    end
+    RT --> A & B --> D & F & R & X --> DB
+```
+
+The real-chain anvils run in anvil's default automine mode: a block per
+transaction and none otherwise, so the fleet mines the confirmation blocks the
+tracker needs (`FINALITY_CONFIRMATIONS = 2`) explicitly after the trades, and
+one block after boot so the readers see a head. The scripted fleet above keeps
+1 s blocks because its reorg and restart scenarios rely on a moving clock.
+One user (anvil account 1) plays every trade; it does not matter who the real
+user was. Solver and user balances of every tracked token, and their native
+balances, are minted by writing storage before the engine boots, so the replay
+consists of the trades and nothing else: no funding transfers. Every planned
+transaction is queued in one go and mined within a few blocks on each chain.
+
+Asserted for **every** replayed transaction, from the performed amounts and
+the fee recomputed from each receipt:
+
+| real leg | execution role | status | solver movements (net per wallet · asset) |
+|---|---|---|---|
+| `inTxs[i]` success | `Deposit`, order ref = request id | Success | S·solver_recv **+amount** on the origin chain |
+| `outTxs[j]` fill | `Fill`, order ref = request id | Success | S·solver_pay **−amount** · S·native −fee on the destination (one net figure when solver_pay is the native) |
+| `outTxs[j]` refund | `Refund`, order ref = request id | Success | S·solver_recv **−amount** · S·native −fee on the origin |
+| any tx with status `failure` | `FailedAttempt` | Failed | S·native −fee only when the solver signed it; nothing else |
+
+Then: the execution count is exactly the replayed transactions; per holding
+(both solver wallets × native + every tracked token × every chain) the
+tracker's net movement equals the plan's totals; `opening + Σ movements ==
+observed` for every holding; the chain's balances equal the tracker's latest.
+
+**Exposure and fees.** The test computes the solver's exposure per Relay
+currency id (`eth`, `usdc`, `usdc-arc`, …) as Σ received − Σ paid in the
+18-decimal fixed point accumulation buckets use, and prints it next to the
+sum of the request hedges; it asserts that every accumulation hedge leg equals
+the amount the fleet performed for that leg (the hedge is what accumulation
+booked, so this is the fleet reproducing accumulation's own view of the
+solver's exposure). It also prints the fee report: how many same-currency
+bridges satisfy `relayerFee == user_in − user_out`, relayer fees collected per
+currency, `feesV2` components per fee currency, trades with an app fee and
+whether an `internal_hedge` exists for them, and the solver's gas in the fleet
+versus the real fills per chain.
+
+`feesV2.actual` semantics, checked against the Solver code (`common/fees-v2.ts`,
+`common/platform-fee.ts`) and the whole capture window: the platform fee is a
+bps-of-input charge by fee bucket (`stable` / `major` / `minor`; `bridge` is
+free) from `platform_fee_rules`, split into a Relay share and an integrator
+share. The Relay share is what `gatewayFee` carries; the integrator share is
+added to `total`, so `total = fixed + gas + price + appFee + gatewayFee +
+platformFee.integratorFee` (holds on every trade). It is skipped for fixed
+spread quotes, integrator fixed-bps quotes, the `fomo` referrer, and when no
+USD price is available. `platformFee` in the capture is the details object
+(`platform_fee`, `platform_relay_fee`, `platform_integrator_fee`,
+`platform_bucket`, `platform_rule_id`, bps).
+
+`RELAY_FLEET_CHAINS=4663,5042` restricts the fleet and the trades to those
+chains (Robinhood ↔ Arc: 139 trades, about 10 s); `RELAY_FLEET_TRADE_LIMIT=<n>`
+takes the first n trades. Re-capture with `WINDOW_END=<timestamptz>
+scripts/relay_capture_trades.sh` (VPN + `aws sso login --profile
+861784505873_ViewOnlyAccess`).
+
+The same harness and replay code lives in `crates/relay-fleet` as a library;
+`cargo run -p relay-fleet` runs it as a long-lived service with the production
+HTTP API and `/fleet/*` control routes so a UI (`ui/relay-exposure`) can
+perform the trades one at a time against the real engine. See
+[`relay-tracking.md`](relay-tracking.md#live-fleet-service-and-ui).
+
 ## 4. Balance-sheet checks
 
 ```mermaid
@@ -128,3 +230,11 @@ flowchart LR
 Solana leg (no local validator in the fleet), `trace_internal_transfers`
 on (anvil supports it; not exercised yet), ClickHouse (covered separately by
 `crates/db/tests/relay_event_clickhouse.rs`), the real Solver process.
+
+## Ledger reset regression
+
+The scripted fleet now also zeroes trade exposure through the engine command
+handle before restarting, verifies that the response is durable, and checks that
+the same per-chain boundaries and zero exposure survive the DuckDB restart.
+`configured_relay_setup_failure_fails_engine_startup` runs without Anvil/Docker
+and verifies that configured Relay setup errors fail `Engine::new`.

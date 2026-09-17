@@ -23,6 +23,15 @@
 //!   7. restart: same `DuckDB`, counts unchanged, new activity tracked once;
 //!   8. reorg: a reverted fill is excluded and the holding reconciles again.
 //!
+//! A second test, `relay_fleet_replay_real_trades`, boots one anvil per real
+//! chain of a ten-minute production capture (real chain ids, tokens at their
+//! real addresses, real `currencies` rows) and replays the trades
+//! (`fixtures/relay_trades_last_10m.jsonl`, see `trades.rs`) at the amounts
+//! accumulation booked: every transaction gets the role its trade implies, is
+//! linked to its request id, moves exactly that amount; per holding the net
+//! equals the plan; the balance sheet closes; the solver's exposure per
+//! currency equals the accumulation hedges. It prints exposure, pairs, fees.
+//!
 //! Requires anvil (`~/.foundry/bin` or `FOUNDRY_BIN`) and Docker
 //! (`postgres:16-alpine`, override with `RELAY_TEST_PG_IMAGE`). `DuckDB`
 //! linking needs `DUCKDB_LIB_DIR`/`DUCKDB_INCLUDE_DIR` on this machine.
@@ -31,7 +40,7 @@
 //! cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
 //! ```
 
-mod harness;
+use relay_fleet::{harness, trades};
 
 use alloy::{
     primitives::{Address as EvmAddress, U256},
@@ -52,6 +61,8 @@ use rengine_types::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::PathBuf,
     slice::from_ref,
     time::Duration,
 };
@@ -59,6 +70,23 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 
 const WAIT: Duration = Duration::from_secs(90);
+/// The replay of real trades queues a thousand-odd transactions at once; the
+/// tracker needs longer to read, persist and finalise all of them.
+const REPLAY_WAIT: Duration = Duration::from_secs(600);
+
+#[tokio::test]
+async fn configured_relay_setup_failure_fails_engine_startup() {
+    let mut config = rengine_config::Config::default();
+    config.relay = Some(serde_json::from_value(serde_json::json!({"database_url": ""})).unwrap());
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    match rengine_core::Engine::new(config, events).await {
+        Ok((mut engine, _)) => {
+            engine.stop().await;
+            panic!("configured Relay failure must fail engine startup");
+        }
+        Err(error) => assert!(format!("{error:#}").contains("required Relay tracking could not start")),
+    }
+}
 
 fn exec_id(chain: &Chain, hash: &str) -> ExecutionId {
     ExecutionId {
@@ -82,13 +110,19 @@ fn movement_sum(state: &State, key: &HoldingKey, decimals: u8) -> Amount {
     sum
 }
 
+/// Every tracked holding of the fleet: both solver wallets × (native + every
+/// tracked token) × every chain, with the decimals Relay declares.
 fn all_holdings(chains: &[&Chain]) -> Vec<(HoldingKey, u8)> {
     let mut out = Vec::new();
     for chain in chains {
         for role in [Role::Solver, Role::Solver2] {
             out.push((chain.holding(role, chain.native()), 18));
-            out.push((chain.holding(role, chain.asset(chain.token18)), 18));
-            out.push((chain.holding(role, chain.asset(chain.token6)), 6));
+            for token in &chain.tokens {
+                out.push((
+                    chain.holding(role, chain.asset(token.address)),
+                    token.decimals,
+                ));
+            }
         }
     }
     out
@@ -146,10 +180,11 @@ async fn wait_balances_match(
 async fn wait_executions_final(
     engine: &FleetEngine,
     ids: &[ExecutionId],
+    timeout: Duration,
     what: &str,
 ) -> Result<()> {
     engine
-        .wait_for(what, WAIT, |state| {
+        .wait_for(what, timeout, |state| {
             ids.iter()
                 .all(|id| {
                     state
@@ -161,6 +196,47 @@ async fn wait_executions_final(
                 .then_some(())
         })
         .await
+}
+
+/// `opening + Σ movements == observed` for every holding, with the coverage
+/// status still incomplete (tracing is off).
+fn check_balance_sheet(state: &State, holdings: &[(HoldingKey, u8)]) {
+    let relay = &state.relay;
+    for (key, decimals) in holdings {
+        let opening = &relay.openings[key];
+        let latest = &relay.latest[key];
+        let expected = opening
+            .balance
+            .checked_add(&movement_sum(state, key, *decimals))
+            .unwrap();
+        assert_eq!(expected, latest.balance, "holding {key}");
+        let rec = &relay.reconciliations[key];
+        assert!(balances_match(rec), "{key}: {rec:?}");
+        assert!(
+            matches!(rec.status, ReconciliationStatus::Unverifiable(_)),
+            "tracing is disabled: matching balances must not claim complete coverage"
+        );
+        assert!(rec.difference.is_zero());
+    }
+}
+
+/// Independent oracle: the chain's balances equal the tracker's latest.
+async fn check_chain_oracle(
+    engine: &FleetEngine,
+    chains: &[&Chain],
+    holdings: &[(HoldingKey, u8)],
+) -> Result<()> {
+    for (key, _) in holdings {
+        let latest = engine.state.read().relay.latest[key].clone();
+        let chain = chain_for(chains, &key.asset);
+        let on_chain = chain_balance(chain, key).await?;
+        assert_eq!(
+            latest.balance.to_raw().unwrap(),
+            raw(on_chain),
+            "latest {key}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,7 +264,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     let token6_b = chain_b.token6;
     let token18_a = chain_a.token18;
 
-    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off).await?;
+    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
     let holdings = all_holdings(&chains);
 
     // 1. Opening balances exist for all 12 holdings and equal the chain.
@@ -250,7 +326,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     // Relay rows exactly as the solver writes them.
     db.write_order(&OrderSpec {
         request_id: "req-1".into(),
-        status: "success",
+        status: "success".into(),
         user,
         origin_chain_id: CHAIN_A,
         destination_chain_id: CHAIN_B,
@@ -261,7 +337,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     .await?;
     db.write_order(&OrderSpec {
         request_id: "req-2".into(),
-        status: "failure",
+        status: "failure".into(),
         user,
         origin_chain_id: CHAIN_A,
         destination_chain_id: CHAIN_B,
@@ -270,13 +346,13 @@ async fn relay_fleet_end_to_end() -> Result<()> {
             TxRef::from_receipt(CHAIN_B, &r_failed),
             TxRef::from_receipt(CHAIN_A, &r_refund).refund(),
         ],
-        fail_reason: Some("TRANSACTION_NOT_INCLUDED"),
+        fail_reason: Some("TRANSACTION_NOT_INCLUDED".into()),
     })
     .await?;
     // req-3 shares the fill transaction with req-1.
     db.write_order(&OrderSpec {
         request_id: "req-3".into(),
-        status: "success",
+        status: "success".into(),
         user,
         origin_chain_id: CHAIN_A,
         destination_chain_id: CHAIN_B,
@@ -287,7 +363,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     .await?;
     db.write_order(&OrderSpec {
         request_id: "req-4".into(),
-        status: "success",
+        status: "success".into(),
         user,
         origin_chain_id: CHAIN_A,
         destination_chain_id: CHAIN_B,
@@ -379,7 +455,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         exec_id(&chain_a, &harness::tx_hash_hex(&r_internal)),
         exec_id(&chain_b, &payout_hash),
     ];
-    wait_executions_final(&engine, &ids, "all scripted executions final").await?;
+    wait_executions_final(&engine, &ids, WAIT, "all scripted executions final").await?;
     wait_balances_match(&engine, &holdings, "reconciliation after the scenario").await?;
 
     {
@@ -461,22 +537,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         want(&ids[7], &sol_b, &chain_b.native(), &fee(&r_payout));
 
         // 4. opening + Σ movements == observed, for every holding.
-        for (key, decimals) in &holdings {
-            let opening = &relay.openings[key];
-            let latest = &relay.latest[key];
-            let expected = opening
-                .balance
-                .checked_add(&movement_sum(&state, key, *decimals))
-                .unwrap();
-            assert_eq!(expected, latest.balance, "holding {key}");
-            let rec = &relay.reconciliations[key];
-            assert!(balances_match(rec), "{key}: {rec:?}");
-            assert!(
-                matches!(rec.status, ReconciliationStatus::Unverifiable(_)),
-                "tracing is disabled: matching balances must not claim complete coverage"
-            );
-            assert!(rec.difference.is_zero());
-        }
+        check_balance_sheet(&state, &holdings);
 
         // 6. Internal ledger.
         let reservation = &relay.internal.reservations["req-1"];
@@ -496,16 +557,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     }
 
     // Independent oracle: chain balances now equal the tracker's latest.
-    for (key, _) in &holdings {
-        let latest = engine.state.read().relay.latest[key].clone();
-        let chain = chain_for(&chains, &key.asset);
-        let on_chain = chain_balance(chain, key).await?;
-        assert_eq!(
-            latest.balance.to_raw().unwrap(),
-            raw(on_chain),
-            "latest {key}"
-        );
-    }
+    check_chain_oracle(&engine, &chains, &holdings).await?;
 
     // 5. An unobservable balance change becomes an exact discrepancy.
     let eth_key = chain_a.holding(Role::Solver, chain_a.native());
@@ -528,6 +580,13 @@ async fn relay_fleet_end_to_end() -> Result<()> {
             balances_match(state.relay.reconciliations.get(&eth_key)?).then_some(())
         })
         .await?;
+
+    // Zero only the trade ledger. Acknowledgment means the boundary is durable.
+    engine.wait_for("fresh balances before ledger reset", WAIT, |state| {
+        state.relay.stale_chains(rengine_types::Timestamp::now()).is_empty().then_some(())
+    }).await?;
+    let ledger_reset = engine.api.venue_configurator.reset_relay_exposure().await?;
+    assert!(engine.state.read().relay.trade_exposure(rengine_types::Timestamp::now())?.assets.is_empty());
 
     // 7. Restart without double counting.
     //
@@ -560,8 +619,10 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         )
     };
     engine.stop().await?;
-    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off).await?;
+    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
     wait_balances_match(&engine, &holdings, "reconciliation after restart").await?;
+    assert_eq!(engine.state.read().relay.exposure_reset()?, Some(ledger_reset));
+    assert!(engine.state.read().relay.trade_exposure(rengine_types::Timestamp::now())?.assets.is_empty());
     // Give the pollers a couple of ticks to re-read their overlap windows.
     sleep(Duration::from_secs(4)).await;
     {
@@ -630,7 +691,13 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         .send_token(token6_a, Role::Solver, Role::User, units("1", 6))
         .await?;
     let after_id = exec_id(&chain_a, &harness::tx_hash_hex(&r_after));
-    wait_executions_final(&engine, from_ref(&after_id), "post-restart transfer final").await?;
+    wait_executions_final(
+        &engine,
+        from_ref(&after_id),
+        WAIT,
+        "post-restart transfer final",
+    )
+    .await?;
     wait_balances_match(&engine, &holdings, "reconciled after post-restart transfer").await?;
     {
         let state = engine.state.read();
@@ -649,7 +716,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         .await?;
     db.write_order(&OrderSpec {
         request_id: "req-5".into(),
-        status: "success",
+        status: "success".into(),
         user,
         origin_chain_id: CHAIN_A,
         destination_chain_id: CHAIN_B,
@@ -699,6 +766,238 @@ async fn relay_fleet_end_to_end() -> Result<()> {
             .unwrap(),
         raw(on_chain),
         "latest RLB balance on B after the reorg"
+    );
+
+    engine.stop().await?;
+    drop(db);
+    Ok(())
+}
+
+/// Ten minutes of real Relay trades (`fixtures/relay_trades_last_10m.jsonl`)
+/// replayed on a fleet of the **real chains**: one anvil per chain id in the
+/// capture, the solver-side tokens installed at their real addresses, the real
+/// `currencies` rows, and nothing from the scripted scenario above. Every
+/// execution, movement, exposure and fee figure below comes from the replay
+/// alone.
+///
+/// Asserted, exactly: every replayed transaction is one execution with the
+/// role its trade implies, linked to its request id, with the performed
+/// amount as net solver delta (and the receipt's fee); no other execution
+/// exists; per holding, the net of all replayed movements equals the plan's
+/// totals; `opening + Σ movements == observed` for every holding; the chain
+/// agrees. The solver's exposure per currency id equals the accumulation
+/// hedges for every hedged leg. Printed: exposure per currency, pairs, fee
+/// report, per-holding totals.
+///
+/// `RELAY_FLEET_CHAINS=4663,5042` restricts the fleet (and the trades) to those
+/// chains; `RELAY_FLEET_TRADE_LIMIT=<n>` takes the first n trades.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs anvil + docker; run with --ignored"]
+async fn relay_fleet_replay_real_trades() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,relay=info")),
+        )
+        .try_init();
+
+    let mut fixture = trades::load()?;
+    trades::select(&mut fixture)?;
+    let specs = fixture.chain_specs()?;
+    println!(
+        "fleet: {} chains, {} currencies, {} trades",
+        specs.len(),
+        fixture.currencies.len(),
+        fixture.trades.len()
+    );
+    let mut owned = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        owned.push(Chain::start_real(spec).await?);
+    }
+    let chains: Vec<&Chain> = owned.iter().collect();
+    let db = FleetDb::start().await?;
+    db.insert_currencies(&fixture.currency_rows()?).await?;
+    let tmp = TempDir::new()?;
+    let duckdb_path = tmp.path().join("fleet-replay.duckdb");
+    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
+    // Automine: one block per chain so the readers see a head before any trade.
+    for chain in &chains {
+        chain.mine(1).await?;
+    }
+    let holdings = all_holdings(&chains);
+    println!("tracked holdings: {}", holdings.len());
+
+    engine
+        .wait_for("pinned openings for every holding", REPLAY_WAIT, |state| {
+            holdings
+                .iter()
+                .all(|(key, _)| state.relay.openings.get(key).is_some_and(|c| c.at.pinned))
+                .then_some(())
+        })
+        .await?;
+    engine
+        .wait_for("initial reconciliation", REPLAY_WAIT, |state| {
+            holdings
+                .iter()
+                .all(|(key, _)| {
+                    state
+                        .relay
+                        .reconciliations
+                        .get(key)
+                        .is_some_and(balances_match)
+                })
+                .then_some(())
+        })
+        .await?;
+
+    let replay = trades::replay(&chains, &db, fixture).await?;
+    println!("replay: {}", replay.describe());
+    println!("{}", replay.pair_table()?);
+    let expected = replay.expectations(&chains)?;
+    let ids: Vec<ExecutionId> = expected.iter().map(|e| e.id.clone()).collect();
+    wait_executions_final(&engine, &ids, REPLAY_WAIT, "all replayed executions final").await?;
+    engine
+        .wait_for("reconciliation after the replay", REPLAY_WAIT, |state| {
+            holdings
+                .iter()
+                .all(|(key, _)| {
+                    state
+                        .relay
+                        .reconciliations
+                        .get(key)
+                        .is_some_and(balances_match)
+                })
+                .then_some(())
+        })
+        .await?;
+
+    {
+        let state = engine.state.read();
+        let relay = &state.relay;
+        let mut per_execution: BTreeMap<(ExecutionId, Address, AssetId), i128> = BTreeMap::new();
+        let mut per_holding: BTreeMap<(Address, AssetId), i128> = BTreeMap::new();
+        for movement in relay.movements.values() {
+            if movement.pre_baseline {
+                continue;
+            }
+            let delta: i128 = movement.delta.to_raw_delta().to_string().parse()?;
+            *per_execution
+                .entry((
+                    movement.id.execution.clone(),
+                    movement.wallet.clone(),
+                    movement.asset.clone(),
+                ))
+                .or_default() += delta;
+            *per_holding
+                .entry((movement.wallet.clone(), movement.asset.clone()))
+                .or_default() += delta;
+        }
+        for want in &expected {
+            let execution = relay
+                .executions
+                .get(&want.id)
+                .unwrap_or_else(|| panic!("replayed execution {} missing", want.id));
+            assert!(
+                execution.roles.contains(&want.role),
+                "{}: roles {:?} lack {:?} (order {:?})",
+                want.id,
+                execution.roles,
+                want.role,
+                want.request_id
+            );
+            assert_eq!(execution.status, want.status, "status of {}", want.id);
+            if let Some(request_id) = &want.request_id {
+                assert!(
+                    execution
+                        .order_refs
+                        .iter()
+                        .any(|r| r.as_str() == request_id),
+                    "{}: order refs {:?} lack {request_id}",
+                    want.id,
+                    execution.order_refs
+                );
+            }
+            for ((wallet, asset), delta) in &want.solver_deltas {
+                let got = per_execution
+                    .get(&(want.id.clone(), wallet.clone(), asset.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                assert_eq!(
+                    got, *delta,
+                    "net movement of {wallet} {asset} in {} (order {:?})",
+                    want.id, want.request_id
+                );
+            }
+        }
+        assert_eq!(
+            relay.executions.len(),
+            expected.len(),
+            "exactly the replayed executions, nothing else"
+        );
+        let totals = replay.holding_totals(&chains)?;
+        println!("{}", trades::holding_table(&chains, &totals));
+        for ((wallet, asset), want) in &totals {
+            let got = per_holding
+                .get(&(wallet.clone(), asset.clone()))
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(got, *want, "net replayed movement of {wallet} {asset}");
+        }
+        for ((wallet, asset), got) in &per_holding {
+            assert!(
+                totals.contains_key(&(wallet.clone(), asset.clone())) || *got == 0,
+                "unexpected net movement {got} of {wallet} {asset}"
+            );
+        }
+        check_balance_sheet(&state, &holdings);
+    }
+    check_chain_oracle(&engine, &chains, &holdings).await?;
+
+    // Exposure per currency id and the fee identities.
+    let exposure = replay.exposure()?;
+    let exposure_table = trades::Replay::exposure_table(&exposure);
+    println!("{exposure_table}");
+    let fees = replay.fee_report()?;
+    let fee_table = fees.table(&chains);
+    println!("{fee_table}");
+
+    // Dump the engine's state after the replay for inspection:
+    // `RELAY_FLEET_STATE_DIR` (default `<workspace>/target/relay-fleet-state`).
+    {
+        let dir = env::var("RELAY_FLEET_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/relay-fleet-state")
+            });
+        fs::create_dir_all(&dir)?;
+        let state = engine.state.read();
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec_pretty(&state.relay.summary())?,
+        )?;
+        fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state.relay)?,
+        )?;
+        let mut report = format!("{}\n\n", replay.describe());
+        report.push_str(&replay.pair_table()?);
+        report.push('\n');
+        report.push_str(&exposure_table);
+        report.push('\n');
+        report.push_str(&fee_table);
+        report.push('\n');
+        report.push_str(&trades::holding_table(
+            &chains,
+            &replay.holding_totals(&chains)?,
+        ));
+        fs::write(dir.join("report.txt"), report)?;
+        println!("engine state after the replay written to {}", dir.display());
+    }
+    assert!(
+        fees.hedge_recv_off.is_empty() && fees.hedge_pay_off.is_empty(),
+        "accumulation hedges must equal the performed solver-side amounts: {:?} {:?}",
+        fees.hedge_recv_off,
+        fees.hedge_pay_off
     );
 
     engine.stop().await?;
