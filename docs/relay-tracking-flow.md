@@ -1,7 +1,7 @@
 # Relay tracking — how it works (flowcharts)
 
 Companion to [`relay-tracking.md`](relay-tracking.md), which holds the exact
-SQL, table layouts and operating commands. This page explains the moving
+CDC, table layouts and operating commands. This page explains the moving
 parts visually. All diagrams are Mermaid.
 
 ## 1. Big picture
@@ -14,13 +14,13 @@ pipeline. Nothing bypasses `State.relay`: every fact enters as an
 ```mermaid
 flowchart LR
     subgraph Sources
-        PG[(Relay PostgreSQL<br/>read-only)]
+        KAFKA[(Relay Kafka<br/>Debezium CDC)]
         EVM[(EVM RPC<br/>per venue)]
         SOL[(Solana RPC)]
     end
 
     subgraph Readers["crates/relay + crates/solana"]
-        SQL[PostgresRelaySource<br/>exact projections]
+        CDC[KafkaSource<br/>exact projections]
         REG[AssetRegistry<br/>loaded once at boot]
         EVMR[EvmRelayReader<br/>+ RelayBalanceMulticall]
         SOLR[SolanaRelayReader]
@@ -43,8 +43,8 @@ flowchart LR
         MCP[MCP relay_summary]
     end
 
-    PG --> SQL --> REG
-    SQL --> TRK
+    KAFKA --> CDC --> REG
+    CDC --> TRK
     EVM --> EVMR --> TRK
     SOL --> SOLR --> TRK
     REG --> EVMR & SOLR & TRK
@@ -61,43 +61,32 @@ flowchart LR
 
 | Step | Code | Notes |
 |---|---|---|
-| Readers | `crates/relay/src/sql/mod.rs::PostgresRelaySource`, `crates/relay/src/chain/evm.rs::EvmRelayReader`, `crates/relay/src/chain/solana.rs::SolanaRelayReader`, `crates/relay/src/chain/evm/multicall.rs::RelayBalanceMulticall` | every reader implements `RelayChainReader` (`crates/relay/src/chain.rs`) or `RelaySource` (`crates/relay/src/source.rs`) |
-| Orchestration | `crates/relay/src/tracker.rs::RelayTracker::start` spawns one tokio task per concern | `OrderPoller`, `LedgerPoller`, `solana_balance_tick`, `ActivityPoller`, `FinalityPoller` |
+| Readers | `crates/relay/src/kafka/mod.rs::KafkaSource`, `crates/relay/src/chain/evm.rs::EvmRelayReader`, `crates/relay/src/chain/solana.rs::SolanaRelayReader`, `crates/relay/src/chain/evm/multicall.rs::RelayBalanceMulticall` | every reader implements `RelayChainReader` (`crates/relay/src/chain.rs`) or the Kafka CDC source |
+| Orchestration | `crates/relay/src/tracker.rs::RelayTracker::start` spawns one tokio task per concern | Kafka ingestion, `solana_balance_tick`, `ActivityPoller`, `FinalityPoller` |
 | Engine hand-off | `Engine::handle_actions` arm `Action::Relay` in `crates/core/src/engine.rs` | `state.relay.apply(action, now)` returns only the events that changed something |
 | Persistence | `Engine::persist_relay_events` → FIFO channel → `RelayRepository::upsert_relay_events` (`crates/db/src/duckdb/relay.rs`); `Record::RelayEvent(RelayEventDb)` → ClickHouse `relay_event` | DuckDB is the recovery store, ClickHouse the append-only history |
 | Read surfaces | `crates/api/src/relay.rs` (`/relay/summary`, `/relay/holdings`, `/relay/executions`, `/relay/orders/{id}`, `/relay/internal`, `/relay/coverage`, `/relay/reconciliation`), `relay_summary` in `crates/mcp/src/tools.rs` | read-only, amounts as fixed-scale strings |
 
 ## 2. Startup and recovery
 
-Recovery runs before any reader starts, so restored cursors and executions
-are visible to the pollers. Persisted cursors are hints, never proof of
-completeness: every poller rewinds by an overlap and relies on dedup.
+Recovery restores DuckDB before Kafka bootstrap. Kafka offsets are exact durable
+positions; chain activity cursors retain their independent overlap.
 
 ```mermaid
 flowchart TD
-    A[Engine::new] --> B{config.relay set?}
-    B -- no --> Z[engine runs without Relay tracking]
-    B -- yes --> C[ResolvedRelayConfig::resolve<br/>validate wallets/tokens per VM]
-    C --> D[duckdb.load_relay_events<br/>RelayState::restore_event for each row]
-    D --> E[spawn FIFO persist task<br/>upsert_relay_events]
-    E --> F[PostgresRelaySource::connect]
-    F --> G[load_registry<br/>currencies + swap_currencies + config native rows]
-    G --> H{per configured chain}
-    H -- evm --> I[reuse evm_readers venue provider<br/>register relay_balance multicall<br/>gap if multicall is unpinned]
-    H -- svm --> J[SolanaRelayReader::new rpc_url]
-    I & J --> K[RelayTracker::start]
-    K --> L[seed fetch queues from restored state:<br/>order legs without final evidence,<br/>claims without payout]
-    L --> M[pollers start at persisted cursor − overlap<br/>or first-boot lookback]
+    A[Restore ledger and cached CDC rows] --> B[Assign every Kafka partition]
+    B --> C[Replay from durable offsets to startup watermarks]
+    C --> D[Build asset registry from CDC snapshot]
+    D --> E[Attach EVM and Solana readers]
+    E --> F[Map source rows and requeue unresolved chain evidence]
+    F --> G[Apply rows and offsets in one engine batch]
+    G --> H[Persist one DuckDB transaction]
+    H --> I[Receipt permits next CDC batch]
 ```
 
-
-### Details
-
-* `Engine::setup_relay` (`crates/core/src/engine.rs`) runs after the EVM readers and executors exist and is guarded by `config.relay`; every failure logs, records a `CoverageGap(Source(..))` where possible, and leaves the engine running without Relay tracking.
-* Restore: `restore_from_repository` (`crates/relay/src/recovery.rs`) loads all `relay_*` rows in the order `RelayState::restore_event` needs (assets, wallets, checkpoints by block, executions, movements, orders, internal events by id, baselines, claims, coverage, reconciliations, cursors). `pre_baseline` is re-derived on restore, and the opening is the lowest-block pinned checkpoint, so restored state equals the live state regardless of arrival order.
-* Cursor rewind (`recovery.rs`): `order_start` (`relay:orders` = `<rfc3339 ns>|<request_id>`, first boot `now − order_lookback`, restart `updated_at − recovery_overlap`), `balance_event_start` (`relay:balance_events`, restart `id − 1000`), `claim_start` (`relay:claims`, `updated_at − recovery_overlap`), `activity_start` (`relay:activity:<chain>:<wallet>`, EVM `block − 256`, Solana signature passed through). An unparseable cursor is a first boot plus a gap.
-* Queue seeding: `FetchQueue::seed_from_orders` re-queues every restored order leg without a `Final` execution, `FetchQueue::seed_from_claims` every claim with a `tx` but no `payout_execution`.
-* Shutdown: `Engine::stop` aborts the tracker, drops the persist sender, waits up to 10 s for the persist task to drain, then stops DuckDB.
+Missing topics, malformed data, absent metadata and retention gaps fail startup.
+Runtime failures make usable totals incomplete without erasing the ledger. See
+[the Kafka operating guide](relay-kafka.md) for snapshot and encoding requirements.
 
 ## 3. Money: from raw integers to exact amounts
 
@@ -106,7 +95,7 @@ Decimals live in exactly one place. Nothing on the Relay path uses floats,
 
 ```mermaid
 flowchart LR
-    RPC[RPC / SQL boundary<br/>uint256 · lamports · NUMERIC::text] --> RAW[RawUnits / RawDelta<br/>digit strings, any size]
+    RPC[RPC / CDC boundary<br/>uint256 · lamports · exact decimal strings] --> RAW[RawUnits / RawDelta<br/>digit strings, any size]
     RAW --> CONV{AssetRegistry::convert<br/>asset id → decimals}
     CONV -- supported --> AMT[Amount<br/>Decimal at exactly the asset's scale]
     CONV -- unknown / conflicting decimals / &gt; 28 --> GAP[CoverageGap UnsupportedAsset<br/>amount skipped, never zero]
@@ -122,35 +111,25 @@ flowchart LR
 * `Amount::from_raw` parses the digits into an `i128` mantissa and calls `Decimal::try_from_i128_with_scale`; anything above the 96-bit mantissa or `decimals > 28` is `Unrepresentable` / `DecimalsOutOfRange`. There is no rounding path.
 * `Amount::checked_add/sub` operate on mantissas with the same scale only; `ScaleMismatch` and `Overflow` are errors the caller turns into `GapKind::AccountingError`.
 * Registry rows come from `currencies` (+ `swap_currencies`) via `load_registry` (`crates/relay/src/metadata.rs`); a configured `native_decimals` becomes a `MetadataSource::Config` row so a disagreement with the DB is a conflict, not a silent choice. The registry is immutable for the process; new metadata takes effect on restart.
-* Boundary decoders: EVM `u256_to_raw` (`derive.rs`), Solana token `amount` strings (never `uiAmount`), SQL `NUMERIC::text` (`queries.rs`).
+* Boundary decoders: EVM `u256_to_raw` (`derive.rs`), Solana token `amount` strings (never `uiAmount`), CDC integral decimal strings (`kafka/decode.rs`).
 
-## 4. Orders: Relay request → chain evidence
+## 4. Orders: CDC request → chain evidence
 
 ```mermaid
-flowchart TD
-    A[orders tick] --> B[orders_updated_since cursor, tracked chains, page]
-    B --> C[order_entries for the page]
-    C --> D[map_order → OrderLink + legs<br/>inTxs → Deposit/Execute<br/>outTxs → Fill / Refund<br/>status failure, failedTxHash → FailedAttempt<br/>solverRefundTxHash → Refund]
-    D --> D2[undecodable tx ref → CoverageGap Order]
-    D --> E[emit OrderUpserted]
-    E --> F{leg execution known and Final?}
-    F -- yes --> G[skip]
-    F -- no --> H[FetchQueue.push RelayOrder]
-    H --> I[chain reader fetch_execution]
-    I -- Some --> J[emit ExecutionObserved<br/>movements for tracked wallets]
-    I -- None --> K[LateCommit gap, retry next tick<br/>give up after 120 attempts]
-    J --> L[RelayState links execution ↔ orders ↔ claims]
-    E --> M[SetCursor relay:orders after the page]
+flowchart LR
+    R[processed_requests CDC] --> P[Cached order projection]
+    E[processed_request_entries CDC] --> P
+    P --> M[Map deposit / fill / refund / failed legs]
+    M --> O[OrderUpserted]
+    M --> Q[Deduplicated chain fetch queue]
+    Q --> C[EVM or Solana evidence]
+    C --> X[ExecutionObserved with movements]
 ```
 
-
-### Details
-
-* SQL: `ORDERS_UPDATED_SINCE` (keyset over `(updated_at, request_id)`, tracked chains only, `LIMIT` = `sql_page_size`) and `ORDER_ENTRIES` in `crates/relay/src/sql/queries.rs`; `inTxs`/`outTxs` are projected in Rust (`sql/decode.rs::tx_refs`) to `{chainId, hash, status, fee, refundLeg}`; undecodable elements land in `OrderRow.malformed_tx_refs`.
-* Mapping: `map_order` (`crates/relay/src/tracker/orders.rs`) builds `OrderLink` legs with `LegRole` (`Deposit`, `Fill`, `Refund`, `FailedAttempt`, `Execute`); hashes are parsed per VM with `TxId::parse`, so a Relay `request_id` can never be mistaken for a transaction.
-* Fetching: `FetchQueue` (`tracker.rs`) holds at most one entry per `ExecutionId`, merges roles and order refs, rotates so stuck entries cannot starve others, and spends at most `MAX_FETCHES_PER_TICK = 200` real fetches per tick; unknown transactions get a `LateCommit` gap and are dropped after `MAX_FETCH_ATTEMPTS = 120` with a final gap.
-* Paging: `MAX_PAGES_PER_TICK = 20` SQL pages per tick; the order cursor is emitted after each page, and restart safety comes from queue seeding plus the overlap.
-* Linking in state: `RelayState::apply_execution` back-links orders (legs referencing the execution) and claims (`tx` match); `apply_order` links executions that already exist.
+Entry changes remap their parent even if the order timestamp is unchanged.
+Missing parents remain cached until their order arrives. Referenced executions
+are retried on chain independently of Kafka progress; restart seeds the queue
+from durable orders and claims. Malformed transaction references produce gaps.
 
 ## 5. Balances, movements and reconciliation
 
@@ -230,7 +209,7 @@ flowchart TD
 
 ### Details
 
-* SQL: `BALANCE_EVENTS_AFTER` (`id > $1`, `wallet = ANY($2::bytea[])`, ascending by id), `BALANCES_FOR`, `APP_FEE_CLAIMS_FOR` (`wallet = ANY($1::text[])`, lowercased EVM text at the source).
+* Kafka: changed `balance_events`, `balances` and `app_fee_claims` rows are mapped immediately for configured internal accounts.
 * Mapping (`crates/relay/src/tracker/ledger.rs`): `map_balance_event` takes the request id from the column, else from `context_data->>'requestId'` (`RequestIdSource`), and classifies `context` into `LedgerSemantics` with `Certainty::Inferred` (`set-pending-amount` → Reservation, `unset/reset-pending-amount` → Release, `pay-fees` → FeeCredit, `claim` → Claim, `execute-transaction-request` → SponsorDebit, accounting contexts → Adjustment, else Unknown).
 * `RelayState::derive_reservation` folds debits and releases per `(request_id, holding)`; a lifecycle is `Released` only when every debited holding has a release of at least the same size; arithmetic failures become `GapKind::AccountingError` on the order scope.
 * Claims: `Claim.payout_execution` is set from either direction (claim first or execution first); the payout is fetched with `DiscoverySource::RelayClaim`.

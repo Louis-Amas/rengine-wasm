@@ -48,17 +48,10 @@ A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-trac
 * A reconciliation is re-emitted (and persisted) only when its outcome
   changed; repeats of a known gap and unrelated executions cost no row. A
   *new* gap key recomputes every holding once.
-* Normal order/event polling is supplemented by a bounded history sweep:
-  one page per poll tick over the last 24 h of `processed_requests`
-  (`ORDER_SWEEP_LOOKBACK`) and the last 100 000 `balance_events` ids
-  (`BALANCE_EVENT_SWEEP_LOOKBACK`) behind the normal cursor, restarting when
-  it reaches the cursor. Late commits inside that window are found without
-  regressing the cursor; older ones are not (raise the constants if Relay
-  ever commits later than that). Sweep rows never re-fetch chain evidence
-  the state already holds. Sweeps restart after a process restart. Claims
-  are reread in full each tick (`relay:claims` is informational). This gives
-  eventual catch-up, not a transactionally consistent SQL snapshot; older
-  timestamps cannot overwrite newer order/claim projections.
+* Kafka CDC replaces upstream SQL reads completely. Source rows, next offsets
+  and derived ledger updates are persisted atomically before ingestion continues.
+  See [Kafka configuration and recovery](relay-kafka.md) for the required topics,
+  connector encoding, complete snapshots, retention and failure handling.
 
 The fleet test deliberately disables tracing. It verifies exact numeric
 balance agreement while asserting incomplete coverage, rather than using a
@@ -70,7 +63,7 @@ Source of truth for the code paths named below:
 |---|---|
 | identity, amounts, registry, state | `crates/types/src/relay/{asset,amount,registry,state}.rs` |
 | `[relay]` config | `crates/config/src/relay.rs`, validated by `crates/relay/src/config.rs` |
-| Relay SQL | `crates/relay/src/sql/{mod,queries,decode}.rs`, `crates/relay/src/metadata.rs` |
+| Relay Kafka | `crates/relay/src/kafka/{mod,decode,tx_refs}.rs`, `crates/relay/src/metadata.rs` |
 | EVM evidence + pinned balance multicall | `crates/relay/src/chain/evm.rs` |
 | Solana evidence + balances | `crates/solana/`, `crates/relay/src/chain/solana.rs` |
 | orchestration, recovery | `crates/relay/src/tracker.rs`, `crates/relay/src/tracker/{orders,ledger}.rs`, `crates/relay/src/recovery.rs` |
@@ -88,7 +81,7 @@ Source of truth for the code paths named below:
 * A transaction is located by its chain-native id (`TxId`: 32-byte hash on
   EVM, 64-byte signature on Solana). A Relay `request_id` is **never** a
   transaction locator.
-* Raw integers stay raw at the RPC/SQL boundary (`RawUnits` / `RawDelta`:
+* Raw integers stay raw at the RPC/CDC boundary (`RawUnits` / `RawDelta`:
   digit strings, `uint256`, lamports, `NUMERIC(78,0)::text`). They become
   token units only through `AssetRegistry::convert` / `convert_delta`,
   which produce an `Amount`: a `rust_decimal::Decimal` whose scale is
@@ -101,127 +94,13 @@ Source of truth for the code paths named below:
 
 ## 2. Data sources
 
-### 2.1 Relay PostgreSQL (read-only)
+### 2.1 Relay Kafka CDC
 
-`PostgresRelaySource` (`crates/relay/src/sql/mod.rs`) opens one
-`tokio-postgres` connection (libpq-style URLs are normalised first:
-`sslmode=verify-ca|verify-full` → `require` with hostname verification,
-`sslrootcert=<pem>` added to the trust store, libpq-only keys dropped with a
-warning; a 10 s default `connect_timeout`; TLS per `sslmode`, `SET
-default_transaction_read_only = on`, one reconnect + retry on a broken
-connection). Every statement is a fixed, parameterized projection in
-`crates/relay/src/sql/queries.rs`; `NUMERIC` is always read as `::text`.
-The statements, verbatim:
-
-Metadata (`currencies`; `swap_currencies` has the same projection and the
-same `_FOR_CHAINS` variant with `WHERE chain_id = ANY($1::bigint[])`):
-
-```sql
-SELECT chain_id, address, symbol, name, decimals
-FROM currencies
-ORDER BY chain_id, address
-```
-
-Orders — keyset page over `(updated_at, request_id)` for the tracked
-chains (`$1` cursor `updated_at`, `$2` cursor `request_id`, `$3` chain ids,
-`$4` page size). `inTxs` / `outTxs` are projected in Rust to
-`{chainId, hash, status, fee, metadata.refundLeg}`; whole blobs are never
-fetched:
-
-```sql
-SELECT request_id,
-       status::text,
-       origin_chain_id,
-       destination_chain_id,
-       request_data->'data'->>'user',
-       request_data->'data'->>'recipient',
-       request_data->>'sponsor',
-       fill_data->>'failReason',
-       COALESCE(fill_data->'inTxs', '[]'::jsonb),
-       COALESCE(fill_data->'outTxs', '[]'::jsonb),
-       fill_data->>'failedTxHash',
-       CASE WHEN fill_data->>'failedTxBlockNumber' ~ '^[0-9]{1,18}$'
-            THEN (fill_data->>'failedTxBlockNumber')::bigint END,
-       CASE WHEN fill_data->>'refundChainId' ~ '^[0-9]{1,18}$'
-            THEN (fill_data->>'refundChainId')::bigint END,
-       fill_data->'manualRefundReview'->>'solverRefundTxHash',
-       created_at,
-       updated_at
-FROM processed_requests
-WHERE (updated_at, request_id) > ($1::timestamptz, $2::text)
-  AND (origin_chain_id = ANY($3::bigint[]) OR destination_chain_id = ANY($3::bigint[]))
-ORDER BY updated_at, request_id
-LIMIT $4::bigint
-```
-
-Relay indexes `processed_requests` on `created_at` and
-`(origin|destination_chain_id, created_at)` but **not** on `updated_at`,
-so this scan is a filtered sort server-side; keep `sql_page_size` and the
-poll interval reasonable.
-
-Indexed legs (`kind` is `deposit|fill|execute`; there is no `refund` kind):
-
-```sql
-SELECT request_id, kind::text, chain_id, transaction_id, block, wallet, updated_at
-FROM processed_request_entries
-WHERE request_id = ANY($1::text[])
-ORDER BY request_id, updated_at, transaction_id
-```
-
-Internal ledger of the configured `internal_accounts` (`$2` is the wallets
-as raw `bytea[]`):
-
-```sql
-SELECT id, chain_id, wallet, currency, delta::text, balance_after::text, context,
-       request_id, context_data->>'requestId', context_data, created_at
-FROM balance_events
-WHERE id > $1::bigint AND wallet = ANY($2::bytea[])
-ORDER BY id
-LIMIT $3::bigint
-```
-
-```sql
-SELECT chain_id, wallet, currency, amount::text, updated_at
-FROM balances
-WHERE wallet = ANY($1::bytea[])
-ORDER BY chain_id, wallet, currency
-```
-
-```sql
-SELECT claim_id, wallet, recipient, chain_id, currency, amount::text, tx_hash, status,
-       created_at, updated_at
-FROM app_fee_claims
-WHERE wallet = ANY($1::text[])
-  AND ($2::timestamptz IS NULL OR updated_at > $2::timestamptz)
-ORDER BY updated_at, claim_id
-```
-
-Facts about the Relay schema the tracker relies on (verified against the
-Solver migrations/models):
-
-* Addresses are raw bytes (`BYTEA`, 20 bytes EVM / 32 bytes SVM, all-zero =
-  native sentinel) in `currencies`, `swap_currencies`, `balances`,
-  `balance_events`; **lowercased text** in `app_fee_claims` (an EVM-only
-  assumption at the source); mixed raw text in `processed_request_entries`
-  and in `fill_data` hashes (`0x…` EVM, base58 SVM, bare hex on bvm) —
-  always disambiguated by the sibling `chainId`.
-* Refunds are the `outTxs` of rows in status `failure` / `fallback`
-  (canonical rule: the last out tx) or carry
-  `metadata.refundLeg = "solver-to-depositor"`. There is no refund table.
-* `failedTxHash` and friends are **deleted** once a request reaches
-  `success`; failed attempts then survive only as `outTxs[]` entries with
-  `status: "failure"`.
-* `balance_events.context` labels (`set-pending-amount`,
-  `unset-pending-amount`, `pay-fees`, `claim`,
-  `execute-transaction-request`, `fast-fill-*`, `balance-topup`, …) do not
-  prove semantics; `set/unset-pending-amount` rows keep the request id only
-  in `context_data->>'requestId'` (the column is `NULL`); one reservation
-  spans N rows across chain/currency; some reservation lifecycle evidence
-  exists only in Redis, which is not read.
-* `app_fee_claims` rows are best effort (`pending → confirmed`, `tx_hash`
-  set on payout) and may be missing.
-* `solver_transactions*` are Solver caches, not independent evidence; they
-  are not read.
+`KafkaSource` (`crates/relay/src/kafka`) consumes the Debezium tables directly.
+`tracker/cdc.rs` maps changed rows into orders, internal events, balances and
+claims. Asset metadata comes from the same stream. There is no SQL connection
+or periodic database read. [relay-kafka.md](relay-kafka.md) defines the exact
+wire format, configuration, bootstrap and production requirements.
 
 ### 2.2 EVM chains
 
@@ -387,40 +266,30 @@ replaying a batch is a no-op. `load_relay_events` returns rows in the order
 executions, movements, orders, internal events by id, baselines, claims,
 coverage, reconciliations, cursors).
 
-## 6. Recovery: cursors, overlap, dedup
+## 6. Recovery
 
-At boot (`Engine::setup_relay`) every persisted event is replayed into
-`state.relay` before the source and readers are built. Cursors are hints,
-never proof of completeness: each poller rewinds by an explicit overlap and
-relies on dedup (`crates/relay/src/recovery.rs`, unit-tested pure functions):
+DuckDB restores the ledger, cached CDC rows and exact next Kafka offset per
+partition. Bootstrap consumes the backlog before building metadata. Runtime
+consumption waits for the local transaction receipt before advancing. Restored
+order legs without final evidence and claims without payout evidence are
+requeued for chain verification. See [relay-kafka.md](relay-kafka.md).
 
-| cursor | value | first boot | restart |
-|---|---|---|---|
-| `relay:orders` | `<rfc3339 ns updated_at>\|<request_id>` | `now − order_lookback`, empty request id | `updated_at − recovery_overlap`, empty request id (re-reads every row at that instant) |
-| `relay:balance_events` | last `balance_events.id` | `0` (whole ledger of the internal accounts) | `id − 1000` rows (`BALANCE_EVENT_ID_OVERLAP`; ids do not map to time) |
-| `relay:claims` | rfc3339 of the newest `updated_at` read | all claims | `updated_at − recovery_overlap` |
-| `relay:activity:<chain_id>:<wallet>` | reader cursor, persisted only once every transaction of the discovered page has been fetched (a restart during a backlog re-discovers from the persisted cursor) | opening checkpoint block (else head) + a `MissingHistory{0..from}` gap | EVM: block − 256 (`ACTIVITY_OVERLAP_BLOCKS`); Solana: signature passed through (cannot be rewound) |
-
-An unparseable persisted cursor is treated as a first boot **and** reported
-as `CoverageGap(Source("relay_sql"), Other)`. Order and ledger cursors are
-set after each processed page; the legs and claim payouts of a page are
-fetched afterwards, so at boot the pollers re-queue every restored order
-leg without final chain evidence and every claim whose payout is not linked
-yet. A crash between a cursor write and those fetches is therefore covered
-by the re-queue plus the overlap on the next start (a gap longer than
-`recovery_overlap` is not — raise the overlap if the process can be down
-that long).
+Chain activity cursors retain their existing overlap: EVM discovery rewinds 256
+blocks; Solana signatures pass through unchanged. Activity pages only advance
+their cursor after their queued transactions are fetched or explicitly reported
+as exhausted. The exposure-reset boundary is recovered separately and remains
+unchanged by source replay.
 
 ## 7. Tracker tasks
 
 `RelayTracker::start` spawns one tokio task per concern
-(`crates/relay/src/tracker.rs`); errors become
-`CoverageGap(Source(..), RpcError)` and the tick is retried on the next
-interval; state is only read (short `state.read()`, never across an
+(`crates/relay/src/tracker.rs`). Kafka rows are event-driven; chain RPC failures
+become coverage gaps and are retried on their next interval. Kafka failure
+handling is described in [relay-kafka.md](relay-kafka.md). The state is only read (short `state.read()`, never across an
 `await`); all mutations go through `changes_tx`:
 
-* **orders** (`order_poll_interval`): page `processed_requests`, fetch the
-  page's `processed_request_entries`, emit `OrderUpserted` with legs on
+* **Kafka orders**: consume `processed_requests` and independently arriving
+  `processed_request_entries`, emit `OrderUpserted` with legs on
   tracked chains — `inTxs` ⇒ `Deposit` (or `Execute` when the entry says
   so), `outTxs` ⇒ `Fill` / `Refund` (refund leg metadata, or last out tx of
   a `failure|fallback` row), `status: "failure"` and `failedTxHash` ⇒
@@ -432,7 +301,7 @@ interval; state is only read (short `state.read()`, never across an
   merged). A leg the chain does not know yet stays in a retry set with a
   `CoverageGap(Execution(id), LateCommit)`; after 120 attempts it is
   dropped with a final `Other` gap.
-* **ledger** (`fee_poll_interval`, only with `internal_accounts`):
+* **Kafka ledger** (only with `internal_accounts`):
   `balance_events` → `InternalEvents` (request id from the column else
   `context_data`, `RequestIdSource`; semantics from `context` with
   `Certainty::Inferred`: `set-pending-amount` ⇒ Reservation,
@@ -492,8 +361,8 @@ Reported explicitly as `CoverageGap` / `EvidenceGap`, never guessed:
 Copy the `[relay]` section of `config/relay_example.toml`; the loader
 resolves `$VAR` values from the environment. Key points:
 
-* `database_url`: a **read-only** Relay Postgres role is sufficient (the
-  session is forced read-only anyway).
+* `[relay.kafka]`: broker addresses, topic prefix, group ID and optional
+  SASL/TLS properties. Publish all required CDC tables before starting Relay.
 * `[relay.chains.<venue>]` for EVM must match an `[evm_readers.<venue>]`
   entry; set `pin_multicall_to_trigger_block = true` on that reader or
   every checkpoint is `Unpinned`. `every_x_block` sets the checkpoint
@@ -503,14 +372,14 @@ resolves `$VAR` values from the environment. Key points:
 * Solana chains need `rpc_url` (with `getSignaturesForAddress` history),
   `commitment`, and `native_decimals = 9` unless Relay `currencies` carries
   the native sentinel row (when both exist they must agree).
-* `internal_accounts` enables the internal ledger poller (fees,
+* `internal_accounts` enables the internal ledger stream (fees,
   reservations, claims) for those wallets.
-* `order_lookback` (first boot), `recovery_overlap` (restart),
-  `sql_page_size` and the four poll intervals tune load.
+* `activity_page_size` and the RPC poll intervals tune chain load. There
+  are no order/fee poll intervals; those updates arrive from Kafka.
 
 Relay tracking is optional: without `[relay]` nothing is spawned. When it is
 configured, setup is mandatory. Invalid configuration, a failed recovery load
-(including a corrupt exposure-reset cursor), unreachable database/metadata, or
+(including a corrupt exposure-reset cursor), unreachable Kafka/missing metadata, or
 missing/mismatched required readers fail engine startup and stop started tasks.
 Recovery errors never silently establish a new opening balance.
 
@@ -559,8 +428,7 @@ is removed at its expiry and never replaced by fixture-mode totals.
 
 `crates/integration-tests/tests/relay_fleet_e2e` is rengine's own Relay
 fleet: two fresh anvil chains (31337 / 31338) with our own token pair (RLA 18
-decimals, RLB 6 decimals) at deterministic addresses, one Postgres snapshot
-(`crates/integration-tests/fixtures/relay_fleet_snapshot.sql`: the Solver
+decimals, RLB 6 decimals) at deterministic addresses, one Kafka CDC fixture stream (the Solver
 schema subset plus the `currencies` rows), a solver simulator that performs
 real transactions and writes the rows the Relay solver writes
 (`processed_requests`, `processed_request_entries`, `balance_events`,
@@ -595,8 +463,8 @@ gas) and the per-holding totals. `RELAY_FLEET_CHAINS=<ids>` and
 `RELAY_FLEET_TRADE_LIMIT=<n>` restrict a run.
 
 ```bash
-# needs anvil (~/.foundry/bin or FOUNDRY_BIN), docker (postgres:16-alpine or
-# RELAY_TEST_PG_IMAGE=<repo>:<tag>) and, on this machine, libduckdb:
+# needs anvil (~/.foundry/bin or FOUNDRY_BIN), docker (docker.redpanda.com/redpandadata/redpanda:v26.2.2 or
+# RELAY_TEST_KAFKA_IMAGE=<repo>:<tag>) and, on this machine, libduckdb:
 export DUCKDB_LIB_DIR=~/.local/duckdb/1.4.4 DUCKDB_INCLUDE_DIR=$DUCKDB_LIB_DIR \
        DYLD_LIBRARY_PATH=$DUCKDB_LIB_DIR DYLD_FALLBACK_LIBRARY_PATH=$DUCKDB_LIB_DIR
 cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
@@ -604,14 +472,14 @@ cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
 
 Runtime is about 30 s for the scripted test and about 95 s for the replay on
 all 37 chains (about 10 s with `RELAY_FLEET_CHAINS=4663,5042`); run them one
-at a time with `--test-threads=1`, each boots its own anvils and Postgres. No Solana leg yet (no local validator in the fleet).
+at a time with `--test-threads=1`, each boots its own anvils and Kafka. No Solana leg yet (no local validator in the fleet).
 Diagrams of exactly what the test covers: [`relay-fleet-e2e.md`](relay-fleet-e2e.md).
 
 ### Live fleet service and UI
 
 `cargo run -p relay-fleet` (`crates/relay-fleet`, the same harness and replay
 the e2e tests use, as a library) boots one anvil per chain of the capture,
-the Relay Postgres with the real `currencies` rows and the real engine with
+the Relay Kafka with the real `currencies` rows and the real engine with
 `[relay]`, then serves on `127.0.0.1:5184` (`RELAY_FLEET_PORT`):
 
 * the production HTTP API, built with `rengine_api::build_router` from the
@@ -640,7 +508,7 @@ appear once per emission (provisional, then final), so count distinct
 `tx_id` for "how many transactions".
 
 Stop the service with Ctrl-C or SIGTERM so it drops its anvils and containers;
-a SIGKILL leaves the `postgres:16-alpine` / `clickhouse-server` containers
+a SIGKILL leaves the `docker.redpanda.com/redpandadata/redpanda:v26.2.2` / `clickhouse-server` containers
 running (`docker ps --filter label=org.testcontainers=true` finds them).
 `RELAY_FLEET_CHAINS` / `RELAY_FLEET_TRADE_LIMIT` restrict the fleet as in the
 test. The viewer in `ui/relay-exposure` (Bun + React, `bun run dev`) detects

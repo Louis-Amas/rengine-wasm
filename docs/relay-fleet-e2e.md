@@ -25,13 +25,13 @@ flowchart LR
         U["U = user · account 1<br/>not tracked"]
         R["R = fee recipient · account 3<br/>not tracked"]
     end
-    subgraph PG["Postgres (testcontainer)"]
+    subgraph PG["Kafka / Redpanda (testcontainer)"]
         SNAP["one snapshot file:<br/>schema subset + 6 currencies rows<br/>(ETH, RLA, RLB × 2 chains)"]
         ROWS["written by the solver simulator:<br/>processed_requests · processed_request_entries<br/>balance_events · balances · app_fee_claims"]
     end
     subgraph E["real engine · [relay]"]
         RD["EvmReader A + B<br/>pinned multicall every block"]
-        TRK["RelayTracker<br/>orders · ledger · activity · finality · 1s polls"]
+        TRK["RelayTracker<br/>Kafka events · chain RPC polls"]
         ST["State.relay"]
         DUCK[(DuckDB temp file)]
     end
@@ -51,7 +51,7 @@ sequenceDiagram
     participant S as S (solver)
     participant S2 as S2 (solver 2)
     participant R as R (recipient)
-    participant DB as Relay Postgres
+    participant DB as Relay Kafka
 
     Note over S: wait: 12 pinned openings == chain balances, all numeric balances match
     S->>U: A · 100 RLB  (fund user; no order → Unlinked)
@@ -91,7 +91,7 @@ receipt. Exactly these 8 executions exist, no more.
 boots **one anvil per chain in the capture, with the real chain id**, installs
 the solver-side tokens **at their real addresses** (mock ERC-20 code, solver
 balance written to storage before the engine boots), inserts the **real
-`currencies` rows**, and uses a fresh Postgres and engine. Nothing from the
+`currencies` rows**, and uses a fresh Kafka and engine. Nothing from the
 scripted scenario touches it: every execution, movement, exposure and fee
 figure it reports comes from the replay alone.
 
