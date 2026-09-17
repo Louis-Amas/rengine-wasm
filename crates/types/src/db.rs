@@ -524,6 +524,17 @@ impl RelayEventDb {
             RelayEvent::Cursor(cursor) => {
                 row.request_id = format!("{}={}", cursor.name, cursor.value);
             }
+            RelayEvent::MovementsInvalidated(id) => {
+                row.chain_id = id.chain_id;
+                row.tx_id = id.tx.to_string();
+            }
+            RelayEvent::CheckpointsInvalidated {
+                chain_id,
+                from_block,
+            } => {
+                row.chain_id = *chain_id;
+                row.block = *from_block;
+            }
         }
         row
     }

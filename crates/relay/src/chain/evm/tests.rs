@@ -636,6 +636,15 @@ fn transaction_and_receipt_from_different_blocks_are_rejected() {
     assert!(err.to_string().contains("re-fetch"), "{err}");
 }
 
+#[test]
+fn transaction_and_receipt_from_different_forks_at_same_height_are_rejected() {
+    let tx = tx(TX_SUCCESS);
+    let mut receipt = receipt(RECEIPT_SUCCESS);
+    receipt.block_hash = Some(B256::repeat_byte(0x55));
+    let err = derive_execution(inputs(&tx, &receipt, empty_trace()), &tracked()).unwrap_err();
+    assert!(err.to_string().contains("different block hashes"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // Balance multicall and pinned reads
 // ---------------------------------------------------------------------------

@@ -35,6 +35,9 @@ use std::collections::{hash_map::Entry, HashMap};
 
 /// Table DDL, run once when the actor opens its connection. Idempotent.
 pub(super) const CREATE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS relay_invalidated_evidence (
+    payload_json TEXT NOT NULL PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS relay_asset (
     asset        TEXT     NOT NULL PRIMARY KEY,
     chain_id     UBIGINT  NOT NULL,
@@ -302,8 +305,28 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
 /// their last occurrence; a key that already exists in the table is updated
 /// in place. An empty batch commits nothing.
 pub(super) fn upsert(conn: &mut Connection, events: Vec<RelayEvent>) -> Result<()> {
-    let events = collapse_batch(events);
     let tx = conn.transaction()?;
+    // Evidence observed and invalidated within one crank must survive too,
+    // even though only the final canonical projection is written below.
+    if events.iter().any(|e| {
+        matches!(
+            e,
+            RelayEvent::MovementsInvalidated(_) | RelayEvent::CheckpointsInvalidated { .. }
+        )
+    }) {
+        for event in &events {
+            if matches!(
+                event,
+                RelayEvent::Movement(_) | RelayEvent::Execution(_) | RelayEvent::Checkpoint(_)
+            ) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO relay_invalidated_evidence VALUES (?1)",
+                    params![serde_json::to_string(event)?],
+                )?;
+            }
+        }
+    }
+    let events = collapse_batch(events);
     for event in &events {
         upsert_one(&tx, event).with_context(|| format!("relay upsert `{}`", row_key(event)))?;
     }
@@ -349,6 +372,11 @@ pub(super) fn row_key(event: &RelayEvent) -> String {
         RelayEvent::Coverage(gap) => format!("{kind}|{}", gap.key()),
         RelayEvent::Reconciliation(reconciliation) => format!("{kind}|{}", reconciliation.key),
         RelayEvent::Cursor(cursor) => format!("{kind}|{}", cursor.name),
+        RelayEvent::MovementsInvalidated(id) => format!("{kind}|{id}"),
+        RelayEvent::CheckpointsInvalidated {
+            chain_id,
+            from_block,
+        } => format!("{kind}|{chain_id}|{from_block}"),
     }
 }
 
@@ -359,6 +387,29 @@ fn collapse_batch(events: Vec<RelayEvent>) -> Vec<RelayEvent> {
     let mut slots: HashMap<String, usize> = HashMap::with_capacity(events.len());
     let mut collapsed: Vec<RelayEvent> = Vec::with_capacity(events.len());
     for event in events {
+        if matches!(
+            event,
+            RelayEvent::MovementsInvalidated(_) | RelayEvent::CheckpointsInvalidated { .. }
+        ) {
+            collapsed.retain(|prior| match (&event, prior) {
+                (RelayEvent::MovementsInvalidated(id), RelayEvent::Movement(m)) => {
+                    &m.id.execution != id
+                }
+                (
+                    RelayEvent::CheckpointsInvalidated {
+                        chain_id,
+                        from_block,
+                    },
+                    RelayEvent::Checkpoint(cp),
+                ) => cp.key.chain_id() != *chain_id || cp.at.number < *from_block,
+                _ => true,
+            });
+            slots = collapsed
+                .iter()
+                .enumerate()
+                .map(|(index, e)| (row_key(e), index))
+                .collect();
+        }
         match slots.entry(row_key(&event)) {
             Entry::Occupied(slot) => collapsed[*slot.get()] = event,
             Entry::Vacant(slot) => {
@@ -389,6 +440,25 @@ fn timestamp_text(at: Timestamp) -> String {
 fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
     let payload = serde_json::to_string(event).context("serialize relay event")?;
     match event {
+        RelayEvent::MovementsInvalidated(id) => {
+            for table in ["relay_movement", "relay_execution"] {
+                conn.execute(&format!("INSERT OR IGNORE INTO relay_invalidated_evidence SELECT payload_json FROM {table} WHERE chain_id = ?1 AND tx_id = ?2"), params![id.chain_id, id.tx.to_string()])?;
+            }
+            conn.execute(
+                "DELETE FROM relay_movement WHERE chain_id = ?1 AND tx_id = ?2",
+                params![id.chain_id, id.tx.to_string()],
+            )?;
+        }
+        RelayEvent::CheckpointsInvalidated {
+            chain_id,
+            from_block,
+        } => {
+            conn.execute("INSERT OR IGNORE INTO relay_invalidated_evidence SELECT payload_json FROM relay_checkpoint WHERE chain_id = ?1 AND block >= ?2", params![chain_id, from_block])?;
+            conn.execute(
+                "DELETE FROM relay_checkpoint WHERE chain_id = ?1 AND block >= ?2",
+                params![chain_id, from_block],
+            )?;
+        }
         RelayEvent::Asset(meta) => {
             conn.execute(
                 UPSERT_ASSET,
@@ -685,6 +755,7 @@ mod tests {
 
     fn execution(tx: &str, block: u64, roles: &[LegRole]) -> Execution {
         Execution {
+            block_hash: None,
             id: ExecutionId {
                 chain_id: BASE,
                 tx: evm_tx(tx),
@@ -708,6 +779,7 @@ mod tests {
 
     fn solana_execution() -> Execution {
         Execution {
+            block_hash: None,
             id: ExecutionId {
                 chain_id: SOLANA_CHAIN_ID,
                 tx: TxId::svm(SIG).unwrap(),
@@ -1419,6 +1491,50 @@ mod tests {
             text(&db, "SELECT data_type FROM information_schema.columns WHERE table_name = 'relay_checkpoint' AND column_name = 'balance';").await,
             "VARCHAR"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidations_survive_recovery_and_same_batch_replacements() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let old_checkpoint = checkpoint(usdc(), 100, amount("1000", 6), true);
+        let new_checkpoint = checkpoint(usdc(), 110, amount("900", 6), true);
+        let original = movements().remove(0);
+        let id = original.id.execution.clone();
+        db.upsert_relay_events(vec![
+            RelayEvent::Checkpoint(old_checkpoint.clone()),
+            RelayEvent::Movement(original.clone()),
+        ])
+        .await
+        .unwrap();
+        let mut replacement = original.clone();
+        replacement.delta = amount("777", 6);
+        replacement.block = 110;
+        let batch = vec![
+            RelayEvent::Checkpoint(old_checkpoint),
+            RelayEvent::Movement(original),
+            RelayEvent::CheckpointsInvalidated {
+                chain_id: BASE,
+                from_block: 100,
+            },
+            RelayEvent::MovementsInvalidated(id.clone()),
+            RelayEvent::Checkpoint(new_checkpoint),
+            RelayEvent::Movement(replacement.clone()),
+        ];
+        db.upsert_relay_events(batch.clone()).await.unwrap();
+        // Ambiguous success followed by retry must preserve the same result.
+        db.upsert_relay_events(batch).await.unwrap();
+        let mut restored = RelayState::default();
+        for event in db.load_relay_events().await.unwrap() {
+            restored.restore_event(event);
+        }
+        assert_eq!(restored.openings[&holding(usdc())].at.number, 110);
+        assert_eq!(restored.movements.len(), 1);
+        assert_eq!(restored.movements[&replacement.id].delta, amount("777", 6));
+        assert!(count(&db, "relay_invalidated_evidence").await >= 2);
+        db.upsert_relay_events(vec![RelayEvent::MovementsInvalidated(id)])
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "relay_movement").await, 0);
     }
 
     #[tokio::test]

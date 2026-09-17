@@ -13,6 +13,41 @@ system.
 
 A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-tracking-flow.md).
 
+### Recovery and coverage guarantees
+
+* Replaying a movement or internal-event ID compares the accounting payload.
+  A changed amount, asset, or other immutable field records `PayloadConflict`
+  and keeps the original entry. An observation with conflicting movement
+  payloads is rejected before any of its legs are applied.
+* A changed EVM block hash, changed block number, or re-observation after a
+  reorg replaces the entire old movement set. Absent principal legs stay
+  absent on a failed canonical execution; its newly observed gas is retained.
+* `CheckpointsInvalidated` and `MovementsInvalidated` are transactional
+  recovery operations. DuckDB removes orphaned rows from the current
+  projection and retains invalidated evidence in `relay_invalidated_evidence`.
+  Replaying a replacement batch after an ambiguous commit is safe.
+* The persistence worker retains failed batches and retries them in FIFO
+  order with bounded exponential backoff. Later cursors cannot overtake a
+  failed batch. `relay:persistence` reports `failed` until writes resume.
+* A zero balance difference with relevant coverage gaps or pending execution
+  evidence is `Unverifiable`, not `Reconciled`. New gaps recompute existing
+  reconciliations. Missing-history intervals entirely at/before the opening
+  do not block the later interval. Nonzero differences remain `Discrepancy`
+  with their caveats. Pinning still identifies an observation's block; it
+  is not a claim that the chain has finalized that checkpoint.
+* Normal order/event polling is supplemented by one historical page per
+  poll tick. Each sweep has a fixed high-water boundary and then starts
+  again, so arbitrarily late commits behind the normal cursor can be found
+  without restarting or regressing that cursor. Sweeps restart from the
+  beginning after process restart. Claims are reread for all configured
+  internal accounts each tick. This gives eventual catch-up, not a
+  transactionally consistent SQL snapshot; older timestamps cannot overwrite
+  newer order/claim projections.
+
+The fleet test deliberately disables tracing. It verifies exact numeric
+balance agreement while asserting incomplete coverage, rather than using a
+green reconciliation status as a substitute for complete evidence.
+
 Source of truth for the code paths named below:
 
 | concern | crate / module |
@@ -287,8 +322,10 @@ reorged execution) and `difference = observed − expected`, preserved as-is.
 Status is `Reconciled`, `Discrepancy`, or `Unverifiable(reason)` when the
 latest observation is unpinned, when no pinned opening exists yet, when the
 observation sits in a reorged range, or when the arithmetic failed (scale
-mismatch, overflow ⇒ also an `AccountingError` gap). Coverage gaps on the
-holding, wallet or asset are attached as `caveats`. A finality change on an
+mismatch, overflow ⇒ also an `AccountingError` gap). A zero difference also
+remains `Unverifiable` when relevant coverage gaps or provisional execution
+evidence exist. Coverage gaps on the holding, wallet, asset, execution,
+order or source are attached as `caveats`. A finality change on an
 execution (to or from `Reorged`) or a re-observation in another block
 recomputes the reconciliations of the holdings it touches. `ReorgDetected`
 also drops balance observations taken at or above the reorged block (they
@@ -426,7 +463,7 @@ Reported explicitly as `CoverageGap` / `EvidenceGap`, never guessed:
 | Reservation releases that exist only in Redis | `ReservationLifecycle::OpenOrRedisOnly` (lifecycle always `Certainty::Inferred`) |
 | `app_fee_claims` rows are best effort and EVM-only | claims may be missing; SVM rows reported as `Other` |
 | A transaction referenced by an order/claim the chain does not know (yet) | `LateCommit`, retried, dropped after 120 attempts with an `Other` gap |
-| `balance_events` late commits with ids below `cursor − 1000` after a restart | not re-read (documented; raise `BALANCE_EVENT_ID_OVERLAP` if it matters) |
+| `balance_events` late commits behind the normal cursor | recovered by the independent full-history sweep, one page per tick |
 | Activity discovery starts at the wallet's opening checkpoint block (or the head) on first boot; earlier history is not scanned | `MissingHistory{from: 0, to: start}` on the wallet |
 | Failure metadata deleted by Relay after success | failed attempts are only known when they are still in `outTxs[]` with `status: "failure"` or were seen before the deletion |
 | A reorg marks every execution at or above the block as `Reorged`; they are re-verified by the finality task and by order legs | `GapKind::ReorgDetected` |
@@ -472,7 +509,7 @@ It asserts, exactly: openings equal chain balances; every scripted transaction
 is one execution with the right roles (a fill shared by two orders counts
 once); movements are exact including both sides of a transfer between two
 tracked wallets and the gas of a failed transaction; `opening + Σ movements ==
-observed` for all 12 holdings; an unobservable balance change becomes a
+observed` for all 12 holdings (coverage remains incomplete with tracing disabled); an unobservable balance change becomes a
 `Discrepancy` of exactly that amount; the reservation is released, the fee
 credit present, the claim linked to its real payout; a restart changes
 nothing that is counted; a reverted fill is excluded after a reorg.

@@ -28,7 +28,7 @@ use crate::{
     recovery::{self, ORDER_CURSOR},
     source::{OrderCursor, OrderEntryRow, OrderRow},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rengine_types::{
     relay::{
         Address, ChainId, CoverageGap, CoverageScope, DiscoverySource, ExecutionStatus, GapKind,
@@ -347,6 +347,8 @@ pub(crate) fn map_order(
 pub(crate) struct OrderPoller {
     ctx: Arc<TrackerCtx>,
     cursor: OrderCursor,
+    sweep_cursor: OrderCursor,
+    sweep_end: Option<OrderCursor>,
     chain_ids: Vec<i64>,
     chain_vms: BTreeMap<ChainId, VmKind>,
     queue: FetchQueue,
@@ -381,6 +383,11 @@ impl OrderPoller {
             chain_vms,
             ctx,
             cursor: start.cursor,
+            sweep_cursor: OrderCursor {
+                updated_at: DateTime::<Utc>::UNIX_EPOCH,
+                request_id: String::new(),
+            },
+            sweep_end: None,
             queue,
         }
     }
@@ -396,12 +403,28 @@ impl OrderPoller {
     }
 
     pub(crate) async fn tick(&mut self) {
+        if self.poll_orders(false).await {
+            self.poll_orders(true).await;
+        }
+        let ctx = self.ctx.clone();
+        run_fetch_queue(&ctx, &mut self.queue).await;
+    }
+
+    async fn poll_orders(&mut self, sweep: bool) -> bool {
         let ctx = self.ctx.clone();
         let page_size = ctx.page_size();
-        for _ in 0..MAX_PAGES_PER_TICK {
+        if sweep && self.sweep_end.is_none() {
+            self.sweep_end = Some(self.cursor.clone());
+        }
+        for _ in 0..if sweep { 1 } else { MAX_PAGES_PER_TICK } {
+            let cursor = if sweep {
+                &self.sweep_cursor
+            } else {
+                &self.cursor
+            };
             let rows = match ctx
                 .source
-                .orders_updated_since(&self.cursor, &self.chain_ids, ctx.config.sql_page_size)
+                .orders_updated_since(cursor, &self.chain_ids, ctx.config.sql_page_size)
                 .await
             {
                 Ok(rows) => rows,
@@ -411,10 +434,13 @@ impl OrderPoller {
                         GapKind::RpcError,
                         format!("orders_updated_since failed: {err:#}"),
                     );
-                    return;
+                    return false;
                 }
             };
             let Some(last) = rows.last() else {
+                if sweep {
+                    self.reset_sweep();
+                }
                 break;
             };
             let next_cursor = OrderCursor {
@@ -430,7 +456,7 @@ impl OrderPoller {
                         GapKind::RpcError,
                         format!("order_entries failed: {err:#}"),
                     );
-                    return;
+                    return false;
                 }
             };
 
@@ -447,12 +473,17 @@ impl OrderPoller {
                         Some(mapped.link.request_id.clone()),
                     );
                 }
-                actions.push(RelayAction::OrderUpserted(mapped.link));
+                if ctx.state.read().relay.orders.get(&mapped.link.request_id) != Some(&mapped.link)
+                {
+                    actions.push(RelayAction::OrderUpserted(mapped.link));
+                }
             }
-            actions.push(cursor_action(
-                ORDER_CURSOR,
-                recovery::format_order_cursor(&next_cursor),
-            ));
+            if !sweep {
+                actions.push(cursor_action(
+                    ORDER_CURSOR,
+                    recovery::format_order_cursor(&next_cursor),
+                ));
+            }
             debug!(
                 rows = rows.len(),
                 cursor = %recovery::format_order_cursor(&next_cursor),
@@ -460,11 +491,30 @@ impl OrderPoller {
                 "relay orders page"
             );
             ctx.emit(actions);
-            self.cursor = next_cursor;
+            if sweep {
+                let completed = self
+                    .sweep_end
+                    .as_ref()
+                    .is_some_and(|end| &next_cursor >= end);
+                self.sweep_cursor = next_cursor;
+                if completed || rows.len() < page_size {
+                    self.reset_sweep();
+                }
+            } else {
+                self.cursor = next_cursor;
+            }
             if rows.len() < page_size {
                 break;
             }
         }
-        run_fetch_queue(&ctx, &mut self.queue).await;
+        true
+    }
+
+    fn reset_sweep(&mut self) {
+        self.sweep_cursor = OrderCursor {
+            updated_at: DateTime::<Utc>::UNIX_EPOCH,
+            request_id: String::new(),
+        };
+        self.sweep_end = None;
     }
 }

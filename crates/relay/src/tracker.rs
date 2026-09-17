@@ -1005,6 +1005,7 @@ impl ActivityPoller {
 struct FinalityCandidate {
     id: ExecutionId,
     block: u64,
+    block_hash: Option<SmolStr>,
     finality: Finality,
 }
 
@@ -1056,6 +1057,7 @@ impl FinalityPoller {
                 FinalityCandidate {
                     id: id.clone(),
                     block: execution.block,
+                    block_hash: execution.block_hash.clone(),
                     finality: execution.finality.clone(),
                 }
             })
@@ -1085,6 +1087,7 @@ impl FinalityPoller {
             let FinalityCandidate {
                 id,
                 block,
+                block_hash,
                 finality,
             } = candidate;
             self.last = Some(id.clone());
@@ -1097,7 +1100,10 @@ impl FinalityPoller {
                 Ok(Some(evidence)) => {
                     self.vanished.remove(&id);
                     let mut actions = Vec::new();
-                    if evidence.execution.block != block && finality != Finality::Reorged {
+                    let hash_changed = matches!((&block_hash, &evidence.execution.block_hash), (Some(a), Some(b)) if a != b);
+                    if (evidence.execution.block != block || hash_changed)
+                        && finality != Finality::Reorged
+                    {
                         actions.push(RelayAction::ReorgDetected {
                             chain_id: id.chain_id,
                             from_block: block.min(evidence.execution.block),

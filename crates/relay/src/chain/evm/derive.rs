@@ -201,6 +201,9 @@ pub(crate) fn derive_execution(
             bail!("transaction reports block {tx_block} but its receipt block {block}: re-fetch");
         }
     }
+    if matches!((tx.block_hash, receipt.block_hash), (Some(a), Some(b)) if a != b) {
+        bail!("transaction and receipt report different block hashes: re-fetch");
+    }
     let id = ExecutionId {
         chain_id,
         tx: tx_id(receipt.transaction_hash)?,
@@ -250,6 +253,7 @@ pub(crate) fn derive_execution(
 
     let (movements, gaps, coverage) = sink.finish();
     let execution = Execution {
+        block_hash: receipt.block_hash.map(|hash| hash.to_string().into()),
         id,
         block,
         timestamp: block_timestamp.and_then(unix_to_timestamp),

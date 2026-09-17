@@ -15,7 +15,7 @@
 //!   3. movements are exact (token deltas, both sides of a transfer between
 //!      two tracked wallets, gas fee of a failed transaction, no value
 //!      movement on a revert);
-//!   4. `opening + Σ movements == observed` for all 12 holdings (Reconciled);
+//!   4. `opening + Σ movements == observed` for all 12 holdings (coverage remains incomplete with tracing off);
 //!   5. a balance change nothing can observe becomes a Discrepancy of the
 //!      exact amount, never hidden;
 //!   6. internal ledger: reservation released, fee credit, claim linked to
@@ -113,8 +113,17 @@ fn chain_for<'a>(chains: &[&'a Chain], asset: &AssetId) -> &'a Chain {
         .expect("chain for asset")
 }
 
-/// Wait until every holding has a pinned opening and a reconciliation.
-async fn wait_reconciled(
+// The fleet deliberately disables tracing. Numeric agreement is necessary,
+// but its coverage status must remain incomplete.
+fn balances_match(rec: &rengine_types::relay::Reconciliation) -> bool {
+    rec.opening.at.pinned
+        && rec.observed.at.pinned
+        && rec.expected == rec.observed.balance
+        && rec.difference.is_zero()
+}
+
+/// Wait until every holding has a pinned opening and matching balances.
+async fn wait_balances_match(
     engine: &FleetEngine,
     holdings: &[(HoldingKey, u8)],
     what: &str,
@@ -127,7 +136,7 @@ async fn wait_reconciled(
                         .relay
                         .reconciliations
                         .get(key)
-                        .is_some_and(|r| r.status == ReconciliationStatus::Reconciled)
+                        .is_some_and(balances_match)
             });
             ok.then_some(())
         })
@@ -203,7 +212,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
             "opening {key} must equal the chain balance"
         );
     }
-    wait_reconciled(&engine, &holdings, "initial reconciliation").await?;
+    wait_balances_match(&engine, &holdings, "initial reconciliation").await?;
 
     // ---- solver simulator: the scripted scenario -------------------------
     // A. solver → user 100 RLB on A (order-independent outgoing transfer).
@@ -371,7 +380,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         exec_id(&chain_b, &payout_hash),
     ];
     wait_executions_final(&engine, &ids, "all scripted executions final").await?;
-    wait_reconciled(&engine, &holdings, "reconciliation after the scenario").await?;
+    wait_balances_match(&engine, &holdings, "reconciliation after the scenario").await?;
 
     {
         let state = engine.state.read();
@@ -461,10 +470,10 @@ async fn relay_fleet_end_to_end() -> Result<()> {
                 .unwrap();
             assert_eq!(expected, latest.balance, "holding {key}");
             let rec = &relay.reconciliations[key];
-            assert_eq!(
-                rec.status,
-                ReconciliationStatus::Reconciled,
-                "{key}: {rec:?}"
+            assert!(balances_match(rec), "{key}: {rec:?}");
+            assert!(
+                matches!(rec.status, ReconciliationStatus::Unverifiable(_)),
+                "tracing is disabled: matching balances must not claim complete coverage"
             );
             assert!(rec.difference.is_zero());
         }
@@ -516,8 +525,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     chain_a.set_native_balance(solver, before).await?;
     engine
         .wait_for("holding reconciled again", WAIT, |state| {
-            (state.relay.reconciliations.get(&eth_key)?.status == ReconciliationStatus::Reconciled)
-                .then_some(())
+            balances_match(state.relay.reconciliations.get(&eth_key)?).then_some(())
         })
         .await?;
 
@@ -553,7 +561,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     };
     engine.stop().await?;
     let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off).await?;
-    wait_reconciled(&engine, &holdings, "reconciliation after restart").await?;
+    wait_balances_match(&engine, &holdings, "reconciliation after restart").await?;
     // Give the pollers a couple of ticks to re-read their overlap windows.
     sleep(Duration::from_secs(4)).await;
     {
@@ -606,10 +614,10 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         for (key, expected) in &expected_before {
             let rec = &state.relay.reconciliations[key];
             assert_eq!(&rec.expected, expected, "expected balance of {key} changed");
-            assert_eq!(
-                rec.status,
-                ReconciliationStatus::Reconciled,
-                "{key}: {rec:?}"
+            assert!(balances_match(rec), "{key}: {rec:?}");
+            assert!(
+                matches!(rec.status, ReconciliationStatus::Unverifiable(_)),
+                "tracing is disabled: matching balances must not claim complete coverage"
             );
         }
     }
@@ -623,7 +631,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         .await?;
     let after_id = exec_id(&chain_a, &harness::tx_hash_hex(&r_after));
     wait_executions_final(&engine, from_ref(&after_id), "post-restart transfer final").await?;
-    wait_reconciled(&engine, &holdings, "reconciled after post-restart transfer").await?;
+    wait_balances_match(&engine, &holdings, "reconciled after post-restart transfer").await?;
     {
         let state = engine.state.read();
         assert_eq!(state.relay.executions.len(), executions_before + 1);
@@ -679,7 +687,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
                     .values()
                     .any(|g| matches!(g.kind, GapKind::ReorgDetected { .. }));
                 let rec = state.relay.reconciliations.get(&t6b_key)?;
-                (reorged && gap && rec.status == ReconciliationStatus::Reconciled).then_some(())
+                (reorged && gap && balances_match(rec)).then_some(())
             },
         )
         .await?;

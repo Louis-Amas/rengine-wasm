@@ -16,6 +16,7 @@
 pub mod chain;
 pub mod config;
 pub mod metadata;
+pub mod persistence;
 pub mod recovery;
 pub mod source;
 pub mod sql;

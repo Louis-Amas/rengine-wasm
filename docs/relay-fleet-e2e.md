@@ -1,5 +1,7 @@
 # Relay fleet end-to-end test — what exactly is tested
 
+Tracing is deliberately disabled. The test asserts exact numeric agreement and an incomplete coverage status; it does not claim all wallet history is covered.
+
 Diagrams of `crates/integration-tests/tests/relay_fleet_e2e`. Everything
 below is what the test does and asserts, nothing more.
 
@@ -51,7 +53,7 @@ sequenceDiagram
     participant R as R (recipient)
     participant DB as Relay Postgres
 
-    Note over S: wait: 12 pinned openings == chain balances, all Reconciled
+    Note over S: wait: 12 pinned openings == chain balances, all numeric balances match
     S->>U: A · 100 RLB  (fund user; no order → Unlinked)
     U->>S: A · 5 RLB    (deposit of req-1)
     S->>U: B · 4.9 RLB  (fill of req-1 AND req-3 → same hash, two orders)
@@ -90,11 +92,11 @@ flowchart TD
     O["opening (first pinned checkpoint)<br/>== eth_getBalance / balanceOf on chain"] --> E1
     M["Σ movements (not pre_baseline, not reorged)"] --> E1
     E1["expected = opening + Σ movements"] --> C{"== latest checkpoint?"}
-    C -- "all 12 holdings" --> R1["Reconciled · difference 0"]
+    C -- "all 12 holdings" --> R1["Difference 0 · coverage remains incomplete"]
     C -- "and independently" --> R2["latest checkpoint == chain balance now"]
 
     X["anvil_setBalance(S, +1 ETH)<br/>invisible to every reader"] --> D["Discrepancy<br/>difference == 1.000000000000000000"]
-    D --> X2["setBalance back"] --> R3["Reconciled again"]
+    D --> X2["setBalance back"] --> R3["Numeric balances match again"]
 
     L1["reservation req-1: 2 debit rows → lifecycle Released"]
     L2["pay-fees credit == 1.500000"]
@@ -108,7 +110,7 @@ flowchart LR
     subgraph restart["7 · restart on the same DuckDB"]
         R0["stop engine → boot again"] --> R1["every execution keeps roles + order refs"]
         R0 --> R2["openings unchanged"]
-        R0 --> R3["expected per holding unchanged · all Reconciled"]
+        R0 --> R3["expected per holding unchanged · all numeric balances match"]
         R0 --> R4["set of counted movements identical"]
         R0 --> R5["new evidence allowed only as pre_baseline<br/>(token deployments found by the 256-block rewind)"]
         R5 --> R6["new S→U 1 RLB after restart:<br/>+1 execution, +2 movements, once"]
@@ -117,7 +119,7 @@ flowchart LR
         Q0["anvil_snapshot"] --> Q1["S→U 0.7 RLB (req-5) observed"]
         Q1 --> Q2["anvil_revert + mine 4 blocks"]
         Q2 --> Q3["execution → Reorged · ReorgDetected gap"]
-        Q3 --> Q4["RLB@B Reconciled again<br/>latest == chain balance"]
+        Q3 --> Q4["RLB@B Numeric balances match again<br/>latest == chain balance"]
     end
 ```
 

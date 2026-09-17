@@ -572,6 +572,10 @@ pub struct ExecutionFee {
 pub struct Execution {
     pub id: ExecutionId,
     pub block: u64,
+    /// Canonical inclusion identity when the chain exposes it. Old recovery
+    /// rows have no hash and remain readable.
+    #[serde(default)]
+    pub block_hash: Option<SmolStr>,
     pub timestamp: Option<Timestamp>,
     pub status: ExecutionStatus,
     /// Actual execution cost (receipt-derived on EVM, `meta.fee` on Solana).
@@ -907,6 +911,7 @@ pub enum GapKind {
     Unpinned,
     AccountingError,
     Other,
+    PayloadConflict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
@@ -1059,6 +1064,14 @@ pub enum RelayEvent {
     Coverage(CoverageGap),
     Reconciliation(Reconciliation),
     Cursor(Cursor),
+    /// Remove the old canonical movement set before applying fresh evidence.
+    MovementsInvalidated(ExecutionId),
+    /// Remove every checkpoint on the orphaned range, including historical
+    /// checkpoints no longer present in the in-memory opening/latest maps.
+    CheckpointsInvalidated {
+        chain_id: ChainId,
+        from_block: u64,
+    },
 }
 
 impl RelayEvent {
@@ -1076,6 +1089,8 @@ impl RelayEvent {
             Self::Coverage(_) => "coverage",
             Self::Reconciliation(_) => "reconciliation",
             Self::Cursor(_) => "cursor",
+            Self::MovementsInvalidated(_) => "movements_invalidated",
+            Self::CheckpointsInvalidated { .. } => "checkpoints_invalidated",
         }
     }
 }
@@ -1152,7 +1167,11 @@ impl RelayState {
                 })
                 .collect(),
             RelayAction::ClaimsUpserted(claims) => self.apply_claims(claims),
-            RelayAction::CoverageGap(gap) => self.record_gap(gap).into_iter().collect(),
+            RelayAction::CoverageGap(gap) => {
+                let mut events: Vec<_> = self.record_gap(gap).into_iter().collect();
+                events.extend(self.reconcile_all(now));
+                events
+            }
             RelayAction::ReorgDetected {
                 chain_id,
                 from_block,
@@ -1163,8 +1182,13 @@ impl RelayState {
                     .get(&cursor.name)
                     .is_none_or(|c| c.value != cursor.value);
                 if changed {
+                    let health_changed = cursor.name == "relay:persistence";
                     self.cursors.insert(cursor.name.clone(), cursor.clone());
-                    vec![RelayEvent::Cursor(cursor)]
+                    let mut events = vec![RelayEvent::Cursor(cursor)];
+                    if health_changed {
+                        events.extend(self.reconcile_all(now));
+                    }
+                    events
                 } else {
                     Vec::new()
                 }
@@ -1242,6 +1266,18 @@ impl RelayState {
             RelayEvent::Cursor(cursor) => {
                 self.cursors.insert(cursor.name.clone(), cursor);
             }
+            RelayEvent::MovementsInvalidated(id) => {
+                self.movements.retain(|key, _| key.execution != id);
+            }
+            RelayEvent::CheckpointsInvalidated {
+                chain_id,
+                from_block,
+            } => {
+                self.openings
+                    .retain(|key, cp| key.chain_id() != chain_id || cp.at.number < from_block);
+                self.latest
+                    .retain(|key, cp| key.chain_id() != chain_id || cp.at.number < from_block);
+            }
         }
     }
 
@@ -1278,15 +1314,69 @@ impl RelayState {
             chain_id: key.chain_id(),
             wallet: key.wallet.clone(),
         };
-        self.coverage
+        let from = self.openings.get(key).map_or(0, |cp| cp.at.number);
+        let to = self.latest.get(key).map_or(u64::MAX, |cp| cp.at.number);
+        let affects_execution = |id: &ExecutionId| {
+            id.chain_id == key.chain_id()
+                && self.executions.get(id).is_none_or(|e| {
+                    e.block > from && e.block <= to && e.finality != Finality::Reorged
+                })
+        };
+        let mut caveats: Vec<_> =
+            self.coverage
+                .values()
+                .filter(|gap| match gap.kind {
+                    GapKind::MissingHistory {
+                        from: start,
+                        to: end,
+                    } => end > from && start <= to,
+                    // These describe old observations, not missing movements.
+                    // Current pinning/canonicality is checked independently.
+                    GapKind::Unpinned | GapKind::ReorgDetected { .. } => false,
+                    _ => true,
+                })
+                .filter(|gap| match &gap.scope {
+                    CoverageScope::Holding(h) => h == key,
+                    CoverageScope::Wallet(w) => w == &wallet_key,
+                    CoverageScope::Asset(a) => a == &key.asset,
+                    CoverageScope::Execution(id) => affects_execution(id),
+                    CoverageScope::Order(id) => self.orders.get(id).is_none_or(|o| {
+                        o.legs.iter().any(|l| affects_execution(&l.execution_id()))
+                    }),
+                    CoverageScope::Source(source) => source
+                        .strip_prefix("chain:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_none_or(|chain| chain == key.chain_id()),
+                })
+                .map(|gap| SmolStr::new(format!("{:?}: {}", gap.kind, gap.detail)))
+                .collect();
+        for execution in self
+            .executions
             .values()
-            .filter(|gap| match &gap.scope {
-                CoverageScope::Holding(h) => h == key,
-                CoverageScope::Wallet(w) => w == &wallet_key,
-                CoverageScope::Asset(a) => a == &key.asset,
-                _ => false,
-            })
-            .map(|gap| SmolStr::new(format!("{:?}: {}", gap.kind, gap.detail)))
+            .filter(|e| affects_execution(&e.id))
+        {
+            if execution.finality != Finality::Final {
+                caveats.push(format!("{}: execution is provisional", execution.id).into());
+            }
+            for gap in &execution.gaps {
+                if *gap != EvidenceGap::FeeDoubleCountPrevented {
+                    caveats.push(format!("{}: {gap:?}", execution.id).into());
+                }
+            }
+        }
+        if self
+            .cursor("relay:persistence")
+            .is_some_and(|c| c.value == "failed")
+        {
+            caveats.push("recovery store has uncommitted evidence".into());
+        }
+        caveats
+    }
+
+    fn reconcile_all(&mut self, now: Timestamp) -> Vec<RelayEvent> {
+        let keys: Vec<_> = self.latest.keys().cloned().collect();
+        keys.iter()
+            .flat_map(|key| self.reconcile(key, now))
             .collect()
     }
 
@@ -1366,10 +1456,12 @@ impl RelayState {
             Ok((covered, expected, difference)) => {
                 let status = if !opening.at.pinned || !observed.at.pinned {
                     ReconciliationStatus::Unverifiable("unpinned observation".into())
-                } else if difference.is_zero() {
-                    ReconciliationStatus::Reconciled
-                } else {
+                } else if !difference.is_zero() {
                     ReconciliationStatus::Discrepancy
+                } else if !caveats.is_empty() {
+                    ReconciliationStatus::Unverifiable("incomplete or provisional evidence".into())
+                } else {
+                    ReconciliationStatus::Reconciled
                 };
                 Reconciliation {
                     key: key.clone(),
@@ -1472,43 +1564,99 @@ impl RelayState {
         let id = incoming.id.clone();
         let mut touched: BTreeSet<HoldingKey> = BTreeSet::new();
 
+        let replacing = self.executions.get(&id).is_some_and(|existing| {
+            existing.block != incoming.block
+                || existing.finality == Finality::Reorged
+                || matches!((&existing.block_hash, &incoming.block_hash), (Some(a), Some(b)) if a != b)
+        });
+        if !replacing {
+            if let Some(existing) = self.executions.get(&id) {
+                let status_conflict = existing.status != ExecutionStatus::Unknown
+                    && incoming.status != ExecutionStatus::Unknown
+                    && existing.status != incoming.status;
+                let fee_conflict =
+                    matches!((&existing.fee, &incoming.fee), (Some(a), Some(b)) if a != b);
+                if status_conflict || fee_conflict {
+                    events.extend(self.record_gap(CoverageGap::new(
+                        CoverageScope::Execution(id.clone()), GapKind::PayloadConflict,
+                        format!("execution {id} changed within the same inclusion: original={existing:?}; incoming={incoming:?}"), now,
+                    )));
+                    events.extend(self.reconcile_all(now));
+                    return events;
+                }
+            }
+        }
+        // Validate the entire observation before mutating any accounting leg.
+        let mut seen: BTreeMap<&MovementId, &Movement> = BTreeMap::new();
+        for movement in &movements {
+            let existing = seen.insert(&movement.id, movement).or_else(|| {
+                (!replacing)
+                    .then(|| self.movements.get(&movement.id))
+                    .flatten()
+            });
+            if let Some(existing) = existing {
+                let mut comparable = movement.clone();
+                comparable.block = existing.block;
+                comparable.pre_baseline = existing.pre_baseline;
+                if &comparable != existing {
+                    events.extend(self.record_gap(CoverageGap::new(
+                        CoverageScope::Execution(id.clone()),
+                        GapKind::PayloadConflict,
+                        format!(
+                            "movement {} changed: original={existing:?}; incoming={movement:?}",
+                            movement.id
+                        ),
+                        now,
+                    )));
+                    events.extend(self.reconcile_all(now));
+                    return events;
+                }
+            }
+        }
+        if replacing {
+            if let Some(existing) = self
+                .executions
+                .get(&id)
+                .filter(|e| e.finality != Finality::Reorged)
+            {
+                events.extend(self.apply_reorg(
+                    id.chain_id,
+                    existing.block.min(incoming.block),
+                    now,
+                ));
+            }
+            touched.extend(
+                self.movements
+                    .values()
+                    .filter(|m| m.id.execution == id)
+                    .map(Movement::holding),
+            );
+            self.movements.retain(|key, _| key.execution != id);
+            events.push(RelayEvent::MovementsInvalidated(id.clone()));
+        }
+
         let mut execution = match self.executions.remove(&id) {
             Some(mut existing) => {
-                let block_changed = existing.block != incoming.block;
-                let finality_changed = existing.finality != incoming.finality;
                 existing.order_refs.extend(incoming.order_refs);
                 existing.roles.extend(incoming.roles);
                 existing.discovered_via.extend(incoming.discovered_via);
-                existing.gaps.extend(incoming.gaps);
+                existing.gaps = incoming.gaps;
                 // Fresh chain evidence wins over stale fields.
                 existing.block = incoming.block;
+                existing.block_hash = if replacing {
+                    incoming.block_hash
+                } else {
+                    incoming.block_hash.or(existing.block_hash)
+                };
                 existing.status = incoming.status;
                 existing.finality = incoming.finality;
                 existing.timestamp = incoming.timestamp.or(existing.timestamp);
-                existing.fee = incoming.fee.or(existing.fee);
-                existing.fee_included_in_movements =
-                    existing.fee_included_in_movements || incoming.fee_included_in_movements;
-                if block_changed || finality_changed {
-                    // Coverage-window membership of the known movements changed
-                    // (re-inclusion in another block, or a reorg flag set or
-                    // cleared): move them and recompute their reconciliations.
-                    let mut holdings = BTreeSet::new();
-                    for movement in self.movements.values_mut() {
-                        if movement.id.execution == id {
-                            if block_changed {
-                                movement.block = existing.block;
-                                events.push(RelayEvent::Movement(movement.clone()));
-                            }
-                            holdings.insert(movement.holding());
-                        }
-                    }
-                    if block_changed {
-                        for holding in &holdings {
-                            events.extend(self.refresh_pre_baseline(holding));
-                        }
-                    }
-                    touched.extend(holdings);
-                }
+                existing.fee = if replacing {
+                    incoming.fee
+                } else {
+                    incoming.fee.or(existing.fee)
+                };
+                existing.fee_included_in_movements = incoming.fee_included_in_movements;
                 existing
             }
             None => incoming,
@@ -1580,6 +1728,15 @@ impl RelayState {
             touched.insert(holding);
         }
 
+        // A receipt with zero decoded movements can still carry a coverage
+        // failure. Refresh chain holdings so it cannot leave a stale green
+        // reconciliation behind.
+        touched.extend(
+            self.latest
+                .keys()
+                .filter(|key| key.chain_id() == id.chain_id)
+                .cloned(),
+        );
         self.executions.insert(id, execution.clone());
         events.push(RelayEvent::Execution(execution));
 
@@ -1594,6 +1751,13 @@ impl RelayState {
     }
 
     fn apply_order(&mut self, incoming: OrderLink) -> Vec<RelayEvent> {
+        if self
+            .orders
+            .get(&incoming.request_id)
+            .is_some_and(|old| old.source_updated_at > incoming.source_updated_at)
+        {
+            return Vec::new();
+        }
         let mut events = Vec::new();
         let request_id = incoming.request_id.clone();
         let order = match self.orders.remove(&request_id) {
@@ -1697,7 +1861,19 @@ impl RelayState {
     fn apply_internal_events(&mut self, incoming: Vec<InternalEvent>) -> Vec<RelayEvent> {
         let mut events = Vec::new();
         for event in incoming {
-            if self.internal.events.contains_key(&event.id) {
+            if let Some(existing) = self.internal.events.get(&event.id) {
+                if existing != &event {
+                    events.extend(self.record_gap(CoverageGap::new(
+                        CoverageScope::Holding(existing.key.clone()),
+                        GapKind::PayloadConflict,
+                        format!(
+                            "balance event {} changed: original={existing:?}; incoming={event:?}",
+                            event.id
+                        ),
+                        event.created_at,
+                    )));
+                    events.extend(self.reconcile_all(event.created_at));
+                }
                 continue;
             }
             if let Err(err) = self.derive_reservation(&event) {
@@ -1724,6 +1900,14 @@ impl RelayState {
     fn apply_claims(&mut self, incoming: Vec<Claim>) -> Vec<RelayEvent> {
         let mut events = Vec::new();
         for mut claim in incoming {
+            if self
+                .internal
+                .claims
+                .get(&claim.claim_id)
+                .is_some_and(|old| old.source_updated_at > claim.source_updated_at)
+            {
+                continue;
+            }
             if let Some(tx) = &claim.tx {
                 let execution_id = ExecutionId {
                     chain_id: claim.asset.chain_id,
@@ -1759,7 +1943,10 @@ impl RelayState {
         from_block: u64,
         now: Timestamp,
     ) -> Vec<RelayEvent> {
-        let mut events = Vec::new();
+        let mut events = vec![RelayEvent::CheckpointsInvalidated {
+            chain_id,
+            from_block,
+        }];
         let mut touched: BTreeSet<HoldingKey> = BTreeSet::new();
         for execution in self.executions.values_mut() {
             if execution.id.chain_id == chain_id
@@ -1950,6 +2137,7 @@ mod tests {
 
     fn execution(tx: &str, block: u64, status: ExecutionStatus, fee_wei: &str) -> Execution {
         Execution {
+            block_hash: None,
             id: exec_id(tx),
             block,
             timestamp: Some(now()),
@@ -2381,6 +2569,31 @@ mod tests {
     }
 
     #[test]
+    fn changed_internal_event_is_a_conflict_without_changing_reservations() {
+        let mut state = RelayState::default();
+        let original = internal(
+            1,
+            "set-pending-amount",
+            neg("100"),
+            Some("req"),
+            LedgerSemantics::Reservation,
+        );
+        state.apply(RelayAction::InternalEvents(vec![original.clone()]), now());
+        let mut changed = original.clone();
+        changed.delta = neg("200");
+        state.apply(RelayAction::InternalEvents(vec![changed]), now());
+        assert_eq!(state.internal.events[&1], original);
+        assert_eq!(
+            state.internal.reservations["req"].debits[&holding()],
+            amt("100")
+        );
+        assert!(state
+            .coverage
+            .values()
+            .any(|gap| gap.kind == GapKind::PayloadConflict));
+    }
+
+    #[test]
     fn reservation_release_lifecycle_is_inferred_and_visible() {
         let mut state = RelayState::default();
         let other_key = HoldingKey {
@@ -2798,7 +3011,12 @@ mod tests {
         let events = state.apply(
             RelayAction::ExecutionObserved {
                 execution: execution(TX_A, 111, ExecutionStatus::Success, "1"),
-                movements: vec![],
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    neg("100"),
+                    MovementKind::Transfer,
+                )],
             },
             now(),
         );
@@ -2807,8 +3025,11 @@ mod tests {
             .iter()
             .any(|e| matches!(e, RelayEvent::Movement(m) if m.block == 111)));
         let rec = &state.reconciliations[&holding()];
-        assert_eq!(rec.movements_counted, 0);
-        assert_eq!(rec.status, ReconciliationStatus::Discrepancy);
+        assert!(matches!(rec.status, ReconciliationStatus::Unverifiable(_)));
+        assert!(
+            !state.latest.contains_key(&holding()),
+            "old-fork checkpoint invalidated"
+        );
     }
 
     #[test]
@@ -2844,7 +3065,12 @@ mod tests {
         state.apply(
             RelayAction::ExecutionObserved {
                 execution: execution(TX_A, 105, ExecutionStatus::Success, "1"),
-                movements: vec![],
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    neg("100"),
+                    MovementKind::Transfer,
+                )],
             },
             now(),
         );

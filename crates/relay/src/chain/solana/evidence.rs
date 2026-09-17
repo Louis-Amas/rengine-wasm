@@ -649,6 +649,7 @@ pub(crate) fn derive_execution(
     }
 
     let execution = Execution {
+        block_hash: None,
         id: execution_id,
         block: tx.slot,
         timestamp,

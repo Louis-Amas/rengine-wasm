@@ -140,7 +140,7 @@ pub struct ClaimRow {
 }
 
 /// Keyset cursor over `(updated_at, request_id)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OrderCursor {
     pub updated_at: DateTime<Utc>,
     pub request_id: String,

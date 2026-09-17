@@ -169,6 +169,9 @@ struct FakeSource {
     events: Vec<BalanceEventRow>,
     balances: Vec<BalanceRow>,
     claims: Vec<ClaimRow>,
+    late_events: Arc<Mutex<Vec<BalanceEventRow>>>,
+    late_orders: Arc<Mutex<Vec<OrderRow>>>,
+    late_claims: Arc<Mutex<Vec<ClaimRow>>>,
     fail: bool,
     calls: Mutex<Vec<String>>,
 }
@@ -192,6 +195,7 @@ impl RelaySource for FakeSource {
         let mut rows: Vec<OrderRow> = self
             .orders
             .iter()
+            .chain(self.late_orders.lock().iter())
             .filter(|row| {
                 (row.updated_at, row.request_id.as_str())
                     > (cursor.updated_at, cursor.request_id.as_str())
@@ -230,6 +234,7 @@ impl RelaySource for FakeSource {
         let mut rows: Vec<BalanceEventRow> = self
             .events
             .iter()
+            .chain(self.late_events.lock().iter())
             .filter(|row| row.id > after_id && wallets.contains(&row.wallet))
             .cloned()
             .collect();
@@ -255,6 +260,7 @@ impl RelaySource for FakeSource {
         let mut rows: Vec<ClaimRow> = self
             .claims
             .iter()
+            .chain(self.late_claims.lock().iter())
             .filter(|row| wallets_lowercase.contains(&row.wallet))
             .filter(|row| updated_after.is_none_or(|after| row.updated_at > after))
             .cloned()
@@ -516,6 +522,7 @@ fn evidence(
         .collect();
     ExecutionEvidence {
         execution: Execution {
+            block_hash: None,
             id,
             block,
             timestamp: Some(now()),
@@ -1037,9 +1044,12 @@ async fn order_tick_emits_orders_fetches_executions_and_survives_restart() {
 
     let orders = actions
         .iter()
-        .filter(|a| matches!(a, RelayAction::OrderUpserted(_)))
-        .count();
-    assert_eq!(orders, 2);
+        .filter_map(|a| match a {
+            RelayAction::OrderUpserted(order) => Some(&order.request_id),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(orders.len(), 2);
     let observed: Vec<&Execution> = actions
         .iter()
         .filter_map(|a| match a {
@@ -1104,8 +1114,8 @@ async fn order_tick_emits_orders_fetches_executions_and_survives_restart() {
     assert!(
         actions
             .iter()
-            .any(|a| matches!(a, RelayAction::OrderUpserted(_))),
-        "overlap re-reads the orders"
+            .any(|a| matches!(a, RelayAction::SetCursor(c) if c.name == ORDER_CURSOR)),
+        "overlap re-reads the orders and advances through the unchanged rows"
     );
     let relay = &state.read().relay;
     assert_eq!(relay.orders.len(), 2);
@@ -2091,4 +2101,111 @@ fn registry_conversion_is_exact_for_fixture_assets() {
     assert_eq!(tx_status(Some("failure")), ExecutionStatus::Failed);
     assert_eq!(tx_status(None), ExecutionStatus::Unknown);
     assert_eq!(entry_role("refund"), None, "there is no refund entry kind");
+}
+
+#[tokio::test]
+async fn historical_sweeps_recover_late_commits_without_restart_or_cursor_regression() {
+    let source = FakeSource {
+        events: vec![balance_event(
+            5000,
+            BASE,
+            evm(USDC_BASE).to_bytes(),
+            "1",
+            "pay-fees",
+            None,
+            None,
+        )],
+        orders: vec![order_row(
+            "new",
+            "success",
+            Utc::now() - ChronoDuration::seconds(1),
+        )],
+        claims: vec![claim_row("new", "pending", None, Utc::now())],
+        ..FakeSource::default()
+    };
+    let late_events = source.late_events.clone();
+    let late_orders = source.late_orders.clone();
+    let late_claims = source.late_claims.clone();
+    let state = Arc::new(RwLock::new(State::default()));
+    let mut h = harness(source, vec![], state.clone());
+    let mut ledger = LedgerPoller::new(h.ctx.clone());
+    let mut orders = OrderPoller::new(h.ctx.clone());
+    ledger.tick().await;
+    orders.tick().await;
+    h.crank();
+    let order_cursor = orders.cursor().clone();
+    assert_eq!(ledger.after_id(), 5000);
+
+    // Commits appear *after* both normal cursors passed them, and well
+    // outside the configured restart overlap.
+    late_events.lock().push(balance_event(
+        10,
+        BASE,
+        evm(USDC_BASE).to_bytes(),
+        "2",
+        "pay-fees",
+        None,
+        None,
+    ));
+    late_orders.lock().push(order_row(
+        "late",
+        "success",
+        Utc::now() - ChronoDuration::days(10),
+    ));
+    late_claims.lock().push(claim_row(
+        "late",
+        "pending",
+        None,
+        Utc::now() - ChronoDuration::days(10),
+    ));
+    ledger.tick().await;
+    orders.tick().await;
+    h.crank();
+    assert_eq!(ledger.after_id(), 5000);
+    assert_eq!(orders.cursor(), &order_cursor);
+    let relay = &state.read().relay;
+    assert!(relay.internal.events.contains_key(&10));
+    assert!(relay.orders.contains_key("late"));
+    assert!(relay.internal.claims.contains_key("late"));
+}
+
+#[tokio::test]
+async fn late_commit_behind_a_sweep_is_found_on_the_next_bounded_pass() {
+    let source = FakeSource {
+        events: (1..=205)
+            .map(|id| {
+                balance_event(
+                    id * 10,
+                    BASE,
+                    evm(USDC_BASE).to_bytes(),
+                    "1",
+                    "pay-fees",
+                    None,
+                    None,
+                )
+            })
+            .collect(),
+        ..FakeSource::default()
+    };
+    let late = source.late_events.clone();
+    let state = Arc::new(RwLock::new(State::default()));
+    let mut h = harness(source, vec![], state.clone());
+    let mut ledger = LedgerPoller::new(h.ctx.clone());
+    ledger.tick().await;
+    h.crank();
+    late.lock().push(balance_event(
+        1,
+        BASE,
+        evm(USDC_BASE).to_bytes(),
+        "2",
+        "pay-fees",
+        None,
+        None,
+    ));
+    for _ in 0..3 {
+        ledger.tick().await;
+        h.crank();
+    }
+    assert!(state.read().relay.internal.events.contains_key(&1));
+    assert_eq!(ledger.after_id(), 2050);
 }

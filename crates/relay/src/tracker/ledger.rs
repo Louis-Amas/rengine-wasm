@@ -304,6 +304,8 @@ pub(crate) fn map_claim(row: &ClaimRow, registry: &AssetRegistry, now: Timestamp
 pub(crate) struct LedgerPoller {
     ctx: Arc<TrackerCtx>,
     after_id: i64,
+    sweep_after_id: i64,
+    sweep_end: Option<i64>,
     claims_after: Option<DateTime<Utc>>,
     wallet_bytes: Vec<Vec<u8>>,
     evm_wallets: Vec<String>,
@@ -349,6 +351,8 @@ impl LedgerPoller {
         Self {
             ctx,
             after_id,
+            sweep_after_id: 0,
+            sweep_end: None,
             claims_after,
             wallet_bytes,
             evm_wallets,
@@ -367,7 +371,8 @@ impl LedgerPoller {
     }
 
     pub(crate) async fn tick(&mut self) {
-        self.poll_balance_events().await;
+        self.poll_balance_events(false).await;
+        self.poll_balance_events(true).await;
         self.poll_balances().await;
         self.poll_claims().await;
         let ctx = self.ctx.clone();
@@ -382,13 +387,23 @@ impl LedgerPoller {
         );
     }
 
-    async fn poll_balance_events(&mut self) {
+    async fn poll_balance_events(&mut self, sweep: bool) {
         let ctx = self.ctx.clone();
         let page_size = ctx.page_size();
-        for _ in 0..MAX_PAGES_PER_TICK {
+        // A separate, bounded full-history sweep catches commits behind the
+        // high-water ID, including ones older than any restart overlap.
+        if sweep && self.sweep_end.is_none() {
+            self.sweep_end = Some(self.after_id);
+        }
+        for _ in 0..if sweep { 1 } else { MAX_PAGES_PER_TICK } {
+            let after = if sweep {
+                self.sweep_after_id
+            } else {
+                self.after_id
+            };
             let rows = match ctx
                 .source
-                .balance_events_after(self.after_id, &self.wallet_bytes, ctx.config.sql_page_size)
+                .balance_events_after(after, &self.wallet_bytes, ctx.config.sql_page_size)
                 .await
             {
                 Ok(rows) => rows,
@@ -398,6 +413,10 @@ impl LedgerPoller {
                 }
             };
             let Some(last_id) = rows.last().map(|row| row.id) else {
+                if sweep {
+                    self.sweep_after_id = 0;
+                    self.sweep_end = None;
+                }
                 break;
             };
             let now = Timestamp::now();
@@ -418,9 +437,19 @@ impl LedgerPoller {
             if !events.is_empty() {
                 actions.push(RelayAction::InternalEvents(events));
             }
-            actions.push(cursor_action(BALANCE_EVENT_CURSOR, last_id.to_string()));
+            if !sweep {
+                actions.push(cursor_action(BALANCE_EVENT_CURSOR, last_id.to_string()));
+            }
             ctx.emit(actions);
-            self.after_id = last_id;
+            if sweep {
+                self.sweep_after_id = last_id;
+                if self.sweep_end.is_some_and(|end| last_id >= end) || rows.len() < page_size {
+                    self.sweep_after_id = 0;
+                    self.sweep_end = None;
+                }
+            } else {
+                self.after_id = last_id;
+            }
             if rows.len() < page_size {
                 break;
             }
@@ -458,7 +487,10 @@ impl LedgerPoller {
         let ctx = self.ctx.clone();
         let rows = match ctx
             .source
-            .app_fee_claims_for(&self.evm_wallets, self.claims_after)
+            // The source returns all matching claims in one query anyway.
+            // Read the full configured account set so late commits and equal
+            // timestamps cannot fall permanently behind a timestamp cursor.
+            .app_fee_claims_for(&self.evm_wallets, None)
             .await
         {
             Ok(rows) => rows,

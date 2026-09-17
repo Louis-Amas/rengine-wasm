@@ -176,7 +176,9 @@ flowchart TD
     S -- no --> UV[Unverifiable]
     S -- yes --> CALC[expected = opening + Σ movements in opening..observed<br/>excluding pre_baseline and reorged]
     CALC --> DIFF{observed − expected == 0?}
-    DIFF -- yes --> OK[Reconciled]
+    DIFF -- yes --> COV{Relevant gaps or provisional evidence?}
+    COV -- no --> OK[Reconciled]
+    COV -- yes --> INC[Unverifiable: incomplete evidence]
     DIFF -- no --> DISC[Discrepancy<br/>difference preserved + caveats from gaps]
 ```
 
@@ -291,4 +293,4 @@ sequenceDiagram
 * Batching: the crank calls `handle_actions` per batch of actions; `RelayState::apply` runs under the state write lock and does no I/O.
 * DuckDB (`crates/db/src/duckdb/relay.rs`): one table per `RelayEvent` variant, typed key columns plus `payload_json` (the exact serde form of the event), amounts as `VARCHAR`, `INSERT … ON CONFLICT DO UPDATE` per row inside one transaction per batch; duplicate keys within a batch keep the last occurrence.
 * ClickHouse (`crates/db/clickhouse_migrations/0033_relay_event.sql`, inserter in `crates/db/src/clickhouse.rs`): append-only, `amount String`, `payload_json String`; goes through the existing offload sink so no part is created per crank.
-* Ordering: a single persist task drains the channel FIFO, so a checkpoint and the reconciliation it produced land in the same order they were applied.
+* Ordering: a single persist task drains the channel FIFO and retries a failed batch before any later batch, so cursors cannot overtake missing evidence. Invalidation events remove orphaned checkpoints/movements from the recovery projection in the same transaction as their replacements; old evidence remains archived.

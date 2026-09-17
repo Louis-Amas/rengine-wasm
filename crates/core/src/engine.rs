@@ -33,8 +33,10 @@ use relay::{
         solana::SolanaRelayReader,
         RelayChainReader, TrackedSet,
     },
-    load_registry, restore_from_repository, PostgresRelaySource, RelaySource, RelayTracker,
-    RelayTrackerDeps, ResolvedRelayConfig,
+    load_registry,
+    persistence::persist_batches,
+    restore_from_repository, PostgresRelaySource, RelaySource, RelayTracker, RelayTrackerDeps,
+    ResolvedRelayConfig,
 };
 use rengine_config::{
     Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
@@ -43,7 +45,7 @@ use rengine_config::{
 use rengine_db::{self, Db};
 use rengine_interfaces::db::{
     AnalyticRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
-    MarketSelectionRepository, MultiCallRepository, RelayRepository, TradesRepository,
+    MarketSelectionRepository, MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
@@ -1610,15 +1612,13 @@ impl Engine {
         // One FIFO persist task: DuckDB upserts keep action order and the
         // crank never waits on the database. It ends when every sender is
         // gone and the channel is empty (`stop()` relies on that to drain).
-        let (persist_tx, mut persist_rx) = unbounded_channel::<Vec<RelayEvent>>();
+        let (persist_tx, persist_rx) = unbounded_channel::<Vec<RelayEvent>>();
         let duckdb = self.db.duckdb.clone();
-        self.relay_persist_task = Some(tokio::spawn(async move {
-            while let Some(events) = persist_rx.recv().await {
-                if let Err(err) = duckdb.upsert_relay_events(events).await {
-                    error!(?err, "couldn't persist relay events to duckdb");
-                }
-            }
-        }));
+        self.relay_persist_task = Some(tokio::spawn(persist_batches(
+            duckdb,
+            persist_rx,
+            self.changes_tx.clone(),
+        )));
         self.relay_persist_tx = Some(persist_tx);
 
         let source: Arc<dyn RelaySource> =
