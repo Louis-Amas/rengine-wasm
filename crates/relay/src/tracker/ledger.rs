@@ -8,14 +8,15 @@
 //! not prove semantics, so every classification is `Certainty::Inferred`.
 
 use super::{
-    cursor_action, report_start, run_fetch_queue, FetchQueue, TrackerCtx, MAX_PAGES_PER_TICK,
+    cursor_action, report_start, run_fetch_queue, FetchQueue, TrackerCtx,
+    BALANCE_EVENT_SWEEP_LOOKBACK, MAX_PAGES_PER_TICK,
     SQL_SOURCE,
 };
 use crate::{
     recovery::{self, BALANCE_EVENT_CURSOR, BALANCE_EVENT_ID_OVERLAP, CLAIM_CURSOR},
     source::{BalanceEventRow, BalanceRow, ClaimRow},
 };
-use chrono::{DateTime, Utc};
+
 use rengine_types::{
     relay::{
         Address, Amount, AssetId, AssetRef, AssetRegistry, Certainty, Claim, ClaimStatus,
@@ -306,7 +307,6 @@ pub(crate) struct LedgerPoller {
     after_id: i64,
     sweep_after_id: i64,
     sweep_end: Option<i64>,
-    claims_after: Option<DateTime<Utc>>,
     wallet_bytes: Vec<Vec<u8>>,
     evm_wallets: Vec<String>,
     queue: FetchQueue,
@@ -332,11 +332,6 @@ impl LedgerPoller {
             BALANCE_EVENT_ID_OVERLAP,
         );
         report_start(&ctx, BALANCE_EVENT_CURSOR, &reason);
-        let (claims_after, reason) = recovery::claim_start(
-            ctx.cursor(CLAIM_CURSOR).as_ref(),
-            ctx.config.recovery_overlap,
-        );
-        report_start(&ctx, CLAIM_CURSOR, &reason);
         // Claims are persisted before their payout is fetched: restored
         // claims with a tx but no observed payout are fetched again.
         let mut queue = FetchQueue::default();
@@ -350,10 +345,9 @@ impl LedgerPoller {
         }
         Self {
             ctx,
+            sweep_after_id: sweep_start(after_id),
             after_id,
-            sweep_after_id: 0,
             sweep_end: None,
-            claims_after,
             wallet_bytes,
             evm_wallets,
             queue,
@@ -368,6 +362,11 @@ impl LedgerPoller {
     #[cfg(test)]
     pub(crate) const fn queue(&self) -> &FetchQueue {
         &self.queue
+    }
+
+    fn reset_sweep(&mut self) {
+        self.sweep_after_id = sweep_start(self.after_id);
+        self.sweep_end = None;
     }
 
     pub(crate) async fn tick(&mut self) {
@@ -390,8 +389,9 @@ impl LedgerPoller {
     async fn poll_balance_events(&mut self, sweep: bool) {
         let ctx = self.ctx.clone();
         let page_size = ctx.page_size();
-        // A separate, bounded full-history sweep catches commits behind the
-        // high-water ID, including ones older than any restart overlap.
+        // A separate sweep, one page per tick over the last
+        // `BALANCE_EVENT_SWEEP_LOOKBACK` ids, catches commits behind the
+        // high-water ID, including ones older than the restart overlap.
         if sweep && self.sweep_end.is_none() {
             self.sweep_end = Some(self.after_id);
         }
@@ -414,8 +414,7 @@ impl LedgerPoller {
             };
             let Some(last_id) = rows.last().map(|row| row.id) else {
                 if sweep {
-                    self.sweep_after_id = 0;
-                    self.sweep_end = None;
+                    self.reset_sweep();
                 }
                 break;
             };
@@ -444,8 +443,7 @@ impl LedgerPoller {
             if sweep {
                 self.sweep_after_id = last_id;
                 if self.sweep_end.is_some_and(|end| last_id >= end) || rows.len() < page_size {
-                    self.sweep_after_id = 0;
-                    self.sweep_end = None;
+                    self.reset_sweep();
                 }
             } else {
                 self.after_id = last_id;
@@ -539,12 +537,19 @@ impl LedgerPoller {
             actions.push(RelayAction::ClaimsUpserted(claims));
         }
         if let Some(newest) = newest {
+            // Informational only (last claim update seen): claims are always
+            // re-read in full, so nothing resumes from this cursor.
             actions.push(cursor_action(
                 CLAIM_CURSOR,
                 recovery::format_timestamp_cursor(newest),
             ));
-            self.claims_after = Some(newest);
         }
         ctx.emit(actions);
     }
+}
+
+/// Where a balance-event sweep begins: [`BALANCE_EVENT_SWEEP_LOOKBACK`] ids
+/// behind the normal cursor (exclusive lower bound, never negative).
+fn sweep_start(after_id: i64) -> i64 {
+    (after_id - BALANCE_EVENT_SWEEP_LOOKBACK).max(0)
 }

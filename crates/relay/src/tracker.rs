@@ -90,6 +90,14 @@ const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) const SQL_SOURCE: &str = "relay_sql";
 
+/// How far behind the normal cursor the bounded history sweeps look for rows
+/// committed late (an `updated_at` or id the cursor had already passed).
+/// Orders: by `updated_at`; balance events: by id. One page per tick, then
+/// the sweep restarts, so this bounds the steady-state read load on Relay's
+/// Postgres instead of rescanning its whole history forever.
+pub(crate) const ORDER_SWEEP_LOOKBACK: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const BALANCE_EVENT_SWEEP_LOOKBACK: i64 = 100_000;
+
 pub struct RelayTrackerDeps {
     pub config: ResolvedRelayConfig,
     pub source: Arc<dyn RelaySource>,

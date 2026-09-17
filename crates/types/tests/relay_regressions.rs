@@ -312,7 +312,7 @@ fn gap_arriving_after_reconciliation_invalidates_it_but_preopening_gap_does_not(
 }
 
 #[test]
-fn source_failures_and_pending_execution_prevent_reconciliation() {
+fn pending_execution_blocks_but_transient_source_failure_is_only_a_caveat() {
     let mut state = RelayState::default();
     state.apply(checkpoint(100, "1000"), Timestamp::now());
     let RelayAction::ExecutionObserved {
@@ -349,8 +349,96 @@ fn source_failures_and_pending_execution_prevent_reconciliation() {
         )),
         Timestamp::now(),
     );
-    assert!(matches!(
+    // A transient failure is retried by the pollers; it is reported but must
+    // not pin the holding to `Unverifiable` for the rest of its life.
+    let rec = &state.reconciliations[&key()];
+    assert_eq!(rec.status, ReconciliationStatus::Reconciled);
+    assert!(rec.caveats.iter().any(|c| c.contains("scan unavailable")));
+}
+
+#[test]
+fn pending_execution_of_another_asset_does_not_block_this_holding() {
+    let mut state = RelayState::default();
+    state.apply(checkpoint(100, "1000"), Timestamp::now());
+    let RelayAction::ExecutionObserved {
+        mut execution,
+        mut movements,
+    } = observation(101, "100")
+    else {
+        unreachable!()
+    };
+    execution.finality = Finality::Pending { confirmations: 0 };
+    movements[0].asset = AssetId::token(1, wallet());
+    state.apply(
+        RelayAction::ExecutionObserved {
+            execution,
+            movements,
+        },
+        Timestamp::now(),
+    );
+    state.apply(checkpoint(110, "1000"), Timestamp::now());
+    assert_eq!(
         state.reconciliations[&key()].status,
-        ReconciliationStatus::Unverifiable(_)
-    ));
+        ReconciliationStatus::Reconciled
+    );
+}
+
+#[test]
+fn late_commit_gap_is_resolved_when_the_execution_arrives() {
+    let mut state = RelayState::default();
+    let RelayAction::ExecutionObserved { execution, .. } = observation(101, "100") else {
+        unreachable!()
+    };
+    let gap = CoverageGap::new(
+        CoverageScope::Execution(execution.id.clone()),
+        GapKind::LateCommit,
+        "chain does not know the transaction yet",
+        Timestamp::now(),
+    );
+    let gap_key = gap.key();
+    state.apply(RelayAction::CoverageGap(gap), Timestamp::now());
+    assert!(state.coverage.contains_key(&gap_key));
+    let events = state.apply(observation(101, "100"), Timestamp::now());
+    assert!(!state.coverage.contains_key(&gap_key));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, RelayEvent::CoverageResolved(k) if k.as_str() == gap_key)));
+    let mut recovered = RelayState::default();
+    recovered.restore_event(RelayEvent::Coverage(CoverageGap::new(
+        CoverageScope::Execution(execution.id),
+        GapKind::LateCommit,
+        "chain does not know the transaction yet",
+        Timestamp::now(),
+    )));
+    recovered.restore_event(RelayEvent::CoverageResolved(gap_key.clone().into()));
+    assert!(!recovered.coverage.contains_key(&gap_key));
+}
+
+#[test]
+fn unchanged_reconciliation_is_not_re_emitted() {
+    let mut state = RelayState::default();
+    state.apply(checkpoint(100, "1000"), Timestamp::now());
+    state.apply(observation(101, "100"), Timestamp::now());
+    state.apply(checkpoint(110, "1100"), Timestamp::now());
+    let before = state.reconciliations[&key()].clone();
+    // A repeat of a known gap and an identical re-observation change
+    // nothing about the outcome: no reconciliation row is rewritten.
+    let gap = CoverageGap::new(
+        CoverageScope::Source("relay_sql".into()),
+        GapKind::RpcError,
+        "orders_updated_since failed",
+        Timestamp::now(),
+    );
+    state.apply(RelayAction::CoverageGap(gap.clone()), Timestamp::now());
+    let mut events = state.apply(RelayAction::CoverageGap(gap), Timestamp::now());
+    events.extend(state.apply(observation(101, "100"), Timestamp::now()));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RelayEvent::Reconciliation(_))),
+        "{events:?}"
+    );
+    let after = &state.reconciliations[&key()];
+    assert_eq!(after.status, ReconciliationStatus::Reconciled);
+    assert_ne!(after.caveats, before.caveats, "the new gap is still reported");
 }

@@ -2136,8 +2136,8 @@ async fn historical_sweeps_recover_late_commits_without_restart_or_cursor_regres
     let order_cursor = orders.cursor().clone();
     assert_eq!(ledger.after_id(), 5000);
 
-    // Commits appear *after* both normal cursors passed them, and well
-    // outside the configured restart overlap.
+    // Commits appear *after* both normal cursors passed them, well outside
+    // the configured restart overlap but inside the sweep lookback.
     late_events.lock().push(balance_event(
         10,
         BASE,
@@ -2150,7 +2150,7 @@ async fn historical_sweeps_recover_late_commits_without_restart_or_cursor_regres
     late_orders.lock().push(order_row(
         "late",
         "success",
-        Utc::now() - ChronoDuration::days(10),
+        Utc::now() - ChronoDuration::hours(10),
     ));
     late_claims.lock().push(claim_row(
         "late",

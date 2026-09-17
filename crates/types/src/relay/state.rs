@@ -972,6 +972,21 @@ pub struct Reconciliation {
     pub computed_at: Timestamp,
 }
 
+impl Reconciliation {
+    /// Same result as `other`, ignoring when it was computed.
+    pub fn same_outcome(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.opening == other.opening
+            && self.observed == other.observed
+            && self.covered_movements == other.covered_movements
+            && self.movements_counted == other.movements_counted
+            && self.expected == other.expected
+            && self.difference == other.difference
+            && self.status == other.status
+            && self.caveats == other.caveats
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct Cursor {
     pub name: SmolStr,
@@ -1072,6 +1087,9 @@ pub enum RelayEvent {
         chain_id: ChainId,
         from_block: u64,
     },
+    /// A transient gap (`LateCommit`, `RpcError`, `Other` on an execution)
+    /// whose evidence has since arrived; carries the gap's dedup key.
+    CoverageResolved(SmolStr),
 }
 
 impl RelayEvent {
@@ -1091,7 +1109,40 @@ impl RelayEvent {
             Self::Cursor(_) => "cursor",
             Self::MovementsInvalidated(_) => "movements_invalidated",
             Self::CheckpointsInvalidated { .. } => "checkpoints_invalidated",
+            Self::CoverageResolved(_) => "coverage_resolved",
         }
+    }
+}
+
+/// Does a gap of this kind mean movements inside a holding's reconciliation
+/// window may be missing or wrong? Only these block `Reconciled`. Transient
+/// source failures (`RpcError`, `LateCommit`, `Other`) are retried by the
+/// cursors and the fetch queue, and ledger-only gaps never concern chain
+/// holdings: both stay visible as caveats but cannot pin every holding to
+/// `Unverifiable` forever.
+pub const fn gap_blocks_reconciliation(kind: &GapKind) -> bool {
+    matches!(
+        kind,
+        GapKind::MissingHistory { .. }
+            | GapKind::TraceUnavailable
+            | GapKind::UnsupportedAsset
+            | GapKind::MetadataConflict
+            | GapKind::AccountingError
+            | GapKind::PayloadConflict
+    )
+}
+
+/// Caveats of one holding, split by whether they block `Reconciled`.
+#[derive(Default)]
+struct Caveats {
+    all: Vec<SmolStr>,
+    blocking: bool,
+}
+
+impl Caveats {
+    fn push(&mut self, caveat: impl Into<SmolStr>, blocks: bool) {
+        self.all.push(caveat.into());
+        self.blocking |= blocks;
     }
 }
 
@@ -1168,8 +1219,13 @@ impl RelayState {
                 .collect(),
             RelayAction::ClaimsUpserted(claims) => self.apply_claims(claims),
             RelayAction::CoverageGap(gap) => {
+                // A repeat of a known gap only bumps `occurrences`; the
+                // caveats it contributes are already on every reconciliation.
+                let is_new = !self.coverage.contains_key(&gap.key());
                 let mut events: Vec<_> = self.record_gap(gap).into_iter().collect();
-                events.extend(self.reconcile_all(now));
+                if is_new {
+                    events.extend(self.reconcile_all(now));
+                }
                 events
             }
             RelayAction::ReorgDetected {
@@ -1278,6 +1334,9 @@ impl RelayState {
                 self.latest
                     .retain(|key, cp| key.chain_id() != chain_id || cp.at.number < from_block);
             }
+            RelayEvent::CoverageResolved(key) => {
+                self.coverage.remove(key.as_str());
+            }
         }
     }
 
@@ -1309,7 +1368,12 @@ impl RelayState {
             .collect()
     }
 
-    fn caveats_for(&self, key: &HoldingKey) -> Vec<SmolStr> {
+    /// Everything that qualifies `expected` for `key`: coverage gaps whose
+    /// scope reaches the holding, provisional or incompletely decoded
+    /// executions inside its window, and recovery-store health. Only the
+    /// caveats that can change the movement sum block `Reconciled` (see
+    /// [`gap_blocks_reconciliation`]); the rest are reported as-is.
+    fn caveats_for(&self, key: &HoldingKey) -> Caveats {
         let wallet_key = WalletKey {
             chain_id: key.chain_id(),
             wallet: key.wallet.clone(),
@@ -1322,45 +1386,70 @@ impl RelayState {
                     e.block > from && e.block <= to && e.finality != Finality::Reorged
                 })
         };
-        let mut caveats: Vec<_> =
-            self.coverage
-                .values()
-                .filter(|gap| match gap.kind {
-                    GapKind::MissingHistory {
-                        from: start,
-                        to: end,
-                    } => end > from && start <= to,
-                    // These describe old observations, not missing movements.
-                    // Current pinning/canonicality is checked independently.
-                    GapKind::Unpinned | GapKind::ReorgDetected { .. } => false,
-                    _ => true,
-                })
-                .filter(|gap| match &gap.scope {
-                    CoverageScope::Holding(h) => h == key,
-                    CoverageScope::Wallet(w) => w == &wallet_key,
-                    CoverageScope::Asset(a) => a == &key.asset,
-                    CoverageScope::Execution(id) => affects_execution(id),
-                    CoverageScope::Order(id) => self.orders.get(id).is_none_or(|o| {
-                        o.legs.iter().any(|l| affects_execution(&l.execution_id()))
-                    }),
-                    CoverageScope::Source(source) => source
-                        .strip_prefix("chain:")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .is_none_or(|chain| chain == key.chain_id()),
-                })
-                .map(|gap| SmolStr::new(format!("{:?}: {}", gap.kind, gap.detail)))
-                .collect();
+        let mut caveats = Caveats::default();
+        for gap in self
+            .coverage
+            .values()
+            .filter(|gap| match gap.kind {
+                GapKind::MissingHistory {
+                    from: start,
+                    to: end,
+                } => end > from && start <= to,
+                // These describe old observations, not missing movements.
+                // Current pinning/canonicality is checked independently.
+                GapKind::Unpinned | GapKind::ReorgDetected { .. } => false,
+                _ => true,
+            })
+            .filter(|gap| match &gap.scope {
+                CoverageScope::Holding(h) => h == key,
+                CoverageScope::Wallet(w) => w == &wallet_key,
+                CoverageScope::Asset(a) => a == &key.asset,
+                CoverageScope::Execution(id) => affects_execution(id),
+                CoverageScope::Order(id) => self.orders.get(id).is_none_or(|o| {
+                    o.legs.iter().any(|l| affects_execution(&l.execution_id()))
+                }),
+                CoverageScope::Source(source) => source
+                    .strip_prefix("chain:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_none_or(|chain| chain == key.chain_id()),
+            })
+        {
+            caveats.push(
+                format!("{:?}: {}", gap.kind, gap.detail),
+                gap_blocks_reconciliation(&gap.kind),
+            );
+        }
+        // Only executions that contribute a movement to this holding can
+        // change its sum by reorging; one pending transfer of another asset
+        // must not hold every holding on the chain hostage.
+        let mut contributing: BTreeSet<&ExecutionId> = BTreeSet::new();
+        for movement in self.movements.values() {
+            if movement.wallet == key.wallet && movement.asset == key.asset {
+                contributing.insert(&movement.id.execution);
+            }
+        }
         for execution in self
             .executions
             .values()
             .filter(|e| affects_execution(&e.id))
         {
-            if execution.finality != Finality::Final {
-                caveats.push(format!("{}: execution is provisional", execution.id).into());
+            if execution.finality != Finality::Final && contributing.contains(&execution.id) {
+                caveats.push(
+                    format!("{}: execution is provisional", execution.id),
+                    true,
+                );
             }
             for gap in &execution.gaps {
-                if *gap != EvidenceGap::FeeDoubleCountPrevented {
-                    caveats.push(format!("{}: {gap:?}", execution.id).into());
+                // Undecoded evidence can hide a movement of this holding
+                // only when the gap concerns its asset.
+                let relevant = match gap {
+                    EvidenceGap::FeeDoubleCountPrevented => false,
+                    EvidenceGap::TraceUnavailable => key.asset.is_native(),
+                    EvidenceGap::UnsupportedAsset { asset } => asset == &key.asset,
+                    _ => true,
+                };
+                if relevant {
+                    caveats.push(format!("{}: {gap:?}", execution.id), true);
                 }
             }
         }
@@ -1368,9 +1457,26 @@ impl RelayState {
             .cursor("relay:persistence")
             .is_some_and(|c| c.value == "failed")
         {
-            caveats.push("recovery store has uncommitted evidence".into());
+            // Durability, not arithmetic: the in-memory sum is still exact.
+            caveats.push("recovery store has uncommitted evidence", false);
         }
         caveats
+    }
+
+    /// Store `reconciliation` and emit it, unless it repeats the stored
+    /// outcome (everything but `computed_at`): gap repeats and unrelated
+    /// executions then cost no persisted row.
+    fn store_reconciliation(&mut self, reconciliation: Reconciliation) -> Option<RelayEvent> {
+        if self
+            .reconciliations
+            .get(&reconciliation.key)
+            .is_some_and(|previous| previous.same_outcome(&reconciliation))
+        {
+            return None;
+        }
+        self.reconciliations
+            .insert(reconciliation.key.clone(), reconciliation.clone());
+        Some(RelayEvent::Reconciliation(reconciliation))
     }
 
     fn reconcile_all(&mut self, now: Timestamp) -> Vec<RelayEvent> {
@@ -1432,12 +1538,10 @@ impl RelayState {
                 status: ReconciliationStatus::Unverifiable(
                     "no pinned opening checkpoint yet".into(),
                 ),
-                caveats: self.caveats_for(key),
+                caveats: self.caveats_for(key).all,
                 computed_at: now,
             };
-            self.reconciliations
-                .insert(key.clone(), reconciliation.clone());
-            return vec![RelayEvent::Reconciliation(reconciliation)];
+            return self.store_reconciliation(reconciliation).into_iter().collect();
         };
 
         let mut events = Vec::new();
@@ -1458,7 +1562,7 @@ impl RelayState {
                     ReconciliationStatus::Unverifiable("unpinned observation".into())
                 } else if !difference.is_zero() {
                     ReconciliationStatus::Discrepancy
-                } else if !caveats.is_empty() {
+                } else if caveats.blocking {
                     ReconciliationStatus::Unverifiable("incomplete or provisional evidence".into())
                 } else {
                     ReconciliationStatus::Reconciled
@@ -1472,13 +1576,13 @@ impl RelayState {
                     expected,
                     difference,
                     status,
-                    caveats,
+                    caveats: caveats.all,
                     computed_at: now,
                 }
             }
             Err(err) => {
                 let detail = SmolStr::new(err.to_string());
-                caveats.push(detail.clone());
+                caveats.push(detail.clone(), true);
                 events.extend(self.record_gap(CoverageGap::new(
                     CoverageScope::Holding(key.clone()),
                     GapKind::AccountingError,
@@ -1495,15 +1599,13 @@ impl RelayState {
                     expected: zero,
                     difference: zero,
                     status: ReconciliationStatus::Unverifiable(detail),
-                    caveats,
+                    caveats: caveats.all,
                     computed_at: now,
                 }
             }
         };
 
-        self.reconciliations
-            .insert(key.clone(), reconciliation.clone());
-        events.push(RelayEvent::Reconciliation(reconciliation));
+        events.extend(self.store_reconciliation(reconciliation));
         events
     }
 
@@ -1737,6 +1839,24 @@ impl RelayState {
                 .filter(|key| key.chain_id() == id.chain_id)
                 .cloned(),
         );
+        // The chain now knows this transaction: earlier "not found yet" and
+        // fetch-failure gaps about it are resolved, not history.
+        let resolved: Vec<String> = self
+            .coverage
+            .iter()
+            .filter(|(_, gap)| {
+                matches!(&gap.scope, CoverageScope::Execution(scoped) if *scoped == id)
+                    && matches!(
+                        gap.kind,
+                        GapKind::LateCommit | GapKind::RpcError | GapKind::Other
+                    )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in resolved {
+            self.coverage.remove(&key);
+            events.push(RelayEvent::CoverageResolved(key.into()));
+        }
         self.executions.insert(id, execution.clone());
         events.push(RelayEvent::Execution(execution));
 

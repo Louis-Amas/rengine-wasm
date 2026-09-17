@@ -29,20 +29,36 @@ A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-trac
 * The persistence worker retains failed batches and retries them in FIFO
   order with bounded exponential backoff. Later cursors cannot overtake a
   failed batch. `relay:persistence` reports `failed` until writes resume.
-* A zero balance difference with relevant coverage gaps or pending execution
-  evidence is `Unverifiable`, not `Reconciled`. New gaps recompute existing
-  reconciliations. Missing-history intervals entirely at/before the opening
+* A zero balance difference is `Reconciled` only when no *blocking* caveat
+  remains. Blocking caveats are the ones that can change the movement sum:
+  `MissingHistory` overlapping the window, `TraceUnavailable`,
+  `UnsupportedAsset`, `MetadataConflict`, `AccountingError`,
+  `PayloadConflict` (`gap_blocks_reconciliation`), a not-yet-final execution
+  that contributes a movement to the holding, and undecoded evidence on an
+  execution in the window when it concerns the holding's asset. Transient
+  source failures (`RpcError`, `LateCommit`, `Other`), ledger-only gaps and
+  recovery-store health are still listed in `caveats` but do not block:
+  they are retried, and a single hiccup must not pin every holding to
+  `Unverifiable` for the rest of its life. `LateCommit`/`RpcError`/`Other`
+  gaps scoped to an execution are removed (`CoverageResolved`) once the chain
+  evidence arrives. Missing-history intervals entirely at/before the opening
   do not block the later interval. Nonzero differences remain `Discrepancy`
   with their caveats. Pinning still identifies an observation's block; it
   is not a claim that the chain has finalized that checkpoint.
-* Normal order/event polling is supplemented by one historical page per
-  poll tick. Each sweep has a fixed high-water boundary and then starts
-  again, so arbitrarily late commits behind the normal cursor can be found
-  without restarting or regressing that cursor. Sweeps restart from the
-  beginning after process restart. Claims are reread for all configured
-  internal accounts each tick. This gives eventual catch-up, not a
-  transactionally consistent SQL snapshot; older timestamps cannot overwrite
-  newer order/claim projections.
+* A reconciliation is re-emitted (and persisted) only when its outcome
+  changed; repeats of a known gap and unrelated executions cost no row. A
+  *new* gap key recomputes every holding once.
+* Normal order/event polling is supplemented by a bounded history sweep:
+  one page per poll tick over the last 24 h of `processed_requests`
+  (`ORDER_SWEEP_LOOKBACK`) and the last 100 000 `balance_events` ids
+  (`BALANCE_EVENT_SWEEP_LOOKBACK`) behind the normal cursor, restarting when
+  it reaches the cursor. Late commits inside that window are found without
+  regressing the cursor; older ones are not (raise the constants if Relay
+  ever commits later than that). Sweep rows never re-fetch chain evidence
+  the state already holds. Sweeps restart after a process restart. Claims
+  are reread in full each tick (`relay:claims` is informational). This gives
+  eventual catch-up, not a transactionally consistent SQL snapshot; older
+  timestamps cannot overwrite newer order/claim projections.
 
 The fleet test deliberately disables tracing. It verifies exact numeric
 balance agreement while asserting incomplete coverage, rather than using a
@@ -323,9 +339,10 @@ Status is `Reconciled`, `Discrepancy`, or `Unverifiable(reason)` when the
 latest observation is unpinned, when no pinned opening exists yet, when the
 observation sits in a reorged range, or when the arithmetic failed (scale
 mismatch, overflow ⇒ also an `AccountingError` gap). A zero difference also
-remains `Unverifiable` when relevant coverage gaps or provisional execution
-evidence exist. Coverage gaps on the holding, wallet, asset, execution,
-order or source are attached as `caveats`. A finality change on an
+remains `Unverifiable` while a *blocking* caveat exists (see "Recovery and
+coverage guarantees"); transient ones are listed but do not block. Coverage
+gaps on the holding, wallet, asset, execution, order or source are attached
+as `caveats`. A finality change on an
 execution (to or from `Reorged`) or a re-observation in another block
 recomputes the reconciliations of the holdings it touches. `ReorgDetected`
 also drops balance observations taken at or above the reorged block (they
@@ -463,7 +480,7 @@ Reported explicitly as `CoverageGap` / `EvidenceGap`, never guessed:
 | Reservation releases that exist only in Redis | `ReservationLifecycle::OpenOrRedisOnly` (lifecycle always `Certainty::Inferred`) |
 | `app_fee_claims` rows are best effort and EVM-only | claims may be missing; SVM rows reported as `Other` |
 | A transaction referenced by an order/claim the chain does not know (yet) | `LateCommit`, retried, dropped after 120 attempts with an `Other` gap |
-| `balance_events` late commits behind the normal cursor | recovered by the independent full-history sweep, one page per tick |
+| `balance_events` / order late commits behind the normal cursor | recovered by the bounded history sweep (last 100 000 ids / last 24 h), one page per tick; older late commits are not |
 | Activity discovery starts at the wallet's opening checkpoint block (or the head) on first boot; earlier history is not scanned | `MissingHistory{from: 0, to: start}` on the wallet |
 | Failure metadata deleted by Relay after success | failed attempts are only known when they are still in `outTxs[]` with `status: "failure"` or were seen before the deletion |
 | A reorg marks every execution at or above the block as `Reorged`; they are re-verified by the finality task and by order legs | `GapKind::ReorgDetected` |
@@ -513,6 +530,20 @@ observed` for all 12 holdings (coverage remains incomplete with tracing disabled
 `Discrepancy` of exactly that amount; the reservation is released, the fee
 credit present, the claim linked to its real payout; a restart changes
 nothing that is counted; a reverted fill is excluded after a reorg.
+
+After the scripted scenario the test replays ten minutes of real Relay
+trades (`crates/integration-tests/fixtures/relay_trades_last_10m.jsonl`,
+captured read-only from the Solver's production `processed_requests` by
+`scripts/relay_capture_trades.sh`; EVM legs in the fleet's asset classes:
+native ETH, WETH, USDC / USDC.e, USDT with 6 or 18 decimals). Each trade is
+mapped onto the fleet (origin → chain A, destination → chain B; ETH at the zero
+address → ETH, otherwise 6 decimals → RLB, 18 decimals → RLA) and performed with its exact
+amounts and leg shapes: deposits, fills, refunds of `failure|fallback` rows,
+reverting attempts. Every replayed transaction must become one execution with
+the role its trade implies, linked to its request id, with the exact solver
+deltas, and the balance sheet must close again for all holdings. Re-capture
+with the script (VPN + `aws sso login --profile 861784505873_ViewOnlyAccess`);
+`RELAY_FLEET_TRADE_LIMIT=<n>` replays only the first `n` trades.
 
 ```bash
 # needs anvil (~/.foundry/bin or FOUNDRY_BIN), docker (postgres:16-alpine or

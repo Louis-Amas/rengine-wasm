@@ -306,27 +306,15 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
 /// in place. An empty batch commits nothing.
 pub(super) fn upsert(conn: &mut Connection, events: Vec<RelayEvent>) -> Result<()> {
     let tx = conn.transaction()?;
-    // Evidence observed and invalidated within one crank must survive too,
-    // even though only the final canonical projection is written below.
-    if events.iter().any(|e| {
-        matches!(
-            e,
-            RelayEvent::MovementsInvalidated(_) | RelayEvent::CheckpointsInvalidated { .. }
-        )
-    }) {
-        for event in &events {
-            if matches!(
-                event,
-                RelayEvent::Movement(_) | RelayEvent::Execution(_) | RelayEvent::Checkpoint(_)
-            ) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO relay_invalidated_evidence VALUES (?1)",
-                    params![serde_json::to_string(event)?],
-                )?;
-            }
-        }
+    let (events, invalidated) = collapse_batch(events);
+    // Evidence observed and invalidated within one crank never reaches the
+    // projection tables; archive it like evidence invalidated later.
+    for event in &invalidated {
+        tx.execute(
+            "INSERT OR IGNORE INTO relay_invalidated_evidence VALUES (?1)",
+            params![serde_json::to_string(event)?],
+        )?;
     }
-    let events = collapse_batch(events);
     for event in &events {
         upsert_one(&tx, event).with_context(|| format!("relay upsert `{}`", row_key(event)))?;
     }
@@ -377,23 +365,27 @@ pub(super) fn row_key(event: &RelayEvent) -> String {
             chain_id,
             from_block,
         } => format!("{kind}|{chain_id}|{from_block}"),
+        RelayEvent::CoverageResolved(key) => format!("{kind}|{key}"),
     }
 }
 
 /// Keep the last event per row key, preserving first-seen order otherwise.
 /// `DuckDB` must never see the same key twice in one transaction, and the
-/// last emission is the freshest state anyway.
-fn collapse_batch(events: Vec<RelayEvent>) -> Vec<RelayEvent> {
+/// last emission is the freshest state anyway. Movements and checkpoints
+/// that an invalidation later in the same batch orphans are returned
+/// separately so the caller can archive them.
+fn collapse_batch(events: Vec<RelayEvent>) -> (Vec<RelayEvent>, Vec<RelayEvent>) {
     let mut slots: HashMap<String, usize> = HashMap::with_capacity(events.len());
     let mut collapsed: Vec<RelayEvent> = Vec::with_capacity(events.len());
+    let mut invalidated: Vec<RelayEvent> = Vec::new();
     for event in events {
         if matches!(
             event,
             RelayEvent::MovementsInvalidated(_) | RelayEvent::CheckpointsInvalidated { .. }
         ) {
-            collapsed.retain(|prior| match (&event, prior) {
+            let orphaned = |prior: &RelayEvent| match (&event, prior) {
                 (RelayEvent::MovementsInvalidated(id), RelayEvent::Movement(m)) => {
-                    &m.id.execution != id
+                    &m.id.execution == id
                 }
                 (
                     RelayEvent::CheckpointsInvalidated {
@@ -401,9 +393,13 @@ fn collapse_batch(events: Vec<RelayEvent>) -> Vec<RelayEvent> {
                         from_block,
                     },
                     RelayEvent::Checkpoint(cp),
-                ) => cp.key.chain_id() != *chain_id || cp.at.number < *from_block,
-                _ => true,
-            });
+                ) => cp.key.chain_id() == *chain_id && cp.at.number >= *from_block,
+                _ => false,
+            };
+            let (dropped, kept): (Vec<_>, Vec<_>) =
+                collapsed.into_iter().partition(|prior| orphaned(prior));
+            invalidated.extend(dropped);
+            collapsed = kept;
             slots = collapsed
                 .iter()
                 .enumerate()
@@ -418,7 +414,7 @@ fn collapse_batch(events: Vec<RelayEvent>) -> Vec<RelayEvent> {
             }
         }
     }
-    collapsed
+    (collapsed, invalidated)
 }
 
 /// The variant's `serde` form: the bare name when it serializes as a string
@@ -457,6 +453,12 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             conn.execute(
                 "DELETE FROM relay_checkpoint WHERE chain_id = ?1 AND block >= ?2",
                 params![chain_id, from_block],
+            )?;
+        }
+        RelayEvent::CoverageResolved(key) => {
+            conn.execute(
+                "DELETE FROM relay_coverage WHERE gap_key = ?1",
+                params![key.as_str()],
             )?;
         }
         RelayEvent::Asset(meta) => {
@@ -1491,6 +1493,43 @@ mod tests {
             text(&db, "SELECT data_type FROM information_schema.columns WHERE table_name = 'relay_checkpoint' AND column_name = 'balance';").await,
             "VARCHAR"
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_coverage_gap_is_removed_from_the_projection() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let gap = coverage(1);
+        db.upsert_relay_events(vec![RelayEvent::Coverage(gap.clone())])
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "relay_coverage").await, 1);
+        db.upsert_relay_events(vec![RelayEvent::CoverageResolved(gap.key().into())])
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "relay_coverage").await, 0);
+        assert!(db.load_relay_events().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_orphaned_evidence_is_archived() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let original = movements().remove(0);
+        let id = original.id.execution.clone();
+        let mut replacement = original.clone();
+        replacement.delta = amount("777", 6);
+        db.upsert_relay_events(vec![
+            RelayEvent::Movement(original.clone()),
+            RelayEvent::MovementsInvalidated(id),
+            RelayEvent::Movement(replacement.clone()),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(count(&db, "relay_invalidated_evidence").await, 1);
+        assert_eq!(
+            text(&db, "SELECT payload_json FROM relay_invalidated_evidence;").await,
+            serde_json::to_string(&RelayEvent::Movement(original)).unwrap()
+        );
+        assert_eq!(count(&db, "relay_movement").await, 1);
     }
 
     #[tokio::test]

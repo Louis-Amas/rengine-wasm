@@ -176,8 +176,8 @@ flowchart TD
     S -- no --> UV[Unverifiable]
     S -- yes --> CALC[expected = opening + Σ movements in opening..observed<br/>excluding pre_baseline and reorged]
     CALC --> DIFF{observed − expected == 0?}
-    DIFF -- yes --> COV{Relevant gaps or provisional evidence?}
-    COV -- no --> OK[Reconciled]
+    DIFF -- yes --> COV{Blocking caveat?<br/>missing history · no traces · unsupported asset ·<br/>pending execution touching this holding}
+    COV -- no --> OK[Reconciled<br/>transient RpcError/LateCommit stay listed as caveats]
     COV -- yes --> INC[Unverifiable: incomplete evidence]
     DIFF -- no --> DISC[Discrepancy<br/>difference preserved + caveats from gaps]
 ```

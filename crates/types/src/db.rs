@@ -535,6 +535,9 @@ impl RelayEventDb {
                 row.chain_id = *chain_id;
                 row.block = *from_block;
             }
+            RelayEvent::CoverageResolved(key) => {
+                row.request_id = key.to_string();
+            }
         }
         row
     }

@@ -22,13 +22,13 @@
 
 use super::{
     cursor_action, report_start, run_fetch_queue, FetchQueue, TrackerCtx, MAX_PAGES_PER_TICK,
-    SQL_SOURCE,
+    ORDER_SWEEP_LOOKBACK, SQL_SOURCE,
 };
+use chrono::Utc;
 use crate::{
     recovery::{self, ORDER_CURSOR},
     source::{OrderCursor, OrderEntryRow, OrderRow},
 };
-use chrono::{DateTime, Utc};
 use rengine_types::{
     relay::{
         Address, ChainId, CoverageGap, CoverageScope, DiscoverySource, ExecutionStatus, GapKind,
@@ -382,11 +382,8 @@ impl OrderPoller {
             chain_ids: ctx.config.chain_ids(),
             chain_vms,
             ctx,
+            sweep_cursor: sweep_start(&start.cursor),
             cursor: start.cursor,
-            sweep_cursor: OrderCursor {
-                updated_at: DateTime::<Utc>::UNIX_EPOCH,
-                request_id: String::new(),
-            },
             sweep_end: None,
             queue,
         }
@@ -465,7 +462,14 @@ impl OrderPoller {
             for row in &rows {
                 let mapped = map_order(row, &entries, &self.chain_vms, now);
                 actions.extend(mapped.gaps.into_iter().map(RelayAction::CoverageGap));
+                let relay = ctx.state.read();
                 for leg in &mapped.link.legs {
+                    // The sweep is after rows the cursor missed; legs the
+                    // state already holds (final or being verified by the
+                    // finality poller) are not fetched again for it.
+                    if sweep && relay.relay.executions.contains_key(&leg.execution_id()) {
+                        continue;
+                    }
                     self.queue.push(
                         leg.execution_id(),
                         DiscoverySource::RelayOrder,
@@ -473,8 +477,9 @@ impl OrderPoller {
                         Some(mapped.link.request_id.clone()),
                     );
                 }
-                if ctx.state.read().relay.orders.get(&mapped.link.request_id) != Some(&mapped.link)
-                {
+                let unchanged = relay.relay.orders.get(&mapped.link.request_id) == Some(&mapped.link);
+                drop(relay);
+                if !unchanged {
                     actions.push(RelayAction::OrderUpserted(mapped.link));
                 }
             }
@@ -511,10 +516,16 @@ impl OrderPoller {
     }
 
     fn reset_sweep(&mut self) {
-        self.sweep_cursor = OrderCursor {
-            updated_at: DateTime::<Utc>::UNIX_EPOCH,
-            request_id: String::new(),
-        };
+        self.sweep_cursor = sweep_start(&self.cursor);
         self.sweep_end = None;
+    }
+}
+
+/// Where a history sweep begins: [`ORDER_SWEEP_LOOKBACK`] behind the normal
+/// cursor, from the first request id at that instant.
+fn sweep_start(cursor: &OrderCursor) -> OrderCursor {
+    OrderCursor {
+        updated_at: recovery::rewind(cursor.updated_at, ORDER_SWEEP_LOOKBACK),
+        request_id: String::new(),
     }
 }
