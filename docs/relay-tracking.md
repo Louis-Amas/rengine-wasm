@@ -486,6 +486,7 @@ cargo test -p integration-tests --test relay_fleet_e2e -- --ignored --nocapture
 ```
 
 Runtime is about 30 s. No Solana leg yet (no local validator in the fleet).
+Diagrams of exactly what the test covers: [`relay-fleet-e2e.md`](relay-fleet-e2e.md).
 
 ### HTTP API (read-only, exact decimal strings)
 
