@@ -1,6 +1,7 @@
 //! Kafka CDC ingestion and independent on-chain evidence/reconciliation.
 
 mod cdc;
+#[cfg(test)]
 mod ledger;
 mod orders;
 #[cfg(test)]
@@ -80,13 +81,6 @@ impl RelayTracker {
 
         let mut handles = Vec::new();
         handles.push(tokio::spawn(cdc::run(ctx.clone(), source, receipts)));
-        if let Some(config) = ctx.config.targets.clone() {
-            handles.push(tokio::spawn(crate::targets::run(
-                config,
-                ctx.config.chain_ids(),
-                ctx.changes_tx.clone(),
-            )));
-        }
         for (chain_id, reader) in &ctx.chains {
             if reader.vm() == VmKind::Svm {
                 handles.push(tokio::spawn(run_solana_balances(ctx.clone(), *chain_id)));
@@ -335,7 +329,7 @@ pub(crate) fn bootstrap_actions(ctx: &TrackerCtx) -> Vec<RelayAction> {
 }
 
 // ---------------------------------------------------------------------------
-// Execution fetching (shared by orders, claims, activity)
+// Execution fetching (shared by orders and activity)
 // ---------------------------------------------------------------------------
 
 /// One transaction the tracker wants chain evidence for.
@@ -454,36 +448,6 @@ impl FetchQueue {
                 );
                 seeded += 1;
             }
-        }
-        seeded
-    }
-
-    /// Re-queue the payout transactions of restored claims that were never
-    /// observed on chain (`tx` set, `payout_execution` unset). Returns how
-    /// many were queued.
-    pub(crate) fn seed_from_claims(
-        &mut self,
-        relay: &RelayState,
-        is_tracked: impl Fn(ChainId) -> bool,
-    ) -> usize {
-        let mut seeded = 0;
-        for claim in relay.internal.claims.values() {
-            let Some(tx) = &claim.tx else {
-                continue;
-            };
-            if claim.payout_execution.is_some() || !is_tracked(claim.asset.chain_id) {
-                continue;
-            }
-            self.push(
-                ExecutionId {
-                    chain_id: claim.asset.chain_id,
-                    tx: tx.clone(),
-                },
-                DiscoverySource::RelayClaim,
-                Some(LegRole::ClaimPayout),
-                None,
-            );
-            seeded += 1;
         }
         seeded
     }

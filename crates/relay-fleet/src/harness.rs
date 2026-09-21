@@ -1,5 +1,5 @@
 //! rengine's own Relay fleet: two fresh anvil chains, our own token pair, one
-//! Kafka snapshot, a solver simulator that writes the Relay rows the real
+//! PostgreSQL metadata snapshot and order CDC broker, a solver simulator that writes the Relay rows the real
 //! solver would write, and the real engine with `[relay]` enabled.
 //!
 //! Nothing here depends on the Solver repository, prod data or public RPCs.
@@ -532,12 +532,15 @@ pub fn units(text: &str, decimals: u32) -> U256 {
 // Relay database: one snapshot + the solver simulator's writes
 // ---------------------------------------------------------------------------
 
-/// Real Kafka-compatible broker plus a solver CDC simulator. No PostgreSQL.
+/// Order CDC broker plus a PostgreSQL token metadata fixture.
 pub struct FleetKafka {
     _container: ContainerAsync<GenericImage>,
     pub brokers: String,
     producer: rdkafka::producer::FutureProducer,
-    next_event_id: i64,
+    _metadata_container: ContainerAsync<GenericImage>,
+    pub metadata_url: String,
+    metadata_client: tokio_postgres::Client,
+    metadata_driver: JoinHandle<()>,
 }
 
 fn configure_docker_host() {
@@ -591,7 +594,7 @@ impl FleetKafka {
         let admin: AdminClient<_> = ClientConfig::new()
             .set("bootstrap.servers", &brokers)
             .create()?;
-        let names: Vec<String> = relay::kafka::TABLES
+        let names: Vec<String> = ["processed_requests", "processed_request_entries"]
             .iter()
             .map(|t| format!("fleet.public.{t}"))
             .collect();
@@ -613,11 +616,36 @@ impl FleetKafka {
             .set("message.timeout.ms", "30000")
             .set("enable.idempotence", "true")
             .create()?;
+        let metadata_container = GenericImage::new("postgres", "16-alpine")
+            .with_exposed_port(5432.tcp())
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_env_var("POSTGRES_PASSWORD", "fleet-metadata")
+            .start()
+            .await?;
+        let metadata_port = metadata_container.get_host_port_ipv4(5432).await?;
+        let metadata_url = format!("postgresql://postgres:fleet-metadata@127.0.0.1:{metadata_port}/postgres?sslmode=disable");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (metadata_client, connection) = loop {
+            match tokio_postgres::connect(&metadata_url, tokio_postgres::NoTls).await {
+                Ok(c) => break c,
+                Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(100)).await,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let metadata_driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        metadata_client.batch_execute("CREATE TABLE currencies (chain_id bigint NOT NULL, address bytea NOT NULL, symbol text NOT NULL, name text NOT NULL, decimals smallint NOT NULL, PRIMARY KEY(chain_id,address)); CREATE TABLE swap_currencies (LIKE currencies INCLUDING ALL)").await?;
         let fleet = Self {
             _container: container,
             brokers,
             producer,
-            next_event_id: 1,
+            _metadata_container: metadata_container,
+            metadata_url,
+            metadata_client,
+            metadata_driver,
         };
         let mut currencies = Vec::new();
         for chain_id in [CHAIN_A, CHAIN_B] {
@@ -640,7 +668,7 @@ impl FleetKafka {
         Ok(fleet)
     }
 
-    /// Publish exactly the Debezium wire shape consumed in production.
+    /// Publish a simulated Debezium order envelope for the fleet.
     pub async fn publish(&self, table: &str, key: Value, envelope: Value) -> Result<()> {
         use rdkafka::producer::FutureRecord;
         let topic = format!("fleet.public.{table}");
@@ -669,8 +697,7 @@ impl FleetKafka {
     }
     pub async fn insert_currencies(&self, rows: &[CurrencyRow]) -> Result<()> {
         for row in rows {
-            let address = kafka_bytes(row.address);
-            self.upsert("currencies",json!({"chain_id":row.chain_id,"address":address}),json!({"chain_id":row.chain_id,"address":address,"symbol":row.symbol,"name":row.name,"decimals":row.decimals,"id":row.id})).await?;
+            self.metadata_client.execute("INSERT INTO currencies (chain_id,address,symbol,name,decimals) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(chain_id,address) DO UPDATE SET symbol=EXCLUDED.symbol,name=EXCLUDED.name,decimals=EXCLUDED.decimals", &[&i64::try_from(row.chain_id)?, &row.address.as_slice(), &row.symbol, &row.name, &i16::from(row.decimals)]).await?;
         }
         Ok(())
     }
@@ -689,31 +716,11 @@ impl FleetKafka {
         }
         Ok(())
     }
-    pub async fn write_balance_event(&mut self, event: &BalanceEventSpec<'_>) -> Result<i64> {
-        let id = self.next_event_id;
-        self.next_event_id += 1;
-        self.upsert("balance_events",json!({"id":id}),json!({"id":id,"chain_id":event.chain_id,"wallet":kafka_bytes(event.wallet),"currency":kafka_bytes(event.currency),"delta":event.delta,"balance_after":event.balance_after,"context":event.context,"request_id":if event.request_in_context {None} else {Some(event.request_id)},"context_data":if event.request_in_context {Some(json!({"requestId":event.request_id}).to_string())} else {None}})).await?;
-        Ok(id)
-    }
-    pub async fn write_balance(
-        &self,
-        chain_id: u64,
-        wallet: EvmAddress,
-        currency: EvmAddress,
-        amount: &str,
-    ) -> Result<()> {
-        let key = json!({"chain_id":chain_id,"wallet":kafka_bytes(wallet),"currency":kafka_bytes(currency)});
-        let mut row = key.clone();
-        row["amount"] = json!(amount);
-        self.upsert("balances", key, row).await
-    }
-    pub async fn write_claim(&self, claim: &ClaimSpec<'_>) -> Result<()> {
-        self.upsert("app_fee_claims",json!({"claim_id":claim.claim_id}),json!({"claim_id":claim.claim_id,"chain_id":claim.chain_id,"wallet":format!("{:#x}",claim.wallet),"recipient":format!("{:#x}",claim.recipient),"currency":format!("{:#x}",claim.currency),"amount":claim.amount,"tx_hash":claim.tx_hash,"status":claim.status})).await
-    }
 }
-fn kafka_bytes(address: EvmAddress) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(address.as_slice())
+impl Drop for FleetKafka {
+    fn drop(&mut self) {
+        self.metadata_driver.abort();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -903,28 +910,6 @@ pub struct OrderSpec {
     pub fail_reason: Option<String>,
 }
 
-pub struct BalanceEventSpec<'a> {
-    pub chain_id: u64,
-    pub wallet: EvmAddress,
-    pub currency: EvmAddress,
-    pub delta: &'a str,
-    pub balance_after: &'a str,
-    pub context: &'a str,
-    pub request_id: &'a str,
-    pub request_in_context: bool,
-}
-
-pub struct ClaimSpec<'a> {
-    pub claim_id: &'a str,
-    pub wallet: EvmAddress,
-    pub recipient: EvmAddress,
-    pub chain_id: u64,
-    pub currency: EvmAddress,
-    pub amount: &'a str,
-    pub tx_hash: Option<String>,
-    pub status: &'a str,
-}
-
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
@@ -985,7 +970,7 @@ fn chain_config(chain: &Chain, trace: TraceMode) -> RelayChainConfig {
 impl FleetEngine {
     pub async fn boot(
         chains: &[&Chain],
-        kafka_brokers: &str,
+        source: &FleetKafka,
         duckdb_path: &Path,
         trace: TraceMode,
         clickhouse: Option<ClickHouseConfig>,
@@ -1004,22 +989,21 @@ impl FleetEngine {
                 .insert(chain.venue.as_str().into(), reader_config(chain));
             relay_chains.insert(chain.venue.clone(), chain_config(chain, trace));
         }
-        let solver = chains
-            .first()
-            .map(|c| format!("{:#x}", c.address(Role::Solver)))
-            .ok_or_else(|| anyhow!("no chains"))?;
         config.relay = Some(RelayConfig {
-            targets: None,
+            metadata: rengine_config::RelayMetadataConfig {
+                database_url: source.metadata_url.clone(),
+                aws_profile: None,
+                aws_region: None,
+                root_certificate: None,
+            },
             kafka: rengine_config::RelayKafkaConfig {
-                brokers: kafka_brokers.to_string(),
+                brokers: source.brokers.clone(),
                 topic_prefix: "fleet.public".into(),
                 group_id: "relay-fleet".into(),
-                liquidity_operations_topic: None,
                 startup_timeout: Duration::from_secs(60),
                 properties: Default::default(),
             },
             load_swap_currencies: false,
-            internal_accounts: vec![solver],
             balance_poll_interval: Duration::from_secs(1),
             activity_poll_interval: Duration::from_secs(1),
             activity_page_size: 100,

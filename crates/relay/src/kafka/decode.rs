@@ -1,22 +1,14 @@
-//! Strict Debezium JSON decoding. Configure decimal.handling.mode=string and
-//! binary.handling.mode=base64. JSON/JSONB columns may be encoded JSON strings.
+//! Strict order/entry Debezium JSON decoding. JSONB columns may be JSON strings.
 use super::tx_refs::{json_i64, tx_refs};
 use crate::source::*;
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
-use rengine_types::relay::MetadataSource;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
-    Liquidity(rengine_types::relay::liquidity::Command),
-    Currency(CurrencyRow),
     Order(OrderRow),
     Entry(OrderEntryRow),
-    Event(BalanceEventRow),
-    Balance(BalanceRow),
-    Claim(ClaimRow),
 }
 
 fn text(v: &Value, field: &str) -> Result<String> {
@@ -30,20 +22,6 @@ fn optional(v: &Value, field: &str) -> Option<String> {
 }
 fn integer(v: &Value, field: &str) -> Result<i64> {
     json_i64(&v[field]).with_context(|| format!("missing integer column {field}"))
-}
-fn amount(v: &Value, field: &str) -> Result<String> {
-    let s = text(v, field).with_context(|| format!("{field}: require Debezium decimal.handling.mode=string (floating point and binary decimals refused)"))?;
-    let digits = s.strip_prefix('-').unwrap_or(&s);
-    anyhow::ensure!(
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
-        "{field}: expected exact integral base units"
-    );
-    Ok(s)
-}
-fn bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
-    STANDARD
-        .decode(text(v, field)?)
-        .with_context(|| format!("{field}: require Debezium binary.handling.mode=base64"))
 }
 fn timestamp(v: &Value, field: &str) -> Result<DateTime<Utc>> {
     match &v[field] {
@@ -67,19 +45,6 @@ fn json(v: &Value, field: &str) -> Result<Value> {
 
 pub fn decode(table: &str, v: &Value) -> Result<Row> {
     Ok(match table {
-        "liquidity_commands" => Row::Liquidity(serde_json::from_value(v.clone())?),
-        "currencies" | "swap_currencies" => Row::Currency(CurrencyRow {
-            chain_id: integer(v, "chain_id")?,
-            address: bytes(v, "address")?,
-            symbol: text(v, "symbol")?,
-            name: text(v, "name")?,
-            decimals: integer(v, "decimals")?.try_into()?,
-            source: if table == "currencies" {
-                MetadataSource::Currencies
-            } else {
-                MetadataSource::SwapCurrencies
-            },
-        }),
         "processed_requests" => {
             let request_id = text(v, "request_id")?;
             let fill = json(v, "fill_data")?;
@@ -114,41 +79,6 @@ pub fn decode(table: &str, v: &Value) -> Result<Row> {
             transaction_id: text(v, "transaction_id")?,
             block: integer(v, "block")?,
             wallet: text(v, "wallet")?,
-            updated_at: timestamp(v, "updated_at")?,
-        }),
-        "balance_events" => {
-            let context = json(v, "context_data")?;
-            Row::Event(BalanceEventRow {
-                id: integer(v, "id")?,
-                chain_id: integer(v, "chain_id")?,
-                wallet: bytes(v, "wallet")?,
-                currency: bytes(v, "currency")?,
-                delta: amount(v, "delta")?,
-                balance_after: amount(v, "balance_after")?,
-                context: text(v, "context")?,
-                request_id: optional(v, "request_id"),
-                context_request_id: optional(&context, "requestId"),
-                context_data: (!context.is_null()).then_some(context),
-                created_at: timestamp(v, "created_at")?,
-            })
-        }
-        "balances" => Row::Balance(BalanceRow {
-            chain_id: integer(v, "chain_id")?,
-            wallet: bytes(v, "wallet")?,
-            currency: bytes(v, "currency")?,
-            amount: amount(v, "amount")?,
-            updated_at: timestamp(v, "updated_at")?,
-        }),
-        "app_fee_claims" => Row::Claim(ClaimRow {
-            claim_id: text(v, "claim_id")?,
-            wallet: text(v, "wallet")?,
-            recipient: text(v, "recipient")?,
-            chain_id: integer(v, "chain_id")?,
-            currency: text(v, "currency")?,
-            amount: amount(v, "amount")?,
-            tx_hash: optional(v, "tx_hash"),
-            status: text(v, "status")?,
-            created_at: timestamp(v, "created_at")?,
             updated_at: timestamp(v, "updated_at")?,
         }),
         _ => bail!("unexpected CDC table {table}"),

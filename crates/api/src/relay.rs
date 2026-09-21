@@ -8,7 +8,6 @@
 //! * `GET /relay/holdings?chain_id=&wallet=`       — per-holding opening / latest / reconciliation
 //! * `GET /relay/executions?chain_id=&wallet=&limit=` — executions (newest block first) with movements
 //! * `GET /relay/orders/{request_id}`              — order link + the executions its legs point at
-//! * `GET /relay/internal?wallet=`                 — internal ledger: events, baselines, claims, reservations
 //! * `GET /relay/coverage`                         — coverage gaps
 //! * `GET /relay/reconciliation?status=`           — reconciliations (`reconciled|discrepancy|unverifiable`)
 
@@ -34,33 +33,16 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/relay/summary", get(summary))
         .route("/relay/exposure", get(exposure))
-        .route("/relay/liquidity", get(liquidity))
         .route("/relay/exposure/reset", post(reset_exposure))
         .route("/relay/holdings", get(holdings))
         .route("/relay/executions", get(executions))
         .route("/relay/orders/{request_id}", get(order))
-        .route("/relay/internal", get(internal))
         .route("/relay/coverage", get(coverage))
         .route("/relay/reconciliation", get(reconciliation))
 }
 
 fn bad_request(message: String) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
-}
-
-async fn liquidity(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
-    match state
-        .state
-        .read()
-        .relay
-        .liquidity_exposure(rengine_types::Timestamp::now())
-    {
-        Ok(view) => ok(&view),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":error.to_string()})),
-        ),
-    }
 }
 
 fn ok<T: Serialize>(value: &T) -> (StatusCode, Json<Value>) {
@@ -102,11 +84,6 @@ struct ExecutionsQuery {
     chain_id: Option<u64>,
     wallet: Option<String>,
     limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct WalletQuery {
-    wallet: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,56 +214,6 @@ async fn order(
             Json(json!({ "error": format!("unknown relay order `{request_id}`") })),
         ),
     }
-}
-
-/// `GET /relay/internal?wallet=`
-async fn internal(
-    AxumState(state): AxumState<AppState>,
-    Query(params): Query<WalletQuery>,
-) -> impl IntoResponse {
-    let wallet = match parse_wallet(params.wallet.as_deref()) {
-        Ok(wallet) => wallet,
-        Err(err) => return bad_request(err),
-    };
-    let body = {
-        let guard = state.state.read();
-        let ledger = &guard.relay.internal;
-        let events: Vec<_> = ledger
-            .events
-            .values()
-            .filter(|event| holding_matches(&event.key, None, wallet.as_ref()))
-            .collect();
-        let baselines: Vec<_> = ledger
-            .baselines
-            .values()
-            .filter(|baseline| holding_matches(&baseline.key, None, wallet.as_ref()))
-            .collect();
-        let claims: Vec<_> = ledger
-            .claims
-            .values()
-            .filter(|claim| wallet.as_ref().is_none_or(|w| &claim.wallet == w))
-            .collect();
-        let reservations: Vec<_> = ledger
-            .reservations
-            .values()
-            .filter(|reservation| {
-                wallet.as_ref().is_none_or(|w| {
-                    reservation
-                        .debits
-                        .keys()
-                        .chain(reservation.releases.keys())
-                        .any(|key| &key.wallet == w)
-                })
-            })
-            .collect();
-        json!({
-            "events": events,
-            "baselines": baselines,
-            "claims": claims,
-            "reservations": reservations,
-        })
-    };
-    (StatusCode::OK, Json(body))
 }
 
 /// `GET /relay/coverage`

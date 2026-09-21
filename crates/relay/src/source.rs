@@ -1,4 +1,4 @@
-//! Typed projections decoded from Kafka CDC records. Amounts remain exact text.
+//! Startup metadata, order CDC projections, and legacy stored ledger row types.
 
 use chrono::{DateTime, Utc};
 use rengine_types::relay::MetadataSource;

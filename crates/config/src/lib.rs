@@ -23,7 +23,10 @@ use std::{
 use tracing::{info, warn};
 
 pub mod relay;
-pub use relay::{RelayChainConfig, RelayConfig, RelayKafkaConfig, RelayTargetsConfig, TraceMode};
+pub use relay::{
+    RelayChainConfig, RelayConfig, RelayKafkaConfig, RelayMetadataConfig, RelayTargetsConfig,
+    TraceMode,
+};
 
 /// Reader config for an in-process `mock-exchange`.
 ///

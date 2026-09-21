@@ -1,10 +1,11 @@
 # Relay tracking
 
+> Current source contract: [startup PostgreSQL metadata and existing order CDC](relay-kafka.md).
+
 rengine can track a Relay solver deployment across EVM chains and Solana:
 what the tracked wallets hold on chain, which transactions moved those
-holdings, which Relay orders those transactions belong to, what the
-Relay-internal ledger (fees, reservations, claims) says, and whether the
-independent observations agree. Everything reuses the existing engine
+holdings, which Relay orders those transactions belong to, and whether the
+independent chain observations agree. Everything reuses the existing engine
 pipeline — readers emit `Action::Relay(RelayAction)` through `ChangesTx`,
 `Engine::handle_actions` applies them to `State.relay` (`RelayState`), and
 the resulting `RelayEvent`s are persisted to DuckDB (recovery) and
@@ -96,11 +97,12 @@ Source of truth for the code paths named below:
 
 ### 2.1 Relay Kafka CDC
 
-`KafkaSource` (`crates/relay/src/kafka`) consumes the Debezium tables directly.
-`tracker/cdc.rs` maps changed rows into orders, internal events, balances and
-claims. Asset metadata comes from the same stream. There is no SQL connection
-or periodic database read. [relay-kafka.md](relay-kafka.md) defines the exact
-wire format, configuration, bootstrap and production requirements.
+`KafkaSource` consumes only `processed_requests` and
+`processed_request_entries`. `tracker/cdc.rs` maps these into order links and
+queues chain evidence reads. Token metadata comes from one read-only PostgreSQL
+snapshot of `currencies` and optional `swap_currencies` per startup. There is no
+periodic database polling. [relay-kafka.md](relay-kafka.md) defines the current
+wire format, configuration and coverage limits.
 
 ### 2.2 EVM chains
 
@@ -226,9 +228,8 @@ execution (to or from `Reorged`) or a re-observation in another block
 recomputes the reconciliations of the holdings it touches. `ReorgDetected`
 also drops balance observations taken at or above the reorged block (they
 were read on an orphaned block); the next pinned checkpoint re-anchors the
-holding. Claims are linked to their payout execution from either side: when
-the claim row arrives first, the later `ExecutionObserved` for its `tx`
-sets `payout_execution` and the `ClaimPayout` role.
+holding. Claim ingestion is disabled; payouts found through chain discovery
+are ordinary movements without a claim association.
 
 ## 5. Persistence
 
@@ -301,17 +302,6 @@ handling is described in [relay-kafka.md](relay-kafka.md). The state is only rea
   merged). A leg the chain does not know yet stays in a retry set with a
   `CoverageGap(Execution(id), LateCommit)`; after 120 attempts it is
   dropped with a final `Other` gap.
-* **Kafka ledger** (only with `internal_accounts`):
-  `balance_events` → `InternalEvents` (request id from the column else
-  `context_data`, `RequestIdSource`; semantics from `context` with
-  `Certainty::Inferred`: `set-pending-amount` ⇒ Reservation,
-  `unset/reset-pending-amount` ⇒ Release, `pay-fees` ⇒ FeeCredit, `claim`
-  ⇒ Claim, `execute-transaction-request` ⇒ SponsorDebit, the accounting
-  contexts ⇒ Adjustment, anything else ⇒ Unknown); `balances` →
-  `InternalBaselines`; `app_fee_claims` → `ClaimsUpserted` (lowercased EVM
-  text decoded with `Address::evm`; a claim on an SVM chain cannot be
-  decoded and is reported) and the payout tx is fetched
-  (`DiscoverySource::RelayClaim`, role `ClaimPayout`).
 * **Solana balances** (`balance_poll_interval`, per SVM chain):
   `observe_balances` ⇒ `BalanceObserved`.
 * **activity** (`activity_poll_interval`, per chain): `discover_activity`
@@ -362,7 +352,8 @@ Copy the `[relay]` section of `config/relay_example.toml`; the loader
 resolves `$VAR` values from the environment. Key points:
 
 * `[relay.kafka]`: broker addresses, topic prefix, group ID and optional
-  SASL/TLS properties. Publish all required CDC tables before starting Relay.
+  SASL/TLS properties. Only the two existing request topics are subscribed.
+* `[relay.metadata]`: PostgreSQL connection for the startup token metadata snapshot.
 * `[relay.chains.<venue>]` for EVM must match an `[evm_readers.<venue>]`
   entry; set `pin_multicall_to_trigger_block = true` on that reader or
   every checkpoint is `Unpinned`. `every_x_block` sets the checkpoint
@@ -372,8 +363,6 @@ resolves `$VAR` values from the environment. Key points:
 * Solana chains need `rpc_url` (with `getSignaturesForAddress` history),
   `commitment`, and `native_decimals = 9` unless Relay `currencies` carries
   the native sentinel row (when both exist they must agree).
-* `internal_accounts` enables the internal ledger stream (fees,
-  reservations, claims) for those wallets.
 * `activity_page_size` and the RPC poll intervals tune chain load. There
   are no order/fee poll intervals; those updates arrive from Kafka.
 
@@ -479,7 +468,7 @@ Diagrams of exactly what the test covers: [`relay-fleet-e2e.md`](relay-fleet-e2e
 
 `cargo run -p relay-fleet` (`crates/relay-fleet`, the same harness and replay
 the e2e tests use, as a library) boots one anvil per chain of the capture,
-the Relay Kafka with the real `currencies` rows and the real engine with
+PostgreSQL with the captured `currencies` rows, Kafka with order CDC, and the real engine with
 `[relay]`, then serves on `127.0.0.1:5184` (`RELAY_FLEET_PORT`):
 
 * the production HTTP API, built with `rengine_api::build_router` from the
@@ -524,7 +513,6 @@ expectation beside it; without the service it folds the fixture client-side.
 | `GET /relay/holdings?chain_id=&wallet=` | holdings filtered by chain / wallet |
 | `GET /relay/executions?chain_id=&wallet=&limit=` | executions (newest block first, default 100, max 1000) with their movements; `wallet` matches movements or the fee payer |
 | `GET /relay/orders/{request_id}` | the order link, the executions its legs point at, and legs without chain evidence (404 for an unknown id) |
-| `GET /relay/internal?wallet=` | internal ledger: events, baselines, claims, reservations |
 | `GET /relay/coverage` | every coverage gap (scope, kind, detail, first/last seen, occurrences) |
 | `GET /relay/reconciliation?status=` | reconciliations, optionally `reconciled|discrepancy|unverifiable` |
 

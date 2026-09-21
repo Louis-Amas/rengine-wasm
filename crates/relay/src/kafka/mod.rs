@@ -1,4 +1,4 @@
-//! Kafka is Relay's only upstream data source. No broker commits are used as
+//! Kafka supplies order CDC; PostgreSQL supplies startup-only token metadata. No broker commits are used as
 //! recovery authority: raw rows and next offsets travel in the same engine
 //! batch as their derived ledger updates, then await the DuckDB write receipt.
 //! Every instance manually assigns all partitions (never group-sharded state).
@@ -22,15 +22,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-pub const TABLES: &[&str] = &[
-    "currencies",
-    "swap_currencies",
-    "processed_requests",
-    "processed_request_entries",
-    "balance_events",
-    "balances",
-    "app_fee_claims",
-];
+pub const TABLES: &[&str] = &["processed_requests", "processed_request_entries"];
 pub const ACK: &str = "relay:kafka:ack";
 pub const HEALTH: &str = "relay:kafka:health";
 const ROW_PREFIX: &str = "relay:kafka:row:";
@@ -56,8 +48,6 @@ pub struct Record {
 pub struct Projection {
     pub rows: BTreeMap<String, CachedRow>,
     pub offsets: BTreeMap<(String, i32), i64>,
-    pub liquidity_topic: Option<String>,
-    liquidity_book: rengine_types::relay::liquidity::Book,
 }
 
 fn cursor(name: impl Into<String>, value: impl Into<String>) -> RelayAction {
@@ -85,14 +75,6 @@ impl Projection {
                 out.offsets.insert((topic, partition), next);
             }
         }
-        for row in out
-            .rows
-            .values()
-            .filter(|r| r.table == "liquidity_commands")
-        {
-            out.liquidity_book
-                .apply(serde_json::from_value(row.row.clone())?)?;
-        }
         Ok(out)
     }
     pub fn offset_action(topic: &str, partition: i32, next: i64) -> RelayAction {
@@ -117,40 +99,6 @@ impl Projection {
     /// Validate and merge before mutating any cache or offset. Poison records
     /// stop ingestion; they are never acknowledged or automatically skipped.
     pub fn apply(&mut self, record: Record) -> Result<(Option<decode::Row>, Vec<RelayAction>)> {
-        if self.liquidity_topic.as_deref() == Some(record.topic.as_str()) {
-            anyhow::ensure!(
-                record.partition == 0,
-                "liquidity commands require one ordered partition"
-            );
-            let value: Value = serde_json::from_slice(
-                record
-                    .payload
-                    .as_deref()
-                    .context("liquidity command tombstones are not allowed")?,
-            )?;
-            let command: rengine_types::relay::liquidity::Command =
-                serde_json::from_value(value.clone())
-                    .context("invalid canonical liquidity command")?;
-            // Atomic validation precedes both the cache and its source offset.
-            self.liquidity_book.apply(command.clone())?;
-            let next = record
-                .offset
-                .checked_add(1)
-                .context("Kafka offset overflow")?;
-            let key = format!("{ROW_PREFIX}liquidity:{:020}", record.offset);
-            let row = CachedRow {
-                table: "liquidity_commands".into(),
-                row: value,
-                deleted: false,
-            };
-            let actions = vec![
-                cursor(key.clone(), serde_json::to_string(&row)?),
-                Self::offset_action(&record.topic, record.partition, next),
-            ];
-            self.rows.insert(key, row);
-            self.offsets.insert((record.topic, record.partition), next);
-            return Ok((Some(decode::Row::Liquidity(command)), actions));
-        }
         let table = record
             .topic
             .rsplit('.')
@@ -176,7 +124,7 @@ impl Projection {
             .context("invalid Debezium JSON")?;
         let value = payload.as_ref().map(|v| v.get("payload").unwrap_or(v));
         // A compacted topic may retain only a tombstone after our checkpoint.
-        // Apply it to the cached row too; otherwise a deleted balance survives.
+        // Apply it to the cached row too; otherwise deleted source rows survive.
         let tombstone = value.is_none_or(Value::is_null);
         let value = if tombstone {
             self.rows.get(&row_key).filter(|r| !r.deleted).map(|previous| serde_json::json!({"op":"d","before":previous.row,"ts_ms":record.timestamp_ms}))
@@ -201,16 +149,6 @@ impl Projection {
                     value["after"].clone()
                 };
                 decode::merge_toast(&mut row, previous.map(|p| &p.row))?;
-                // A deletion of a current internal balance means no remaining
-                // balance. Historical orders, events and claims are retained.
-                if deleted && table == "balances" {
-                    row["amount"] = Value::String("0".into());
-                    let at = value["ts_ms"]
-                        .as_i64()
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .context("balance deletion requires ts_ms")?;
-                    row["updated_at"] = Value::String(at.to_rfc3339());
-                }
                 let decoded =
                     decode::decode(table, &row).with_context(|| format!("decoding {table}"))?;
                 changed = Some(decoded);
@@ -232,16 +170,6 @@ impl Projection {
         actions.push(Self::offset_action(&record.topic, record.partition, next));
         Ok((changed, actions))
     }
-    pub fn currencies(&self) -> Result<Vec<crate::source::CurrencyRow>> {
-        self.rows
-            .values()
-            .filter(|r| !r.deleted && ["currencies", "swap_currencies"].contains(&r.table.as_str()))
-            .map(|r| match decode::decode(&r.table, &r.row)? {
-                decode::Row::Currency(c) => Ok(c),
-                _ => unreachable!(),
-            })
-            .collect()
-    }
 }
 
 pub struct KafkaSource {
@@ -258,7 +186,6 @@ pub struct KafkaSource {
 impl KafkaSource {
     pub async fn connect(
         config: &RelayKafkaConfig,
-        include_swap: bool,
         cursors: &BTreeMap<smol_str::SmolStr, Cursor>,
     ) -> Result<Self> {
         let identity = config.topic_prefix.clone();
@@ -288,20 +215,11 @@ impl KafkaSource {
             .set("isolation.level", "read_committed");
         let consumer: StreamConsumer = client.create().context("creating Kafka consumer")?;
         let monitor: BaseConsumer = client.create().context("creating Kafka monitor")?;
-        let mut topics: Vec<String> = TABLES
+        let topics: Vec<String> = TABLES
             .iter()
-            .filter(|t| include_swap || **t != "swap_currencies")
             .map(|t| format!("{}.{t}", config.topic_prefix))
             .collect();
-        if let Some(topic) = &config.liquidity_operations_topic {
-            anyhow::ensure!(
-                !topic.trim().is_empty() && !topics.contains(topic),
-                "invalid liquidity operations topic"
-            );
-            topics.push(topic.clone());
-        }
-        let mut projection = Projection::restore(cursors)?;
-        projection.liquidity_topic = config.liquidity_operations_topic.clone();
+        let projection = Projection::restore(cursors)?;
         let mut source = Self {
             consumer: Arc::new(consumer),
             monitor: Arc::new(monitor),
@@ -351,13 +269,6 @@ impl KafkaSource {
     }
     async fn bootstrap(&mut self) -> Result<()> {
         let watermarks = self.watermarks().await?;
-        if let Some(topic) = &self.projection.liquidity_topic {
-            anyhow::ensure!(
-                watermarks.keys().filter(|(name, _)| name == topic).count() == 1
-                    && watermarks.contains_key(&(topic.clone(), 0)),
-                "liquidity commands require exactly one partition"
-            );
-        }
         let monitor = self.monitor.clone();
         let cluster = tokio::task::spawn_blocking(move || {
             monitor.client().fetch_cluster_id(Duration::from_secs(3))
@@ -419,13 +330,6 @@ impl KafkaSource {
     pub fn snapshot_actions(&self) -> Result<Vec<RelayAction>> {
         let mut actions = self.projection.snapshot_actions()?;
         actions.push(cursor(IDENTITY, self.identity.clone()));
-        actions.push(cursor(
-            "relay:liquidity:source",
-            self.projection
-                .liquidity_topic
-                .as_deref()
-                .unwrap_or("disabled"),
-        ));
         Ok(actions)
     }
     pub async fn caught_up(&self) -> Result<bool> {

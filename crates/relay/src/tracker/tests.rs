@@ -70,7 +70,7 @@ fn config() -> ResolvedRelayConfig {
     let raw: RelayConfig = toml::from_str(&format!(
         r#"
 kafka = {{ brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }}
-internal_accounts = ["{SOLVER}"]
+metadata = {{ database_url = "postgresql://localhost/solver" }}
 activity_page_size = 100
 
 [chains.arbitrum]

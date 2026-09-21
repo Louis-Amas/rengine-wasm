@@ -11,18 +11,13 @@ use std::{collections::HashMap, time::Duration};
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
     pub kafka: RelayKafkaConfig,
-    #[serde(default)]
-    pub targets: Option<RelayTargetsConfig>,
+    /// Read token metadata from PostgreSQL once per engine startup.
+    pub metadata: RelayMetadataConfig,
     /// Also load `swap_currencies` (in addition to `currencies`) into the
     /// asset registry. Conflicting decimals across the two make the asset
     /// unsupported rather than picking one.
     #[serde(default = "default_true")]
     pub load_swap_currencies: bool,
-    /// Wallets whose Relay-internal ledger (`balances`, `balance_events`,
-    /// `app_fee_claims`) is tracked: app-fee recipients, sponsors, users
-    /// with off-chain balances. Text per VM convention (EVM hex or base58).
-    #[serde(default)]
-    pub internal_accounts: Vec<String>,
     /// Poll cadence for Solana balance checkpoints (EVM checkpoints ride the
     /// multicall block cadence, see `every_x_block`).
     #[serde(default = "default_balance_poll", with = "duration_serde")]
@@ -39,6 +34,20 @@ pub struct RelayConfig {
     /// provider and block feed. For Solana the key is free-form.
     #[serde(default)]
     pub chains: HashMap<String, RelayChainConfig>,
+}
+
+/// Startup-only, read-only token metadata snapshot. No order or balance polling.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayMetadataConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    pub database_url: String,
+    #[serde(default)]
+    pub aws_profile: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    #[serde(default)]
+    pub root_certificate: Option<String>,
 }
 
 /// Read-only target lookup. This does not read orders or write to production.
@@ -83,10 +92,6 @@ pub struct RelayKafkaConfig {
     pub brokers: String,
     pub topic_prefix: String,
     pub group_id: String,
-    /// Optional ordered canonical liquidity commands (Solver producer contract).
-    /// Must have exactly one partition and retain the complete accounting history.
-    #[serde(default)]
-    pub liquidity_operations_topic: Option<String>,
     #[serde(default = "default_kafka_timeout", with = "duration_serde")]
     pub startup_timeout: Duration,
     /// librdkafka security/transport properties (SASL, TLS, etc.).
@@ -200,7 +205,7 @@ mod tests {
     fn parses_example_section() {
         let toml_str = r#"
 kafka = { brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }
-internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+metadata = { database_url = "postgresql://localhost/solver" }
 
 [chains.arbitrum]
 chain_id = 42161
@@ -231,5 +236,25 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
         assert_eq!(sol.vm, VmKind::Svm);
         assert_eq!(sol.native_decimals, Some(9));
         assert_eq!(sol.commitment, "finalized");
+    }
+    #[test]
+    fn rejects_removed_sources_and_requires_metadata() {
+        let base = r#"
+metadata = { database_url = "postgresql://localhost/solver" }
+kafka = { brokers = "localhost:9092", topic_prefix = "solver-mainnets.public", group_id = "observer" }
+"#;
+        assert!(toml::from_str::<RelayConfig>(base).is_ok());
+        for obsolete in [
+            "internal_accounts = []",
+            "targets = { database_url = 'postgresql://localhost/solver' }",
+        ] {
+            assert!(toml::from_str::<RelayConfig>(&format!("{base}\n{obsolete}")).is_err());
+        }
+        let old_kafka = base.replace(
+            "group_id = \"observer\"",
+            "group_id = \"observer\", liquidity_operations_topic = \"solver-liquidity-operations\"",
+        );
+        assert!(toml::from_str::<RelayConfig>(&old_kafka).is_err());
+        assert!(toml::from_str::<RelayConfig>("kafka = { brokers = 'localhost:9092', topic_prefix = 'solver.public', group_id = 'observer' }").is_err());
     }
 }

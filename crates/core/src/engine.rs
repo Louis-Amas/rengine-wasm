@@ -1579,7 +1579,8 @@ impl Engine {
 
     /// Wire Relay tracking (`[relay]`): restore the recovery store into
     /// `state.relay`, start the single `DuckDB` persist task, connect the
-    /// Relay SQL source, build the asset registry and one chain reader per
+    /// order Kafka source, read token metadata once from PostgreSQL, and build
+    /// the asset registry and one chain reader per
     /// configured chain (EVM chains reuse the venue's RPC provider and get
     /// the pinned `relay_balance` multicall), then start the tracker tasks.
     /// Relay is required when configured: any setup or restore failure aborts startup.
@@ -1657,12 +1658,20 @@ impl Engine {
                 updated_at: Timestamp::now(),
             },
         );
-        let source = KafkaSource::connect(&resolved.kafka, resolved.load_swap_currencies, &cursors)
+        let source = KafkaSource::connect(&resolved.kafka, &cursors)
             .await
             .context("could not bootstrap required Relay Kafka stream")?;
         let registry = Arc::new(
-            load_registry(&source.projection.currencies()?, &resolved)
-                .context("could not load required Relay asset registry from Kafka")?,
+            load_registry(
+                &relay::metadata_db::read_metadata(
+                    &resolved.metadata,
+                    &resolved.chain_ids(),
+                    resolved.load_swap_currencies,
+                )
+                .await?,
+                &resolved,
+            )
+            .context("could not load required Relay asset registry from PostgreSQL")?,
         );
         info!(
             assets = registry.supported_len(),

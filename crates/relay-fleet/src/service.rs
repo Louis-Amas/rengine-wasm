@@ -121,7 +121,7 @@ impl Fleet {
         let refs: Vec<&Chain> = chains.iter().collect();
         let engine = FleetEngine::boot(
             &refs,
-            &kafka.brokers,
+            &kafka,
             &duckdb.path().join("fleet.duckdb"),
             TraceMode::Off,
             clickhouse.as_ref().map(FleetClickHouse::config),

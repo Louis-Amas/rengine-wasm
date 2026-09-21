@@ -1,8 +1,9 @@
 # Example: Relay tracking on Arbitrum + Base + Solana with DuckDB recovery
 # and ClickHouse analytics. Copy the `[relay]` section into your config.
 # Full description of sources, conversions, recovery, coverage limits and
-# the read-only API/MCP surface: docs/relay-tracking.md.
+# the API/MCP surface: docs/relay-tracking.md.
 #
+# RELAY_METADATA_DATABASE_URL is read once at startup for token metadata.
 # Strings starting with `$` resolve from the environment at load time:
 #   RELAY_KAFKA_BROKERS  Kafka bootstrap addresses (comma separated)
 #   ARBITRUM_HTTP_URL / ARBITRUM_WS_URL / BASE_HTTP_URL / BASE_WS_URL
@@ -42,36 +43,23 @@ monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 
 [relay]
 load_swap_currencies = true
-# Wallets whose Relay-internal ledger (balances / balance_events /
-# app_fee_claims) is tracked: app-fee recipients, sponsors, users with
-# off-chain balances.
-internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 balance_poll_interval  = "1s"   # Solana checkpoints (EVM ones ride every_x_block)
 activity_poll_interval = "60s"   # wallet history / log scans + finality refresh
 activity_page_size     = 500
+
+[relay.metadata]
+database_url = "$RELAY_METADATA_DATABASE_URL"
+# Optional RDS IAM authentication; database_url still identifies host/db/user.
+# aws_profile = "861784505873_ViewOnlyAccess"
+# aws_region = "us-east-1"
+# root_certificate = "/path/to/rds-global-bundle.pem"
 
 [relay.kafka]
 brokers = "$RELAY_KAFKA_BROKERS"
 topic_prefix = "solver-mainnets.public"
 group_id = "rengine-relay"
 startup_timeout = "120s"
-# See docs/relay-kafka.md for CDC snapshot requirements and SASL/TLS properties.
-# Optional canonical accounting commands, with full history in partition 0.
-# This requires a Solver producer/adapter; ordinary CDC topics are insufficient.
-# liquidity_operations_topic = "solver-liquidity-operations"
-
-# Optional read-only production target snapshots. See docs/relay-liquidity.md.
-# [relay.targets]
-# database_url = "$RELAY_TARGETS_DATABASE_URL"
-# poll_interval = "30s"
-# ttl = "90s"
-# aws_profile = "861784505873_ViewOnlyAccess"
-# aws_region = "us-east-1"
-# root_certificate = "/path/to/rds-global-bundle.pem"
-# liquidity_database = false
-# Set true only for a database containing the ledger branch's liquidity tables.
-# [relay.targets.canonical_decimals]
-# custom_currency = 18
+# See docs/relay-kafka.md for CDC history requirements and SASL/TLS properties.
 
 [relay.chains.arbitrum]
 chain_id = 42161

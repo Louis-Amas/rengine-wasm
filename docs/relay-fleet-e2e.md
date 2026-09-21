@@ -1,5 +1,7 @@
 # Relay fleet end-to-end test — what exactly is tested
 
+> The fleet uses PostgreSQL for startup token metadata and Kafka for the two existing order topics. See [the source contract](relay-kafka.md).
+
 Tracing is deliberately disabled. The test asserts exact numeric agreement and an incomplete coverage status; it does not claim all wallet history is covered.
 
 Diagrams of `crates/integration-tests/tests/relay_fleet_e2e`. Everything
@@ -25,9 +27,9 @@ flowchart LR
         U["U = user · account 1<br/>not tracked"]
         R["R = fee recipient · account 3<br/>not tracked"]
     end
-    subgraph PG["Kafka / Redpanda (testcontainer)"]
-        SNAP["one snapshot file:<br/>schema subset + 6 currencies rows<br/>(ETH, RLA, RLB × 2 chains)"]
-        ROWS["written by the solver simulator:<br/>processed_requests · processed_request_entries<br/>balance_events · balances · app_fee_claims"]
+    subgraph PG["PostgreSQL metadata + Redpanda order CDC (testcontainers)"]
+        SNAP["PostgreSQL:<br/>6 currencies rows<br/>(ETH, RLA, RLB × 2 chains)"]
+        ROWS["written by the solver simulator:<br/>processed_requests · processed_request_entries"]
     end
     subgraph E["real engine · [relay]"]
         RD["EvmReader A + B<br/>pinned multicall every block"]
@@ -61,12 +63,8 @@ sequenceDiagram
     S->>U: A · 5 RLB    (refund of req-2, refundLeg)
     U->>S: A · 0.5 ETH  (native deposit of req-4)
     S->>S2: A · 1 RLA   (tracked → tracked: two movements, same position)
-    S->>R: B · 1.5 RLB  (payout of claim 0xclaim-1)
+    S->>R: B · 1.5 RLB  (ordinary payout transfer)
     S->>DB: req-1 success · req-2 failure · req-3 success (shares fill hash) · req-4 success
-    S->>DB: balance_events: set-pending −60 RLB@A, −40 RLB@B (requestId only in context_data)
-    S->>DB: balance_events: pay-fees +1.5 RLB@B (request_id column)
-    S->>DB: balance_events: unset-pending +60 @A, +40 @B
-    S->>DB: balances RLB@B = 1001.5 · claim 0xclaim-1 pending → confirmed (tx = payout)
 ```
 
 ## 3. Expected evidence per transaction (all asserted)
@@ -80,7 +78,7 @@ sequenceDiagram
 | 5 | A | S→U 5 RLB | `Refund` (req-2) | S·RLB −5.000000 · S·ETH −fee |
 | 6 | A | U→S 0.5 ETH | `Deposit` (req-4) | S·ETH +0.5 |
 | 7 | A | S→S2 1 RLA | `Unlinked` | S·RLA −1 **and** S2·RLA +1 (same position, different wallet) |
-| 8 | B | S→R 1.5 RLB | `ClaimPayout` | S·RLB −1.500000 · S·ETH −fee |
+| 8 | B | S→R 1.5 RLB | `Unlinked` | S·RLB −1.500000 · S·ETH −fee |
 
 `fee` = `gas_used × effective_gas_price` recomputed by the test from each
 receipt. Exactly these 8 executions exist, no more.
@@ -200,9 +198,6 @@ flowchart TD
     X["anvil_setBalance(S, +1 ETH)<br/>invisible to every reader"] --> D["Discrepancy<br/>difference == 1.000000000000000000"]
     D --> X2["setBalance back"] --> R3["Numeric balances match again"]
 
-    L1["reservation req-1: 2 debit rows → lifecycle Released"]
-    L2["pay-fees credit == 1.500000"]
-    L3["claim 0xclaim-1: Confirmed, payout_execution == tx 8"]
 ```
 
 ## 5. Restart and reorg

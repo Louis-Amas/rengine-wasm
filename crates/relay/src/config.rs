@@ -39,9 +39,8 @@ impl ResolvedChain {
 #[derive(Clone, Debug)]
 pub struct ResolvedRelayConfig {
     pub kafka: rengine_config::RelayKafkaConfig,
-    pub targets: Option<rengine_config::RelayTargetsConfig>,
+    pub metadata: rengine_config::RelayMetadataConfig,
     pub load_swap_currencies: bool,
-    pub internal_accounts: BTreeSet<Address>,
     pub balance_poll_interval: Duration,
     pub activity_poll_interval: Duration,
     pub activity_page_size: usize,
@@ -50,22 +49,14 @@ pub struct ResolvedRelayConfig {
 
 impl ResolvedRelayConfig {
     pub fn resolve(config: &RelayConfig) -> Result<Self> {
-        if let Some(targets) = &config.targets {
-            anyhow::ensure!(
-                !targets.database_url.trim().is_empty(),
-                "target database URL is required"
-            );
-            anyhow::ensure!(
-                targets.poll_interval >= Duration::from_secs(1)
-                    && targets.ttl > targets.poll_interval
-                    && targets.ttl.as_millis() <= i64::MAX as u128,
-                "target TTL must exceed a positive poll interval"
-            );
-            anyhow::ensure!(
-                targets.aws_profile.is_some() == targets.aws_region.is_some(),
-                "RDS auth requires both aws_profile and aws_region"
-            );
-        }
+        anyhow::ensure!(
+            !config.metadata.database_url.trim().is_empty(),
+            "metadata database URL is required"
+        );
+        anyhow::ensure!(
+            config.metadata.aws_profile.is_some() == config.metadata.aws_region.is_some(),
+            "RDS auth requires both aws_profile and aws_region"
+        );
         if config.kafka.brokers.trim().is_empty()
             || config.kafka.topic_prefix.trim().is_empty()
             || config.kafka.group_id.trim().is_empty()
@@ -75,15 +66,6 @@ impl ResolvedRelayConfig {
         if config.kafka.startup_timeout.is_zero() || config.activity_page_size == 0 {
             bail!("Relay startup_timeout and activity_page_size must be positive");
         }
-        let internal_accounts = config
-            .internal_accounts
-            .iter()
-            .map(|text| {
-                Address::infer(text)
-                    .with_context(|| format!("[relay].internal_accounts entry `{text}`"))
-            })
-            .collect::<Result<BTreeSet<_>>>()?;
-
         let mut chains = BTreeMap::new();
         for (venue, chain) in &config.chains {
             let resolved =
@@ -103,9 +85,8 @@ impl ResolvedRelayConfig {
         }
         Ok(Self {
             kafka: config.kafka.clone(),
-            targets: config.targets.clone(),
+            metadata: config.metadata.clone(),
             load_swap_currencies: config.load_swap_currencies,
-            internal_accounts,
             balance_poll_interval: config.balance_poll_interval,
             activity_poll_interval: config.activity_poll_interval,
             activity_page_size: config.activity_page_size,
@@ -186,7 +167,7 @@ mod tests {
         toml::from_str(
             r#"
 kafka = { brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }
-internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+metadata = { database_url = "postgresql://localhost/solver" }
 
 [chains.arbitrum]
 chain_id = 42161
@@ -223,7 +204,6 @@ tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
             "792703809:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         );
         assert_eq!(resolved.chain_ids().len(), 2);
-        assert_eq!(resolved.internal_accounts.len(), 1);
     }
 
     #[test]

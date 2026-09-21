@@ -533,7 +533,7 @@ impl McpState {
     }
 
     #[tool(
-        description = "Relay tracking summary (read-only): tracked wallets/assets, execution, movement and order counts, internal ledger events, open reservations, reconciliation discrepancies, coverage gaps, per-holding opening/latest balances with reconciliation status, and poller cursors. Monetary values are exact decimal strings. Equivalent of HTTP GET /relay/summary."
+        description = "Relay tracking summary (read-only): tracked wallets/assets, execution, movement and order counts, reconciliation discrepancies, coverage gaps, per-holding opening/latest balances with reconciliation status, and poller cursors. Monetary values are exact decimal strings. Equivalent of HTTP GET /relay/summary."
     )]
     async fn relay_summary(&self) -> Result<String, String> {
         let summary = self.state.read().relay.summary();

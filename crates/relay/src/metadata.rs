@@ -3,7 +3,7 @@
 //!
 //! Rules:
 //! * Rows for chains that are not in `config.chains` are skipped (the
-//!   CDC stream returns every chain).
+//!   metadata query is restricted to configured chains).
 //! * `address` bytes are decoded with the configured VM of the chain
 //!   ([`AssetRef::from_relay_bytes`]): the all-zero address becomes
 //!   [`AssetRef::Native`]; a length that does not match the VM (e.g. a
@@ -72,7 +72,7 @@ pub fn load_registry(rows: &[CurrencyRow], config: &ResolvedRelayConfig) -> Resu
     if rows.is_empty() {
         bail!(
             "Relay `currencies` returned no rows (swap_currencies included: {}); \
-             refusing to start with an empty asset registry — missing CDC snapshot?",
+             refusing to start with an empty asset registry — check the metadata database and configured chains",
             config.load_swap_currencies
         );
     }
@@ -268,6 +268,7 @@ mod tests {
         config(&format!(
             r#"
 kafka = {{ brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }}
+metadata = {{ database_url = "postgresql://localhost/solver" }}
 
 [chains.base]
 chain_id = 8453
