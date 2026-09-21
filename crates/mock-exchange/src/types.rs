@@ -35,12 +35,21 @@ impl Side {
 pub enum TimeInForce {
     Gtc,
     PostOnly,
+    /// Mock reduce-only limits must be immediately fully executable; resting
+    /// reduce-only limits are rejected rather than losing their protection.
+    ReduceOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum OrderType {
     Market,
-    Limit { price: Decimal, tif: TimeInForce },
+    /// Immediately execute against available liquidity without increasing or
+    /// reversing a perp position. Oversized requests are rejected.
+    ReduceOnlyMarket,
+    Limit {
+        price: Decimal,
+        tif: TimeInForce,
+    },
 }
 
 #[derive(
@@ -338,6 +347,9 @@ pub struct Account {
     pub open_orders: HashSet<u64>,
     pub positions: HashMap<Market, Position>,
     pub trades: Vec<EngineTrade>,
+    /// Account-specific fills, including fees, replayed after a WS reconnect.
+    #[serde(default)]
+    pub fills: Vec<Trade>,
 }
 
 impl Account {
@@ -486,8 +498,17 @@ pub enum OrderAction {
     CancelAll(CancelAll),
 }
 
+/// Quote-denominated fees. Zero defaults preserve existing mock fixtures.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FeeSchedule {
+    pub maker: Decimal,
+    pub taker: Decimal,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExchangeConfig {
+    #[serde(default)]
+    pub fees: FeeSchedule,
     #[serde(default)]
     pub markets: HashMap<Market, BookData>,
     pub persistence_path: Option<String>,
@@ -514,6 +535,7 @@ const fn default_liquidation_check_interval() -> Duration {
 impl Default for ExchangeConfig {
     fn default() -> Self {
         Self {
+            fees: FeeSchedule::default(),
             markets: HashMap::new(),
             persistence_path: None,
             risk_overrides: HashMap::new(),

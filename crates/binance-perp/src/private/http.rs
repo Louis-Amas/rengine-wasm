@@ -7,6 +7,7 @@ use base64::engine::{general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
 use rengine_interfaces::ExchangePrivateReader;
+use rengine_non_wasm_types::reconciliation::{reconcile_orders, OrderCache, PositionCache};
 use rengine_types::{
     primitive::MarketType, Account, Action, BalanceKey, BookKey, Decimal, Instrument, Mapping,
     OpenOrder, OrderInfo, PerpPosition, Side, Symbol, TimeInForce, Trade,
@@ -15,9 +16,7 @@ use rengine_utils::http::RequestExt;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
     fmt::{self, Debug},
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -27,7 +26,7 @@ use tokio::sync::mpsc;
 /// subsequent REST poll. WS `ACCOUNT_UPDATE` frames merge their delta fields
 /// (size, entry, uPnL) onto the cached snapshot before being emitted, so
 /// strategies never observe partial fields.
-pub type PerpPositionCache = Arc<Mutex<HashMap<BookKey, PerpPosition>>>;
+pub type PerpPositionCache = PositionCache;
 
 #[derive(Clone)]
 pub struct BinancePerpPrivateReader {
@@ -39,9 +38,10 @@ pub struct BinancePerpPrivateReader {
     changes_tx: mpsc::UnboundedSender<Vec<Action>>,
     mapping: Mapping,
     /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
-    /// merged against the last full REST snapshot. Each subsequent REST poll
-    /// overwrites the entry; reconnect drops the entire map.
+    /// merged against the last full REST snapshot. Successful polls reconcile
+    /// stale entries while protecting keys changed during the request.
     pub position_cache: PerpPositionCache,
+    pub order_cache: OrderCache,
 }
 
 impl BinancePerpPrivateReader {
@@ -74,7 +74,8 @@ impl BinancePerpPrivateReader {
             account,
             changes_tx,
             mapping,
-            position_cache: Arc::new(Mutex::new(HashMap::new())),
+            order_cache: Default::default(),
+            position_cache: Default::default(),
         })
     }
 
@@ -184,6 +185,7 @@ impl BinancePerpPrivateReader {
 #[async_trait]
 impl ExchangePrivateReader for BinancePerpPrivateReader {
     async fn fetch_open_orders(&self) -> Result<()> {
+        let snapshot = self.order_cache.lock().unwrap().begin();
         let orders = self.open_orders(None).await?;
         let mut actions = Vec::new();
 
@@ -199,8 +201,13 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 BinanceTimeInForce::Gtx => TimeInForce::PostOnly,
             };
 
-            let order_info = OrderInfo::new(side, order.price, order.orig_qty, tif)
-                .with_client_order_id(order.client_order_id.clone().into());
+            let order_info = OrderInfo::new(
+                side,
+                order.price,
+                (order.orig_qty - order.executed_qty).max(Decimal::ZERO),
+                tif,
+            )
+            .with_client_order_id(order.client_order_id.clone().into());
 
             let open_order = OpenOrder {
                 info: order_info,
@@ -220,11 +227,13 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
             ));
         }
 
-        if !actions.is_empty() {
-            self.changes_tx
-                .send(actions)
-                .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
-        }
+        reconcile_orders(
+            &self.order_cache,
+            &self.changes_tx,
+            snapshot,
+            actions,
+            |key| key.account == self.account,
+        );
         Ok(())
     }
 
@@ -290,17 +299,7 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
     }
 
     async fn fetch_positions(&self) -> Result<()> {
-        // REST is authoritative only for the slow-changing fields the WS
-        // ACCOUNT_UPDATE doesn't carry: `mark_price`, `liquidation_price`,
-        // `leverage`. WS is authoritative for `size`, `entry_price`,
-        // `unrealized_pnl`. Without this split, an in-flight REST request
-        // could race a WS fill — the snapshot was taken before the fill,
-        // so applying it wholesale would clobber the post-fill size with
-        // a stale one.
-        //
-        // We collect REST rows outside the lock, then under the lock merge
-        // REST's slow fields onto whatever WS has written and drop cache
-        // rows the venue no longer reports.
+        let snapshot = self.position_cache.lock().unwrap().begin();
         let positions = self.positions(None).await?;
         let mut rest_rows: Vec<(BookKey, PerpPosition)> = Vec::new();
 
@@ -313,26 +312,6 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 account: self.account.clone(),
                 instrument,
             };
-
-            // Binance REST `positionRisk` should always carry a non-zero
-            // entry_price, mark_price, and liquidation_price for an open
-            // position. If any are zero, that's a venue contract violation —
-            // skip rather than fabricate a corrupt `PerpPosition` into the
-            // strategy state. The next poll will retry.
-            if pos.entry_price.is_zero()
-                || pos.mark_price.is_zero()
-                || pos.liquidation_price.is_zero()
-            {
-                tracing::warn!(
-                    symbol = %pos.symbol,
-                    size = %pos.position_amt,
-                    entry = %pos.entry_price,
-                    mark = %pos.mark_price,
-                    liq = %pos.liquidation_price,
-                    "skipping position update: venue returned zero in a required field",
-                );
-                continue;
-            }
 
             // `leverage` isn't directly published — derive it from
             // `notional / initial_margin` (binance uses initial_margin as
@@ -357,46 +336,15 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
             ));
         }
 
-        // Merge REST's slow fields onto the cache. For each REST row:
-        //
-        // - If the cache already has the key (WS has been writing fills),
-        //   preserve WS's `size` / `entry_price` / `unrealized_pnl`; refresh
-        //   `mark_price` / `liquidation_price` / `leverage` from REST.
-        // - Otherwise insert the REST row wholesale — first observation.
-        //
-        // Cache rows the venue no longer reports get dropped.
-        let actions = {
-            let mut cache = self.position_cache.lock().unwrap();
-            // Borrowed keyset — `retain` only needs a peek, so this saves a
-            // per-row `BookKey` clone (each one is a malloc).
-            let rest_keys: HashSet<&BookKey> = rest_rows.iter().map(|(k, _)| k).collect();
-            cache.retain(|k, _| rest_keys.contains(k));
-            drop(rest_keys);
-
-            let mut actions = Vec::with_capacity(rest_rows.len());
-            for (key, rest) in rest_rows {
-                let merged = match cache.get(&key) {
-                    Some(ws) => PerpPosition {
-                        size: ws.size,
-                        entry_price: ws.entry_price,
-                        unrealized_pnl: ws.unrealized_pnl,
-                        mark_price: rest.mark_price,
-                        liquidation_price: rest.liquidation_price,
-                        leverage: rest.leverage,
-                    },
-                    None => rest,
-                };
-                cache.insert(key.clone(), merged.clone());
-                actions.push(Action::SetPerpPosition(key, merged));
-            }
-            actions
-        };
-
-        if !actions.is_empty() {
-            self.changes_tx
-                .send(actions)
-                .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
-        }
+        let mut cache = self.position_cache.lock().unwrap();
+        let actions = cache
+            .reconcile(snapshot, rest_rows, |key| key.account == self.account)
+            .into_iter()
+            .map(|(key, position)| Action::SetPerpPosition(key, position.unwrap_or_default()))
+            .collect();
+        self.changes_tx
+            .send(actions)
+            .map_err(|e| anyhow!("Failed to send changes: {e}"))?;
         Ok(())
     }
 }
@@ -504,7 +452,113 @@ mod tests {
     use super::*;
     use rengine_types::{Mapping, MappingInner};
     use std::env;
+    use tokio::{net::TcpListener, task::JoinHandle};
 
+    async fn fixture_server(responses: Vec<(u16, serde_json::Value)>) -> (String, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            for (status, value) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = value.to_string();
+                let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn http_partial_fill_and_empty_snapshot_reconcile_without_ws() {
+        use rust_decimal_macros::dec;
+        let fixture = serde_json::json!({"symbol":"ETHUSDT", "orderId":42,"clientOrderId":"client","price":"100","origQty":"2","executedQty":"0.5","status":"PARTIALLY_FILLED","timeInForce":"GTC","type":"LIMIT","side":"BUY","time":1000,"updateTime":1000,"avgPrice":"100","cumQuote":"50","origType":"LIMIT","reduceOnly":false,"positionSide":"BOTH","closePosition":false,"workingType":"CONTRACT_PRICE","priceProtect":false,"priceMatch":"NONE","selfTradePreventionMode":"NONE","goodTillDate":0});
+        let (url, server) = fixture_server(vec![
+            (200, serde_json::json!([fixture])),
+            (500, serde_json::json!({"error":"offline failure"})),
+            (200, serde_json::json!([])),
+        ])
+        .await;
+        let account: Account = "binance|perp|test".parse().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut reader = BinancePerpPrivateReader::new(
+            "offline".into(),
+            String::new(),
+            account.clone(),
+            tx,
+            Mapping::default(),
+        )
+        .unwrap();
+        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
+        reader.base = Url::parse(&url).unwrap();
+        reader.fetch_open_orders().await.unwrap();
+        let actions = rx.try_recv().unwrap();
+        assert!(
+            matches!(&actions[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == dec!(1.5) && order.original_size == dec!(2))
+        );
+        assert!(reader.fetch_open_orders().await.is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "failed snapshots must not clear state"
+        );
+        reader.fetch_open_orders().await.unwrap();
+        assert!(matches!(&rx.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_positions_repair_reduction_and_flat_even_without_liquidation_price() {
+        use rust_decimal_macros::dec;
+        let row = serde_json::json!({"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"1","entryPrice":"100","breakEvenPrice":"100","markPrice":"110","unRealizedProfit":"10","liquidationPrice":"0","isolatedMargin":"0","notional":"110","marginAsset":"USDT","isolatedWallet":"0","initialMargin":"10","maintMargin":"1","positionInitialMargin":"10","openOrderInitialMargin":"0","adl":0,"updateTime":1000});
+        let (url, server) = fixture_server(vec![
+            (200, serde_json::json!([row])),
+            (200, serde_json::json!([])),
+        ])
+        .await;
+        let account: Account = "binance|perp|test".parse().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut reader = BinancePerpPrivateReader::new(
+            "offline".into(),
+            String::new(),
+            account.clone(),
+            tx,
+            Mapping::default(),
+        )
+        .unwrap();
+        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
+        reader.base = Url::parse(&url).unwrap();
+        let key = BookKey {
+            account,
+            instrument: "ETHUSDT".into(),
+        };
+        reader.position_cache.lock().unwrap().insert(
+            key.clone(),
+            PerpPosition {
+                size: dec!(2),
+                entry_price: dec!(90),
+                ..Default::default()
+            },
+        );
+        reader.fetch_positions().await.unwrap();
+        assert!(
+            matches!(&rx.try_recv().unwrap()[0], Action::SetPerpPosition(_, p) if p.size == dec!(1) && p.entry_price == dec!(100))
+        );
+        reader.fetch_positions().await.unwrap();
+        assert!(
+            matches!(&rx.try_recv().unwrap()[0], Action::SetPerpPosition(k,p) if k == &key && p.size.is_zero())
+        );
+        server.await.unwrap();
+    }
     #[tokio::test]
     #[ignore]
     async fn test_binance_perp_http_reader() {

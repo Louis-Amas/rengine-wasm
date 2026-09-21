@@ -1,9 +1,10 @@
+use self::types::BinancePerpModifyOrderReq;
 pub mod types;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::engine::{general_purpose::STANDARD as B64, Engine as _};
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use ed25519_dalek::{pkcs8::DecodePrivateKey, Signer, SigningKey};
 use frunk_ws::{
     engine::{bind_stream, run_ws_loop},
@@ -14,12 +15,12 @@ use frunk_ws::{
 use futures::{FutureExt, SinkExt};
 use rengine_interfaces::ExchangeExecution;
 use rengine_types::{
-    state::Action, BulkCancelResult, BulkCancelStatus, BulkPostResult, BulkPostStatus,
-    ExecutionResult, Instrument, OrderInfo, OrderReference, OrderbookResults, Timestamp,
-    TimestampedData,
+    state::Action, BulkCancelResult, BulkCancelStatus, BulkModifyResult, BulkPostResult,
+    BulkPostStatus, ExecutionResult, Instrument, OrderInfo, OrderReference, OrderbookResults,
+    Timestamp, TimestampedData,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     sync::{Arc, Mutex},
     time::Duration,
@@ -29,8 +30,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::error;
 use types::{
-    ActionPayload, BinanceIncomingMsg, BinanceOrderResponse, BinancePerpCancelOrderReq,
-    BinancePerpCreateOrderReq, BinanceWsRequest, ExtraData,
+    ActionPayload, BinanceIncomingMsg, BinancePerpCancelOrderReq, BinancePerpCreateOrderReq,
+    BinanceWsRequest, ExtraData,
 };
 
 type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
@@ -95,100 +96,9 @@ impl BinancePerpExecutor {
                 };
 
                 if let Some(extra_data) = extra_data {
-                    let action = match msg {
-                        BinanceIncomingMsg::Success { result, .. } => match extra_data {
-                            ExtraData::Order(instrument, order) => {
-                                match serde_json::from_value::<BinanceOrderResponse>(result) {
-                                    Ok(response) => {
-                                        let status = if response.status
-                                            == types::BinanceOrderStatus::Filled
-                                        {
-                                            BulkPostStatus::Filled {
-                                                order_id: response.order_id.to_string(),
-                                                size: response.executed_qty,
-                                                average_price: response.avg_price,
-                                            }
-                                        } else {
-                                            BulkPostStatus::Resting {
-                                                order_id: response.order_id.to_string(),
-                                            }
-                                        };
-
-                                        let result = BulkPostResult {
-                                            instrument,
-                                            order,
-                                            status,
-                                        };
-                                        Some(Action::HandleExecutionResult(
-                                            ExecutionResult::Orderbook(TimestampedData {
-                                                data: OrderbookResults::BulkPost(vec![result]),
-                                                emited_at: Timestamp::from(
-                                                    Utc.timestamp_millis_opt(
-                                                        response.update_time as i64,
-                                                    )
-                                                    .unwrap(),
-                                                ),
-                                                received_at: Timestamp::now(),
-                                            }),
-                                        ))
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to deserialize order response: {}", e);
-                                        None
-                                    }
-                                }
-                            }
-                            ExtraData::Cancel(instrument, order_ref) => {
-                                let result = BulkCancelResult {
-                                    instrument,
-                                    order_id: order_ref,
-                                    status: BulkCancelStatus::Success,
-                                };
-                                Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                    TimestampedData {
-                                        data: OrderbookResults::BulkCancel(vec![result]),
-                                        emited_at: Timestamp::now(),
-                                        received_at: Timestamp::now(),
-                                    },
-                                )))
-                            }
-                        },
-                        BinanceIncomingMsg::Error { error, .. } => match extra_data {
-                            ExtraData::Order(instrument, order) => {
-                                let result = BulkPostResult {
-                                    instrument,
-                                    order,
-                                    status: BulkPostStatus::Error(error.msg),
-                                };
-                                Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                    TimestampedData {
-                                        data: OrderbookResults::BulkPost(vec![result]),
-                                        emited_at: Timestamp::now(),
-                                        received_at: Timestamp::now(),
-                                    },
-                                )))
-                            }
-                            ExtraData::Cancel(instrument, order_ref) => {
-                                let result = BulkCancelResult {
-                                    instrument,
-                                    order_id: order_ref,
-                                    status: BulkCancelStatus::Error(error.msg),
-                                };
-                                Some(Action::HandleExecutionResult(ExecutionResult::Orderbook(
-                                    TimestampedData {
-                                        data: OrderbookResults::BulkCancel(vec![result]),
-                                        emited_at: Timestamp::now(),
-                                        received_at: Timestamp::now(),
-                                    },
-                                )))
-                            }
-                        },
-                    };
-
-                    if let Some(action) = action {
-                        if let Err(e) = changes_tx.send(vec![action]) {
-                            error!("Failed to send execution result: {}", e);
-                        }
+                    let actions = execution_actions(extra_data, msg);
+                    if let Err(e) = changes_tx.send(actions) {
+                        error!("Failed to send execution result: {}", e);
                     }
                 } else {
                     tracing::warn!("Received response for unknown request: {}", id);
@@ -211,15 +121,37 @@ impl BinancePerpExecutor {
     }
 
     fn sign<T: serde::Serialize>(&self, payload: &T) -> Result<String> {
-        let query = serde_urlencoded::to_string(payload)?;
-        let signature = self.signer.sign(query.as_bytes());
-        Ok(B64.encode(signature.to_bytes()))
+        let obj = serde_json::to_value(payload)?;
+        let params: BTreeMap<String, String> = obj
+            .as_object()
+            .ok_or_else(|| anyhow!("expected request parameters"))?
+            .iter()
+            .filter(|(key, value)| key.as_str() != "signature" && !value.is_null())
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string()),
+                )
+            })
+            .collect();
+        let query = serde_urlencoded::to_string(params)?;
+        Ok(B64.encode(self.signer.sign(query.as_bytes()).to_bytes()))
     }
 }
 
 #[async_trait]
 impl ExchangeExecution for BinancePerpExecutor {
     async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
+        for (_, order) in &orders {
+            anyhow::ensure!(
+                !(order.order_type == rengine_types::OrderType::Market
+                    && order.tif == rengine_types::TimeInForce::PostOnly),
+                "market orders cannot be post-only"
+            );
+        }
         for (instrument, order) in orders {
             let mut req = BinancePerpCreateOrderReq::from_order(
                 instrument.clone(),
@@ -273,9 +205,38 @@ impl ExchangeExecution for BinancePerpExecutor {
 
     async fn modify_orders(
         &self,
-        _modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> Result<()> {
-        Err(anyhow!("modify_orders not supported on binance-perp"))
+        // Validate the entire batch before dispatching any amendment.
+        let requests = modifies
+            .into_iter()
+            .map(|(instrument, reference, order)| {
+                let request = BinancePerpModifyOrderReq::new(
+                    instrument.clone(),
+                    reference.clone(),
+                    order.clone(),
+                    self.api_key.clone(),
+                )?;
+                Ok((instrument, reference, order, request))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (instrument, reference, order, mut request) in requests {
+            request.reference.signature = Some(self.sign(&request)?.into());
+            let id = uuid::Uuid::new_v4().to_string();
+            let message = serde_json::to_string(&BinanceWsRequest::new(
+                id.clone(),
+                ActionPayload::Modify(request),
+            ))?;
+            self.pending_requests
+                .lock()
+                .unwrap()
+                .insert(id.clone(), ExtraData::Modify(instrument, reference, order));
+            if self.request_tx.send(message).is_err() {
+                self.pending_requests.lock().unwrap().remove(&id);
+                return Err(anyhow!("Channel closed"));
+            }
+        }
+        Ok(())
     }
 
     fn max_response_duration(&self) -> Duration {
@@ -283,8 +244,277 @@ impl ExchangeExecution for BinancePerpExecutor {
     }
 }
 
+fn result_action(emited_at: Timestamp, data: OrderbookResults) -> Action {
+    Action::HandleExecutionResult(ExecutionResult::Orderbook(TimestampedData {
+        data,
+        emited_at,
+        received_at: Timestamp::now(),
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrderAck {
+    order_id: u64,
+    status: String,
+    executed_qty: rengine_types::Decimal,
+    avg_price: rengine_types::Decimal,
+}
+fn post_status(value: serde_json::Value) -> BulkPostStatus {
+    let ack = match serde_json::from_value::<OrderAck>(value) {
+        Ok(ack) => ack,
+        Err(error) => return BulkPostStatus::Error(format!("invalid order response: {error}")),
+    };
+    match ack.status.as_str() {
+        "NEW" | "PARTIALLY_FILLED" => BulkPostStatus::Resting {
+            order_id: ack.order_id.to_string(),
+        },
+        "FILLED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "CANCELED" if !ack.executed_qty.is_zero() => {
+            BulkPostStatus::Filled {
+                order_id: ack.order_id.to_string(),
+                size: ack.executed_qty,
+                average_price: ack.avg_price,
+            }
+        }
+        _ => BulkPostStatus::Error(format!("order ended with status {}", ack.status)),
+    }
+}
+
+fn execution_actions(extra: ExtraData, msg: BinanceIncomingMsg) -> Vec<Action> {
+    let (response, error) = match msg {
+        BinanceIncomingMsg::Success { result, .. } => (Some(result), None),
+        BinanceIncomingMsg::Error { error, .. } => (error.data, Some(error.msg)),
+    };
+    let emited_at = response
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("transactTime")
+                .or_else(|| value.get("updateTime"))
+                .or_else(|| value.pointer("/newOrderResponse/transactTime"))
+        })
+        .and_then(|value| value.as_i64())
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map(Timestamp::from)
+        .unwrap_or_else(Timestamp::now);
+    match extra {
+        ExtraData::Order(instrument, order) => {
+            let status = match (response, error) {
+                (_, Some(error)) => BulkPostStatus::Error(error),
+                (Some(value), None) => post_status(value),
+                _ => BulkPostStatus::Error("missing order response".into()),
+            };
+            vec![result_action(
+                emited_at,
+                OrderbookResults::BulkPost(vec![BulkPostResult {
+                    instrument,
+                    order,
+                    status,
+                }]),
+            )]
+        }
+        ExtraData::Cancel(instrument, order_id) => {
+            let status = match error {
+                Some(error) => BulkCancelStatus::Error(error),
+                None => BulkCancelStatus::Success,
+            };
+            vec![result_action(
+                emited_at,
+                OrderbookResults::BulkCancel(vec![BulkCancelResult {
+                    instrument,
+                    order_id,
+                    status,
+                }]),
+            )]
+        }
+        ExtraData::Modify(instrument, order_id, order) => {
+            let status = match (response, error) {
+                (_, Some(error)) => BulkPostStatus::Error(error),
+                (Some(value), None) => post_status(value),
+                _ => BulkPostStatus::Error("missing modification response".into()),
+            };
+            vec![result_action(
+                emited_at,
+                OrderbookResults::BulkModify(vec![BulkModifyResult {
+                    instrument,
+                    order_id,
+                    order,
+                    status,
+                }]),
+            )]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn signature_uses_sorted_parameters_and_excludes_signature() {
+        let (executor, _) = offline_executor();
+        let params = serde_json::json!({"timestamp":1000,"symbol":"BTCUSDC","apiKey":"key","signature":"ignored"});
+        let signature = executor.sign(&params).unwrap();
+        let expected = B64.encode(
+            executor
+                .signer
+                .sign(b"apiKey=key&symbol=BTCUSDC&timestamp=1000")
+                .to_bytes(),
+        );
+        assert_eq!(signature, expected);
+    }
+
+    #[tokio::test]
+    async fn post_only_market_is_rejected_before_dispatch() {
+        let (executor, mut rx) = offline_executor();
+        let mut order = limit_order();
+        order.order_type = rengine_types::OrderType::Market;
+        assert!(executor
+            .post_orders(vec![("BTCUSDC".into(), order)])
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn offline_executor() -> (BinancePerpExecutor, mpsc::UnboundedReceiver<String>) {
+        let (request_tx, rx) = mpsc::unbounded_channel();
+        (
+            BinancePerpExecutor {
+                api_key: "offline-key".into(),
+                signer: SigningKey::from_bytes(&[7; 32]),
+                request_tx,
+                pending_requests: Default::default(),
+            },
+            rx,
+        )
+    }
+
+    fn limit_order() -> OrderInfo {
+        OrderInfo::new(Side::Bid, dec!(100), dec!(2), TimeInForce::PostOnly)
+    }
+
+    #[tokio::test]
+    async fn market_payload_omits_limit_fields_and_preserves_pair() {
+        let (executor, mut rx) = offline_executor();
+        let mut order = limit_order();
+        order.order_type = rengine_types::OrderType::Market;
+        order.tif = TimeInForce::GoodUntilCancelled;
+        executor
+            .post_orders(vec![("BTCUSDC".into(), order)])
+            .await
+            .unwrap();
+        let message: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let params = &message["params"];
+        assert_eq!(message["method"], "order.place");
+        assert_eq!(params["type"], "MARKET");
+        assert_eq!(params["symbol"], "BTCUSDC");
+        for field in ["price", "timeInForce", "priceMatch", "pegPriceType"] {
+            assert!(params.get(field).is_none(), "{field}");
+        }
+        assert!(params["signature"].as_str().unwrap().len() > 40);
+    }
+
+    #[tokio::test]
+    async fn modify_dispatches_signed_requests_for_both_reference_types() {
+        let (executor, mut rx) = offline_executor();
+        let refs = [
+            OrderReference::ExternalOrderId("42".into()),
+            OrderReference::ClientOrderId("my-order".into()),
+        ];
+        for reference in refs {
+            executor
+                .modify_orders(vec![("BTCUSDC".into(), reference, limit_order())])
+                .await
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(message["method"], "order.modify");
+            let params = &message["params"];
+            assert_eq!(params["symbol"], "BTCUSDC");
+            assert_eq!(params["price"], "100");
+            assert_eq!(params["quantity"], "2");
+            assert!(params["signature"].as_str().is_some());
+            assert!(params.get("orderId").is_some() || params.get("origClientOrderId").is_some());
+            assert!(params.get("timeInForce").is_none());
+        }
+        assert_eq!(executor.pending_requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_modify_batch_does_not_send_any_request() {
+        let (executor, mut rx) = offline_executor();
+        let result = executor
+            .modify_orders(vec![
+                (
+                    "BTCUSDC".into(),
+                    OrderReference::ExternalOrderId("42".into()),
+                    limit_order(),
+                ),
+                (
+                    "BTCUSDC".into(),
+                    OrderReference::ExternalOrderId("invalid".into()),
+                    limit_order(),
+                ),
+            ])
+            .await;
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(executor.pending_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn terminal_ack_never_becomes_a_resting_order() {
+        let status = post_status(
+            serde_json::json!({"orderId":42,"status":"EXPIRED","executedQty":"0","avgPrice":"100"}),
+        );
+        assert!(matches!(status, BulkPostStatus::Error(_)));
+        let status = post_status(
+            serde_json::json!({"orderId":42,"status":"FILLED","executedQty":"2","avgPrice":"100"}),
+        );
+        assert!(matches!(status, BulkPostStatus::Filled { size, .. } if size == dec!(2)));
+    }
+
+    #[test]
+    fn modify_response_uses_modify_result_and_keeps_original_reference() {
+        let value =
+            serde_json::json!({"orderId":43,"status":"NEW","executedQty":"0","avgPrice":"100"});
+        let msg = serde_json::from_value(
+            serde_json::json!({"id":"request", "status":200,"result":value}),
+        )
+        .unwrap();
+        let original = OrderReference::ClientOrderId("old-client".into());
+        let actions = execution_actions(
+            ExtraData::Modify("BTCUSDC".into(), original.clone(), limit_order()),
+            msg,
+        );
+        let Action::HandleExecutionResult(ExecutionResult::Orderbook(result)) =
+            actions.last().unwrap()
+        else {
+            panic!("missing result");
+        };
+        let OrderbookResults::BulkModify(rows) = &result.data else {
+            panic!("wrong result type");
+        };
+        assert_eq!(rows[0].order_id, original);
+        assert!(
+            matches!(&rows[0].status, BulkPostStatus::Resting { order_id } if order_id == "43")
+        );
+    }
+
+    #[test]
+    fn reduce_only_market_request_keeps_reduce_only() {
+        let mut order = limit_order();
+        order.order_type = rengine_types::OrderType::Market;
+        order.tif = TimeInForce::ReduceOnly;
+        let value = serde_json::to_value(BinancePerpCreateOrderReq::from_order(
+            "BTCUSDC".into(),
+            order,
+            "key".into(),
+        ))
+        .unwrap();
+        assert_eq!(value["type"], "MARKET");
+        assert_eq!(value["reduceOnly"], "true");
+        assert!(value.get("price").is_none());
+    }
+
     use super::*;
     use rengine_types::{Side, TimeInForce};
     use rengine_utils::init_logging;

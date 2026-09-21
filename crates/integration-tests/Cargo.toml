@@ -35,6 +35,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"
+futures-util.workspace = true
 rengine-api.workspace = true
 rengine-mcp.workspace = true
 reqwest = { workspace = true, features = ["json"] }
@@ -44,6 +45,7 @@ serde_json = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "process"] }
 tokio-util = { workspace = true }
+tokio-tungstenite.workspace = true
 
 # Aave-fork integration test (gated behind `#[ignore]`)
 alloy = { workspace = true, features = [

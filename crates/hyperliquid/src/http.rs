@@ -361,14 +361,27 @@ const URL: &str = "https://api.hyperliquid.xyz";
 #[derive(Default)]
 pub(crate) struct HttpClient {
     client: Client,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 impl HttpClient {
+    #[cfg(test)]
+    pub(crate) fn with_test_url(url: String) -> Self {
+        Self {
+            test_base_url: Some(url),
+            ..Default::default()
+        }
+    }
+
     async fn send_info_request<T: for<'a> Deserialize<'a>>(
         &self,
         info_request: InfoRequest,
     ) -> Result<T> {
-        let url = format!("{URL}/info");
+        let base = URL;
+        #[cfg(test)]
+        let base = self.test_base_url.as_deref().unwrap_or(base);
+        let url = format!("{base}/info");
         let label = info_request.label();
         self.client
             .request(Method::POST, url)
