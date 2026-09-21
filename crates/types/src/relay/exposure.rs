@@ -6,6 +6,7 @@ use super::{
 };
 use crate::Timestamp;
 use anyhow::{ensure, Context, Result};
+use borsh::{BorshDeserialize, BorshSerialize};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,26 +20,26 @@ pub struct ChainBalancePolicy {
     pub holdings: BTreeSet<HoldingKey>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct ExposureReset {
     pub at: Timestamp,
     /// Inclusive chain boundaries: only executions in later blocks count.
     pub through_blocks: BTreeMap<ChainId, u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct TradeExposure {
     pub key: HoldingKey,
     pub net: Amount,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct AssetExposure {
     pub asset: AssetId,
     pub net: Amount,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct ExposureView {
     pub reset: Option<ExposureReset>,
     pub holdings: Vec<TradeExposure>,

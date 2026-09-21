@@ -1,5 +1,7 @@
 pub mod evm_logs;
 pub mod multicall;
+#[doc(hidden)]
+pub mod relay_imports;
 pub mod runtime;
 pub mod strategy;
 #[cfg(test)]
@@ -27,6 +29,9 @@ mod test {
 
     const TEST_STRATEGY_BYTES: &[u8] =
         include_bytes!("../../../strategies-wasm/test_strategy_state.cwasm");
+
+    const RELAY_STRATEGY_BYTES: &[u8] =
+        include_bytes!("../../../strategies-wasm/test_strategy_relay.cwasm");
 
     #[test]
     fn wasm_strategy() {
@@ -70,6 +75,217 @@ mod test {
         assert_eq!(Side::Ask, order.side);
         assert_eq!(dec!(1), order.price);
         assert_eq!(dec!(15), order.size);
+    }
+
+    /// Every `strategy_api::relay` view reaches the guest with the exact
+    /// data `State.relay` holds: the probe strategy reads each one and
+    /// reports it as a trace line.
+    #[test]
+    fn wasm_strategy_relay_views() {
+        use rengine_types::{
+            relay::{
+                Address, Amount, AssetId, AssetMetaAction, BalanceCheckpoint, ChainBalancePolicy,
+                ChainPoint, Cursor, DiscoverySource, Execution, ExecutionFee, ExecutionId,
+                ExecutionStatus, Finality, HoldingKey, LegRole, Movement, MovementId, MovementKind,
+                MovementSource, ObservationSource, OrderLeg, OrderLink, RawUnits, RelayAction,
+                TrackedWallet, TxId,
+            },
+            Timestamp,
+        };
+        use std::collections::BTreeSet;
+
+        const WALLET: &str = "0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2";
+        const OTHER: &str = "0x1111111111111111111111111111111111111111";
+        const TX: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+        const KEY: &str = "1:native|0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2";
+
+        let amt = |raw: &str| Amount::from_raw(&RawUnits::parse(raw).unwrap(), 18).unwrap();
+        let now = Timestamp::now();
+        let wallet = Address::evm(WALLET).unwrap();
+        let eth = AssetId::native(1);
+        let key = HoldingKey {
+            wallet: wallet.clone(),
+            asset: eth.clone(),
+        };
+        let exec_id = ExecutionId {
+            chain_id: 1,
+            tx: TxId::evm(TX).unwrap(),
+        };
+        let checkpoint = |block: u64, raw: &str| BalanceCheckpoint {
+            key: key.clone(),
+            balance: amt(raw),
+            at: ChainPoint {
+                number: block,
+                pinned: true,
+                hash: None,
+            },
+            observed_at: now,
+            source: ObservationSource::EvmMulticall,
+        };
+
+        let state: Arc<RwLock<State>> = Default::default();
+        {
+            let mut guard = state.write();
+            let relay = &mut guard.relay;
+            relay.apply(
+                RelayAction::RegisterAssets(vec![AssetMetaAction {
+                    id: eth.clone(),
+                    decimals: 18,
+                    symbol: "ETH".into(),
+                    name: "Ether".into(),
+                }]),
+                now,
+            );
+            relay.apply(
+                RelayAction::RegisterWallets(vec![TrackedWallet {
+                    chain_id: 1,
+                    wallet: wallet.clone(),
+                    label: "solver".into(),
+                }]),
+                now,
+            );
+            relay.apply(
+                RelayAction::BalanceObserved(checkpoint(10, "2000000000000000000")),
+                now,
+            );
+            relay.apply(
+                RelayAction::ExecutionObserved {
+                    execution: Execution {
+                        id: exec_id.clone(),
+                        block: 20,
+                        block_hash: None,
+                        timestamp: Some(now),
+                        status: ExecutionStatus::Success,
+                        fee: Some(ExecutionFee {
+                            payer: wallet.clone(),
+                            asset: eth.clone(),
+                            amount: amt("5000"),
+                        }),
+                        fee_included_in_movements: false,
+                        finality: Finality::Final,
+                        order_refs: BTreeSet::from(["req-1".into()]),
+                        roles: BTreeSet::from([LegRole::Fill]),
+                        discovered_via: BTreeSet::from([DiscoverySource::WalletHistory]),
+                        gaps: BTreeSet::new(),
+                    },
+                    movements: vec![Movement {
+                        id: MovementId {
+                            execution: exec_id.clone(),
+                            source: MovementSource::EvmCallValue,
+                            wallet: wallet.clone(),
+                        },
+                        wallet: wallet.clone(),
+                        asset: eth.clone(),
+                        delta: amt("30000").checked_neg().unwrap(),
+                        kind: MovementKind::Transfer,
+                        counterparty: Some(Address::evm(OTHER).unwrap()),
+                        block: 20,
+                        pre_baseline: false,
+                    }],
+                },
+                now,
+            );
+            relay.apply(
+                RelayAction::OrderUpserted(OrderLink {
+                    request_id: "req-1".into(),
+                    status: "filled".into(),
+                    origin_chain_id: Some(8453),
+                    destination_chain_id: Some(1),
+                    user: Some(Address::evm(OTHER).unwrap()),
+                    recipient: None,
+                    sponsor: None,
+                    legs: vec![OrderLeg {
+                        role: LegRole::Fill,
+                        chain_id: 1,
+                        tx: TxId::evm(TX).unwrap(),
+                        block: Some(20),
+                        status: ExecutionStatus::Success,
+                    }],
+                    fail_reason: None,
+                    source_updated_at: now,
+                }),
+                now,
+            );
+            relay.apply(
+                RelayAction::BalanceObserved(checkpoint(30, "1999999999999970000")),
+                now,
+            );
+            relay.apply(
+                RelayAction::SetCursor(Cursor {
+                    name: "relay:test".into(),
+                    value: "hello".into(),
+                    updated_at: now,
+                }),
+                now,
+            );
+            relay.balance_policies.insert(
+                1,
+                ChainBalancePolicy {
+                    ttl_ms: 60_000,
+                    holdings: BTreeSet::from([key.clone()]),
+                },
+            );
+        }
+
+        let mut runtime = Runtime::new(state).unwrap();
+        let strategy = runtime.instantiate_strategy(RELAY_STRATEGY_BYTES).unwrap();
+        runtime.subscriptions(&strategy, "").unwrap();
+        let result = runtime.execute(&strategy, None).unwrap();
+        assert!(result.requests.is_empty());
+
+        let logs = result.logs.join("\n");
+        let expect = |line: &str| {
+            assert!(
+                result.logs.iter().any(|l| l == line),
+                "missing trace `{line}` in:\n{logs}"
+            );
+        };
+        expect(
+            "summary executions=1 movements=1 orders=1 wallets=1 assets=1 holdings=1 gaps=0 complete=true",
+        );
+        expect(&format!(
+            "balance {KEY} = 1.999999999999970000 at 30 pinned=true"
+        ));
+        expect(&format!("opening {KEY} = 2.000000000000000000 at 10"));
+        expect("balance 1:native|0x1111111111111111111111111111111111111111 = none");
+        assert!(
+            result.logs.iter().any(|l| l.starts_with("bad key = err ")),
+            "malformed key must be an error:\n{logs}"
+        );
+        expect(&format!(
+            "holding {KEY} = 1.999999999999970000 opening=2.000000000000000000 reconciliation=reconciled"
+        ));
+        expect("holdings all=1 chain1=1 chain2=0");
+        expect(&format!(
+            "reconciliation {KEY} = reconciled difference=0.000000000000000000"
+        ));
+        expect("reconciliations all=1 reconciled=1 discrepancy=0");
+        expect(&format!("executions n=1 first=1|{TX} first_movements=1"));
+        expect("executions wallet_filtered=1");
+        expect(&format!("execution 1|{TX} = Success movements=1"));
+        expect("order req-1 = filled executions=1 missing=0");
+        expect("coverage n=0");
+        assert!(
+            result
+                .logs
+                .iter()
+                .any(|l| l.starts_with("exposure complete=true")),
+            "trade exposure must be complete on a fresh chain:\n{logs}"
+        );
+        assert!(
+            result
+                .logs
+                .iter()
+                .any(|l| l.starts_with("liquidity complete=")),
+            "liquidity view must decode:\n{logs}"
+        );
+        expect(&format!("internal_balance {KEY} = none"));
+        expect(&format!("internal_events {KEY} n=0"));
+        expect("claims n=0");
+        expect("reservations n=0");
+        expect("wallets n=1");
+        expect("assets n=1");
+        expect("cursor relay:test = hello");
     }
 
     /// Verifies state lives in WASM linear memory across exec calls:

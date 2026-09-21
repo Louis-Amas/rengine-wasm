@@ -177,6 +177,110 @@ macro_rules! impl_imports_for {
                     .collect()
             }
 
+            // --- Relay tracking views (see `relay_imports`) ---
+
+            fn relay_summary(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::summary(&self.inner.state.read())
+            }
+
+            fn relay_holdings(
+                &mut self,
+                chain_id: Option<u64>,
+                wallet: Option<String>,
+            ) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::holdings(
+                    &self.inner.state.read(),
+                    chain_id,
+                    wallet.as_deref(),
+                )
+            }
+
+            fn relay_holding(&mut self, key: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::holding(&self.inner.state.read(), &key)
+            }
+
+            fn relay_balance(&mut self, key: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::balance(&self.inner.state.read(), &key)
+            }
+
+            fn relay_opening_balance(&mut self, key: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::opening_balance(&self.inner.state.read(), &key)
+            }
+
+            fn relay_reconciliation(&mut self, key: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::reconciliation(&self.inner.state.read(), &key)
+            }
+
+            fn relay_reconciliations(&mut self, status: Option<String>) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::reconciliations(&self.inner.state.read(), status.as_deref())
+            }
+
+            fn relay_executions(
+                &mut self,
+                chain_id: Option<u64>,
+                wallet: Option<String>,
+                limit: u32,
+            ) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::executions(
+                    &self.inner.state.read(),
+                    chain_id,
+                    wallet.as_deref(),
+                    limit,
+                )
+            }
+
+            fn relay_execution(&mut self, id: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::execution(&self.inner.state.read(), &id)
+            }
+
+            fn relay_order(&mut self, request_id: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::order(&self.inner.state.read(), &request_id)
+            }
+
+            fn relay_coverage(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::coverage(&self.inner.state.read())
+            }
+
+            fn relay_exposure(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::exposure(&self.inner.state.read())
+            }
+
+            fn relay_liquidity(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::liquidity(&self.inner.state.read())
+            }
+
+            fn relay_internal_balance(&mut self, key: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::internal_balance(&self.inner.state.read(), &key)
+            }
+
+            fn relay_internal_events(
+                &mut self,
+                key: String,
+                limit: u32,
+            ) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::internal_events(&self.inner.state.read(), &key, limit)
+            }
+
+            fn relay_claims(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::claims(&self.inner.state.read())
+            }
+
+            fn relay_reservations(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::reservations(&self.inner.state.read())
+            }
+
+            fn relay_wallets(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::wallets(&self.inner.state.read())
+            }
+
+            fn relay_assets(&mut self) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::assets(&self.inner.state.read())
+            }
+
+            fn relay_cursor(&mut self, name: String) -> Result<Vec<u8>, String> {
+                $crate::relay_imports::cursor(&self.inner.state.read(), &name)
+            }
+
             fn trace(&mut self, value: String) {
                 self.inner.logs.push(value);
             }

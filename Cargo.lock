@@ -8067,6 +8067,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_strategy_relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "borsh",
+ "rengine-types",
+ "strategy-api",
+]
+
+[[package]]
 name = "test_strategy_state"
 version = "0.1.0"
 dependencies = [

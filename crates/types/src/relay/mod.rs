@@ -15,6 +15,7 @@ pub mod liquidity;
 pub use exposure::{ChainBalancePolicy, ExposureReset, ExposureView, EXPOSURE_RESET_CURSOR};
 pub mod registry;
 pub mod state;
+pub mod views;
 
 pub use amount::{Amount, AmountError, RawDelta, RawUnits, MAX_DECIMALS};
 pub use asset::{
@@ -33,4 +34,9 @@ pub use state::{
     MovementKind, MovementSource, ObservationSource, OrderLeg, OrderLink, Reconciliation,
     ReconciliationStatus, RelayAction, RelayEvent, RelayState, RelaySummary, RequestId,
     RequestIdSource, Reservation, ReservationLifecycle, TrackedWallet, TxId, WalletKey,
+};
+pub use views::{
+    parse_status_filter, parse_wallet_filter, ExecutionWithMovements, InvalidStatusFilter,
+    OrderWithExecutions, ReconciliationStatusFilter, DEFAULT_EXECUTION_LIMIT, MAX_EXECUTION_LIMIT,
+    MAX_INTERNAL_EVENT_LIMIT,
 };

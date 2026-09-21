@@ -1,3 +1,42 @@
+
+### Strategy access
+
+WASM strategies read the same views through `strategy_api::relay` (host
+imports `relay-*` in `crates/strategy_api/strategy.wit`, served by
+`crates/wasm-runtime/src/relay_imports.rs`). The query logic is shared with
+the HTTP routes (`rengine_types::relay::views`), so a strategy and the API
+never disagree on freshness, filters or ordering.
+
+| function | returns | HTTP equivalent |
+|---|---|---|
+| `relay::summary()` | `RelaySummary` | `GET /relay/summary` |
+| `relay::holdings(chain_id, wallet)` | `Vec<HoldingSummary>` (fresh chains only) | `GET /relay/holdings` |
+| `relay::holding(key)` | `Option<HoldingSummary>` (`None` if untracked or stale) | — |
+| `relay::balance(key)` / `relay::opening_balance(key)` | `Option<BalanceCheckpoint>` (latest / opening, any age) | — |
+| `relay::reconciliation(key)` | `Option<Reconciliation>` | — |
+| `relay::reconciliations(status)` | `Vec<Reconciliation>` (fresh chains only) | `GET /relay/reconciliation` |
+| `relay::executions(chain_id, wallet, limit)` | `Vec<ExecutionWithMovements>` newest block first | `GET /relay/executions` |
+| `relay::execution(id)` | `Option<ExecutionWithMovements>` | — |
+| `relay::order(request_id)` | `Option<OrderWithExecutions>` | `GET /relay/orders/{id}` |
+| `relay::coverage()` | `Vec<CoverageGap>` | `GET /relay/coverage` |
+| `relay::exposure()` | `ExposureView` (trade-only, stale chains excluded) | `GET /relay/exposure` |
+| `relay::liquidity()` | `liquidity::Exposure` | — |
+| `relay::internal_balance(key)` / `relay::internal_events(key, limit)` | internal-ledger baseline / events (newest first) | — |
+| `relay::claims()` / `relay::reservations()` | `Vec<Claim>` / `Vec<Reservation>` | — |
+| `relay::wallets()` / `relay::assets()` | tracked wallets / assets with metadata | — |
+| `relay::cursor(name)` | `Option<Cursor>` | — |
+
+Key formats: holding `<chain_id>:<native|token>|<wallet>`, execution
+`<chain_id>|<tx>`, order = Relay request id. Conventions: a malformed key is
+`Err` (misconfigured strategy); an unknown key is `Ok(None)` — never a zero
+balance. Amounts are exact `Amount`s; every checkpoint carries `at.number` and
+`at.pinned`, so a strategy can apply its own staleness rule from
+`balance(key)` even when `holding(key)` reports `None` for a stale chain.
+Values cross the WASM boundary borsh-encoded; the encode happens under the
+engine's state read lock, so prefer the keyed lookups over `summary()` /
+`executions()` on hot paths. `strategies/test_strategy_relay` exercises every
+function and `wasm-runtime`'s `wasm_strategy_relay_views` test pins the
+values it must see.
 # Relay tracking
 
 > Local read-only production trial: [observer setup and coverage](relay-observer.md).
