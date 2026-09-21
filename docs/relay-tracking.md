@@ -110,7 +110,7 @@ Source of truth for the code paths named below:
 | Solana evidence + balances | `crates/solana/`, `crates/relay/src/chain/solana.rs` |
 | orchestration, recovery | `crates/relay/src/tracker.rs`, `crates/relay/src/tracker/{orders,ledger}.rs`, `crates/relay/src/recovery.rs` |
 | engine wiring | `crates/core/src/engine.rs` (`Engine::setup_relay`, `Action::Relay` arm, persist task) |
-| persistence | `crates/db/src/duckdb/relay.rs`, `crates/db/clickhouse_migrations/0033_relay_event.sql` |
+| persistence | `crates/db/src/duckdb/relay.rs`, `crates/types/src/db/relay.rs`, `crates/db/clickhouse_migrations/0033_relay_event.sql` … `0050_relay_invalidation.sql` |
 | HTTP / MCP | `crates/api/src/relay.rs`, `relay_summary` in `crates/mcp/src/tools.rs` |
 
 ## 1. Identity and money rules
@@ -278,12 +278,47 @@ are ordinary movements without a claim association.
 
 Each `RelayEvent` returned by `RelayState::apply` becomes:
 
-* a ClickHouse `relay_event` row (`Record::RelayEvent(RelayEventDb)`,
-  append-only analytics; `amount` is exact decimal text, the full event is
-  in `payload_json`; migration `0033_relay_event.sql`);
+* ClickHouse rows (`rengine_types::db::relay_records`): the generic
+  `relay_event` row (`RelayEventDb`, shared query keys + the full event in
+  `payload_json`; migration `0033_relay_event.sql`) **and** one typed row per
+  struct the event carries in its own `relay_*` table (below; migrations
+  `0034` … `0050`). All append-only analytics: `amount` columns are exact
+  decimal text, enum columns hold the variant name, timestamps are
+  `DateTime64(9)`;
 * a DuckDB upsert through **one** dedicated persist task fed by an
   unbounded channel from the crank (`Engine::persist_relay_events`), so
   writes keep action order and never block the crank.
+
+ClickHouse typed tables (`crates/types/src/db/relay.rs`). Every table is
+history: one row per emission stamped `recorded_at`, so mutable rows
+(orders, claims, executions, coverage counters, reconciliations, cursors)
+appear once per change and `argMax(col, recorded_at)` gives the live state.
+Nothing is deleted; invalidations are rows of `relay_invalidation`.
+
+| table | struct | one row per | key columns |
+|---|---|---|---|
+| `relay_liquidity` | `JournalRecord` | journal command | `sequence`, `action`, `operation_id`, `request_id`, `source_id`, `operation_kind` |
+| `relay_liquidity_leg` | `liquidity::Leg` | leg of a recorded operation | `sequence`, `operation_id`, `leg_index`, `role`, `asset`, `chain_id`, raw `amount` |
+| `relay_liquidity_target` | `liquidity::Target` | target in a snapshot | `asset`, `chain_id` (NULL = global), raw `amount`, `source`, `observed_at`, `expires_at` |
+| `relay_asset` | `AssetMetaAction` | asset | `asset`, `chain_id`, `decimals`, `symbol`, `name` |
+| `relay_wallet` | `TrackedWallet` | wallet | `chain_id`, `wallet`, `label` |
+| `relay_checkpoint` | `BalanceCheckpoint` | balance observation | `chain_id`, `wallet`, `asset`, `block`, `balance`, `pinned`, `block_hash`, `observed_at`, `source` |
+| `relay_execution` | `Execution` | execution emission | `chain_id`, `tx_id`, `block`, `status`, `finality`, `confirmations`, `fee_*`, `order_refs[]`, `roles[]`, `discovered_via[]`, `gaps[]` |
+| `relay_movement` | `Movement` | movement | `chain_id`, `tx_id`, `position`, `wallet`, `asset`, `delta`, `kind`, `counterparty`, `block`, `pre_baseline` |
+| `relay_order` | `OrderLink` | order emission | `request_id`, `status`, `origin/destination_chain_id`, `user`, `recipient`, `sponsor`, `legs`, `fail_reason`, `source_updated_at` |
+| `relay_order_leg` | `OrderLeg` | leg of an emitted order | `request_id`, `leg_index`, `role`, `chain_id`, `tx_id`, `block`, `status`, `order_status` |
+| `relay_internal_event` | `InternalEvent` | `balance_events` row | `event_id`, `chain_id`, `wallet`, `asset`, `delta`, `balance_after`, `context`, `request_id`, `semantics`, `certainty`, `created_at` |
+| `relay_internal_baseline` | `InternalBalance` | `balances` snapshot | `chain_id`, `wallet`, `asset`, `amount`, `read_at` |
+| `relay_claim` | `Claim` | claim emission | `claim_id`, `chain_id`, `wallet`, `recipient`, `asset`, `amount`, `tx_id`, `status`, `payout_execution` |
+| `relay_coverage` | `CoverageGap` | gap emission | `gap_key`, `scope_kind`, `scope`, `kind`, `detail`, `first_seen`, `last_seen`, `occurrences` |
+| `relay_reconciliation` | `Reconciliation` | reconciliation | `chain_id`, `wallet`, `asset`, `status`, `status_reason`, `opening_*`, `observed_*`, `covered_movements`, `expected`, `difference`, `caveats[]` |
+| `relay_cursor` | `Cursor` | cursor emission | `name`, `value`, `updated_at` |
+| `relay_invalidation` | `MovementsInvalidated` / `CheckpointsInvalidated` / `CoverageResolved` | invalidation | `kind`, `chain_id`, `tx_id`, `from_block`, `gap_key` |
+
+Raw CDC cursors (`relay:kafka:row:*`) are recovery material only and reach
+neither `relay_event` nor `relay_cursor`.
+`RELAY_CLICKHOUSE_TESTS=1 cargo test -p rengine-db --test relay_tables_clickhouse`
+round-trips one of every struct through a ClickHouse container.
 
 DuckDB recovery tables (`crates/db/src/duckdb/relay.rs`; typed key columns
 + `payload_json` with the exact `serde_json` encoding of the event; amounts
@@ -588,9 +623,11 @@ expectation beside it; without the service it folds the fixture client-side.
 5. DuckDB: `SELECT * FROM relay_movement WHERE wallet = ? AND asset = ? AND
    block > ? AND block <= ? ORDER BY block` (exact `delta` text), and
    `relay_coverage` / `relay_cursor` for the persisted view. ClickHouse:
-   `SELECT recorded_at, kind, block, amount, payload_json FROM relay_event
-   WHERE wallet = ? AND asset = ? ORDER BY recorded_at` for the history of
-   checkpoints, movements and reconciliations.
+   `SELECT recorded_at, block, delta, kind, tx_id FROM relay_movement WHERE
+   wallet = ? AND asset = ? AND block > ? AND block <= ? ORDER BY block`
+   (same typed columns as DuckDB, as history), `relay_checkpoint` and
+   `relay_reconciliation` likewise, or `relay_event` for everything about a
+   holding in one stream.
 
 Discrepancies are never written away: the opening balance is not moved and
 `difference` stays as observed until new evidence for the range arrives.

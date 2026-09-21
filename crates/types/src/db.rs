@@ -8,6 +8,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod relay;
+pub use relay::*;
+
 pub mod decimal_as_i128 {
     use anyhow::Result;
     use rust_decimal::Decimal;
@@ -395,6 +398,9 @@ pub struct StorageDb {
 
 /// Analytic copy of one Relay tracking event (`relay_event` table).
 ///
+/// The generic history; [`relay::relay_records`] also emits the typed
+/// per-struct rows defined in [`relay`].
+///
 /// Monetary values are stored as exact decimal **text** (`amount`), never as
 /// the `decimal_as_i128` fixed-scale integer: Relay amounts span 0–28
 /// decimals and may exceed what an 18-scaled `i128` can hold. The typed
@@ -566,6 +572,23 @@ pub enum Record {
     EvmTx(EvmTxDb),
     L2Book(L2BookDb),
     RelayEvent(RelayEventDb),
+    RelayLiquidity(RelayLiquidityDb),
+    RelayLiquidityLeg(RelayLiquidityLegDb),
+    RelayLiquidityTarget(RelayLiquidityTargetDb),
+    RelayAsset(RelayAssetDb),
+    RelayWallet(RelayWalletDb),
+    RelayCheckpoint(RelayCheckpointDb),
+    RelayExecution(RelayExecutionDb),
+    RelayMovement(RelayMovementDb),
+    RelayOrder(RelayOrderDb),
+    RelayOrderLeg(RelayOrderLegDb),
+    RelayInternalEvent(RelayInternalEventDb),
+    RelayInternalBaseline(RelayInternalBaselineDb),
+    RelayClaim(RelayClaimDb),
+    RelayCoverage(RelayCoverageDb),
+    RelayReconciliation(RelayReconciliationDb),
+    RelayCursor(RelayCursorDb),
+    RelayInvalidation(RelayInvalidationDb),
 }
 
 impl Record {
@@ -587,6 +610,23 @@ impl Record {
             Self::PublicTrade(_) => "public_trade",
             Self::EvmTx(_) => "evm_tx",
             Self::RelayEvent(_) => "relay_event",
+            Self::RelayLiquidity(_) => "relay_liquidity",
+            Self::RelayLiquidityLeg(_) => "relay_liquidity_leg",
+            Self::RelayLiquidityTarget(_) => "relay_liquidity_target",
+            Self::RelayAsset(_) => "relay_asset",
+            Self::RelayWallet(_) => "relay_wallet",
+            Self::RelayCheckpoint(_) => "relay_checkpoint",
+            Self::RelayExecution(_) => "relay_execution",
+            Self::RelayMovement(_) => "relay_movement",
+            Self::RelayOrder(_) => "relay_order",
+            Self::RelayOrderLeg(_) => "relay_order_leg",
+            Self::RelayInternalEvent(_) => "relay_internal_event",
+            Self::RelayInternalBaseline(_) => "relay_internal_baseline",
+            Self::RelayClaim(_) => "relay_claim",
+            Self::RelayCoverage(_) => "relay_coverage",
+            Self::RelayReconciliation(_) => "relay_reconciliation",
+            Self::RelayCursor(_) => "relay_cursor",
+            Self::RelayInvalidation(_) => "relay_invalidation",
         }
     }
 }
