@@ -26,7 +26,8 @@ pub const fn side_from_mock(side: MockSide) -> Side {
 pub const fn tif_to_mock(tif: &TimeInForce) -> MockTif {
     match tif {
         TimeInForce::PostOnly => MockTif::PostOnly,
-        // Everything else collapses to GTC — the mock doesn't model IOC / ReduceOnly.
+        TimeInForce::ReduceOnly => MockTif::ReduceOnly,
+        // IOC is not modelled by this mock.
         _ => MockTif::Gtc,
     }
 }
@@ -35,11 +36,15 @@ pub const fn tif_from_mock(tif: MockTif) -> TimeInForce {
     match tif {
         MockTif::Gtc => TimeInForce::GoodUntilCancelled,
         MockTif::PostOnly => TimeInForce::PostOnly,
+        MockTif::ReduceOnly => TimeInForce::ReduceOnly,
     }
 }
 
 pub const fn order_type_to_mock(info: &OrderInfo) -> MockOrderType {
     match info.order_type {
+        OrderType::Market if matches!(info.tif, TimeInForce::ReduceOnly) => {
+            MockOrderType::ReduceOnlyMarket
+        }
         OrderType::Market => MockOrderType::Market,
         _ => MockOrderType::Limit {
             price: info.price,

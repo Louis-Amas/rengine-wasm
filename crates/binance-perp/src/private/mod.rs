@@ -1,3 +1,4 @@
+use rengine_non_wasm_types::reconciliation::send_order_changes;
 pub mod handlers;
 pub mod http;
 pub mod types;
@@ -117,11 +118,13 @@ impl BinancePerpPrivate {
         // Share the position merge cache between the WS message handler
         // (consumes deltas) and the HTTP reader (full snapshots refresh it).
         let position_cache = http.position_cache.clone();
+        let order_cache = http.order_cache.clone();
         let handle_msgs = tokio::spawn(async move {
             let mut rx = incoming_msgs_rx;
             while let Some(msg) = rx.recv().await {
                 match msg {
                     BinancePrivateMessage::UserData(event) => {
+                        let mut positions = position_cache.lock().unwrap();
                         let actions = match event {
                             BinanceUserDataEvent::AccountUpdate {
                                 event_time,
@@ -130,7 +133,7 @@ impl BinancePerpPrivate {
                                 event_time,
                                 update_data,
                                 account.clone(),
-                                &position_cache,
+                                &mut positions,
                             ),
                             BinanceUserDataEvent::OrderTradeUpdate { event_time, order } => {
                                 handle_order_trade_update(
@@ -144,9 +147,7 @@ impl BinancePerpPrivate {
                         };
 
                         if !actions.is_empty() {
-                            if let Err(e) = changes_tx.send(actions) {
-                                error!("Failed to send changes: {}", e);
-                            }
+                            send_order_changes(&order_cache, &changes_tx, actions);
                         }
                     }
                     BinancePrivateMessage::Unknown(val) => {

@@ -9,6 +9,7 @@ use base64::engine::{general_purpose::STANDARD as B64, Engine as _};
 use chrono::{serde::ts_milliseconds, DateTime, Utc};
 use ed25519_dalek::{ed25519::signature::SignerMut, SigningKey};
 use rengine_interfaces::ExchangePrivateReader;
+use rengine_non_wasm_types::reconciliation::{reconcile_orders, OrderCache};
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, Decimal, Instrument, Mapping, OpenOrder, OrderInfo, Side,
@@ -32,6 +33,7 @@ pub struct BinanceSpotPrivateReader {
     symbol_map: HashMap<String, Instrument>,
     signer: Option<SigningKey>,
     mapping: Mapping,
+    pub order_cache: OrderCache,
 }
 
 impl BinanceSpotPrivateReader {
@@ -70,6 +72,7 @@ impl BinanceSpotPrivateReader {
             symbol_map,
             signer,
             mapping,
+            order_cache: Default::default(),
         })
     }
 
@@ -129,6 +132,7 @@ impl BinanceSpotPrivateReader {
 #[async_trait]
 impl ExchangePrivateReader for BinanceSpotPrivateReader {
     async fn fetch_open_orders(&self) -> Result<()> {
+        let snapshot = self.order_cache.lock().unwrap().begin();
         let data = self.get_orders().await?;
         let binance_orders: Vec<BinanceOrder> = serde_json::from_slice(&data)?;
 
@@ -145,8 +149,13 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
                 BinanceTimeInForce::Gtx => TimeInForce::PostOnly,
             };
 
-            let order_info = OrderInfo::new(side, order.price, order.orig_qty, tif)
-                .with_client_order_id(order.client_order_id.clone().into());
+            let order_info = OrderInfo::new(
+                side,
+                order.price,
+                (order.orig_qty - order.executed_qty).max(Decimal::ZERO),
+                tif,
+            )
+            .with_client_order_id(order.client_order_id.clone().into());
 
             let open_order = OpenOrder {
                 info: order_info,
@@ -166,11 +175,13 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
             ));
         }
 
-        if !actions.is_empty() {
-            self.changes_tx
-                .send(actions)
-                .map_err(|e| anyhow!("Failed to send changes: {}", e))?;
-        }
+        reconcile_orders(
+            &self.order_cache,
+            &self.changes_tx,
+            snapshot,
+            actions,
+            |key| key.account == self.account,
+        );
         Ok(())
     }
 
@@ -320,7 +331,69 @@ mod tests {
     use super::*;
     use rengine_types::MappingInner;
     use tokio::sync::mpsc;
+    use tokio::{net::TcpListener, task::JoinHandle};
 
+    async fn fixture_server(responses: Vec<(u16, serde_json::Value)>) -> (String, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            for (status, value) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = value.to_string();
+                let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn http_partial_fill_and_empty_snapshot_reconcile_without_ws() {
+        use rust_decimal_macros::dec;
+        let fixture = serde_json::json!({"symbol":"ETHUSDT", "orderId":42,"clientOrderId":"client","price":"100","origQty":"2","executedQty":"0.5","status":"PARTIALLY_FILLED","timeInForce":"GTC","type":"LIMIT","side":"BUY","time":1000,"updateTime":1000});
+        let (url, server) = fixture_server(vec![
+            (200, serde_json::json!([fixture])),
+            (500, serde_json::json!({"error":"offline failure"})),
+            (200, serde_json::json!([])),
+        ])
+        .await;
+        let account: Account = "binance|spot|test".parse().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut reader = BinanceSpotPrivateReader::new(
+            account.clone(),
+            "offline".into(),
+            String::new(),
+            tx,
+            Mapping::default(),
+        )
+        .unwrap();
+        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
+        reader.http_client = HttpClient::new(url);
+        reader.fetch_open_orders().await.unwrap();
+        let actions = rx.try_recv().unwrap();
+        assert!(
+            matches!(&actions[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == dec!(1.5) && order.original_size == dec!(2))
+        );
+        assert!(reader.fetch_open_orders().await.is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "failed snapshots must not clear state"
+        );
+        reader.fetch_open_orders().await.unwrap();
+        assert!(matches!(&rx.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42"));
+        server.await.unwrap();
+    }
     #[tokio::test]
     #[ignore]
     async fn test_binance_spot_private_reader() {

@@ -60,6 +60,8 @@ struct OrderRegistry {
     cloid_to_oid: Mutex<HashMap<String, u64>>,
     oid_to_cloid: Mutex<HashMap<u64, String>>,
     next_trade_id: AtomicU64,
+    known_orders: Mutex<HashMap<BookKey, HashSet<String>>>,
+    seen_trades: Mutex<HashSet<(String, u64)>>,
 }
 
 impl OrderRegistry {
@@ -309,12 +311,13 @@ impl ExchangePrivateReader for MockExchangePrivateReader {
                     let MockOrderType::Limit { price, tif } = order.order_type else {
                         continue;
                     };
-                    let info = OrderInfo::new(
+                    let mut info = OrderInfo::new(
                         side_from_mock(order.side),
                         price,
                         order.size,
                         tif_from_mock(tif),
                     );
+                    info.client_order_id = order.cloid.map(Into::into);
                     let open = OpenOrder {
                         info,
                         original_size: order.original_size,
@@ -838,6 +841,9 @@ async fn run_ws_pump(
     registry: Arc<OrderRegistry>,
     changes_tx: ChangesTx,
 ) {
+    // Recover gaps within this adapter session without replaying old trades
+    // that a restarted Engine already loaded from its persistent database.
+    let replay_since_ms = Utc::now().timestamp_millis();
     // Outer reconnect loop: if the WS drops mid-stream, retry the
     // initial connect + subscribe rather than going silent.
     loop {
@@ -848,7 +854,23 @@ async fn run_ws_pump(
         // Give the server a beat to finish handshake before firing subscriptions.
         sleep(HANDSHAKE_SETTLE).await;
 
-        if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions).await {
+        // Subscriptions replay current orders (including an empty set). Remove
+        // the old connection's view first, otherwise cancelled/filled orders
+        // missed during the outage live forever in Engine state.
+        let mut removals = Vec::new();
+        for (key, ids) in registry.known_orders.lock().unwrap().drain() {
+            removals.extend(
+                ids.into_iter()
+                    .map(|id| Action::RemoveOpenOrder(key.clone(), id)),
+            );
+        }
+        registry.cloid_to_oid.lock().unwrap().clear();
+        registry.oid_to_cloid.lock().unwrap().clear();
+        if !removals.is_empty() {
+            send_changes(&changes_tx, removals);
+        }
+
+        if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions, replay_since_ms).await {
             error!(?err, "mock-exchange WS subscribe failed; reconnecting");
             sleep(Duration::from_millis(1_000)).await;
             continue;
@@ -883,11 +905,18 @@ async fn subscribe_all(
     ws: &mut Ws,
     mapping: &Mapping,
     subscriptions: &[SubscriptionSpec],
+    replay_since_ms: i64,
 ) -> Result<()> {
     for spec in subscriptions {
         let account_id = spec.account.account_id.as_str();
         send_sub(ws, "openOrders", "accountId", account_id).await?;
-        send_sub(ws, "trades", "accountId", account_id).await?;
+        ws.send(Message::Text(
+            serde_json::json!({"method": "subscribe", "subscription": {
+                "type": "trades", "accountId": account_id, "replaySinceMs": replay_since_ms
+            }})
+            .to_string(),
+        ))
+        .await?;
         send_sub(ws, "balances", "accountId", account_id).await?;
         send_sub(ws, "positions", "accountId", account_id).await?;
 
@@ -1029,12 +1058,21 @@ fn handle_order_frame(
 
     let action = match order.status {
         MockOrderStatus::New | MockOrderStatus::Updated => {
-            let info = OrderInfo::new(
+            registry.insert(order.oid, cloid.clone());
+            registry
+                .known_orders
+                .lock()
+                .unwrap()
+                .entry(book_key.clone())
+                .or_default()
+                .insert(oid.clone());
+            let mut info = OrderInfo::new(
                 side_from_mock(order.side),
                 order.price,
                 order.size,
                 tif_from_mock(order.tif),
             );
+            info.client_order_id = cloid.clone().map(Into::into);
             let open = OpenOrder {
                 info,
                 original_size: order.original_size,
@@ -1043,6 +1081,9 @@ fn handle_order_frame(
             Action::SetOpenOrder(book_key, oid, open)
         }
         MockOrderStatus::Filled | MockOrderStatus::Cancelled => {
+            if let Some(ids) = registry.known_orders.lock().unwrap().get_mut(&book_key) {
+                ids.remove(&oid);
+            }
             registry.remove(order.oid, &cloid);
             Action::RemoveOpenOrder(book_key, oid)
         }
@@ -1069,6 +1110,16 @@ fn handle_trade_frame(
         .ok_or_else(|| anyhow!("unknown account in trade frame: {}", msg.account))?;
     let (details, _) = instrument_from_coin(mapping, &account.venue, &trade.coin)
         .ok_or_else(|| anyhow!("couldn't map coin {}", trade.coin))?;
+
+    // A reconnect replays account fill history; delivery must be idempotent.
+    if !registry
+        .seen_trades
+        .lock()
+        .unwrap()
+        .insert((msg.account.clone(), trade.tid))
+    {
+        return Ok(());
+    }
 
     let book_key = BookKey {
         account: account.clone(),

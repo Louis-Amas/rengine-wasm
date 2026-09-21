@@ -1,3 +1,4 @@
+use rengine_non_wasm_types::reconciliation::{send_order_changes, OrderCache};
 pub mod http;
 pub mod types;
 
@@ -10,7 +11,6 @@ use crate::{
         http::BinanceSpotPrivateReader,
         types::{BinanceSpotPrivateMessage, BinanceSpotPrivateMessageWrapper},
     },
-    public::http::HttpClient,
 };
 use anyhow::{Context, Result};
 use base64::engine::{general_purpose::STANDARD as B64, Engine as _};
@@ -40,7 +40,7 @@ type State = frunk::HList![
 
 pub struct BinanceSpotPrivate {
     pub exchange: BinanceSpotExecutor,
-    pub http: HttpClient,
+    pub http: BinanceSpotPrivateReader,
     pub handles: Vec<JoinHandle<Result<()>>>,
 }
 
@@ -56,7 +56,6 @@ impl BinanceSpotPrivate {
     ) -> Result<Self> {
         let (incoming_msgs_tx, incoming_msgs_rx) =
             mpsc::unbounded_channel::<BinanceSpotPrivateMessageWrapper>();
-        let http = HttpClient::default();
         let exchange =
             BinanceSpotExecutor::new(api_key.clone(), secret_key.clone(), changes_tx.clone())?;
 
@@ -70,6 +69,8 @@ impl BinanceSpotPrivate {
 
         let url = env::var("BINANCE_SPOT_WS_API_URL").unwrap_or_else(|_| WS_URL.to_string());
 
+        let http = reader.clone();
+        let order_cache = reader.order_cache.clone();
         let changes_tx_for_ws = changes_tx.clone();
         let ws_handle = tokio::spawn(async move {
             let url = url;
@@ -101,6 +102,7 @@ impl BinanceSpotPrivate {
         let handle_msgs = tokio::spawn(process_messages(
             incoming_msgs_rx,
             changes_tx, // Moved
+            order_cache,
             account,
             mapping,
         ));
@@ -214,6 +216,7 @@ async fn send_subscribe(
 async fn process_messages(
     mut rx: mpsc::UnboundedReceiver<BinanceSpotPrivateMessageWrapper>,
     changes_tx: ChangesTx,
+    order_cache: OrderCache,
     account: Account,
     mapping: Mapping,
 ) -> Result<()> {
@@ -230,7 +233,7 @@ async fn process_messages(
                 let order_id = report.order_id.to_string();
 
                 match report.current_order_status {
-                    BinanceOrderStatus::New => {
+                    BinanceOrderStatus::New | BinanceOrderStatus::PartiallyFilled => {
                         let side = match report.side {
                             BinanceSide::Buy => Side::Bid,
                             BinanceSide::Sell => Side::Ask,
@@ -243,8 +246,14 @@ async fn process_messages(
                             BinanceTimeInForce::Gtx => TimeInForce::PostOnly,
                         };
 
-                        let order_info = OrderInfo::new(side, report.price, report.quantity, tif)
-                            .with_client_order_id(report.client_order_id.clone().into());
+                        let order_info = OrderInfo::new(
+                            side,
+                            report.price,
+                            (report.quantity - report.cumulative_filled_quantity)
+                                .max(rengine_types::Decimal::ZERO),
+                            tif,
+                        )
+                        .with_client_order_id(report.client_order_id.clone().into());
 
                         let open_order = OpenOrder {
                             info: order_info,
@@ -257,22 +266,18 @@ async fn process_messages(
                     BinanceOrderStatus::Canceled
                     | BinanceOrderStatus::Filled
                     | BinanceOrderStatus::Expired
+                    | BinanceOrderStatus::ExpiredInMatch
                     | BinanceOrderStatus::Rejected => {
                         actions.push(Action::RemoveOpenOrder(book_key.clone(), order_id));
-                    }
-                    BinanceOrderStatus::PartiallyFilled => {
-                        actions.push(Action::UpdateOpenOrder(
-                            book_key.clone(),
-                            order_id,
-                            report.quantity - report.cumulative_filled_quantity,
-                        ));
                     }
                 }
 
                 if matches!(
                     report.current_order_status,
                     BinanceOrderStatus::Filled | BinanceOrderStatus::PartiallyFilled
-                ) {
+                ) && report.last_executed_quantity > rengine_types::Decimal::ZERO
+                    && report.trade_id >= 0
+                {
                     if let Ok(details) = mapping.map_instrument(&account.venue, &instrument) {
                         let emitted_at = chrono::Utc
                             .timestamp_millis_opt(report.event_time as i64)
@@ -337,9 +342,7 @@ async fn process_messages(
         }
 
         if !actions.is_empty() {
-            if let Err(e) = changes_tx.send(actions) {
-                error!("Failed to send actions: {}", e);
-            }
+            send_order_changes(&order_cache, &changes_tx, actions);
         }
     }
     Ok(())
@@ -358,6 +361,39 @@ mod tests {
     use super::*;
     use rengine_types::MappingInner;
     use std::env;
+
+    #[tokio::test]
+    async fn partial_fill_without_new_event_is_tracked_and_terminal_event_clears_cache() {
+        let (input, rx) = mpsc::unbounded_channel();
+        let (changes, mut output) = mpsc::unbounded_channel();
+        let cache: OrderCache = Default::default();
+        let mut report = serde_json::json!({"event":{
+            "e":"executionReport","E":1000,"s":"ETHUSDT","c":"client","S":"BUY","o":"LIMIT","f":"GTC",
+            "q":"2","p":"100","X":"PARTIALLY_FILLED","i":42,"l":"0.5","z":"0.5","L":"100","n":"0","N":"USDT","T":1000,"t":1
+        }});
+        input
+            .send(serde_json::from_value(report.clone()).unwrap())
+            .unwrap();
+        report["event"]["X"] = "EXPIRED_IN_MATCH".into();
+        input.send(serde_json::from_value(report).unwrap()).unwrap();
+        drop(input);
+        process_messages(
+            rx,
+            changes,
+            cache.clone(),
+            "binance|spot|test".parse().unwrap(),
+            Mapping::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&output.try_recv().unwrap()[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == rust_decimal_macros::dec!(1.5))
+        );
+        assert!(
+            matches!(&output.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42")
+        );
+        assert!(cache.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     #[ignore]

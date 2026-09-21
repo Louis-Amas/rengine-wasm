@@ -330,7 +330,7 @@ impl MarketBook {
             Side::Sell => Box::new(self.asks.iter()),
         };
 
-        let mut result = Vec::with_capacity(depth);
+        let mut result = Vec::new();
         for (price, orders) in book_iter.take(depth) {
             let total_size = orders.iter().map(|o| o.size).sum();
             result.push((*price, total_size));
@@ -344,7 +344,7 @@ impl MarketBook {
         let incoming_side = incoming.side;
 
         match incoming.order_type {
-            OrderType::Market => {
+            OrderType::Market | OrderType::ReduceOnlyMarket => {
                 let trades_executed = self.match_against_book(&mut incoming);
                 if !trades_executed.is_empty() {
                     self.sequence_number += 1;

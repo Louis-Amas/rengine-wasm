@@ -5,24 +5,21 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::future::join_all;
 use rengine_interfaces::ExchangePrivateReader;
+use rengine_non_wasm_types::reconciliation::{reconcile_orders, OrderCache, PositionCache};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, InstrumentDetails, Mapping, MarketType, OpenOrder,
     OrderInfo, PerpPosition, Symbol, TimeInForce, Trade,
 };
 use rust_decimal::Decimal;
-use std::{
-    collections::{HashMap, HashSet},
-    iter,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, iter};
 use tokio::sync::broadcast;
 use tracing::{error, warn};
 
 /// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
 /// reader observed. The WS user-fill stream only carries fresh size, so the
 /// streamer merges its delta onto the cached snapshot before emitting.
-pub(crate) type PerpPositionCache = Arc<Mutex<HashMap<BookKey, PerpPosition>>>;
+pub(crate) type PerpPositionCache = PositionCache;
 
 pub struct HyperLiquidPrivateReader {
     client: HttpClient,
@@ -34,6 +31,7 @@ pub struct HyperLiquidPrivateReader {
     /// openOrders/userFills should be polled alongside the canonical dex.
     hip3_dexes: Vec<String>,
     pub position_cache: PerpPositionCache,
+    pub order_cache: OrderCache,
 }
 
 impl HyperLiquidPrivateReader {
@@ -54,7 +52,8 @@ impl HyperLiquidPrivateReader {
             account_address,
             instrument_mapping,
             hip3_dexes,
-            Arc::new(Mutex::new(HashMap::new())),
+            Default::default(),
+            Default::default(),
         )
     }
 
@@ -69,6 +68,7 @@ impl HyperLiquidPrivateReader {
         instrument_mapping: Mapping,
         hip3_dexes: Vec<String>,
         position_cache: PerpPositionCache,
+        order_cache: OrderCache,
     ) -> Self {
         Self {
             client: HttpClient::default(),
@@ -78,6 +78,7 @@ impl HyperLiquidPrivateReader {
             mapping: instrument_mapping,
             hip3_dexes,
             position_cache,
+            order_cache,
         }
     }
 
@@ -99,11 +100,17 @@ impl HyperLiquidPrivateReader {
     }
 }
 
+fn instrument_in_dex(key: &BookKey, dex: Option<&str>) -> bool {
+    key.instrument
+        .as_str()
+        .split_once(':')
+        .map(|(prefix, _)| prefix)
+        == dex
+}
+
 #[async_trait]
 impl ExchangePrivateReader for HyperLiquidPrivateReader {
     async fn fetch_open_orders(&self) -> Result<()> {
-        let mut actions: Vec<Action> = Vec::new();
-
         // Canonical perp dex + each configured HIP-3 dex: each has its own
         // order book, so we must ask per-dex. Spot accounts only have the
         // canonical book.
@@ -116,6 +123,8 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
         };
 
         for dex in dexes {
+            let snapshot = self.order_cache.lock().unwrap().begin();
+            let mut actions = Vec::new();
             let results = match self
                 .client
                 .open_orders_for_dex(self.account_address, dex)
@@ -129,11 +138,17 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             };
 
             for o in results {
+                if !self
+                    .mapping
+                    .map_instrument(&self.account.venue, &o.coin)
+                    .is_ok_and(|details| details.market_type == self.account.market_type)
+                {
+                    continue;
+                }
                 let key = BookKey {
                     account: self.account.clone(),
                     instrument: o.coin.clone(),
                 };
-                let size = o.sz;
                 let mut info =
                     OrderInfo::new(o.side.into(), o.limit_px, o.sz, TimeInForce::Unknown);
                 if let Some(cloid) = o.cloid {
@@ -142,14 +157,19 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
 
                 let open_order = OpenOrder {
                     info,
-                    original_size: size,
-                    is_snapshot: false,
+                    original_size: o.sz,
+                    is_snapshot: true,
                 };
                 actions.push(Action::SetOpenOrder(key, o.oid.to_string(), open_order));
             }
+            reconcile_orders(
+                &self.order_cache,
+                &self.changes_tx,
+                snapshot,
+                actions,
+                |key| key.account == self.account && instrument_in_dex(key, dex),
+            );
         }
-
-        send_changes(&self.changes_tx, actions);
 
         Ok(())
     }
@@ -300,18 +320,8 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             return Ok(());
         }
 
-        // REST is authoritative only for the slow-changing fields the WS
-        // user-fill stream doesn't carry: `mark_price`, `liquidation_price`,
-        // `leverage`. WS is authoritative for `size`, `entry_price`,
-        // `unrealized_pnl`. Without this split, an in-flight REST request
-        // could race a WS fill — the venue's snapshot was taken before the
-        // fill, so applying it wholesale would clobber the post-fill size
-        // with a stale one (neither venue exposes a sequence number to
-        // disambiguate).
-        //
-        // We collect what REST sees into `rest_rows` outside the lock, then
-        // under the lock we merge REST's slow fields onto whatever WS has
-        // written and drop cache rows the venue no longer reports.
+        let snapshot = self.position_cache.lock().unwrap().begin();
+        let mut successful_dexes = Vec::new();
         let mut rest_rows: Vec<(BookKey, PerpPosition)> = Vec::new();
 
         // Each dex's clearinghouseState + asset-ctxs roundtrip is independent,
@@ -355,6 +365,7 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                 }
             };
 
+            successful_dexes.push(dex.clone());
             let mark_by_coin: HashMap<String, Decimal> = asset_ctxs
                 .map(|ctxs| {
                     ctxs.0
@@ -375,32 +386,13 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
 
                 let size = pos.position.szi;
 
-                // For an open position the venue must publish entry,
-                // liquidation, and a mark. Skip on missing fields so we
-                // don't pollute the cache with zeros; the next poll retries.
-                // Size==0 with missing fields are flat slots and silently
-                // ignored.
-                let Some(entry_price) = pos.position.entry_px else {
-                    if !size.is_zero() {
-                        warn!(%coin, "skipping position update: missing entry_px");
-                    }
+                if size.is_zero() {
                     continue;
-                };
-                let Some(liquidation_price) = pos.position.liquidation_px else {
-                    if !size.is_zero() {
-                        warn!(%coin, "skipping position update: missing liquidation_px");
-                    }
-                    continue;
-                };
-                let Some(mark_price) = mark_by_coin.get(coin.as_str()).copied() else {
-                    if !size.is_zero() {
-                        warn!(
-                            %coin,
-                            "skipping position update: coin missing from perp_meta_and_asset_ctxs",
-                        );
-                    }
-                    continue;
-                };
+                }
+                let entry_price = pos.position.entry_px.unwrap_or_default();
+                let liquidation_price = pos.position.liquidation_px.unwrap_or_default();
+                // Missing risk metadata must not hide a real exposure.
+                let mark_price = mark_by_coin.get(coin.as_str()).copied().unwrap_or_default();
 
                 rest_rows.push((
                     key,
@@ -416,47 +408,17 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             }
         }
 
-        // Merge REST's slow fields onto the cache. For each REST row:
-        //
-        // - If the cache already has the key (WS has been writing fills),
-        //   preserve WS's `size` / `entry_price` / `unrealized_pnl`; refresh
-        //   `mark_price` / `liquidation_price` / `leverage` from REST.
-        // - Otherwise, insert the REST row wholesale — first-time observation.
-        //
-        // The emitted action carries the post-merge value, so strategies see
-        // the same struct that's in the cache.
-        let actions = {
-            let mut cache = self.position_cache.lock().unwrap();
-            // Use references — no per-row clone for the keyset; `retain`
-            // borrows the cache key, so this is enough.
-            let rest_keys: HashSet<&BookKey> = rest_rows.iter().map(|(k, _)| k).collect();
-            cache.retain(|k, _| rest_keys.contains(k));
-            drop(rest_keys);
-
-            let mut actions = Vec::with_capacity(rest_rows.len());
-            for (key, rest) in rest_rows {
-                let merged = match cache.get(&key) {
-                    Some(ws) => PerpPosition {
-                        size: ws.size,
-                        entry_price: ws.entry_price,
-                        unrealized_pnl: ws.unrealized_pnl,
-                        mark_price: rest.mark_price,
-                        liquidation_price: rest.liquidation_price,
-                        leverage: rest.leverage,
-                    },
-                    None => rest,
-                };
-                // One clone is unavoidable here: the cache needs lasting
-                // ownership for the next merge, and the action payload
-                // moves the value out. Clone the smaller one (merged) into
-                // the cache and let the key go through unchanged into the
-                // action.
-                cache.insert(key.clone(), merged.clone());
-                actions.push(Action::SetPerpPosition(key, merged));
-            }
-            actions
-        };
-
+        let mut cache = self.position_cache.lock().unwrap();
+        let actions = cache
+            .reconcile(snapshot, rest_rows, |key| {
+                key.account == self.account
+                    && successful_dexes
+                        .iter()
+                        .any(|dex| instrument_in_dex(key, dex.as_deref()))
+            })
+            .into_iter()
+            .map(|(key, position)| Action::SetPerpPosition(key, position.unwrap_or_default()))
+            .collect();
         send_changes(&self.changes_tx, actions);
 
         Ok(())
@@ -469,7 +431,121 @@ mod test {
     use alloy::primitives::address;
     use rengine_interfaces::ExchangePrivateReader;
     use rengine_types::{Mapping, MappingInner};
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::{net::TcpListener, sync::mpsc::unbounded_channel, task::JoinHandle};
+
+    async fn fixture_server(responses: Vec<(u16, serde_json::Value)>) -> (String, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            for (status, value) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = value.to_string();
+                let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn http_empty_snapshots_clear_only_successful_dex_and_repair_position() {
+        use super::*;
+        use rust_decimal_macros::dec;
+        let (url, server) = fixture_server(vec![
+            (200, serde_json::json!([])),
+            (500, serde_json::json!({"error":"dex unavailable"})),
+            // Positions are fetched concurrently, so use the canonical dex only below.
+            (
+                200,
+                serde_json::json!({"assetPositions":[],"withdrawable":"100"}),
+            ),
+        ])
+        .await;
+        let (tx, mut rx) = unbounded_channel();
+        let account: Account = "hyperliquid|perp|test".parse().unwrap();
+        let mut reader = HyperLiquidPrivateReader::new(
+            account.clone(),
+            tx,
+            Address::ZERO,
+            Mapping::default(),
+            vec!["xyz".into()],
+        );
+        reader.client = HttpClient::with_test_url(url);
+        let canonical = BookKey {
+            account: account.clone(),
+            instrument: "ETH".into(),
+        };
+        let other_dex = BookKey {
+            account,
+            instrument: "xyz:XYZ".into(),
+        };
+        let order = OpenOrder {
+            info: OrderInfo::new(
+                rengine_types::Side::Bid,
+                dec!(100),
+                dec!(1),
+                TimeInForce::PostOnly,
+            ),
+            original_size: dec!(1),
+            is_snapshot: false,
+        };
+        reader
+            .order_cache
+            .lock()
+            .unwrap()
+            .insert((canonical.clone(), "1".into()), order.clone());
+        reader
+            .order_cache
+            .lock()
+            .unwrap()
+            .insert((other_dex.clone(), "2".into()), order);
+        reader.fetch_open_orders().await.unwrap();
+        assert!(
+            matches!(&rx.try_recv().unwrap()[0], Action::RemoveOpenOrder(k, id) if k == &canonical && id == "1")
+        );
+        assert!(reader
+            .order_cache
+            .lock()
+            .unwrap()
+            .contains_key(&(other_dex.clone(), "2".into())));
+        assert!(rx.try_recv().is_err());
+        reader.hip3_dexes.clear();
+        reader.position_cache.lock().unwrap().insert(
+            canonical.clone(),
+            PerpPosition {
+                size: dec!(1),
+                ..Default::default()
+            },
+        );
+        reader.position_cache.lock().unwrap().insert(
+            other_dex.clone(),
+            PerpPosition {
+                size: dec!(2),
+                ..Default::default()
+            },
+        );
+        reader.fetch_positions().await.unwrap();
+        assert!(
+            matches!(&rx.try_recv().unwrap()[0], Action::SetPerpPosition(k, p) if k == &canonical && p.size.is_zero())
+        );
+        assert!(reader
+            .position_cache
+            .lock()
+            .unwrap()
+            .contains_key(&other_dex));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore]
