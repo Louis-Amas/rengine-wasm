@@ -1059,6 +1059,7 @@ impl FleetEngine {
             relay_chains.insert(chain.venue.clone(), chain_config(chain, trace));
         }
         config.relay = Some(RelayConfig {
+            targets: None,
             metadata: rengine_config::RelayMetadataConfig {
                 database_url: source.metadata_url.clone(),
                 aws_profile: None,

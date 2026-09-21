@@ -17,8 +17,8 @@ use rengine_config::ClickHouseConfig;
 use rengine_db::ClickHouseSink;
 use rengine_types::{
     db::{
-        relay_records, Record, RelayCheckpointDb, RelayExecutionDb, RelayLiquidityLegDb,
-        RelayMovementDb, RelayOrderDb, RelayOrderLegDb, RelayReconciliationDb,
+        relay_records, Record, RelayCheckpointDb, RelayExecutionDb, RelayExposureDb,
+        RelayLiquidityLegDb, RelayMovementDb, RelayOrderDb, RelayOrderLegDb, RelayReconciliationDb,
     },
     relay::{
         liquidity::{
@@ -77,6 +77,63 @@ fn amount(raw: &str, decimals: u8) -> Amount {
     } else {
         value
     }
+}
+
+fn exposure_snapshots() -> Vec<RelayExposureDb> {
+    use rengine_types::relay::{
+        exposure::{AssetExposure, TradeExposure},
+        ExposureView,
+    };
+    let asset = usdc();
+    let net = amount("-79228162514264337593543950335", 28);
+    let view = ExposureView {
+        reset: None,
+        complete: false,
+        stale_chains: vec![1],
+        expires_at: Some(ts(1_700_000_090)),
+        assets: vec![AssetExposure {
+            asset: asset.clone(),
+            net,
+        }],
+        holdings: vec![TradeExposure {
+            key: HoldingKey {
+                asset,
+                wallet: wallet(),
+            },
+            net,
+        }],
+    };
+    let populated = RelayExposureDb::from_result(Ok(view), recorded_at());
+    let empty = RelayExposureDb::from_result(
+        Ok(ExposureView {
+            reset: None,
+            complete: false,
+            stale_chains: vec![1, BASE],
+            expires_at: None,
+            assets: vec![],
+            holdings: vec![],
+        }),
+        recorded_at() + chrono::Duration::seconds(5),
+    );
+    let failed = RelayExposureDb::from_result(
+        Err(anyhow::anyhow!("exposure arithmetic failed")),
+        recorded_at() + chrono::Duration::seconds(10),
+    );
+    vec![populated, empty, failed]
+}
+
+#[test]
+fn exposure_snapshots_keep_exact_amounts_and_empty_or_failed_views() {
+    let snapshots = exposure_snapshots();
+    assert_eq!(
+        snapshots[0].assets[0].net.to_string(),
+        "-7.9228162514264337593543950335"
+    );
+    assert_eq!(snapshots[0].holdings[0].net, snapshots[0].assets[0].net);
+    assert!(snapshots[1].assets.is_empty() && snapshots[1].holdings.is_empty());
+    assert_eq!(snapshots[1].stale_chains, vec![1, BASE]);
+    assert!(!snapshots[2].complete && snapshots[2].assets.is_empty());
+    assert_eq!(snapshots[2].error, "exposure arithmetic failed");
 }
 
 fn wallet() -> Address {
@@ -599,6 +656,9 @@ async fn typed_relay_rows_round_trip_through_clickhouse() -> Result<()> {
         }
         written.extend(relay_records(&event, recorded_at()));
     }
+    let snapshots = exposure_snapshots();
+    expected_rows.insert("relay_exposure", snapshots.len() as u64);
+    written.extend(snapshots.into_iter().map(Record::RelayExposure));
     let inserted = sink.flush(written.clone()).await?;
     assert_eq!(inserted, written.len());
 
@@ -650,6 +710,21 @@ async fn typed_relay_rows_round_trip_through_clickhouse() -> Result<()> {
         "relay_checkpoint",
         "block"
     );
+    read_back!(
+        RelayExposureDb,
+        RelayExposure,
+        "relay_exposure",
+        "recorded_at"
+    );
+    let latest: RelayExposureDb = client
+        .query("SELECT ?fields FROM relay_exposure ORDER BY recorded_at DESC LIMIT 1")
+        .fetch_one()
+        .await?;
+    assert!(
+        latest.assets.is_empty(),
+        "latest empty/error snapshot replaces earlier holdings"
+    );
+    assert!(!latest.error.is_empty());
     read_back!(RelayExecutionDb, RelayExecution, "relay_execution", "tx_id");
     read_back!(RelayMovementDb, RelayMovement, "relay_movement", "block");
     read_back!(RelayOrderDb, RelayOrder, "relay_order", "request_id");

@@ -2531,10 +2531,23 @@ impl Engine {
 
     pub async fn crank(&mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
         let mut actions = Vec::with_capacity(Self::BUFFER_SIZE);
+        let mut exposure_timer = time::interval(Duration::from_secs(5));
+        exposure_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         loop {
             let outer_instant = Instant::now();
             tokio::select! {
+                _ = exposure_timer.tick(), if self.relay_tracker.is_some() && self.db.analytic_repo().is_some() => {
+                    let now = Utc::now();
+                    let row = rengine_types::db::RelayExposureDb::from_result(
+                        self.state.read().relay.trade_exposure(now.into()), now,
+                    );
+                    if let Some(repo) = self.db.analytic_repo() {
+                        if let Err(err) = repo.batch_insert(vec![Record::RelayExposure(row)]).await {
+                            error!(?err, "couldn't persist Relay exposure snapshot");
+                        }
+                    }
+                }
                 _ = &mut shutdown => {
                     break;
                 }

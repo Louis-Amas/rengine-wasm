@@ -17,6 +17,9 @@ pub struct RelayConfig {
     pub postgres: Option<RelayPostgresConfig>,
     /// Read token metadata from PostgreSQL once per engine startup.
     pub metadata: RelayMetadataConfig,
+    /// Optional in-memory inventory targets, polled using the metadata connection.
+    #[serde(default)]
+    pub targets: Option<RelayTargetPollingConfig>,
     /// Also load `swap_currencies` (in addition to `currencies`) into the
     /// asset registry. Conflicting decimals across the two make the asset
     /// unsupported rather than picking one.
@@ -79,6 +82,18 @@ fn default_order_lookback() -> Duration {
 }
 fn default_max_orders() -> usize {
     10_000
+}
+
+/// Runtime target polling uses the existing Solver database and never persists snapshots.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayTargetPollingConfig {
+    #[serde(default = "default_targets_poll", with = "duration_serde")]
+    pub poll_interval: Duration,
+    #[serde(default = "default_targets_ttl", with = "duration_serde")]
+    pub ttl: Duration,
+    #[serde(default)]
+    pub canonical_decimals: std::collections::BTreeMap<String, u8>,
 }
 
 /// Read-only target lookup. This does not read orders or write to production.

@@ -10,10 +10,11 @@ use rengine_interfaces::db::AnalyticRepository;
 use rengine_types::db::{
     BalanceDb, CounterRow, EvmTxDb, ExposureDb, IndicatorDb, L2BookDb, LatencySnapshotRow,
     OpenOrderDb, PositionDb, PublicTradeDb, Record, RelayAssetDb, RelayCheckpointDb, RelayClaimDb,
-    RelayCoverageDb, RelayCursorDb, RelayEventDb, RelayExecutionDb, RelayInternalBaselineDb,
-    RelayInternalEventDb, RelayInvalidationDb, RelayLiquidityDb, RelayLiquidityLegDb,
-    RelayLiquidityTargetDb, RelayMovementDb, RelayOrderDb, RelayOrderLegDb, RelayReconciliationDb,
-    RelayWalletDb, StorageDb, StrategyLogsDb, TopBookDb, TradeDb, TransformerLogsDb,
+    RelayCoverageDb, RelayCursorDb, RelayEventDb, RelayExecutionDb, RelayExposureDb,
+    RelayInternalBaselineDb, RelayInternalEventDb, RelayInvalidationDb, RelayLiquidityDb,
+    RelayLiquidityLegDb, RelayLiquidityTargetDb, RelayMovementDb, RelayOrderDb, RelayOrderLegDb,
+    RelayReconciliationDb, RelayWalletDb, StorageDb, StrategyLogsDb, TopBookDb, TradeDb,
+    TransformerLogsDb,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -143,4 +144,5 @@ batch_tables! {
     RelayReconciliation => relay_reconciliation: RelayReconciliationDb = "relay_reconciliation",
     RelayCursor => relay_cursor: RelayCursorDb = "relay_cursor",
     RelayInvalidation => relay_invalidation: RelayInvalidationDb = "relay_invalidation",
+    RelayExposure => relay_exposure: RelayExposureDb = "relay_exposure",
 }

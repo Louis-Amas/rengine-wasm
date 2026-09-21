@@ -124,9 +124,13 @@ the upstream connector is healthy.
 ## Deliberately excluded
 
 No ingestion of `balances`, `balance_events`, `app_fee_claims`, or custom
-liquidity-operation commands. No internal-account monitoring, target polling,
+liquidity-operation commands. No internal-account monitoring,
 internal-ledger HTTP route or expected-inventory dashboard. These are not sources
 for the observed wallet/trade exposure in this configuration.
+
+Optional `[relay.targets]` polls Solver inventory targets into memory only, using
+the existing metadata PostgreSQL connection. It is independent of the order source
+and requires no Kafka topics. See [target polling](relay-liquidity.md).
 
 ## Local validation
 

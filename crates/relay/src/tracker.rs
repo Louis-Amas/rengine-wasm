@@ -81,6 +81,14 @@ impl RelayTracker {
         ctx.emit(bootstrap_actions(&ctx));
 
         let mut handles = Vec::new();
+        if let Some(targets) = &ctx.config.targets {
+            ctx.emit(vec![RelayAction::RefreshTargets(None)]);
+            handles.push(tokio::spawn(crate::targets::run(
+                targets.clone(),
+                ctx.config.chain_ids(),
+                ctx.changes_tx.clone(),
+            )));
+        }
         handles.push(match source {
             crate::OrderSource::Kafka(source) => {
                 tokio::spawn(cdc::run(ctx.clone(), source, receipts))

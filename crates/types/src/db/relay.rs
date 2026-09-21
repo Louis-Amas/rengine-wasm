@@ -58,6 +58,115 @@ fn at(ts: crate::Timestamp) -> DateTime<Utc> {
     ts.into()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetExposureRow {
+    pub chain_id: crate::relay::ChainId,
+    pub asset: crate::relay::AssetId,
+    pub net: crate::relay::Amount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldingExposureRow {
+    pub chain_id: crate::relay::ChainId,
+    pub wallet: crate::relay::WalletAddress,
+    pub asset: crate::relay::AssetId,
+    pub net: crate::relay::Amount,
+}
+
+// ClickHouse RowBinary requires tuple serialization for nested row values.
+// Keep that positional wire format here; callers use named, domain-typed fields.
+macro_rules! exposure_tuple_wire {
+    ($row:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
+        impl Serialize for $row {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                ($(&self.$field,)+).serialize(serializer)
+            }
+        }
+        impl<'de> Deserialize<'de> for $row {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let ($($field,)+) = <($($ty,)+)>::deserialize(deserializer)?;
+                Ok(Self { $($field,)+ })
+            }
+        }
+    };
+}
+
+exposure_tuple_wire!(AssetExposureRow {
+    chain_id: crate::relay::ChainId,
+    asset: crate::relay::AssetId,
+    net: crate::relay::Amount,
+});
+exposure_tuple_wire!(HoldingExposureRow {
+    chain_id: crate::relay::ChainId,
+    wallet: crate::relay::WalletAddress,
+    asset: crate::relay::AssetId,
+    net: crate::relay::Amount,
+});
+
+/// One whole observed-exposure snapshot. Empty/partial snapshots are retained so
+/// selecting the latest row never resurrects stale holdings from an older one.
+#[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayExposureDb {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
+    pub recorded_at: DateTime<Utc>,
+    pub complete: bool,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::nanos::option")]
+    pub expires_at: Option<DateTime<Utc>>,
+    pub stale_chains: Vec<u64>,
+    pub assets: Vec<AssetExposureRow>,
+    pub holdings: Vec<HoldingExposureRow>,
+    pub reset_json: String,
+    /// Calculation failure; a failed snapshot has no usable amounts.
+    pub error: String,
+}
+
+impl RelayExposureDb {
+    pub fn from_result(
+        result: anyhow::Result<crate::relay::ExposureView>,
+        recorded_at: DateTime<Utc>,
+    ) -> Self {
+        let mut row = Self {
+            recorded_at,
+            complete: false,
+            expires_at: None,
+            stale_chains: Vec::new(),
+            assets: Vec::new(),
+            holdings: Vec::new(),
+            reset_json: "null".into(),
+            error: String::new(),
+        };
+        match result {
+            Ok(view) => {
+                row.complete = view.complete;
+                row.expires_at = view.expires_at.map(at);
+                row.stale_chains = view.stale_chains;
+                row.assets = view
+                    .assets
+                    .into_iter()
+                    .map(|a| AssetExposureRow {
+                        chain_id: a.asset.chain_id,
+                        asset: a.asset,
+                        net: a.net,
+                    })
+                    .collect();
+                row.holdings = view
+                    .holdings
+                    .into_iter()
+                    .map(|h| HoldingExposureRow {
+                        chain_id: h.key.asset.chain_id,
+                        wallet: h.key.wallet,
+                        asset: h.key.asset,
+                        net: h.net,
+                    })
+                    .collect();
+                row.reset_json = json(&view.reset);
+            }
+            Err(error) => row.error = error.to_string(),
+        }
+        row
+    }
+}
+
 /// `relay_liquidity`: one row per liquidity journal command
 /// (`RelayEvent::Liquidity`). `sequence` is the durable journal position.
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]

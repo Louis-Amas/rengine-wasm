@@ -1038,6 +1038,8 @@ pub enum RelayAction {
     SetCursor(Cursor),
     LiquidityCommand(super::liquidity::Command),
     LiquidityTargets(super::liquidity::TargetSnapshot),
+    /// Poll result held only in memory. `None` marks the last snapshot unhealthy.
+    RefreshTargets(Option<super::liquidity::TargetPollSnapshot>),
 }
 
 /// Borsh-friendly projection of [`AssetMeta`] for the action channel.
@@ -1166,6 +1168,8 @@ pub struct RelayState {
     #[serde(default)]
     pub liquidity_targets: Option<super::liquidity::TargetSnapshot>,
     #[serde(default)]
+    pub unresolved_targets: Vec<super::liquidity::UnresolvedTarget>,
+    #[serde(default)]
     pub liquidity_error: Option<String>,
     /// Runtime TTL configuration; reinstalled from config after recovery.
     #[serde(default)]
@@ -1192,6 +1196,37 @@ impl RelayState {
     /// entries and the reconciliation is marked unverifiable.
     pub fn apply(&mut self, action: RelayAction, now: Timestamp) -> Vec<RelayEvent> {
         match action {
+            RelayAction::RefreshTargets(snapshot) => {
+                let healthy = snapshot.as_ref().is_some_and(|poll| {
+                    let snapshot = &poll.snapshot;
+                    snapshot.validate().is_ok()
+                        && snapshot.observed_at <= now
+                        && now < snapshot.expires_at
+                });
+                if healthy {
+                    let poll = snapshot.expect("validated snapshot");
+                    let snapshot = poll.snapshot;
+                    if self
+                        .liquidity_targets
+                        .as_ref()
+                        .is_some_and(|old| old.observed_at > snapshot.observed_at)
+                    {
+                        return Vec::new();
+                    }
+                    self.liquidity_targets = Some(snapshot);
+                    self.unresolved_targets = poll.unresolved;
+                }
+                self.cursors.insert(
+                    "relay:targets:health".into(),
+                    Cursor {
+                        name: "relay:targets:health".into(),
+                        value: if healthy { "healthy" } else { "failed" }.into(),
+                        updated_at: now,
+                    },
+                );
+                // No RelayEvent: neither target values nor poll health enter DuckDB/ClickHouse.
+                Vec::new()
+            }
             RelayAction::LiquidityCommand(command) => match self.liquidity.apply(command) {
                 Ok(record) => record.into_iter().map(RelayEvent::Liquidity).collect(),
                 Err(error) => {

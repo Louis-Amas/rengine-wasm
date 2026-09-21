@@ -589,6 +589,7 @@ pub enum Record {
     RelayReconciliation(RelayReconciliationDb),
     RelayCursor(RelayCursorDb),
     RelayInvalidation(RelayInvalidationDb),
+    RelayExposure(RelayExposureDb),
 }
 
 impl Record {
@@ -627,6 +628,7 @@ impl Record {
             Self::RelayReconciliation(_) => "relay_reconciliation",
             Self::RelayCursor(_) => "relay_cursor",
             Self::RelayInvalidation(_) => "relay_invalidation",
+            Self::RelayExposure(_) => "relay_exposure",
         }
     }
 }
