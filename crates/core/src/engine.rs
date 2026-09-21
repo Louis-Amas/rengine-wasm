@@ -50,9 +50,9 @@ use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
-        BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
-        MarketSelectionDb, PositionDb, PublicTradeDb, Record, RelayEventDb, StorageDb,
-        StrategyLogsDb, TopBookDb, TransformerLogsDb,
+        relay_records, BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
+        MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
+        TransformerLogsDb,
     },
     relay::{ChainId, CoverageGap, CoverageScope, GapKind, RelayAction, RelayEvent, VmKind},
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
@@ -2269,15 +2269,16 @@ impl Engine {
                 Action::Relay(action) => {
                     // `RelayState::apply` owns dedup and reconciliation; it
                     // returns exactly the events that changed something. Each
-                    // one becomes an analytic `relay_event` row and a DuckDB
-                    // recovery upsert (via `relay_persist_tx`).
+                    // one becomes an analytic `relay_event` row plus its typed
+                    // `relay_*` row(s) (`relay_records`), and a DuckDB recovery
+                    // upsert (via `relay_persist_tx`).
                     let events = state.relay.apply(action, now.into());
                     records.extend(
                         events
                             .iter()
                             // Raw CDC projections are recovery material, not analytics.
                             .filter(|event| !matches!(event, RelayEvent::Cursor(c) if c.name.starts_with("relay:kafka:row:")))
-                            .map(|event| Record::RelayEvent(RelayEventDb::from_event(event, now))),
+                            .flat_map(|event| relay_records(event, now)),
                     );
                     relay_events.extend(events);
                 }
