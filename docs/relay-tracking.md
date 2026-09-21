@@ -1,5 +1,7 @@
 # Relay tracking
 
+> Local read-only production trial: [observer setup and coverage](relay-observer.md).
+
 > Current source contract: [startup metadata and selectable Kafka/PostgreSQL orders](relay-kafka.md).
 
 rengine can track a Relay solver deployment across EVM chains and Solana:
@@ -48,7 +50,7 @@ A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-trac
   is not a claim that the chain has finalized that checkpoint.
 * A reconciliation is re-emitted (and persisted) only when its outcome
   changed; repeats of a known gap and unrelated executions cost no row. A
-  *new* gap key recomputes every holding once.
+  *new* gap key recomputes holdings within its scope.
 * Orders come from either the two existing Kafka topics or read-only PostgreSQL
   polling. Metadata loads from PostgreSQL once at startup. Both transports share
   order mapping, chain evidence and DuckDB recovery. See [source configuration

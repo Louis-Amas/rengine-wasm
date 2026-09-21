@@ -988,8 +988,13 @@ pub struct FleetEngine {
 
 fn reader_config(chain: &Chain) -> EvmReaderConfig {
     EvmReaderConfig {
-        ws_url: chain.ws.clone(),
+        ws_url: if env::var("RELAY_FLEET_HTTP_BLOCKS").is_ok_and(|v| v == "1") {
+            String::new()
+        } else {
+            chain.ws.clone()
+        },
         http_url: chain.http.clone(),
+        block_poll_interval: std::time::Duration::from_secs(1),
         idle_timeout: Duration::from_secs(60),
         multicall_address: chain.multicall,
         chain_id: chain.chain_id,
@@ -1007,6 +1012,7 @@ fn reader_config(chain: &Chain) -> EvmReaderConfig {
 
 fn chain_config(chain: &Chain, trace: TraceMode) -> RelayChainConfig {
     RelayChainConfig {
+        rpc_balance_poll: env::var("RELAY_FLEET_DIRECT_BALANCES").is_ok_and(|v| v == "1"),
         chain_id: chain.chain_id,
         vm: VmKind::Evm,
         rpc_url: None,

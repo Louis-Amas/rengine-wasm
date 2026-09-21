@@ -44,6 +44,10 @@ tokio = { workspace = true, features = ["fs", "process"] }
 tokio-postgres.workspace = true
 postgres-native-tls.workspace = true
 native-tls.workspace = true
+tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-native-certs.workspace = true
 rdkafka.workspace = true
 base64 = "0.22"
 tracing.workspace = true

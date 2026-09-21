@@ -137,6 +137,9 @@ fn default_kafka_timeout() -> Duration {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RelayChainConfig {
+    /// EVM chains without Multicall3 can read balances directly at a pinned block.
+    #[serde(default)]
+    pub rpc_balance_poll: bool,
     /// Relay chain id (`currencies.chain_id`). Solana is `792703809`.
     pub chain_id: u64,
     pub vm: VmKind,

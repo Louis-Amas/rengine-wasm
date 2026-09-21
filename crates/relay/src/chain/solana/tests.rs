@@ -73,6 +73,7 @@ fn now() -> Timestamp {
 
 fn chain(scan_token_accounts: bool) -> ResolvedChain {
     ResolvedChain {
+        rpc_balance_poll: false,
         venue: "solana".to_string(),
         chain_id: SOLANA_CHAIN_ID,
         vm: VmKind::Svm,

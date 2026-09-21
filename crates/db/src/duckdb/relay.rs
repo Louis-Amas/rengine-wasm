@@ -18,7 +18,7 @@
 //! `payload_json` keeps the exact value.
 //!
 //! Upsert semantics: one transaction per batch, `INSERT … ON CONFLICT DO
-//! UPDATE` per row, keyed as documented on each payload type. A batch that
+//! UPDATE` per table using vectorized staging, keyed as documented on each payload type. A batch that
 //! carries the same key twice (an execution re-emitted after an order linked
 //! it, a coverage gap bumped twice in one crank) collapses to its last
 //! occurrence before writing, so replaying a batch is a plain no-op and
@@ -323,9 +323,13 @@ pub(super) fn upsert(conn: &mut Connection, events: Vec<RelayEvent>) -> Result<(
             params![serde_json::to_string(event)?],
         )?;
     }
+    let mut bulk = BulkUpserts::new(&tx);
     for event in &events {
-        upsert_one(&tx, event).with_context(|| format!("relay upsert `{}`", row_key(event)))?;
+        upsert_one(&tx, &mut bulk, event)
+            .with_context(|| format!("relay upsert `{}`", row_key(event)))?;
     }
+    bulk.flush()?;
+    drop(bulk);
     tx.commit().context("commit relay upsert")
 }
 
@@ -443,7 +447,63 @@ fn timestamp_text(at: Timestamp) -> String {
     DateTime::<Utc>::from(at).to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
-fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
+// Append normal projections in vectors. Flush before any invalidation so
+// archive/delete/replacement order remains exactly the event order, in the
+// same transaction as the source acknowledgement. SQL comes only from the
+// static UPSERT_* statements below, never from a payload.
+struct BulkUpserts<'a> {
+    conn: &'a Connection,
+    pending: HashMap<&'static str, duckdb::Appender<'a>>,
+}
+impl<'a> BulkUpserts<'a> {
+    fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            pending: HashMap::new(),
+        }
+    }
+    fn append(&mut self, sql: &'static str, params: impl duckdb::AppenderParams) -> Result<()> {
+        if !self.pending.contains_key(sql) {
+            let table = sql
+                .split_whitespace()
+                .nth(2)
+                .expect("static INSERT INTO table");
+            let stage = format!("{table}_staging");
+            self.conn.execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS {stage} AS SELECT * FROM {table} WHERE FALSE; DELETE FROM {stage};"))?;
+            self.pending.insert(sql, self.conn.appender(&stage)?);
+        }
+        self.pending
+            .get_mut(sql)
+            .expect("created")
+            .append_row(params)?;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        for (sql, mut appender) in self.pending.drain() {
+            appender.flush()?;
+            drop(appender);
+            let table = sql
+                .split_whitespace()
+                .nth(2)
+                .expect("static INSERT INTO table");
+            let conflict = sql.split_once("ON CONFLICT").expect("static upsert").1;
+            self.conn.execute_batch(&format!("INSERT INTO {table} SELECT * FROM {table}_staging ON CONFLICT{conflict} DELETE FROM {table}_staging;"))?;
+        }
+        Ok(())
+    }
+}
+
+fn upsert_one(conn: &Connection, bulk: &mut BulkUpserts<'_>, event: &RelayEvent) -> Result<()> {
+    if matches!(
+        event,
+        RelayEvent::Liquidity(_)
+            | RelayEvent::LiquidityTargets(_)
+            | RelayEvent::MovementsInvalidated(_)
+            | RelayEvent::CheckpointsInvalidated { .. }
+            | RelayEvent::CoverageResolved(_)
+    ) {
+        bulk.flush()?;
+    }
     let payload = serde_json::to_string(event).context("serialize relay event")?;
     match event {
         RelayEvent::Liquidity(record) => {
@@ -496,7 +556,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Asset(meta) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_ASSET,
                 params![
                     meta.id.to_string(),
@@ -508,7 +568,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Wallet(wallet) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_WALLET,
                 params![
                     wallet.chain_id,
@@ -519,7 +579,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Checkpoint(checkpoint) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_CHECKPOINT,
                 params![
                     checkpoint.key.chain_id(),
@@ -544,7 +604,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
                 ),
                 None => (None, None, None),
             };
-            conn.execute(
+            bulk.append(
                 UPSERT_EXECUTION,
                 params![
                     execution.id.chain_id,
@@ -560,7 +620,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Movement(movement) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_MOVEMENT,
                 params![
                     movement.id.execution.chain_id,
@@ -577,7 +637,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Order(order) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_ORDER,
                 params![
                     order.request_id.as_str(),
@@ -588,7 +648,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::InternalEvent(internal) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_INTERNAL_EVENT,
                 params![
                     internal.id,
@@ -604,7 +664,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::InternalBaseline(baseline) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_INTERNAL_BASELINE,
                 params![
                     baseline.key.chain_id(),
@@ -617,7 +677,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Claim(claim) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_CLAIM,
                 params![
                     claim.claim_id.as_str(),
@@ -633,7 +693,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Coverage(gap) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_COVERAGE,
                 params![
                     gap.key(),
@@ -644,7 +704,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Reconciliation(reconciliation) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_RECONCILIATION,
                 params![
                     reconciliation.key.chain_id(),
@@ -659,7 +719,7 @@ fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
             )?;
         }
         RelayEvent::Cursor(cursor) => {
-            conn.execute(
+            bulk.append(
                 UPSERT_CURSOR,
                 params![
                     cursor.name.as_str(),
@@ -689,6 +749,38 @@ mod tests {
         SOLANA_CHAIN_ID,
     };
     use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn large_registry_bulk_upsert_preserves_replay_and_last_value() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let mut events: Vec<_> = (1..=20_000)
+            .map(|chain_id| {
+                RelayEvent::Asset(AssetMetaAction {
+                    id: AssetId::native(chain_id),
+                    decimals: 18,
+                    symbol: "ETH".into(),
+                    name: "Ether".into(),
+                })
+            })
+            .collect();
+        let replacement = RelayEvent::Asset(AssetMetaAction {
+            id: AssetId::native(1),
+            decimals: 6,
+            symbol: "UPDATED".into(),
+            name: "Updated".into(),
+        });
+        events.push(replacement.clone());
+        events.push(RelayEvent::Cursor(Cursor {
+            name: "registry-durable".into(),
+            value: "yes".into(),
+            updated_at: Timestamp::now(),
+        }));
+        db.upsert_relay_events(events.clone()).await.unwrap();
+        db.upsert_relay_events(events).await.unwrap();
+        let restored = db.load_relay_events().await.unwrap();
+        assert_eq!(restored.len(), 20_001);
+        assert!(restored.contains(&replacement));
+    }
 
     #[tokio::test]
     async fn liquidity_journal_and_targets_survive_replay_with_atomic_offsets() {

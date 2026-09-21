@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct ResolvedChain {
+    pub rpc_balance_poll: bool,
     /// rengine venue name (`[evm_readers.<venue>]` for EVM).
     pub venue: String,
     pub chain_id: ChainId,
@@ -103,7 +104,7 @@ impl ResolvedRelayConfig {
             bail!("[relay.chains] must configure at least one required chain");
         }
         for chain in chains.values().filter(|chain| chain.vm == VmKind::Svm) {
-            if config.balance_poll_interval.max(Duration::from_secs(1)) >= chain.block_time * 3 {
+            if config.balance_poll_interval.max(Duration::from_millis(50)) >= chain.block_time * 3 {
                 bail!("Solana balance poll interval must be shorter than three block times");
             }
         }
@@ -167,6 +168,7 @@ fn resolve_chain(venue: &str, chain: &RelayChainConfig) -> Result<ResolvedChain>
         bail!("use the native asset implicitly; do not list the zero address as a token");
     }
     Ok(ResolvedChain {
+        rpc_balance_poll: chain.rpc_balance_poll,
         venue: venue.to_string(),
         chain_id: chain.chain_id,
         vm: chain.vm,

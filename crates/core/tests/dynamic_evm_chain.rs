@@ -19,6 +19,7 @@ fn reader_cfg(http_url: String, ws_url: String, multicall: alloy::primitives::Ad
     EvmReaderConfig {
         ws_url,
         http_url,
+        block_poll_interval: std::time::Duration::from_secs(1),
         idle_timeout: Duration::from_secs(10),
         multicall_address: multicall,
         chain_id: 31337, // anvil default

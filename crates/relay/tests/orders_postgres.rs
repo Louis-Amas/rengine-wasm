@@ -140,6 +140,37 @@ async fn polling_recovers_late_commits_entries_and_persisted_window() -> Result<
         .database_url
         .replace("/postgres?", "/different?");
     assert!(PostgresSource::connect(&config, &cursors).await.is_err());
+    // The SQL projection must preserve the Kafka decoder's exact result,
+    // including malformed refs, while omitting large unused transaction data.
+    for text in [
+        include_str!("fixtures/fill_data_success.json"),
+        include_str!("fixtures/fill_data_failure_refund.json"),
+        include_str!("fixtures/fill_data_edge_cases.json"),
+    ] {
+        let mut fill: serde_json::Value = serde_json::from_str(text)?;
+        if let Some(encoded) = fill.as_str() {
+            fill = serde_json::from_str(encoded)?;
+        }
+        client
+            .execute(
+                "UPDATE order_rows SET fill_data=$1 WHERE request_id='b'",
+                &[&fill],
+            )
+            .await?;
+        let raw: serde_json::Value = client
+            .query_one(
+                "SELECT row_to_json(r)::jsonb FROM order_rows r WHERE request_id='b'",
+                &[],
+            )
+            .await?
+            .get(0);
+        let relay::kafka::decode::Row::Order(expected) =
+            relay::kafka::decode::decode("processed_requests", &raw)?
+        else {
+            panic!("order")
+        };
+        assert_eq!(source.snapshot().await?["b"].order, expected);
+    }
     driver.abort();
     Ok(())
 }

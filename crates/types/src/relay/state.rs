@@ -1273,9 +1273,35 @@ impl RelayState {
                 // A repeat of a known gap only bumps `occurrences`; the
                 // caveats it contributes are already on every reconciliation.
                 let is_new = !self.coverage.contains_key(&gap.key());
+                let affected: Vec<_> = if is_new {
+                    self.latest
+                        .keys()
+                        .filter(|key| match &gap.scope {
+                            CoverageScope::Holding(h) => h == *key,
+                            CoverageScope::Wallet(w) => {
+                                w.chain_id == key.chain_id() && w.wallet == key.wallet
+                            }
+                            CoverageScope::Asset(a) => a == &key.asset,
+                            CoverageScope::Execution(id) => id.chain_id == key.chain_id(),
+                            CoverageScope::Order(id) => self.orders.get(id).is_none_or(|order| {
+                                order
+                                    .legs
+                                    .iter()
+                                    .any(|leg| leg.execution_id().chain_id == key.chain_id())
+                            }),
+                            CoverageScope::Source(source) => source
+                                .strip_prefix("chain:")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .is_none_or(|chain| chain == key.chain_id()),
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut events: Vec<_> = self.record_gap(gap).into_iter().collect();
-                if is_new {
-                    events.extend(self.reconcile_all(now));
+                for key in affected {
+                    events.extend(self.reconcile(&key, now));
                 }
                 events
             }
@@ -1419,7 +1445,8 @@ impl RelayState {
         self.movements
             .values()
             .filter(|m| {
-                &m.holding() == key
+                m.wallet == key.wallet
+                    && m.asset == key.asset
                     && !m.pre_baseline
                     && m.block > from
                     && m.block <= to
@@ -2399,6 +2426,61 @@ mod tests {
             tx: TxId::evm(tx).unwrap(),
             block: None,
             status: ExecutionStatus::Success,
+        }
+    }
+
+    #[test]
+    fn scoped_gap_updates_match_full_reconciliation() {
+        let mut base = RelayState::default();
+        for chain_id in [1, 8453] {
+            for owner in [wallet(), Address::evm(OTHER).unwrap()] {
+                let key = HoldingKey {
+                    wallet: owner,
+                    asset: AssetId::native(chain_id),
+                };
+                for block in [100, 105] {
+                    base.apply(
+                        RelayAction::BalanceObserved(BalanceCheckpoint {
+                            key: key.clone(),
+                            ..checkpoint(block, "100")
+                        }),
+                        now(),
+                    );
+                }
+            }
+        }
+        base.apply(
+            RelayAction::OrderUpserted(order(
+                "known",
+                "pending",
+                vec![leg(TX_A, LegRole::Deposit)],
+            )),
+            now(),
+        );
+        for scope in [
+            CoverageScope::Holding(HoldingKey {
+                wallet: wallet(),
+                asset: eth(),
+            }),
+            CoverageScope::Wallet(WalletKey {
+                chain_id: 1,
+                wallet: wallet(),
+            }),
+            CoverageScope::Asset(eth()),
+            CoverageScope::Execution(exec_id(TX_A)),
+            CoverageScope::Order("known".into()),
+            CoverageScope::Order("unknown".into()),
+            CoverageScope::Source("chain:1".into()),
+            CoverageScope::Source("global".into()),
+        ] {
+            let gap = CoverageGap::new(scope, GapKind::TraceUnavailable, "test", now());
+            let mut scoped = base.clone();
+            scoped.apply(RelayAction::CoverageGap(gap.clone()), now());
+            let mut full = base.clone();
+            full.record_gap(gap);
+            full.reconcile_all(now());
+            assert_eq!(scoped.reconciliations, full.reconciliations);
+            assert_eq!(scoped.coverage, full.coverage);
         }
     }
 

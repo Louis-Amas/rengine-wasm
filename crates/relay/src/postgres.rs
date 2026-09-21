@@ -137,14 +137,37 @@ impl PostgresSource {
             let page = tx.query(r#"
                 SELECT row_to_json(r)::jsonb AS data, r.created_at, r.request_id FROM (
                     SELECT request_id, status, origin_chain_id, destination_chain_id,
-                           request_data, fill_data, created_at, updated_at
+                           jsonb_build_object('data', jsonb_build_object(
+                               'user', request_data->'data'->'user',
+                               'recipient', request_data->'data'->'recipient'),
+                               'sponsor', request_data->'sponsor') AS request_data,
+                           jsonb_build_object('inTxs', CASE WHEN jsonb_typeof(fill_data->'inTxs') = 'array' THEN (
+                                   SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(item) = 'object'
+                                       THEN jsonb_build_object('chainId', item->'chainId', 'hash', item->'hash',
+                                           'status', item->'status', 'fee', item->'fee',
+                                           'metadata', jsonb_build_object('refundLeg', item->'metadata'->'refundLeg'))
+                                       ELSE item END ORDER BY ord), '[]'::jsonb)
+                                   FROM jsonb_array_elements(fill_data->'inTxs') WITH ORDINALITY refs(item, ord)
+                               ) ELSE fill_data->'inTxs' END, 'outTxs', CASE WHEN jsonb_typeof(fill_data->'outTxs') = 'array' THEN (
+                                   SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(item) = 'object'
+                                       THEN jsonb_build_object('chainId', item->'chainId', 'hash', item->'hash',
+                                           'status', item->'status', 'fee', item->'fee',
+                                           'metadata', jsonb_build_object('refundLeg', item->'metadata'->'refundLeg'))
+                                       ELSE item END ORDER BY ord), '[]'::jsonb)
+                                   FROM jsonb_array_elements(fill_data->'outTxs') WITH ORDINALITY refs(item, ord)
+                               ) ELSE fill_data->'outTxs' END,
+                               'failReason', fill_data->'failReason', 'failedTxHash', fill_data->'failedTxHash',
+                               'failedTxBlockNumber', fill_data->'failedTxBlockNumber',
+                               'refundChainId', fill_data->'refundChainId',
+                               'manualRefundReview', fill_data->'manualRefundReview') AS fill_data,
+                           created_at, updated_at
                     FROM public.processed_requests
                     WHERE created_at >= $1
                       AND (origin_chain_id = ANY($2::bigint[]) OR destination_chain_id = ANY($2::bigint[]))
                       AND ($3::timestamptz IS NULL OR (created_at, request_id) > ($3, $4::text))
                     ORDER BY created_at, request_id LIMIT $5
                 ) r ORDER BY r.created_at, r.request_id
-            "#, &[&self.window.since, &self.window.chains, &after_time, &after_id, &limit]).await?;
+            "#, &[&self.window.since, &self.window.chains, &after_time, &after_id, &limit]).await.context("reading processed_requests page")?;
             if page.is_empty() {
                 break;
             }
@@ -166,7 +189,8 @@ impl PostgresSource {
             "#,
                     &[&ids],
                 )
-                .await?
+                .await
+                .context("reading processed_request_entries page")?
             {
                 if let Row::Entry(entry) =
                     decode("processed_request_entries", &row.try_get("data")?)?

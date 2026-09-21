@@ -206,6 +206,7 @@ fn padded(address: &str) -> String {
 
 fn resolved_chain(trace_mode: TraceMode) -> ResolvedChain {
     ResolvedChain {
+        rpc_balance_poll: false,
         venue: "base".into(),
         chain_id: CHAIN,
         vm: VmKind::Evm,

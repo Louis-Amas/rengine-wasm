@@ -1695,7 +1695,7 @@ impl Engine {
                         "Relay chain {chain_id} disagrees with EVM reader {venue} chain {}",
                         handler.reader.chain_id
                     );
-                    if !handler.reader.pin_multicall_to_trigger_block {
+                    if !chain.rpc_balance_poll && !handler.reader.pin_multicall_to_trigger_block {
                         warn!(%venue, "pin_multicall_to_trigger_block = false: relay balance checkpoints will be unpinned");
                         self.relay_gap(
                             scope,
@@ -1710,16 +1710,18 @@ impl Engine {
                         assets: chain.checkpoint_assets(),
                         registry: registry.clone(),
                     };
-                    handler
-                        .add_native_multicall_reader(
-                            "relay_balance",
-                            Box::new(RelayBalanceMulticall::new(
-                                handler.reader.multicall_address,
-                                tracked,
-                                chain.every_x_block,
-                            )),
-                        )
-                        .await;
+                    if !chain.rpc_balance_poll {
+                        handler
+                            .add_native_multicall_reader(
+                                "relay_balance",
+                                Box::new(RelayBalanceMulticall::new(
+                                    handler.reader.multicall_address,
+                                    tracked,
+                                    chain.every_x_block,
+                                )),
+                            )
+                            .await;
+                    }
                     chains.insert(
                         chain_id,
                         Arc::new(EvmRelayReader::new(

@@ -17,7 +17,20 @@ pub async fn persist_batches(
     receipts: Option<tokio::sync::watch::Sender<u64>>,
 ) {
     let mut reported_healthy = false;
-    while let Some(batch) = batches.recv().await {
+    while let Some(mut batch) = batches.recv().await {
+        // At production block rates hundreds of tiny crank batches can arrive
+        // during one commit. Amortize transaction/staging overhead without
+        // waiting for more work or changing event order. The repository keeps
+        // invalidation barriers; receipts still follow the entire commit.
+        for _ in 0..63 {
+            if batch.len() >= 20_000 {
+                break;
+            }
+            match batches.try_recv() {
+                Ok(next) => batch.extend(next),
+                Err(_) => break,
+            }
+        }
         let mut delay = Duration::from_secs(1);
         let mut failed = false;
         loop {
@@ -79,16 +92,14 @@ mod tests {
         let count = calls.clone();
         let mut repo = MockRelayRepository::new();
         repo.expect_upsert_relay_events()
-            .times(3)
+            .times(2)
             .returning(move |events| {
                 let call = count.fetch_add(1, Ordering::SeqCst);
                 let RelayEvent::Cursor(cursor) = &events[0] else {
                     panic!("expected cursor")
                 };
-                assert_eq!(
-                    cursor.value.as_str(),
-                    if call < 2 { "first" } else { "second" }
-                );
+                assert_eq!(cursor.value.as_str(), "first");
+                assert!(matches!(&events[1], RelayEvent::Cursor(c) if c.value == "second"));
                 Box::pin(async move {
                     if call == 0 {
                         anyhow::bail!("injected write failure");
@@ -113,7 +124,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         for expected in ["failed", "healthy"] {
             let batch = health.recv().await.unwrap();
             assert!(

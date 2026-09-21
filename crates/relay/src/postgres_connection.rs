@@ -17,6 +17,7 @@ pub(crate) async fn connect(
     let mut pg =
         Config::from_str(&config.database_url).context("invalid solver database configuration")?;
     pg.connect_timeout(Duration::from_secs(10));
+    pg.application_name("rengine-relay-readonly");
     pg.options("-c default_transaction_read_only=on -c statement_timeout=10000");
     if let Some(profile) = &config.aws_profile {
         let host = match pg.get_hosts() {
@@ -57,14 +58,35 @@ pub(crate) async fn connect(
         );
         pg.password(String::from_utf8(output.stdout)?.trim());
     }
-    let mut tls = native_tls::TlsConnector::builder();
+    let mut roots = rustls::RootCertStore::empty();
     if let Some(path) = &config.root_certificate {
-        tls.add_root_certificate(native_tls::Certificate::from_pem(
-            &tokio::fs::read(path).await?,
-        )?);
+        let pem = tokio::fs::read(path)
+            .await
+            .context("reading PostgreSQL CA bundle")?;
+        let mut input = std::io::Cursor::new(pem);
+        for cert in rustls_pemfile::certs(&mut input) {
+            roots.add(cert.context("parsing PostgreSQL CA bundle")?)?;
+        }
+        ensure!(
+            !roots.is_empty(),
+            "PostgreSQL CA bundle contains no certificates"
+        );
+    } else {
+        for cert in rustls_native_certs::load_native_certs().certs {
+            roots.add(cert)?;
+        }
     }
+    // Explicit trust roots, certificate/hostname verification and TLS 1.2+.
+    // macOS Secure Transport rejects the RDS certificate's EKU; rustls verifies
+    // the same RDS chain without relying on platform-specific trust policies.
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let (client, connection) = pg
-        .connect(postgres_native_tls::MakeTlsConnector::new(tls.build()?))
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
         .await
         .context("solver database connection failed")?;
     let driver = Driver(tokio::spawn(async move {

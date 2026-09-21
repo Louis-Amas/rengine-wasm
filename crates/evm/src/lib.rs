@@ -34,6 +34,7 @@ use safe_executor::SafeExecutor;
 use serde_json::json;
 use std::{
     collections::HashMap,
+    future::IntoFuture,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -206,21 +207,87 @@ impl EvmReaderHandler {
         let (reconnect_tx, reconnect_rx) = broadcast::channel(MAX_CAPACITY_BROADCAST);
 
         let http_url = config.http_url.clone();
-        let provider = RootProvider::new_http(http_url.parse()?);
+        let provider: RootProvider = RootProvider::new_http(http_url.parse()?);
 
-        let latest_block: alloy::rpc::types::Block =
-            provider
-                .get_block(BlockId::latest())
-                .await?
-                .with_context(|| anyhow!("missing latest block {config:?}"))?;
+        // Public providers can briefly advertise a head their backend has not
+        // indexed yet. Retry startup reads, retaining a bounded failure path.
+        let mut latest_block = None;
+        for attempt in 0..3 {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                provider.get_block(BlockId::latest()).into_future(),
+            )
+            .await
+            {
+                Ok(Ok(Some(block))) => {
+                    latest_block = Some(block);
+                    break;
+                }
+                _ if attempt < 2 => tokio::time::sleep(Duration::from_secs(1)).await,
+                _ => {}
+            }
+        }
+        let latest_block = latest_block.with_context(|| {
+            format!(
+                "could not read initial head for chain {} after three attempts",
+                config.chain_id
+            )
+        })?;
 
-        let (latest_block_tx, latest_block_rx) = watch::channel(latest_block.header.into());
+        let (latest_block_tx, latest_block_rx) =
+            watch::channel::<NewHead>(latest_block.header.into());
 
-        let ws_client = EvmWebsocketClient::new(reconnect_tx, latest_block_tx, config.idle_timeout);
-        let ws_url = config.ws_url.clone();
-        let ws_handle = tokio::spawn(async move {
-            ws_client.run(ws_url).await;
-        });
+        let ws_handle = if config.ws_url.is_empty() {
+            anyhow::ensure!(
+                !config.block_poll_interval.is_zero(),
+                "block_poll_interval must be positive"
+            );
+            let poll_provider = provider.clone();
+            let cadence = config.block_poll_interval;
+            tokio::spawn(async move {
+                // Keep the broadcast sender alive: closing it stops the reader.
+                let _reconnect_tx = reconnect_tx;
+                let mut ticks = interval(cadence);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        poll_provider.get_block(BlockId::latest()).into_future(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(block))) => {
+                            let head: NewHead = block.header.into();
+                            latest_block_tx.send_if_modified(|previous| {
+                                if previous.hash == head.hash {
+                                    false
+                                } else {
+                                    *previous = head;
+                                    true
+                                }
+                            });
+                        }
+                        // Do not advance checkpoints on failure. Their freshness
+                        // expires naturally until a real new head arrives.
+                        _ => tracing::warn!(
+                            chain_id = config.chain_id,
+                            "HTTP block poll failed; retrying"
+                        ),
+                    }
+                    if latest_block_tx.is_closed() {
+                        break;
+                    }
+                }
+            })
+        } else {
+            let ws_client =
+                EvmWebsocketClient::new(reconnect_tx, latest_block_tx, config.idle_timeout);
+            let ws_url = config.ws_url.clone();
+            tokio::spawn(async move {
+                ws_client.run(ws_url).await;
+            })
+        };
 
         let (pending_tx_tx, pending_tx_rx) = channel(100);
 
@@ -1059,6 +1126,7 @@ mod tests {
         let cfg = EvmReaderConfig {
             ws_url,
             http_url,
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address,
             chain_id: 31337,

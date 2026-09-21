@@ -42,6 +42,7 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
     let cfg = EvmReaderConfig {
         ws_url: anvil.ws_endpoint(),
         http_url: anvil.endpoint(),
+        block_poll_interval: std::time::Duration::from_secs(1),
         idle_timeout: Duration::from_secs(10),
         multicall_address,
         chain_id: 31337,

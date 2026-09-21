@@ -401,6 +401,7 @@ mod tests {
         let cfg = EvmReaderConfig {
             ws_url: anvil.ws_endpoint(),
             http_url: anvil.endpoint(),
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address,
             chain_id: 31337,
@@ -501,6 +502,7 @@ mod tests {
         let cfg = EvmReaderConfig {
             ws_url: anvil.ws_endpoint(),
             http_url: anvil.endpoint(),
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address,
             chain_id: 31337,
@@ -609,6 +611,7 @@ mod tests {
         let cfg = EvmReaderConfig {
             ws_url: anvil.ws_endpoint(),
             http_url: anvil.endpoint(),
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address,
             chain_id: 31337,

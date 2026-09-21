@@ -30,7 +30,7 @@ pub(super) async fn run(
 }
 
 async fn ingest(
-    ctx: &TrackerCtx,
+    ctx: &Arc<TrackerCtx>,
     source: &mut PostgresSource,
     receipts: &mut watch::Receiver<u64>,
 ) -> Result<()> {
@@ -45,8 +45,7 @@ async fn ingest(
     let mut pending = Some(std::mem::take(&mut source.initial));
     let mut polls = interval(source.config.poll_interval);
     polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut retries = interval(Duration::from_secs(1));
-    retries.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let worker = FetchWorker::start(ctx.clone());
     loop {
         tokio::select! {
             _ = polls.tick() => {
@@ -73,12 +72,52 @@ async fn ingest(
                 // Snapshot and recovery boundary become durable before we mark
                 // this poll healthy or accept the snapshot as our diff baseline.
                 durable_emit(ctx, actions, &mut ticket, receipts).await?;
+                worker.enqueue(std::mem::take(&mut queue));
                 seen = snapshot;
                 ctx.emit(vec![RelayAction::SetCursor(Cursor {
                     name: HEALTH.into(), value: "healthy".into(), updated_at: observed_at,
                 })]);
             }
-            _ = retries.tick() => run_fetch_queue(ctx, &mut queue).await,
+
         }
+    }
+}
+
+// Chain RPC latency must not block PostgreSQL polls or source-health updates.
+// The inbox deduplicates requests and is locked only while moving entries;
+// the worker owns its queue across RPC awaits. Dropping ingestion aborts it.
+struct FetchWorker {
+    inbox: Arc<parking_lot::Mutex<FetchQueue>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+impl FetchWorker {
+    fn start(ctx: Arc<TrackerCtx>) -> Self {
+        let inbox = Arc::new(parking_lot::Mutex::new(FetchQueue::default()));
+        let pending = inbox.clone();
+        let handle = tokio::spawn(async move {
+            let mut queue = FetchQueue::default();
+            let mut ticks = interval(Duration::from_secs(1));
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let incoming = std::mem::take(&mut *pending.lock());
+                for request in incoming.items.into_values() {
+                    queue.requeue(request);
+                }
+                run_fetch_queue(&ctx, &mut queue).await;
+            }
+        });
+        Self { inbox, handle }
+    }
+    fn enqueue(&self, queue: FetchQueue) {
+        let mut pending = self.inbox.lock();
+        for request in queue.items.into_values() {
+            pending.requeue(request);
+        }
+    }
+}
+impl Drop for FetchWorker {
+    fn drop(&mut self) {
+        self.handle.abort();
     }
 }

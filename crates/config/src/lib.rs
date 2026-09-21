@@ -242,10 +242,14 @@ impl DefaultTokens {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvmReaderConfig {
-    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    /// Empty selects HTTP block polling instead of a WebSocket subscription.
+    #[serde(default, deserialize_with = "rengine_utils::env_string::deserialize")]
     pub ws_url: String,
     #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub http_url: String,
+    /// New-head polling cadence when ws_url is empty.
+    #[serde(default = "default_block_poll_interval", with = "duration_serde")]
+    pub block_poll_interval: Duration,
     #[serde(default = "default_idle_timeout", with = "duration_serde")]
     pub idle_timeout: Duration,
     #[serde(default = "default_multicall_address")]
@@ -295,6 +299,10 @@ pub struct EvmReaderConfig {
 
 const fn default_every_x_block() -> u64 {
     1
+}
+
+const fn default_block_poll_interval() -> Duration {
+    Duration::from_secs(1)
 }
 
 const fn default_true() -> bool {
@@ -1078,6 +1086,7 @@ marketType = "perp"
         EvmReaderConfig {
             ws_url: "ws://dummy".into(),
             http_url: "http://dummy".into(),
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address: address!("cA11bde05977b3631167028862bE2a173976CA11"),
             chain_id,

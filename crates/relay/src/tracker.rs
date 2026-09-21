@@ -90,7 +90,7 @@ impl RelayTracker {
             }
         });
         for (chain_id, reader) in &ctx.chains {
-            if reader.vm() == VmKind::Svm {
+            if reader.vm() == VmKind::Svm || ctx.config.chains[chain_id].rpc_balance_poll {
                 handles.push(tokio::spawn(run_solana_balances(ctx.clone(), *chain_id)));
             }
             handles.push(tokio::spawn(run_activity(ctx.clone(), *chain_id)));
@@ -534,19 +534,30 @@ pub(crate) async fn run_fetch_queue(ctx: &TrackerCtx, queue: &mut FetchQueue) {
         if batch.is_empty() {
             break;
         }
-        for mut request in batch {
-            if ctx.is_final(&request.id) {
-                continue;
-            }
-            let (Some(reader), Some(tracked)) = (
-                ctx.chains.get(&request.id.chain_id),
-                ctx.tracked.get(&request.id.chain_id),
-            ) else {
-                // Reported once at bootstrap; nothing to retry against.
-                continue;
-            };
-            fetches += 1;
-            match reader.fetch_execution(&request.id.tx, tracked).await {
+        use futures::{stream, StreamExt};
+        let pending: Vec<_> = batch
+            .into_iter()
+            .filter(|request| {
+                !ctx.is_final(&request.id)
+                    && ctx.chains.contains_key(&request.id.chain_id)
+                    && ctx.tracked.contains_key(&request.id.chain_id)
+            })
+            .collect();
+        fetches += pending.len();
+        let mut results = stream::iter(pending.into_iter().map(|request| async move {
+            let reader = &ctx.chains[&request.id.chain_id];
+            let tracked = &ctx.tracked[&request.id.chain_id];
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                reader.fetch_execution(&request.id.tx, tracked),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("execution RPC timed out")));
+            (request, result)
+        }))
+        .buffer_unordered(16);
+        while let Some((mut request, result)) = results.next().await {
+            match result {
                 Ok(Some(evidence)) => ctx.emit(evidence_actions(
                     evidence,
                     Some(request.discovery),
@@ -604,7 +615,20 @@ fn retry_or_drop(
 // ---------------------------------------------------------------------------
 
 async fn run_solana_balances(ctx: Arc<TrackerCtx>, chain_id: ChainId) {
-    let mut ticker = poll_interval(ctx.config.balance_poll_interval);
+    let chain = &ctx.config.chains[&chain_id];
+    let mut ticker = if chain.vm == VmKind::Evm {
+        let mut ticks = interval(chain.block_time.max(Duration::from_millis(50)));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticks
+    } else {
+        let mut ticks = interval(
+            ctx.config
+                .balance_poll_interval
+                .max(Duration::from_millis(50)),
+        );
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticks
+    };
     loop {
         ticker.tick().await;
         solana_balance_tick(&ctx, chain_id).await;
@@ -629,7 +653,7 @@ async fn run_finality(ctx: Arc<TrackerCtx>) {
     }
 }
 
-/// One `observe_balances` round on a Solana chain: every checkpoint the
+/// One direct RPC `observe_balances` round: every checkpoint the
 /// reader returns is emitted as-is (the reader owns the pinning semantics).
 pub(crate) async fn solana_balance_tick(ctx: &TrackerCtx, chain_id: ChainId) {
     let (Some(reader), Some(tracked)) = (ctx.chains.get(&chain_id), ctx.tracked.get(&chain_id))
@@ -641,7 +665,7 @@ pub(crate) async fn solana_balance_tick(ctx: &TrackerCtx, chain_id: ChainId) {
             debug!(
                 chain_id,
                 count = checkpoints.len(),
-                "solana balance checkpoints"
+                "direct RPC balance checkpoints"
             );
             ctx.emit(
                 checkpoints
