@@ -38,7 +38,8 @@ impl ResolvedChain {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRelayConfig {
-    pub kafka: rengine_config::RelayKafkaConfig,
+    pub kafka: Option<rengine_config::RelayKafkaConfig>,
+    pub postgres: Option<rengine_config::RelayPostgresConfig>,
     pub metadata: rengine_config::RelayMetadataConfig,
     pub load_swap_currencies: bool,
     pub balance_poll_interval: Duration,
@@ -57,14 +58,37 @@ impl ResolvedRelayConfig {
             config.metadata.aws_profile.is_some() == config.metadata.aws_region.is_some(),
             "RDS auth requires both aws_profile and aws_region"
         );
-        if config.kafka.brokers.trim().is_empty()
-            || config.kafka.topic_prefix.trim().is_empty()
-            || config.kafka.group_id.trim().is_empty()
-        {
-            bail!("[relay.kafka] requires brokers, topic_prefix and group_id");
+        anyhow::ensure!(
+            config.kafka.is_some() != config.postgres.is_some(),
+            "configure exactly one of [relay.kafka] or [relay.postgres]"
+        );
+        if let Some(kafka) = &config.kafka {
+            anyhow::ensure!(
+                !kafka.brokers.trim().is_empty()
+                    && !kafka.topic_prefix.trim().is_empty()
+                    && !kafka.group_id.trim().is_empty(),
+                "[relay.kafka] requires brokers, topic_prefix and group_id"
+            );
+            anyhow::ensure!(
+                !kafka.startup_timeout.is_zero(),
+                "Relay startup_timeout must be positive"
+            );
         }
-        if config.kafka.startup_timeout.is_zero() || config.activity_page_size == 0 {
-            bail!("Relay startup_timeout and activity_page_size must be positive");
+        if let Some(pg) = &config.postgres {
+            anyhow::ensure!((Duration::from_secs(1)..=Duration::from_secs(10)).contains(&pg.poll_interval),
+                "PostgreSQL poll_interval must be between 1s and 10s (source health expires after 15s)");
+            anyhow::ensure!(
+                !pg.initial_lookback.is_zero()
+                    && pg.initial_lookback <= Duration::from_secs(86400 * 7),
+                "PostgreSQL initial_lookback must be positive and at most 7 days"
+            );
+            anyhow::ensure!(
+                (1..=5000).contains(&pg.page_size) && (1..=100_000).contains(&pg.max_orders),
+                "PostgreSQL page_size must be 1..5000 and max_orders 1..100000"
+            );
+        }
+        if config.activity_page_size == 0 {
+            bail!("Relay activity_page_size must be positive");
         }
         let mut chains = BTreeMap::new();
         for (venue, chain) in &config.chains {
@@ -85,6 +109,7 @@ impl ResolvedRelayConfig {
         }
         Ok(Self {
             kafka: config.kafka.clone(),
+            postgres: config.postgres.clone(),
             metadata: config.metadata.clone(),
             load_swap_currencies: config.load_swap_currencies,
             balance_poll_interval: config.balance_poll_interval,
@@ -204,6 +229,27 @@ tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
             "792703809:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         );
         assert_eq!(resolved.chain_ids().len(), 2);
+    }
+
+    #[test]
+    fn requires_one_order_source_and_bounds_postgres_work() {
+        let mut cfg = base();
+        let kafka = cfg.kafka.take();
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        cfg.postgres = Some(toml::from_str("").unwrap());
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_ok());
+        cfg.kafka = kafka;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        cfg.kafka = None;
+        let pg = cfg.postgres.as_mut().unwrap();
+        pg.poll_interval = Duration::from_secs(20);
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        cfg.postgres.as_mut().unwrap().poll_interval = Duration::from_secs(5);
+        cfg.postgres.as_mut().unwrap().page_size = 0;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        cfg.postgres.as_mut().unwrap().page_size = 500;
+        cfg.postgres.as_mut().unwrap().max_orders = 0;
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
     }
 
     #[test]

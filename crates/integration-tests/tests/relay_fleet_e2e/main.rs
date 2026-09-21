@@ -46,7 +46,7 @@ use alloy::{
 };
 use anyhow::Result;
 use harness::{
-    receipt_fee, units, Chain, FleetEngine, FleetKafka, OrderSpec, Role, TxRef, CHAIN_A, CHAIN_B,
+    receipt_fee, units, Chain, FleetEngine, FleetSource, OrderSpec, Role, TxRef, CHAIN_A, CHAIN_B,
     VENUE_A, VENUE_B,
 };
 use rengine_config::TraceMode;
@@ -253,7 +253,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     let chain_a = Chain::start(VENUE_A, CHAIN_A).await?;
     let chain_b = Chain::start(VENUE_B, CHAIN_B).await?;
     let chains = [&chain_a, &chain_b];
-    let db = FleetKafka::start().await?;
+    let db = FleetSource::start().await?;
     let tmp = TempDir::new()?;
     let duckdb_path = tmp.path().join("fleet.duckdb");
 
@@ -752,7 +752,7 @@ async fn relay_fleet_replay_real_trades() -> Result<()> {
         owned.push(Chain::start_real(spec).await?);
     }
     let chains: Vec<&Chain> = owned.iter().collect();
-    let db = FleetKafka::start().await?;
+    let db = FleetSource::start().await?;
     db.insert_currencies(&fixture.currency_rows()?).await?;
     let tmp = TempDir::new()?;
     let duckdb_path = tmp.path().join("fleet-replay.duckdb");
@@ -950,7 +950,7 @@ async fn relay_kafka_bootstrap_restart_and_failure_boundaries() -> Result<()> {
     use relay::kafka::{decode::Row, KafkaSource, Projection};
     use rengine_types::relay::RelayAction;
     use serde_json::json;
-    let broker = FleetKafka::start().await?;
+    let broker = FleetSource::start_kafka().await?;
     let config = rengine_config::RelayKafkaConfig {
         brokers: broker.brokers.clone(),
         topic_prefix: "fleet.public".into(),

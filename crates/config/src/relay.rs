@@ -1,4 +1,4 @@
-//! `[relay]` configuration: Kafka CDC access plus the chains, wallets
+//! `[relay]` configuration: Kafka or PostgreSQL orders plus the chains, wallets
 //! and assets to track. Addresses are kept as text here and validated per VM
 //! by the `relay` crate at startup (`relay::config::ResolvedRelayConfig`).
 
@@ -10,7 +10,11 @@ use std::{collections::HashMap, time::Duration};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
-    pub kafka: RelayKafkaConfig,
+    #[serde(default)]
+    pub kafka: Option<RelayKafkaConfig>,
+    /// Alternative order source, using the connection in `[relay.metadata]`.
+    #[serde(default)]
+    pub postgres: Option<RelayPostgresConfig>,
     /// Read token metadata from PostgreSQL once per engine startup.
     pub metadata: RelayMetadataConfig,
     /// Also load `swap_currencies` (in addition to `currencies`) into the
@@ -36,7 +40,8 @@ pub struct RelayConfig {
     pub chains: HashMap<String, RelayChainConfig>,
 }
 
-/// Startup-only, read-only token metadata snapshot. No order or balance polling.
+/// Solver database connection. Metadata is read once; PostgreSQL order mode
+/// also uses this connection configuration for its read-only polls.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayMetadataConfig {
@@ -48,6 +53,32 @@ pub struct RelayMetadataConfig {
     pub aws_region: Option<String>,
     #[serde(default)]
     pub root_certificate: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayPostgresConfig {
+    #[serde(default = "default_order_poll", with = "duration_serde")]
+    pub poll_interval: Duration,
+    /// First startup includes orders created this far back. The lower bound
+    /// is persisted and reused on restart, not advanced after each poll.
+    #[serde(default = "default_order_lookback", with = "duration_serde")]
+    pub initial_lookback: Duration,
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    /// Bound memory and database work for this local observation session.
+    #[serde(default = "default_max_orders")]
+    pub max_orders: usize,
+}
+
+fn default_order_poll() -> Duration {
+    Duration::from_secs(5)
+}
+fn default_order_lookback() -> Duration {
+    Duration::from_secs(600)
+}
+fn default_max_orders() -> usize {
+    10_000
 }
 
 /// Read-only target lookup. This does not read orders or write to production.
@@ -226,7 +257,7 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
 "#;
         let cfg: RelayConfig = toml::from_str(toml_str).unwrap();
         assert!(cfg.load_swap_currencies);
-        assert_eq!(cfg.kafka.topic_prefix, "solver.public");
+        assert_eq!(cfg.kafka.as_ref().unwrap().topic_prefix, "solver.public");
         let arb = &cfg.chains["arbitrum"];
         assert_eq!(arb.vm, VmKind::Evm);
         assert_eq!(arb.every_x_block, 1);

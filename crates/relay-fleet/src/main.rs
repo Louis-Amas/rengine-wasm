@@ -1,5 +1,5 @@
 //! `relay-fleet`: boot one anvil per real chain of the production capture,
-//! the Relay Kafka, and the real engine with `[relay]`; serve the
+//! PostgreSQL and optional Kafka, and the real engine with `[relay]`; serve the
 //! production HTTP API plus `/fleet/*` control routes; perform the captured
 //! trades one at a time on request (see `service.rs`).
 //!
@@ -12,7 +12,7 @@
 //! curl http://127.0.0.1:5184/relay/summary
 //! ```
 //!
-//! Environment: `RELAY_FLEET_CHAINS`, `RELAY_FLEET_TRADE_LIMIT` (as in the
+//! Environment: `RELAY_FLEET_SOURCE=postgres|kafka` (default kafka), `RELAY_FLEET_CHAINS`, `RELAY_FLEET_TRADE_LIMIT` (as in the
 //! e2e test), `RELAY_FLEET_PORT` (default 5184), `RELAY_FLEET_CLICKHOUSE=0`
 //! to skip the `ClickHouse` container, `RUST_LOG`.
 
@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
         fleet.wait_ready().await?;
         let status = fleet.status(0);
         info!(
+            order_source = status.order_source,
             chains = status.chains.len(),
             trades = status.trades,
             solver = %status.solver,

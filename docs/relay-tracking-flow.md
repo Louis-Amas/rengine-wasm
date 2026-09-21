@@ -4,6 +4,7 @@
 flowchart LR
     PG[Solver PostgreSQL: currencies and optional swap_currencies] -->|one read-only snapshot at startup| REG[Immutable asset registry]
     K[Existing Kafka: processed_requests and processed_request_entries] --> ORD[Order links and transaction references]
+    SQL[Alternative: poll the same two PostgreSQL order tables] --> ORD
     REG --> CH[Chain readers]
     ORD --> CH
     RPC[EVM and Solana RPC] --> CH
@@ -12,9 +13,13 @@ flowchart LR
     ST --> API[Observed exposure API and dashboard]
 ```
 
-The metadata connection closes after startup. Restart to pick up changed token
+Select exactly one order source: Kafka or PostgreSQL polling. The metadata
+connection closes after startup. Restart to pick up changed token
 metadata. Kafka does not carry currency, internal balance, balance-event or
 fee-claim data in this observer.
+
+PostgreSQL order mode opens read-only connections on its polling cadence and
+reuses a persisted observation window. See [configuration and local tests](relay-kafka.md).
 
 ```mermaid
 flowchart TD

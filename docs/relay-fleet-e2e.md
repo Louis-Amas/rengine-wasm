@@ -1,6 +1,6 @@
 # Relay fleet end-to-end test — what exactly is tested
 
-> The fleet uses PostgreSQL for startup token metadata and Kafka for the two existing order topics. See [the source contract](relay-kafka.md).
+> The fleet uses PostgreSQL for startup metadata and selectable PostgreSQL order polling or Kafka for the two existing order topics (`RELAY_FLEET_SOURCE=postgres|kafka`). See [the source contract](relay-kafka.md).
 
 Tracing is deliberately disabled. The test asserts exact numeric agreement and an incomplete coverage status; it does not claim all wallet history is covered.
 
@@ -27,13 +27,13 @@ flowchart LR
         U["U = user · account 1<br/>not tracked"]
         R["R = fee recipient · account 3<br/>not tracked"]
     end
-    subgraph PG["PostgreSQL metadata + Redpanda order CDC (testcontainers)"]
+    subgraph PG["PostgreSQL + optional Redpanda order CDC (testcontainers)"]
         SNAP["PostgreSQL:<br/>6 currencies rows<br/>(ETH, RLA, RLB × 2 chains)"]
         ROWS["written by the solver simulator:<br/>processed_requests · processed_request_entries"]
     end
     subgraph E["real engine · [relay]"]
         RD["EvmReader A + B<br/>pinned multicall every block"]
-        TRK["RelayTracker<br/>Kafka events · chain RPC polls"]
+        TRK["RelayTracker<br/>Kafka or SQL orders · chain RPC polls"]
         ST["State.relay"]
         DUCK[(DuckDB temp file)]
     end
@@ -53,7 +53,7 @@ sequenceDiagram
     participant S as S (solver)
     participant S2 as S2 (solver 2)
     participant R as R (recipient)
-    participant DB as Relay Kafka
+    participant DB as Relay order source
 
     Note over S: wait: 12 pinned openings == chain balances, all numeric balances match
     S->>U: A · 100 RLB  (fund user; no order → Unlinked)
@@ -89,7 +89,7 @@ receipt. Exactly these 8 executions exist, no more.
 boots **one anvil per chain in the capture, with the real chain id**, installs
 the solver-side tokens **at their real addresses** (mock ERC-20 code, solver
 balance written to storage before the engine boots), inserts the **real
-`currencies` rows**, and uses a fresh Kafka and engine. Nothing from the
+`currencies` rows**, and uses a fresh order source and engine. Nothing from the
 scripted scenario touches it: every execution, movement, exposure and fee
 figure it reports comes from the replay alone.
 

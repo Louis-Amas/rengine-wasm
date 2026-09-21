@@ -1,6 +1,6 @@
 # Relay tracking
 
-> Current source contract: [startup PostgreSQL metadata and existing order CDC](relay-kafka.md).
+> Current source contract: [startup metadata and selectable Kafka/PostgreSQL orders](relay-kafka.md).
 
 rengine can track a Relay solver deployment across EVM chains and Solana:
 what the tracked wallets hold on chain, which transactions moved those
@@ -49,10 +49,10 @@ A visual walkthrough with flowcharts is in [`relay-tracking-flow.md`](relay-trac
 * A reconciliation is re-emitted (and persisted) only when its outcome
   changed; repeats of a known gap and unrelated executions cost no row. A
   *new* gap key recomputes every holding once.
-* Kafka CDC replaces upstream SQL reads completely. Source rows, next offsets
-  and derived ledger updates are persisted atomically before ingestion continues.
-  See [Kafka configuration and recovery](relay-kafka.md) for the required topics,
-  connector encoding, complete snapshots, retention and failure handling.
+* Orders come from either the two existing Kafka topics or read-only PostgreSQL
+  polling. Metadata loads from PostgreSQL once at startup. Both transports share
+  order mapping, chain evidence and DuckDB recovery. See [source configuration
+  and recovery](relay-kafka.md) for exact coverage limits and local test commands.
 
 The fleet test deliberately disables tracing. It verifies exact numeric
 balance agreement while asserting incomplete coverage, rather than using a
@@ -95,14 +95,16 @@ Source of truth for the code paths named below:
 
 ## 2. Data sources
 
-### 2.1 Relay Kafka CDC
+### 2.1 Relay orders and token metadata
 
 `KafkaSource` consumes only `processed_requests` and
 `processed_request_entries`. `tracker/cdc.rs` maps these into order links and
 queues chain evidence reads. Token metadata comes from one read-only PostgreSQL
-snapshot of `currencies` and optional `swap_currencies` per startup. There is no
-periodic database polling. [relay-kafka.md](relay-kafka.md) defines the current
-wire format, configuration and coverage limits.
+snapshot of `currencies` and optional `swap_currencies` per startup.
+Alternatively, `PostgresSource` polls the two order tables through the same
+read-only database connection settings, without Kafka access. See
+[relay-kafka.md](relay-kafka.md) for configuration, the fixed observation window,
+restart behavior and coverage limits.
 
 ### 2.2 EVM chains
 
@@ -272,8 +274,9 @@ coverage, reconciliations, cursors).
 DuckDB restores the ledger, cached CDC rows and exact next Kafka offset per
 partition. Bootstrap consumes the backlog before building metadata. Runtime
 consumption waits for the local transaction receipt before advancing. Restored
-order legs without final evidence and claims without payout evidence are
-requeued for chain verification. See [relay-kafka.md](relay-kafka.md).
+order legs without final evidence are requeued for chain verification.
+PostgreSQL mode restores its fixed observation window and rereads current rows;
+use a separate DuckDB file for each mode. See [relay-kafka.md](relay-kafka.md).
 
 Chain activity cursors retain their existing overlap: EVM discovery rewinds 256
 blocks; Solana signatures pass through unchanged. Activity pages only advance
@@ -289,7 +292,7 @@ become coverage gaps and are retried on their next interval. Kafka failure
 handling is described in [relay-kafka.md](relay-kafka.md). The state is only read (short `state.read()`, never across an
 `await`); all mutations go through `changes_tx`:
 
-* **Kafka orders**: consume `processed_requests` and independently arriving
+* **Orders (Kafka or PostgreSQL)**: consume `processed_requests` and independently arriving
   `processed_request_entries`, emit `OrderUpserted` with legs on
   tracked chains — `inTxs` ⇒ `Deposit` (or `Execute` when the entry says
   so), `outTxs` ⇒ `Fill` / `Refund` (refund leg metadata, or last out tx of
@@ -353,7 +356,10 @@ resolves `$VAR` values from the environment. Key points:
 
 * `[relay.kafka]`: broker addresses, topic prefix, group ID and optional
   SASL/TLS properties. Only the two existing request topics are subscribed.
-* `[relay.metadata]`: PostgreSQL connection for the startup token metadata snapshot.
+* `[relay.postgres]`: alternative to Kafka, polls existing order tables. Configure
+  exactly one source; defaults to 5-second polls and a 10-minute initial window.
+* `[relay.metadata]`: PostgreSQL connection for startup metadata and, when
+  selected, order polling.
 * `[relay.chains.<venue>]` for EVM must match an `[evm_readers.<venue>]`
   entry; set `pin_multicall_to_trigger_block = true` on that reader or
   every checkpoint is `Unpinned`. `every_x_block` sets the checkpoint
@@ -363,12 +369,12 @@ resolves `$VAR` values from the environment. Key points:
 * Solana chains need `rpc_url` (with `getSignaturesForAddress` history),
   `commitment`, and `native_decimals = 9` unless Relay `currencies` carries
   the native sentinel row (when both exist they must agree).
-* `activity_page_size` and the RPC poll intervals tune chain load. There
-  are no order/fee poll intervals; those updates arrive from Kafka.
+* `activity_page_size` and the RPC poll intervals tune chain load.
+  PostgreSQL `poll_interval`, `page_size` and `max_orders` bound database work.
 
 Relay tracking is optional: without `[relay]` nothing is spawned. When it is
 configured, setup is mandatory. Invalid configuration, a failed recovery load
-(including a corrupt exposure-reset cursor), unreachable Kafka/missing metadata, or
+(including a corrupt exposure-reset cursor), an unreachable order source or missing metadata, or
 missing/mismatched required readers fail engine startup and stop started tasks.
 Recovery errors never silently establish a new opening balance.
 
@@ -466,9 +472,13 @@ Diagrams of exactly what the test covers: [`relay-fleet-e2e.md`](relay-fleet-e2e
 
 ### Live fleet service and UI
 
+Use `RELAY_FLEET_SOURCE=postgres` to run without a Kafka broker; the default is
+`kafka`. Full commands for both modes and the dashboard are in
+[the source guide](relay-kafka.md#local-validation).
+
 `cargo run -p relay-fleet` (`crates/relay-fleet`, the same harness and replay
 the e2e tests use, as a library) boots one anvil per chain of the capture,
-PostgreSQL with the captured `currencies` rows, Kafka with order CDC, and the real engine with
+PostgreSQL with captured currencies and simulated orders, optional Kafka CDC, and the real engine with
 `[relay]`, then serves on `127.0.0.1:5184` (`RELAY_FLEET_PORT`):
 
 * the production HTTP API, built with `rengine_api::build_router` from the

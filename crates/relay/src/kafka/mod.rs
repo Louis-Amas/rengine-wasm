@@ -24,7 +24,7 @@ use tokio::time::timeout;
 
 pub const TABLES: &[&str] = &["processed_requests", "processed_request_entries"];
 pub const ACK: &str = "relay:kafka:ack";
-pub const HEALTH: &str = "relay:kafka:health";
+pub use crate::order_source::HEALTH;
 const ROW_PREFIX: &str = "relay:kafka:row:";
 const OFFSET_PREFIX: &str = "relay:kafka:offset:";
 const IDENTITY: &str = "relay:kafka:identity";

@@ -3,7 +3,8 @@
 # Full description of sources, conversions, recovery, coverage limits and
 # the API/MCP surface: docs/relay-tracking.md.
 #
-# RELAY_METADATA_DATABASE_URL is read once at startup for token metadata.
+# RELAY_METADATA_DATABASE_URL supplies startup token metadata and, in the
+# optional PostgreSQL order mode, the order polling connection.
 # Strings starting with `$` resolve from the environment at load time:
 #   RELAY_KAFKA_BROKERS  Kafka bootstrap addresses (comma separated)
 #   ARBITRUM_HTTP_URL / ARBITRUM_WS_URL / BASE_HTTP_URL / BASE_WS_URL
@@ -60,6 +61,15 @@ topic_prefix = "solver-mainnets.public"
 group_id = "rengine-relay"
 startup_timeout = "120s"
 # See docs/relay-kafka.md for CDC history requirements and SASL/TLS properties.
+
+# To run without Kafka access, REMOVE the entire [relay.kafka] block above
+# and enable this block. Configure exactly one order source.
+# [relay.postgres]
+# poll_interval = "5s"
+# initial_lookback = "10m"
+# page_size = 500
+# max_orders = 10000
+# Uses [relay.metadata] credentials. Use a separate DuckDB file per mode.
 
 [relay.chains.arbitrum]
 chain_id = 42161

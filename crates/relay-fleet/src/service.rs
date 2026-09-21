@@ -28,7 +28,7 @@
 
 use crate::{
     harness::{
-        receipt_fee, Chain, FleetClickHouse, FleetEngine, FleetKafka, Role, FINALITY_CONFIRMATIONS,
+        receipt_fee, Chain, FleetClickHouse, FleetEngine, FleetSource, Role, FINALITY_CONFIRMATIONS,
     },
     trades::{self, Fixture, PlannedTx, RealTrade},
 };
@@ -65,7 +65,7 @@ const STEP_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Fleet {
     pub chains: Vec<Chain>,
-    pub kafka: FleetKafka,
+    pub source: FleetSource,
     pub clickhouse: Option<FleetClickHouse>,
     pub engine: FleetEngine,
     pub fixture: Fixture,
@@ -89,7 +89,7 @@ struct Progress {
 
 impl Fleet {
     /// Boot everything: one anvil per chain of the (selected) capture, the
-    /// Relay Kafka with the real currency rows, the engine with `[relay]`.
+    /// database fixture and optional Kafka, the engine with `[relay]`.
     pub async fn boot(mut fixture: Fixture, reset: oneshot::Sender<()>) -> Result<Self> {
         trades::select(&mut fixture)?;
         let mut specs = fixture.chain_specs()?;
@@ -108,8 +108,8 @@ impl Fleet {
             chains.push(Chain::start_real(spec).await?);
             info!(venue = %spec.venue, chain_id = spec.chain_id, "anvil up");
         }
-        let kafka = FleetKafka::start().await?;
-        kafka.insert_currencies(&fixture.currency_rows()?).await?;
+        let source = FleetSource::start().await?;
+        source.insert_currencies(&fixture.currency_rows()?).await?;
         let clickhouse = if env::var("RELAY_FLEET_CLICKHOUSE").is_ok_and(|v| v == "0") {
             None
         } else {
@@ -121,7 +121,7 @@ impl Fleet {
         let refs: Vec<&Chain> = chains.iter().collect();
         let engine = FleetEngine::boot(
             &refs,
-            &kafka,
+            &source,
             &duckdb.path().join("fleet.duckdb"),
             TraceMode::Off,
             clickhouse.as_ref().map(FleetClickHouse::config),
@@ -150,7 +150,7 @@ impl Fleet {
         let receipts = vec![None; plan.len()];
         Ok(Self {
             chains,
-            kafka,
+            source,
             clickhouse,
             engine,
             fixture,
@@ -216,7 +216,14 @@ impl Fleet {
         // Automine includes each transaction in its own block at once; then
         // mine the confirmation blocks the tracker needs for finality.
         let receipts = trades::perform(&chains, &self.fixture.trades, &subset).await?;
-        trades::write_order(&self.kafka, &self.fixture.trades, &subset, &receipts, index).await?;
+        trades::write_order(
+            &self.source,
+            &self.fixture.trades,
+            &subset,
+            &receipts,
+            index,
+        )
+        .await?;
         let touched: BTreeSet<u64> = subset.iter().map(|tx| tx.chain_id).collect();
         for chain_id in touched {
             chain_of(&chains, chain_id)?
@@ -508,6 +515,7 @@ impl Fleet {
 
     pub fn status(&self, performed: usize) -> Status {
         Status {
+            order_source: self.source.mode(),
             chains: self
                 .chains
                 .iter()
@@ -646,6 +654,7 @@ fn to_fixed18(raw: i128, decimals: u8) -> Result<i128> {
 
 #[derive(Serialize)]
 pub struct Status {
+    pub order_source: &'static str,
     pub chains: Vec<ChainInfo>,
     pub trades: usize,
     pub performed: usize,

@@ -37,7 +37,7 @@
 //!   solver-side amounts), so the test can assert them and report the rest.
 
 use crate::harness::{
-    receipt_fee, Chain, ChainSpec, CurrencyRow, FleetKafka, OrderSpec, Role, TokenSpec, TxRef,
+    receipt_fee, Chain, ChainSpec, CurrencyRow, FleetSource, OrderSpec, Role, TokenSpec, TxRef,
     FINALITY_CONFIRMATIONS,
 };
 use alloy::{
@@ -668,7 +668,7 @@ fn asset_of(chain: &Chain, token: Option<EvmAddress>) -> AssetId {
 }
 
 /// Perform every trade of `fixture` on the fleet and write its Relay rows.
-pub async fn replay(chains: &[&Chain], db: &FleetKafka, fixture: Fixture) -> Result<Replay> {
+pub async fn replay(chains: &[&Chain], db: &FleetSource, fixture: Fixture) -> Result<Replay> {
     let plan = plan(&fixture.trades)?;
     let first = chains.first().ok_or_else(|| anyhow!("no chains"))?;
     let user = first.address(Role::User);
@@ -795,7 +795,7 @@ pub async fn perform(
 /// Write the Relay rows of trade `index` exactly as the solver does, from
 /// the receipts of its planned transactions (`receipts` parallel to `plan`).
 pub async fn write_order(
-    db: &FleetKafka,
+    db: &FleetSource,
     trades: &[RealTrade],
     plan: &[PlannedTx],
     receipts: &[TransactionReceipt],

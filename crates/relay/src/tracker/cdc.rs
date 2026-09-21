@@ -34,7 +34,7 @@ pub(super) async fn run(
     }
 }
 
-async fn durable_emit(
+pub(super) async fn durable_emit(
     ctx: &TrackerCtx,
     mut actions: Vec<RelayAction>,
     ticket: &mut u64,
@@ -75,6 +75,7 @@ async fn ingest(
             &mut queue,
         )?);
     }
+    actions.push(cursor_action(crate::order_source::MODE, "kafka"));
     actions.push(cursor_action(HEALTH, "catching_up"));
     durable_emit(ctx, actions, &mut ticket, receipts).await?;
     let mut retries = interval(Duration::from_secs(1));
@@ -127,7 +128,6 @@ pub(super) fn map_change(
     projection: &Projection,
     queue: &mut FetchQueue,
 ) -> Result<Vec<RelayAction>> {
-    let now = Timestamp::now();
     let mut actions = Vec::new();
     match row {
         Row::Order(row) => {
@@ -145,17 +145,7 @@ pub(super) fn map_change(
                     _ => unreachable!(),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mapped = orders::map_order(&row, &entries, &ctx.config.chain_vms(), now);
-            for leg in &mapped.link.legs {
-                queue.push(
-                    leg.execution_id(),
-                    DiscoverySource::RelayOrder,
-                    Some(leg.role),
-                    Some(mapped.link.request_id.clone()),
-                );
-            }
-            actions.extend(mapped.gaps.into_iter().map(RelayAction::CoverageGap));
-            actions.push(RelayAction::OrderUpserted(mapped.link));
+            actions.extend(map_order_actions(ctx, &row, &entries, queue));
         }
         Row::Entry(entry) => {
             if let Some(parent) = projection.rows.values().find(|r| {
@@ -172,6 +162,30 @@ pub(super) fn map_change(
         }
     }
     Ok(actions)
+}
+
+pub(super) fn map_order_actions(
+    ctx: &TrackerCtx,
+    row: &crate::source::OrderRow,
+    entries: &[crate::source::OrderEntryRow],
+    queue: &mut FetchQueue,
+) -> Vec<RelayAction> {
+    let mapped = orders::map_order(row, entries, &ctx.config.chain_vms(), Timestamp::now());
+    for leg in &mapped.link.legs {
+        queue.push(
+            leg.execution_id(),
+            DiscoverySource::RelayOrder,
+            Some(leg.role),
+            Some(mapped.link.request_id.clone()),
+        );
+    }
+    let mut actions: Vec<_> = mapped
+        .gaps
+        .into_iter()
+        .map(RelayAction::CoverageGap)
+        .collect();
+    actions.push(RelayAction::OrderUpserted(mapped.link));
+    actions
 }
 
 fn transient(error: &anyhow::Error) -> bool {

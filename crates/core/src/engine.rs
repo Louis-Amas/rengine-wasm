@@ -35,7 +35,7 @@ use relay::{
     },
     load_registry,
     persistence::persist_batches,
-    restore_from_repository, KafkaSource, RelayTracker, RelayTrackerDeps, ResolvedRelayConfig,
+    restore_from_repository, OrderSource, RelayTracker, RelayTrackerDeps, ResolvedRelayConfig,
 };
 use rengine_config::{
     Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
@@ -1579,7 +1579,7 @@ impl Engine {
 
     /// Wire Relay tracking (`[relay]`): restore the recovery store into
     /// `state.relay`, start the single `DuckDB` persist task, connect the
-    /// order Kafka source, read token metadata once from PostgreSQL, and build
+    /// selected order source, read token metadata once from PostgreSQL, and build
     /// the asset registry and one chain reader per
     /// configured chain (EVM chains reuse the venue's RPC provider and get
     /// the pinned `relay_balance` multicall), then start the tracker tasks.
@@ -1651,16 +1651,16 @@ impl Engine {
 
         let cursors = self.state.read().relay.cursors.clone();
         self.state.write().relay.cursors.insert(
-            relay::kafka::HEALTH.into(),
+            relay::order_source::HEALTH.into(),
             rengine_types::relay::Cursor {
-                name: relay::kafka::HEALTH.into(),
+                name: relay::order_source::HEALTH.into(),
                 value: "starting".into(),
                 updated_at: Timestamp::now(),
             },
         );
-        let source = KafkaSource::connect(&resolved.kafka, &cursors)
+        let source = OrderSource::connect(&resolved, &cursors)
             .await
-            .context("could not bootstrap required Relay Kafka stream")?;
+            .context("could not bootstrap required Relay order source")?;
         let registry = Arc::new(
             load_registry(
                 &relay::metadata_db::read_metadata(

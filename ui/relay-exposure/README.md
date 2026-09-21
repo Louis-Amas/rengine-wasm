@@ -35,8 +35,14 @@ running Docker daemon). `RELAY_FLEET_CHAINS` restricts it to a subset of the cap
 two is plenty and boots in well under a minute:
 
 ```sh
-RELAY_FLEET_CHAINS=4663,5042 cargo run -p relay-fleet
+RELAY_FLEET_SOURCE=postgres RELAY_FLEET_CHAINS=4663,5042 RELAY_FLEET_CLICKHOUSE=0 cargo run -p relay-fleet
 ```
+
+This runs PostgreSQL order polling and startup metadata locally, with no Kafka,
+cluster or production connection. Set `RELAY_FLEET_SOURCE=kafka` to test the same
+trades through the two existing order topics. Both modes use Anvil RPCs and the
+same engine. `/fleet/status` reports `order_source`; the engine panel includes
+the source health cursor. Omit `RELAY_FLEET_CLICKHOUSE=0` to test analytics too.
 
 On this machine `relay-fleet` links DuckDB out of tree, so prefix that with:
 

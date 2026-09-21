@@ -60,9 +60,8 @@ impl RelayState {
             .cursors
             .get("relay:liquidity:source")
             .is_some_and(|c| c.value != "disabled");
-        let healthy = configured
-            && self.cursors.contains_key("relay:kafka:health")
-            && self.source_is_fresh(now);
+        let healthy =
+            configured && self.order_source_health().is_some() && self.source_is_fresh(now);
         let targets = self.liquidity_targets.as_ref().filter(|_| {
             self.cursors
                 .get("relay:targets:health")
@@ -85,10 +84,16 @@ impl RelayState {
         }
         Ok(view)
     }
-    /// Kafka health gates usable totals when stream ingestion is enabled.
+    fn order_source_health(&self) -> Option<&super::Cursor> {
+        self.cursors
+            .get("relay:source:health")
+            .or_else(|| self.cursors.get("relay:kafka:health"))
+    }
+
+    /// Order source health gates usable totals when ingestion is enabled.
     /// Legacy/offline states without a stream cursor retain chain-only checks.
     pub fn source_is_fresh(&self, now: Timestamp) -> bool {
-        self.cursors.get("relay:kafka:health").is_none_or(|cursor| {
+        self.order_source_health().is_none_or(|cursor| {
             let age = DateTime::<Utc>::from(now)
                 .signed_duration_since(DateTime::<Utc>::from(cursor.updated_at))
                 .num_milliseconds();
@@ -138,7 +143,7 @@ impl RelayState {
                         .map(Timestamp::from)
                 })
             })
-            .chain(self.cursors.get("relay:kafka:health").and_then(|cursor| {
+            .chain(self.order_source_health().and_then(|cursor| {
                 DateTime::<Utc>::from(cursor.updated_at)
                     .checked_add_signed(chrono::TimeDelta::seconds(15))
                     .map(Timestamp::from)

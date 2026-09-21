@@ -1,6 +1,6 @@
 //! Relay tracking for rengine.
 //!
-//! Consumes Relay Kafka CDC, EVM chains and
+//! Consumes Relay orders via Kafka CDC or PostgreSQL polling, EVM chains and
 //! Solana, and feeds typed `Action::Relay` updates into the engine's
 //! existing reader → `ChangesTx` → `State` pipeline. See
 //! `docs/relay-tracking.md`.
@@ -18,7 +18,10 @@ pub mod config;
 pub mod kafka;
 pub mod metadata;
 pub mod metadata_db;
+pub mod order_source;
 pub mod persistence;
+pub mod postgres;
+mod postgres_connection;
 pub mod recovery;
 pub mod source;
 pub mod targets;
@@ -30,5 +33,6 @@ pub use chain::{
 pub use config::{ResolvedChain, ResolvedRelayConfig};
 pub use kafka::KafkaSource;
 pub use metadata::load_registry;
+pub use order_source::OrderSource;
 pub use recovery::{restore_events, restore_from_repository, RestoreReport, StartReason};
 pub use tracker::{RelayTracker, RelayTrackerDeps};

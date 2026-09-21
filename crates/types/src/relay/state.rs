@@ -3675,5 +3675,27 @@ mod tests {
         assert!(state.chain_is_fresh(1, now()));
         assert!(!state.source_is_fresh(after_ms(15_000)));
         assert_eq!(state.latest, before);
+        // A selected PostgreSQL source overrides legacy Kafka health, and
+        // fails closed without discarding observed balances.
+        state.apply(
+            RelayAction::SetCursor(Cursor {
+                name: "relay:source:health".into(),
+                value: "failed".into(),
+                updated_at: now(),
+            }),
+            now(),
+        );
+        assert!(!state.chain_is_fresh(1, now()));
+        state.apply(
+            RelayAction::SetCursor(Cursor {
+                name: "relay:source:health".into(),
+                value: "healthy".into(),
+                updated_at: now(),
+            }),
+            now(),
+        );
+        assert!(state.chain_is_fresh(1, now()));
+        assert!(!state.source_is_fresh(after_ms(15_000)));
+        assert_eq!(state.latest, before);
     }
 }

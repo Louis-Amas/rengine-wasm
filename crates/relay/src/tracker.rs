@@ -4,6 +4,7 @@ mod cdc;
 #[cfg(test)]
 mod ledger;
 mod orders;
+mod postgres;
 #[cfg(test)]
 mod tests;
 
@@ -73,14 +74,21 @@ impl RelayTracker {
     /// gaps emitted through `changes_tx`.
     pub fn start(
         deps: RelayTrackerDeps,
-        source: crate::kafka::KafkaSource,
+        source: crate::OrderSource,
         receipts: tokio::sync::watch::Receiver<u64>,
     ) -> Self {
         let ctx = Arc::new(TrackerCtx::new(deps));
         ctx.emit(bootstrap_actions(&ctx));
 
         let mut handles = Vec::new();
-        handles.push(tokio::spawn(cdc::run(ctx.clone(), source, receipts)));
+        handles.push(match source {
+            crate::OrderSource::Kafka(source) => {
+                tokio::spawn(cdc::run(ctx.clone(), source, receipts))
+            }
+            crate::OrderSource::Postgres(source) => {
+                tokio::spawn(postgres::run(ctx.clone(), source, receipts))
+            }
+        });
         for (chain_id, reader) in &ctx.chains {
             if reader.vm() == VmKind::Svm {
                 handles.push(tokio::spawn(run_solana_balances(ctx.clone(), *chain_id)));

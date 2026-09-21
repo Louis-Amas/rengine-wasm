@@ -532,11 +532,11 @@ pub fn units(text: &str, decimals: u32) -> U256 {
 // Relay database: one snapshot + the solver simulator's writes
 // ---------------------------------------------------------------------------
 
-/// Order CDC broker plus a PostgreSQL token metadata fixture.
-pub struct FleetKafka {
-    _container: ContainerAsync<GenericImage>,
+/// Solver PostgreSQL fixture, with an optional order CDC broker.
+pub struct FleetSource {
+    _container: Option<ContainerAsync<GenericImage>>,
     pub brokers: String,
-    producer: rdkafka::producer::FutureProducer,
+    producer: Option<rdkafka::producer::FutureProducer>,
     _metadata_container: ContainerAsync<GenericImage>,
     pub metadata_url: String,
     metadata_client: tokio_postgres::Client,
@@ -555,67 +555,97 @@ fn configure_docker_host() {
     }
 }
 
-impl FleetKafka {
+impl FleetSource {
+    pub fn mode(&self) -> &'static str {
+        if self.producer.is_some() {
+            "kafka"
+        } else {
+            "postgres"
+        }
+    }
+
     pub async fn start() -> Result<Self> {
+        let mode = env::var("RELAY_FLEET_SOURCE").unwrap_or_else(|_| "kafka".into());
+        anyhow::ensure!(
+            matches!(mode.as_str(), "kafka" | "postgres"),
+            "RELAY_FLEET_SOURCE must be kafka or postgres"
+        );
+        Self::start_mode(mode == "kafka").await
+    }
+
+    pub async fn start_kafka() -> Result<Self> {
+        Self::start_mode(true).await
+    }
+    pub async fn start_postgres() -> Result<Self> {
+        Self::start_mode(false).await
+    }
+
+    async fn start_mode(kafka: bool) -> Result<Self> {
         use rdkafka::{
             admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
             config::ClientConfig,
         };
         configure_docker_host();
-        let image = env::var("RELAY_TEST_KAFKA_IMAGE")
-            .unwrap_or_else(|_| "docker.redpanda.com/redpandadata/redpanda:v26.2.2".into());
-        let (repository, tag) = image
-            .rsplit_once(':')
-            .context("Kafka image must include a tag")?;
-        let port = get_available_port();
-        let container = GenericImage::new(repository, tag)
-            .with_exposed_port(9092.tcp())
-            .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
-            .with_mapped_port(port, 9092.tcp())
-            .with_cmd([
-                "redpanda".into(),
-                "start".into(),
-                "--mode".into(),
-                "dev-container".into(),
-                "--smp".into(),
-                "1".into(),
-                "--memory".into(),
-                "512M".into(),
-                "--kafka-addr".into(),
-                "0.0.0.0:9092".into(),
-                "--advertise-kafka-addr".into(),
-                format!("127.0.0.1:{port}"),
-            ])
-            .with_startup_timeout(Duration::from_secs(120))
-            .start()
-            .await
-            .context("starting fleet Kafka broker")?;
-        let brokers = format!("127.0.0.1:{port}");
-        let admin: AdminClient<_> = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .create()?;
-        let names: Vec<String> = ["processed_requests", "processed_request_entries"]
-            .iter()
-            .map(|t| format!("fleet.public.{t}"))
-            .collect();
-        let topics: Vec<_> = names
-            .iter()
-            .map(|name| NewTopic::new(name, 2, TopicReplication::Fixed(1)))
-            .collect();
-        for result in admin
-            .create_topics(
-                &topics,
-                &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
-            )
-            .await?
-        {
-            result.map_err(|(topic, error)| anyhow!("create Kafka topic {topic}: {error:?}"))?;
-        }
-        let producer = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .set("message.timeout.ms", "30000")
-            .set("enable.idempotence", "true")
-            .create()?;
+        let (container, brokers, producer) = if kafka {
+            let image = env::var("RELAY_TEST_KAFKA_IMAGE")
+                .unwrap_or_else(|_| "docker.redpanda.com/redpandadata/redpanda:v26.2.2".into());
+            let (repository, tag) = image
+                .rsplit_once(':')
+                .context("Kafka image must include a tag")?;
+            let port = get_available_port();
+            let container = GenericImage::new(repository, tag)
+                .with_exposed_port(9092.tcp())
+                .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
+                .with_mapped_port(port, 9092.tcp())
+                .with_cmd([
+                    "redpanda".into(),
+                    "start".into(),
+                    "--mode".into(),
+                    "dev-container".into(),
+                    "--smp".into(),
+                    "1".into(),
+                    "--memory".into(),
+                    "512M".into(),
+                    "--kafka-addr".into(),
+                    "0.0.0.0:9092".into(),
+                    "--advertise-kafka-addr".into(),
+                    format!("127.0.0.1:{port}"),
+                ])
+                .with_startup_timeout(Duration::from_secs(120))
+                .start()
+                .await
+                .context("starting fleet Kafka broker")?;
+            let brokers = format!("127.0.0.1:{port}");
+            let admin: AdminClient<_> = ClientConfig::new()
+                .set("bootstrap.servers", &brokers)
+                .create()?;
+            let names: Vec<String> = ["processed_requests", "processed_request_entries"]
+                .iter()
+                .map(|t| format!("fleet.public.{t}"))
+                .collect();
+            let topics: Vec<_> = names
+                .iter()
+                .map(|name| NewTopic::new(name, 2, TopicReplication::Fixed(1)))
+                .collect();
+            for result in admin
+                .create_topics(
+                    &topics,
+                    &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
+                )
+                .await?
+            {
+                result
+                    .map_err(|(topic, error)| anyhow!("create Kafka topic {topic}: {error:?}"))?;
+            }
+            let producer = ClientConfig::new()
+                .set("bootstrap.servers", &brokers)
+                .set("message.timeout.ms", "30000")
+                .set("enable.idempotence", "true")
+                .create()?;
+            (Some(container), brokers, Some(producer))
+        } else {
+            (None, String::new(), None)
+        };
         let metadata_container = GenericImage::new("postgres", "16-alpine")
             .with_exposed_port(5432.tcp())
             .with_wait_for(WaitFor::message_on_stderr(
@@ -638,6 +668,9 @@ impl FleetKafka {
             let _ = connection.await;
         });
         metadata_client.batch_execute("CREATE TABLE currencies (chain_id bigint NOT NULL, address bytea NOT NULL, symbol text NOT NULL, name text NOT NULL, decimals smallint NOT NULL, PRIMARY KEY(chain_id,address)); CREATE TABLE swap_currencies (LIKE currencies INCLUDING ALL)").await?;
+        metadata_client
+            .batch_execute(include_str!("solver_orders_fixture.sql"))
+            .await?;
         let fleet = Self {
             _container: container,
             brokers,
@@ -675,6 +708,8 @@ impl FleetKafka {
         let key = serde_json::to_vec(&key)?;
         let value = serde_json::to_vec(&envelope)?;
         self.producer
+            .as_ref()
+            .context("Kafka is disabled in PostgreSQL fleet mode")?
             .send(
                 FutureRecord::to(&topic).key(&key).payload(&value),
                 Duration::from_secs(10),
@@ -693,7 +728,35 @@ impl FleetKafka {
                 .entry("updated_at")
                 .or_insert(json!(now.to_rfc3339()));
         }
-        self.publish(table,key,json!({"before":null,"after":row,"op":"u","ts_ms":now.timestamp_millis(),"source":{"table":table,"snapshot":false}})).await
+        for field in ["request_data", "fill_data"] {
+            if let Some(text) = row[field].as_str() {
+                row[field] = serde_json::from_str(text)?;
+            }
+        }
+        match table {
+            "processed_requests" => {
+                self.metadata_client.execute(r#"
+                    INSERT INTO processed_requests (request_id,status,origin_chain_id,destination_chain_id,request_data,fill_data,created_at,updated_at)
+                    SELECT r.request_id,r.status,r.origin_chain_id,r.destination_chain_id,r.request_data,r.fill_data,r.created_at,r.updated_at
+                    FROM jsonb_populate_record(NULL::processed_requests, $1) r
+                    ON CONFLICT (request_id) DO UPDATE SET status=EXCLUDED.status, origin_chain_id=EXCLUDED.origin_chain_id,
+                    destination_chain_id=EXCLUDED.destination_chain_id, request_data=EXCLUDED.request_data,
+                    fill_data=EXCLUDED.fill_data, updated_at=EXCLUDED.updated_at
+                "#, &[&row]).await?;
+            }
+            "processed_request_entries" => {
+                self.metadata_client.execute(r#"
+                    INSERT INTO processed_request_entries SELECT * FROM jsonb_populate_record(NULL::processed_request_entries, $1)
+                    ON CONFLICT (request_id,transaction_id) DO UPDATE SET kind=EXCLUDED.kind,chain_id=EXCLUDED.chain_id,
+                    block=EXCLUDED.block,wallet=EXCLUDED.wallet,updated_at=EXCLUDED.updated_at
+                "#, &[&row]).await?;
+            }
+            _ => anyhow::bail!("unknown fleet table {table}"),
+        }
+        if self.producer.is_some() {
+            self.publish(table,key,json!({"before":null,"after":row,"op":"u","ts_ms":now.timestamp_millis(),"source":{"table":table,"snapshot":false}})).await?;
+        }
+        Ok(())
     }
     pub async fn insert_currencies(&self, rows: &[CurrencyRow]) -> Result<()> {
         for row in rows {
@@ -717,7 +780,7 @@ impl FleetKafka {
         Ok(())
     }
 }
-impl Drop for FleetKafka {
+impl Drop for FleetSource {
     fn drop(&mut self) {
         self.metadata_driver.abort();
     }
@@ -970,7 +1033,7 @@ fn chain_config(chain: &Chain, trace: TraceMode) -> RelayChainConfig {
 impl FleetEngine {
     pub async fn boot(
         chains: &[&Chain],
-        source: &FleetKafka,
+        source: &FleetSource,
         duckdb_path: &Path,
         trace: TraceMode,
         clickhouse: Option<ClickHouseConfig>,
@@ -996,13 +1059,25 @@ impl FleetEngine {
                 aws_region: None,
                 root_certificate: None,
             },
-            kafka: rengine_config::RelayKafkaConfig {
-                brokers: source.brokers.clone(),
-                topic_prefix: "fleet.public".into(),
-                group_id: "relay-fleet".into(),
-                startup_timeout: Duration::from_secs(60),
-                properties: Default::default(),
-            },
+            kafka: source
+                .producer
+                .as_ref()
+                .map(|_| rengine_config::RelayKafkaConfig {
+                    brokers: source.brokers.clone(),
+                    topic_prefix: "fleet.public".into(),
+                    group_id: "relay-fleet".into(),
+                    startup_timeout: Duration::from_secs(60),
+                    properties: Default::default(),
+                }),
+            postgres: source
+                .producer
+                .is_none()
+                .then_some(rengine_config::RelayPostgresConfig {
+                    poll_interval: Duration::from_secs(1),
+                    initial_lookback: Duration::from_secs(600),
+                    page_size: 50,
+                    max_orders: 10_000,
+                }),
             load_swap_currencies: false,
             balance_poll_interval: Duration::from_secs(1),
             activity_poll_interval: Duration::from_secs(1),
