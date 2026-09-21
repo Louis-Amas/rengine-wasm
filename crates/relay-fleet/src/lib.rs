@@ -1,7 +1,7 @@
 //! rengine's Relay fleet: real chains on anvil, the real engine, real trades.
 //!
 //! * [`harness`] — chains (one anvil per chain id, tokens at their real
-//!   addresses), the Relay Postgres snapshot and the solver simulator's
+//!   addresses), the Relay Kafka snapshot and the solver simulator's
 //!   writes, and the engine boot with `[relay]` enabled;
 //! * [`trades`] — the production capture (`fixtures/relay_trades_last_10m.jsonl`),
 //!   how each trade is planned and performed, and the exposure / fee reports;

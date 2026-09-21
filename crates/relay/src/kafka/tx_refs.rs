@@ -5,7 +5,7 @@
 //! EVM, base58 on SVM, bare hex on other VMs); the tracker parses it with the
 //! VM of the sibling `chainId`. Nothing is dropped silently: a malformed
 //! element is skipped with a `warn!` naming the request, field and index
-//! **and** described in [`TxRefs::malformed`], which the SQL layer copies to
+//! **and** described in [`TxRefs::malformed`], which the CDC decoder copies to
 //! `OrderRow::malformed_tx_refs` so the tracker can report an order-scoped
 //! coverage gap per undecodable leg.
 
@@ -240,7 +240,7 @@ mod tests {
                 ),
             ]
         );
-        // The sibling fields the SQL projection reads are present in the
+        // The sibling fields the CDC projection reads are present in the
         // fixture exactly as Relay writes them.
         assert_eq!(data["failedTxHash"], out_txs[0].hash);
         assert_eq!(data["failedTxBlockNumber"], 35_812_345);
@@ -299,7 +299,7 @@ mod tests {
         );
         assert_eq!(
             data["failedTxBlockNumber"], "0x2227c19",
-            "hex block string stays for the SQL guard to reject"
+            "hex block string stays for the integer decoder to reject"
         );
     }
 

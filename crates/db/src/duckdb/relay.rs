@@ -35,6 +35,12 @@ use std::collections::{hash_map::Entry, HashMap};
 
 /// Table DDL, run once when the actor opens its connection. Idempotent.
 pub(super) const CREATE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS relay_liquidity (
+    sequence UBIGINT PRIMARY KEY, payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_liquidity_targets (
+    singleton BOOLEAN PRIMARY KEY, payload_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS relay_invalidated_evidence (
     payload_json TEXT NOT NULL PRIMARY KEY
 );
@@ -157,6 +163,8 @@ CREATE TABLE IF NOT EXISTS relay_cursor (
 /// events, baselines, claims, coverage, reconciliations, cursors), each with
 /// the `ORDER BY` that makes its replay deterministic.
 const LOAD_ORDER: &[(&str, &str)] = &[
+    ("relay_liquidity", "sequence"),
+    ("relay_liquidity_targets", "singleton"),
     ("relay_asset", "asset"),
     ("relay_wallet", "chain_id, wallet"),
     ("relay_checkpoint", "block, chain_id, wallet, asset"),
@@ -346,6 +354,8 @@ pub(super) fn load(conn: &Connection) -> Result<Vec<RelayEvent>> {
 pub(super) fn row_key(event: &RelayEvent) -> String {
     let kind = event.kind();
     match event {
+        RelayEvent::Liquidity(record) => format!("{kind}|{}", record.sequence),
+        RelayEvent::LiquidityTargets(_) => kind.to_string(),
         RelayEvent::Asset(meta) => format!("{kind}|{}", meta.id),
         RelayEvent::Wallet(wallet) => format!("{kind}|{}", wallet.key()),
         RelayEvent::Checkpoint(checkpoint) => {
@@ -436,6 +446,30 @@ fn timestamp_text(at: Timestamp) -> String {
 fn upsert_one(conn: &Connection, event: &RelayEvent) -> Result<()> {
     let payload = serde_json::to_string(event).context("serialize relay event")?;
     match event {
+        RelayEvent::Liquidity(record) => {
+            let mut query =
+                conn.prepare("SELECT payload_json FROM relay_liquidity WHERE sequence = ?1")?;
+            let mut rows = query.query(params![record.sequence])?;
+            if let Some(row) = rows.next()? {
+                let old: String = row.get(0)?;
+                anyhow::ensure!(
+                    old == payload,
+                    "conflicting liquidity journal sequence {}",
+                    record.sequence
+                );
+                return Ok(());
+            }
+            drop(rows);
+            drop(query);
+            conn.execute(
+                "INSERT INTO relay_liquidity VALUES (?1, ?2)",
+                params![record.sequence, payload],
+            )?;
+        }
+        RelayEvent::LiquidityTargets(_) => {
+            conn.execute("INSERT INTO relay_liquidity_targets VALUES (true, ?1) ON CONFLICT (singleton) DO UPDATE SET payload_json = EXCLUDED.payload_json",
+                params![payload])?;
+        }
         RelayEvent::MovementsInvalidated(id) => {
             for table in ["relay_movement", "relay_execution"] {
                 conn.execute(&format!("INSERT OR IGNORE INTO relay_invalidated_evidence SELECT payload_json FROM {table} WHERE chain_id = ?1 AND tx_id = ?2"), params![id.chain_id, id.tx.to_string()])?;
@@ -655,6 +689,72 @@ mod tests {
         SOLANA_CHAIN_ID,
     };
     use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn liquidity_journal_and_targets_survive_replay_with_atomic_offsets() {
+        use rengine_types::relay::{liquidity::*, RelayAction};
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let mut state = RelayState::default();
+        let at = Timestamp::now();
+        let operation = Operation {
+            operation_id: operation_id(&["request_hedge", "req", "solve"]),
+            operation_kind: OperationKind::RequestHedge,
+            source_id: "req".into(),
+            legs: vec![Leg {
+                role: EntryRole::Principal,
+                asset: "eth".into(),
+                chain_id: 1,
+                amount: "1000000000000000000".into(),
+                asset_decimals: Some(18),
+                correction_of: None,
+            }],
+        };
+        let mut events = state.apply(
+            RelayAction::LiquidityCommand(Command::Record { params: operation }),
+            at,
+        );
+        events.extend(state.apply(
+            RelayAction::LiquidityCommand(Command::RollbackRequest {
+                request_id: "req".into(),
+            }),
+            at,
+        ));
+        let expires = (DateTime::<Utc>::from(at) + chrono::TimeDelta::seconds(90)).into();
+        events.extend(state.apply(
+            RelayAction::LiquidityTargets(TargetSnapshot {
+                observed_at: at,
+                expires_at: expires,
+                targets: vec![Target {
+                    asset: "eth".into(),
+                    chain_id: None,
+                    amount: "0".into(),
+                    source: "test".into(),
+                }],
+            }),
+            at,
+        ));
+        events.extend(state.apply(
+            RelayAction::SetCursor(Cursor {
+                name: "relay:kafka:offset:ledger:0".into(),
+                value: "2".into(),
+                updated_at: at,
+            }),
+            at,
+        ));
+        db.upsert_relay_events(events.clone()).await.unwrap();
+        db.upsert_relay_events(events).await.unwrap();
+        let mut restored = RelayState::default();
+        for event in db.load_relay_events().await.unwrap() {
+            restored.restore_event(event);
+        }
+        assert_eq!(restored, state);
+        assert_eq!(
+            restored.liquidity.positions().unwrap()[&("eth".into(), 1)],
+            "0"
+        );
+        assert!(restored.liquidity_error.is_none());
+        assert_eq!(restored.liquidity.sequence, 2);
+    }
 
     const BASE: u64 = 8453;
     const WALLET: &str = "0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2";
@@ -1219,7 +1319,10 @@ mod tests {
         assert_eq!(summary.open_reservations, 1, "two debits, no release");
         assert_eq!(summary.discrepancies, 1);
         assert_eq!(summary.coverage_gaps, 1);
-        assert_eq!(summary.holdings.len(), 4);
+        // Runtime freshness policies are installed from config after recovery.
+        // Checkpoints survive, but are not usable holdings before that step.
+        assert_eq!(from_db.latest.len(), 4);
+        assert!(summary.holdings.is_empty());
         assert_eq!(summary.cursors.len(), 1);
         // Opening/latest per holding come from the checkpoint blocks.
         assert_eq!(from_db.openings[&holding(usdc())].at.number, 100);

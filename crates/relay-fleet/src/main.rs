@@ -1,5 +1,5 @@
 //! `relay-fleet`: boot one anvil per real chain of the production capture,
-//! the Relay Postgres, and the real engine with `[relay]`; serve the
+//! the Relay Kafka, and the real engine with `[relay]`; serve the
 //! production HTTP API plus `/fleet/*` control routes; perform the captured
 //! trades one at a time on request (see `service.rs`).
 //!

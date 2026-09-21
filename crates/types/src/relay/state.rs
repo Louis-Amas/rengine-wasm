@@ -1036,6 +1036,8 @@ pub enum RelayAction {
         from_block: u64,
     },
     SetCursor(Cursor),
+    LiquidityCommand(super::liquidity::Command),
+    LiquidityTargets(super::liquidity::TargetSnapshot),
 }
 
 /// Borsh-friendly projection of [`AssetMeta`] for the action channel.
@@ -1067,6 +1069,8 @@ impl From<&AssetMeta> for AssetMetaAction {
 #[serde(rename_all = "snake_case", tag = "kind", content = "payload")]
 #[allow(clippy::large_enum_variant)]
 pub enum RelayEvent {
+    Liquidity(super::liquidity::JournalRecord),
+    LiquidityTargets(super::liquidity::TargetSnapshot),
     Asset(AssetMetaAction),
     Wallet(TrackedWallet),
     Checkpoint(BalanceCheckpoint),
@@ -1095,6 +1099,8 @@ pub enum RelayEvent {
 impl RelayEvent {
     pub const fn kind(&self) -> &'static str {
         match self {
+            Self::Liquidity(_) => "liquidity",
+            Self::LiquidityTargets(_) => "liquidity_targets",
             Self::Asset(_) => "asset",
             Self::Wallet(_) => "wallet",
             Self::Checkpoint(_) => "checkpoint",
@@ -1155,6 +1161,12 @@ impl Caveats {
 /// directly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayState {
+    #[serde(default)]
+    pub liquidity: super::liquidity::Book,
+    #[serde(default)]
+    pub liquidity_targets: Option<super::liquidity::TargetSnapshot>,
+    #[serde(default)]
+    pub liquidity_error: Option<String>,
     /// Runtime TTL configuration; reinstalled from config after recovery.
     #[serde(default)]
     pub balance_policies: BTreeMap<ChainId, super::ChainBalancePolicy>,
@@ -1180,6 +1192,42 @@ impl RelayState {
     /// entries and the reconciliation is marked unverifiable.
     pub fn apply(&mut self, action: RelayAction, now: Timestamp) -> Vec<RelayEvent> {
         match action {
+            RelayAction::LiquidityCommand(command) => match self.liquidity.apply(command) {
+                Ok(record) => record.into_iter().map(RelayEvent::Liquidity).collect(),
+                Err(error) => {
+                    self.liquidity_error = Some(error.to_string());
+                    self.record_gap(CoverageGap::new(
+                        CoverageScope::Source("relay_liquidity".into()),
+                        GapKind::AccountingError,
+                        error.to_string(),
+                        now,
+                    ))
+                    .into_iter()
+                    .collect()
+                }
+            },
+            RelayAction::LiquidityTargets(snapshot) => {
+                if let Err(error) = snapshot.validate() {
+                    return self
+                        .record_gap(CoverageGap::new(
+                            CoverageScope::Source("relay_targets".into()),
+                            GapKind::AccountingError,
+                            error.to_string(),
+                            now,
+                        ))
+                        .into_iter()
+                        .collect();
+                }
+                if self
+                    .liquidity_targets
+                    .as_ref()
+                    .is_some_and(|old| old.observed_at >= snapshot.observed_at)
+                {
+                    return Vec::new();
+                }
+                self.liquidity_targets = Some(snapshot.clone());
+                vec![RelayEvent::LiquidityTargets(snapshot)]
+            }
             RelayAction::RegisterAssets(assets) => assets
                 .into_iter()
                 .filter_map(|meta| {
@@ -1236,10 +1284,10 @@ impl RelayState {
                 from_block,
             } => self.apply_reorg(chain_id, from_block, now),
             RelayAction::SetCursor(cursor) => {
-                let changed = self
-                    .cursors
-                    .get(&cursor.name)
-                    .is_none_or(|c| c.value != cursor.value);
+                let changed = self.cursors.get(&cursor.name).is_none_or(|c| {
+                    c.value != cursor.value
+                        || (cursor.name.ends_with(":health") && cursor.updated_at > c.updated_at)
+                });
                 if changed {
                     let health_changed = cursor.name == "relay:persistence";
                     self.cursors.insert(cursor.name.clone(), cursor.clone());
@@ -1259,6 +1307,18 @@ impl RelayState {
     /// recovery path; reservations are re-derived from internal events.
     pub fn restore_event(&mut self, event: RelayEvent) {
         match event {
+            RelayEvent::Liquidity(record) => {
+                if let Err(error) = self.liquidity.restore(record) {
+                    self.liquidity_error = Some(error.to_string());
+                }
+            }
+            RelayEvent::LiquidityTargets(snapshot) => {
+                if let Err(error) = snapshot.validate() {
+                    self.liquidity_error = Some(error.to_string());
+                } else {
+                    self.liquidity_targets = Some(snapshot);
+                }
+            }
             RelayEvent::Asset(meta) => {
                 self.assets.insert(meta.id.clone(), meta);
             }
@@ -2193,7 +2253,12 @@ impl RelayState {
                 .count(),
             coverage_gaps: self.coverage.len(),
             holdings,
-            cursors: self.cursors.values().cloned().collect(),
+            cursors: self
+                .cursors
+                .values()
+                .filter(|c| !c.name.starts_with("relay:kafka:row:"))
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -3578,5 +3643,37 @@ mod tests {
             },
         );
         assert!(state.trade_exposure(now()).is_err());
+    }
+    #[test]
+    fn kafka_health_excludes_totals_without_erasing_checkpoints_or_ledger() {
+        let mut state = RelayState::default();
+        configure_ttl(&mut state);
+        state.apply(RelayAction::BalanceObserved(checkpoint(100, "1000")), now());
+        let before = state.latest.clone();
+        for status in ["starting", "catching_up", "failed"] {
+            state.apply(
+                RelayAction::SetCursor(Cursor {
+                    name: "relay:kafka:health".into(),
+                    value: status.into(),
+                    updated_at: now(),
+                }),
+                now(),
+            );
+            assert!(!state.chain_is_fresh(1, now()));
+            assert!(!state.trade_exposure(now()).unwrap().complete);
+            assert!(state.summary_at(now()).holdings.is_empty());
+            assert_eq!(state.latest, before);
+        }
+        state.apply(
+            RelayAction::SetCursor(Cursor {
+                name: "relay:kafka:health".into(),
+                value: "healthy".into(),
+                updated_at: now(),
+            }),
+            now(),
+        );
+        assert!(state.chain_is_fresh(1, now()));
+        assert!(!state.source_is_fresh(after_ms(15_000)));
+        assert_eq!(state.latest, before);
     }
 }

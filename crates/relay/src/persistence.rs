@@ -14,6 +14,7 @@ pub async fn persist_batches(
     repository: Arc<dyn RelayRepository>,
     mut batches: UnboundedReceiver<Vec<RelayEvent>>,
     changes: ChangesTx,
+    receipts: Option<tokio::sync::watch::Sender<u64>>,
 ) {
     let mut reported_healthy = false;
     while let Some(batch) = batches.recv().await {
@@ -22,6 +23,17 @@ pub async fn persist_batches(
         loop {
             match repository.upsert_relay_events(batch.clone()).await {
                 Ok(()) => {
+                    for event in &batch {
+                        if let RelayEvent::Cursor(c) = event {
+                            if c.name == crate::kafka::ACK {
+                                if let (Some(receipts), Ok(ticket)) =
+                                    (&receipts, c.value.parse::<u64>())
+                                {
+                                    receipts.send_replace(ticket);
+                                }
+                            }
+                        }
+                    }
                     if !reported_healthy {
                         report_health(&changes, "healthy");
                         reported_healthy = true;
@@ -97,7 +109,7 @@ mod tests {
         drop(tx);
         timeout(
             Duration::from_secs(5),
-            persist_batches(Arc::new(repo), rx, changes),
+            persist_batches(Arc::new(repo), rx, changes, None),
         )
         .await
         .unwrap();
@@ -108,5 +120,47 @@ mod tests {
                 matches!(&batch[0], Action::Relay(RelayAction::SetCursor(c)) if c.value == expected)
             );
         }
+    }
+    #[tokio::test]
+    async fn kafka_receipt_waits_for_the_recovery_transaction() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (allow, observed) = (gate.clone(), entered.clone());
+        let mut repo = MockRelayRepository::new();
+        repo.expect_upsert_relay_events()
+            .times(1)
+            .return_once(move |_| {
+                Box::pin(async move {
+                    observed.notify_one();
+                    allow.notified().await;
+                    Ok(())
+                })
+            });
+        let (tx, rx) = unbounded_channel();
+        let (changes, _health) = unbounded_channel();
+        let (receipts, mut received) = tokio::sync::watch::channel(0_u64);
+        tx.send(vec![RelayEvent::Cursor(Cursor {
+            name: crate::kafka::ACK.into(),
+            value: "7".into(),
+            updated_at: Timestamp::now(),
+        })])
+        .unwrap();
+        drop(tx);
+        let worker = tokio::spawn(persist_batches(Arc::new(repo), rx, changes, Some(receipts)));
+        timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            *received.borrow(),
+            0,
+            "must not acknowledge an in-flight write"
+        );
+        gate.notify_one();
+        timeout(Duration::from_secs(2), received.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*received.borrow(), 7);
+        worker.await.unwrap();
     }
 }

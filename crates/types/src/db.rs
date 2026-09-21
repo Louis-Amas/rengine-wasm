@@ -437,6 +437,10 @@ impl RelayEventDb {
             payload_json: serde_json::to_string(event).unwrap_or_default(),
         };
         match event {
+            RelayEvent::Liquidity(record) => {
+                row.position = record.sequence.to_string();
+            }
+            RelayEvent::LiquidityTargets(_) => {}
             RelayEvent::Asset(meta) => {
                 row.chain_id = meta.id.chain_id;
                 row.asset = meta.id.to_string();

@@ -1,6 +1,6 @@
 [package]
 name = "relay"
-description = "Relay tracking: Relay SQL readers, EVM/Solana execution evidence, accounting tracker"
+description = "Relay tracking: Kafka CDC, EVM/Solana execution evidence, accounting tracker"
 
 version.workspace = true
 edition.workspace = true
@@ -40,10 +40,12 @@ rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "process"] }
 tokio-postgres.workspace = true
 postgres-native-tls.workspace = true
 native-tls.workspace = true
+rdkafka.workspace = true
+base64 = "0.22"
 tracing.workspace = true
 
 [dev-dependencies]

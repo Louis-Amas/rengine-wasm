@@ -1,5 +1,5 @@
 //! rengine's own Relay fleet: two fresh anvil chains, our own token pair, one
-//! Postgres snapshot, a solver simulator that writes the Relay rows the real
+//! Kafka snapshot, a solver simulator that writes the Relay rows the real
 //! solver would write, and the real engine with `[relay]` enabled.
 //!
 //! Nothing here depends on the Solver repository, prod data or public RPCs.
@@ -45,7 +45,6 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
-use tokio_postgres::{Client, NoTls};
 
 /// Blocks behind the head an execution needs before the tracker calls it
 /// final on the fleet chains.
@@ -59,9 +58,6 @@ pub const MULTICALL: &str = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
 pub const TOKEN18: &str = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
 pub const TOKEN6: &str = "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0";
 
-const SNAPSHOT: &str = include_str!("../../integration-tests/fixtures/relay_fleet_snapshot.sql");
-const IMAGE_ENV: &str = "RELAY_TEST_PG_IMAGE";
-const DEFAULT_IMAGE: &str = "postgres:16-alpine";
 const CH_IMAGE_ENV: &str = "RELAY_TEST_CH_IMAGE";
 const CH_DEFAULT_IMAGE: &str = "clickhouse/clickhouse-server:25.8-alpine";
 const CH_USER: &str = "user";
@@ -536,10 +532,11 @@ pub fn units(text: &str, decimals: u32) -> U256 {
 // Relay database: one snapshot + the solver simulator's writes
 // ---------------------------------------------------------------------------
 
-pub struct FleetDb {
+/// Real Kafka-compatible broker plus a solver CDC simulator. No PostgreSQL.
+pub struct FleetKafka {
     _container: ContainerAsync<GenericImage>,
-    pub url: String,
-    client: Client,
+    pub brokers: String,
+    producer: rdkafka::producer::FutureProducer,
     next_event_id: i64,
 }
 
@@ -555,187 +552,149 @@ fn configure_docker_host() {
     }
 }
 
-fn postgres_image() -> (String, String) {
-    let spec = env::var(IMAGE_ENV).unwrap_or_else(|_| DEFAULT_IMAGE.to_owned());
-    match spec.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => (repository.to_owned(), tag.to_owned()),
-        _ => (spec, "latest".to_owned()),
-    }
-}
-
-fn bytea(address: EvmAddress) -> Vec<u8> {
-    address.to_vec()
-}
-
-impl FleetDb {
+impl FleetKafka {
     pub async fn start() -> Result<Self> {
+        use rdkafka::{
+            admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+            config::ClientConfig,
+        };
         configure_docker_host();
-        let (repository, tag) = postgres_image();
-        let container = GenericImage::new(repository.clone(), tag.clone())
-            .with_exposed_port(5432.tcp())
-            .with_wait_for(WaitFor::message_on_stderr(
-                "database system is ready to accept connections",
-            ))
-            .with_env_var("POSTGRES_USER", "relay")
-            .with_env_var("POSTGRES_PASSWORD", "relay-test")
-            .with_env_var("POSTGRES_DB", "relay")
+        let image = env::var("RELAY_TEST_KAFKA_IMAGE")
+            .unwrap_or_else(|_| "docker.redpanda.com/redpandadata/redpanda:v26.2.2".into());
+        let (repository, tag) = image
+            .rsplit_once(':')
+            .context("Kafka image must include a tag")?;
+        let port = get_available_port();
+        let container = GenericImage::new(repository, tag)
+            .with_exposed_port(9092.tcp())
+            .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
+            .with_mapped_port(port, 9092.tcp())
+            .with_cmd([
+                "redpanda".into(),
+                "start".into(),
+                "--mode".into(),
+                "dev-container".into(),
+                "--smp".into(),
+                "1".into(),
+                "--memory".into(),
+                "512M".into(),
+                "--kafka-addr".into(),
+                "0.0.0.0:9092".into(),
+                "--advertise-kafka-addr".into(),
+                format!("127.0.0.1:{port}"),
+            ])
             .with_startup_timeout(Duration::from_secs(120))
             .start()
             .await
-            .with_context(|| {
-                format!("starting {repository}:{tag} (set {IMAGE_ENV} to override)")
-            })?;
-        let host = container.get_host().await?;
-        let port = container
-            .get_host_port_ipv4(ContainerPort::Tcp(5432))
-            .await?;
-        let url = format!("postgres://relay:relay-test@{host}:{port}/relay?sslmode=disable");
-
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let client = loop {
-            match tokio_postgres::connect(&url, NoTls).await {
-                Ok((client, connection)) => {
-                    tokio::spawn(async move {
-                        let _ = connection.await;
-                    });
-                    break client;
-                }
-                Err(error) if Instant::now() < deadline => {
-                    sleep(Duration::from_millis(500)).await;
-                    let _ = error;
-                }
-                Err(error) => return Err(error).context("postgres never became reachable"),
-            }
-        };
-        client
-            .batch_execute(SNAPSHOT)
-            .await
-            .context("applying fixtures/relay_fleet_snapshot.sql")?;
-        Ok(Self {
-            _container: container,
-            url,
-            client,
-            next_event_id: 1,
-        })
-    }
-
-    /// Real `currencies` rows (from the trade fixture) so the registry knows
-    /// the replayed chains' natives and tokens. Existing rows are kept.
-    pub async fn insert_currencies(&self, rows: &[CurrencyRow]) -> Result<()> {
-        for row in rows {
-            self.client
-                .execute(
-                    "INSERT INTO currencies (chain_id, address, symbol, name, decimals, id) \
-                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain_id, address) DO NOTHING",
-                    &[
-                        &(row.chain_id as i64),
-                        &bytea(row.address),
-                        &row.symbol,
-                        &row.name,
-                        &(row.decimals as i16),
-                        &row.id,
-                    ],
-                )
-                .await
-                .with_context(|| format!("insert currency {} on {}", row.symbol, row.chain_id))?;
+            .context("starting fleet Kafka broker")?;
+        let brokers = format!("127.0.0.1:{port}");
+        let admin: AdminClient<_> = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .create()?;
+        let names: Vec<String> = relay::kafka::TABLES
+            .iter()
+            .map(|t| format!("fleet.public.{t}"))
+            .collect();
+        let topics: Vec<_> = names
+            .iter()
+            .map(|name| NewTopic::new(name, 2, TopicReplication::Fixed(1)))
+            .collect();
+        for result in admin
+            .create_topics(
+                &topics,
+                &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
+            )
+            .await?
+        {
+            result.map_err(|(topic, error)| anyhow!("create Kafka topic {topic}: {error:?}"))?;
         }
-        Ok(())
+        let producer = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .set("message.timeout.ms", "30000")
+            .set("enable.idempotence", "true")
+            .create()?;
+        let fleet = Self {
+            _container: container,
+            brokers,
+            producer,
+            next_event_id: 1,
+        };
+        let mut currencies = Vec::new();
+        for chain_id in [CHAIN_A, CHAIN_B] {
+            for (address, symbol, name, decimals, id) in [
+                (EvmAddress::ZERO, "ETH", "Ether", 18, "eth"),
+                (TOKEN18.parse()?, "RLA", "Relay Fleet Token A", 18, "rla"),
+                (TOKEN6.parse()?, "RLB", "Relay Fleet Token B", 6, "rlb"),
+            ] {
+                currencies.push(CurrencyRow {
+                    chain_id,
+                    address,
+                    symbol: symbol.into(),
+                    name: name.into(),
+                    decimals,
+                    id: Some(id.into()),
+                });
+            }
+        }
+        fleet.insert_currencies(&currencies).await?;
+        Ok(fleet)
     }
 
-    /// One `processed_requests` row plus its `processed_request_entries`,
-    /// shaped like the Solver writes them (`fill_data.inTxs/outTxs` carry
-    /// `chainId` + `hash` + `status`; entries carry `kind`/`block`).
-    pub async fn write_order(&self, order: &OrderSpec) -> Result<()> {
-        let in_txs: Vec<Value> = order.in_txs.iter().map(TxRef::json).collect();
-        let out_txs: Vec<Value> = order.out_txs.iter().map(TxRef::json).collect();
-        let request_data = json!({
-            "originChainId": order.origin_chain_id,
-            "destinationChainId": order.destination_chain_id,
-            "executionKind": "cross-chain",
-            "data": { "user": format!("{:#x}", order.user), "recipient": format!("{:#x}", order.user) },
-        });
-        let fill_data = json!({
-            "inTxs": in_txs,
-            "outTxs": out_txs,
-            "failReason": order.fail_reason,
-        });
-        self.client
-            .execute(
-                "INSERT INTO processed_requests \
-                 (request_id, request_data, wallet, status, fill_data, origin_chain_id, destination_chain_id) \
-                 VALUES ($1, $2, $3, $4::text::processed_request_status_t, $5, $6, $7) \
-                 ON CONFLICT (request_id) DO UPDATE SET status = EXCLUDED.status, \
-                 fill_data = EXCLUDED.fill_data, updated_at = now()",
-                &[
-                    &order.request_id,
-                    &request_data,
-                    &bytea(order.user),
-                    &order.status,
-                    &fill_data,
-                    &(order.origin_chain_id as i64),
-                    &(order.destination_chain_id as i64),
-                ],
+    /// Publish exactly the Debezium wire shape consumed in production.
+    pub async fn publish(&self, table: &str, key: Value, envelope: Value) -> Result<()> {
+        use rdkafka::producer::FutureRecord;
+        let topic = format!("fleet.public.{table}");
+        let key = serde_json::to_vec(&key)?;
+        let value = serde_json::to_vec(&envelope)?;
+        self.producer
+            .send(
+                FutureRecord::to(&topic).key(&key).payload(&value),
+                Duration::from_secs(10),
             )
             .await
-            .context("insert processed_requests")?;
+            .map_err(|(e, _)| anyhow!("publish {topic}: {e}"))?;
+        Ok(())
+    }
+    async fn upsert(&self, table: &str, key: Value, mut row: Value) -> Result<()> {
+        let now = chrono::Utc::now();
+        if let Some(object) = row.as_object_mut() {
+            object
+                .entry("created_at")
+                .or_insert(json!(now.to_rfc3339()));
+            object
+                .entry("updated_at")
+                .or_insert(json!(now.to_rfc3339()));
+        }
+        self.publish(table,key,json!({"before":null,"after":row,"op":"u","ts_ms":now.timestamp_millis(),"source":{"table":table,"snapshot":false}})).await
+    }
+    pub async fn insert_currencies(&self, rows: &[CurrencyRow]) -> Result<()> {
+        for row in rows {
+            let address = kafka_bytes(row.address);
+            self.upsert("currencies",json!({"chain_id":row.chain_id,"address":address}),json!({"chain_id":row.chain_id,"address":address,"symbol":row.symbol,"name":row.name,"decimals":row.decimals,"id":row.id})).await?;
+        }
+        Ok(())
+    }
+    pub async fn write_order(&self, order: &OrderSpec) -> Result<()> {
+        let ins: Vec<Value> = order.in_txs.iter().map(TxRef::json).collect();
+        let outs: Vec<Value> = order.out_txs.iter().map(TxRef::json).collect();
+        self.upsert("processed_requests",json!({"request_id":order.request_id}),json!({
+            "request_id":order.request_id,"status":order.status,"origin_chain_id":order.origin_chain_id,"destination_chain_id":order.destination_chain_id,
+            "request_data":json!({"originChainId":order.origin_chain_id,"destinationChainId":order.destination_chain_id,"data":{"user":format!("{:#x}",order.user),"recipient":format!("{:#x}",order.user)}}).to_string(),
+            "fill_data":json!({"inTxs":ins,"outTxs":outs,"failReason":order.fail_reason}).to_string()
+        })).await?;
         for (kind, refs) in [("deposit", &order.in_txs), ("fill", &order.out_txs)] {
             for tx in refs {
-                self.client
-                    .execute(
-                        "INSERT INTO processed_request_entries \
-                         (request_id, kind, chain_id, transaction_id, block, wallet) \
-                         VALUES ($1, $2::text::processed_request_entries_tx_kind_t, $3, $4, $5, $6) \
-                         ON CONFLICT DO NOTHING",
-                        &[
-                            &order.request_id,
-                            &kind,
-                            &(tx.chain_id as i64),
-                            &tx.hash,
-                            &(tx.block as i32),
-                            &format!("{:#x}", order.user),
-                        ],
-                    )
-                    .await
-                    .context("insert processed_request_entries")?;
+                self.upsert("processed_request_entries",json!({"request_id":order.request_id,"kind":kind,"chain_id":tx.chain_id,"transaction_id":tx.hash}),json!({"request_id":order.request_id,"kind":kind,"chain_id":tx.chain_id,"transaction_id":tx.hash,"block":tx.block,"wallet":format!("{:#x}",order.user)})).await?;
             }
         }
         Ok(())
     }
-
-    /// One `balance_events` row. `request_in_context` mirrors the Solver's
-    /// pending-amount flows, which put the request id only in
-    /// `context_data.requestId`.
     pub async fn write_balance_event(&mut self, event: &BalanceEventSpec<'_>) -> Result<i64> {
         let id = self.next_event_id;
         self.next_event_id += 1;
-        let (request_id, context_data): (Option<&str>, Option<Value>) = if event.request_in_context
-        {
-            (None, Some(json!({ "requestId": event.request_id })))
-        } else {
-            (Some(event.request_id), None)
-        };
-        self.client
-            .execute(
-                "INSERT INTO balance_events \
-                 (id, chain_id, wallet, currency, delta, balance_after, context, request_id, context_data) \
-                 VALUES ($1, $2, $3, $4, $5::text::numeric, $6::text::numeric, $7, $8, $9)",
-                &[
-                    &id,
-                    &(event.chain_id as i32),
-                    &bytea(event.wallet),
-                    &bytea(event.currency),
-                    &event.delta,
-                    &event.balance_after,
-                    &event.context,
-                    &request_id,
-                    &context_data,
-                ],
-            )
-            .await
-            .context("insert balance_events")?;
+        self.upsert("balance_events",json!({"id":id}),json!({"id":id,"chain_id":event.chain_id,"wallet":kafka_bytes(event.wallet),"currency":kafka_bytes(event.currency),"delta":event.delta,"balance_after":event.balance_after,"context":event.context,"request_id":if event.request_in_context {None} else {Some(event.request_id)},"context_data":if event.request_in_context {Some(json!({"requestId":event.request_id}).to_string())} else {None}})).await?;
         Ok(id)
     }
-
     pub async fn write_balance(
         &self,
         chain_id: u64,
@@ -743,38 +702,18 @@ impl FleetDb {
         currency: EvmAddress,
         amount: &str,
     ) -> Result<()> {
-        self.client
-            .execute(
-                "INSERT INTO balances (chain_id, wallet, currency, amount) VALUES ($1, $2, $3, $4::text::numeric) \
-                 ON CONFLICT (chain_id, wallet, currency) DO UPDATE SET amount = EXCLUDED.amount, updated_at = now()",
-                &[&(chain_id as i64), &bytea(wallet), &bytea(currency), &amount],
-            )
-            .await
-            .context("upsert balances")?;
-        Ok(())
+        let key = json!({"chain_id":chain_id,"wallet":kafka_bytes(wallet),"currency":kafka_bytes(currency)});
+        let mut row = key.clone();
+        row["amount"] = json!(amount);
+        self.upsert("balances", key, row).await
     }
-
     pub async fn write_claim(&self, claim: &ClaimSpec<'_>) -> Result<()> {
-        self.client
-            .execute(
-                "INSERT INTO app_fee_claims (claim_id, wallet, recipient, chain_id, currency, amount, tx_hash, status) \
-                 VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7, $8) \
-                 ON CONFLICT (claim_id) DO UPDATE SET tx_hash = EXCLUDED.tx_hash, status = EXCLUDED.status, updated_at = now()",
-                &[
-                    &claim.claim_id,
-                    &format!("{:#x}", claim.wallet).to_lowercase(),
-                    &format!("{:#x}", claim.recipient).to_lowercase(),
-                    &(claim.chain_id as i32),
-                    &format!("{:#x}", claim.currency).to_lowercase(),
-                    &claim.amount,
-                    &claim.tx_hash,
-                    &claim.status,
-                ],
-            )
-            .await
-            .context("upsert app_fee_claims")?;
-        Ok(())
+        self.upsert("app_fee_claims",json!({"claim_id":claim.claim_id}),json!({"claim_id":claim.claim_id,"chain_id":claim.chain_id,"wallet":format!("{:#x}",claim.wallet),"recipient":format!("{:#x}",claim.recipient),"currency":format!("{:#x}",claim.currency),"amount":claim.amount,"tx_hash":claim.tx_hash,"status":claim.status})).await
     }
+}
+fn kafka_bytes(address: EvmAddress) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(address.as_slice())
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,7 +985,7 @@ fn chain_config(chain: &Chain, trace: TraceMode) -> RelayChainConfig {
 impl FleetEngine {
     pub async fn boot(
         chains: &[&Chain],
-        db_url: &str,
+        kafka_brokers: &str,
         duckdb_path: &Path,
         trace: TraceMode,
         clickhouse: Option<ClickHouseConfig>,
@@ -1070,16 +1009,20 @@ impl FleetEngine {
             .map(|c| format!("{:#x}", c.address(Role::Solver)))
             .ok_or_else(|| anyhow!("no chains"))?;
         config.relay = Some(RelayConfig {
-            database_url: db_url.to_string(),
+            targets: None,
+            kafka: rengine_config::RelayKafkaConfig {
+                brokers: kafka_brokers.to_string(),
+                topic_prefix: "fleet.public".into(),
+                group_id: "relay-fleet".into(),
+                liquidity_operations_topic: None,
+                startup_timeout: Duration::from_secs(60),
+                properties: Default::default(),
+            },
             load_swap_currencies: false,
             internal_accounts: vec![solver],
-            order_poll_interval: Duration::from_secs(1),
-            order_lookback: Duration::from_secs(3600),
-            fee_poll_interval: Duration::from_secs(1),
             balance_poll_interval: Duration::from_secs(1),
             activity_poll_interval: Duration::from_secs(1),
-            recovery_overlap: Duration::from_secs(60),
-            sql_page_size: 100,
+            activity_page_size: 100,
             chains: relay_chains,
         });
 

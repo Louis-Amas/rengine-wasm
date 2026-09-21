@@ -34,6 +34,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/relay/summary", get(summary))
         .route("/relay/exposure", get(exposure))
+        .route("/relay/liquidity", get(liquidity))
         .route("/relay/exposure/reset", post(reset_exposure))
         .route("/relay/holdings", get(holdings))
         .route("/relay/executions", get(executions))
@@ -45,6 +46,21 @@ pub(crate) fn routes() -> Router<AppState> {
 
 fn bad_request(message: String) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
+}
+
+async fn liquidity(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    match state
+        .state
+        .read()
+        .relay
+        .liquidity_exposure(rengine_types::Timestamp::now())
+    {
+        Ok(view) => ok(&view),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":error.to_string()})),
+        ),
+    }
 }
 
 fn ok<T: Serialize>(value: &T) -> (StatusCode, Json<Value>) {

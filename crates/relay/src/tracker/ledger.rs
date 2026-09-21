@@ -7,27 +7,17 @@
 //! the row is skipped — never recorded as zero. `context` labels alone do
 //! not prove semantics, so every classification is `Certainty::Inferred`.
 
-use super::{
-    cursor_action, report_start, run_fetch_queue, FetchQueue, TrackerCtx,
-    BALANCE_EVENT_SWEEP_LOOKBACK, MAX_PAGES_PER_TICK,
-    SQL_SOURCE,
-};
-use crate::{
-    recovery::{self, BALANCE_EVENT_CURSOR, BALANCE_EVENT_ID_OVERLAP, CLAIM_CURSOR},
-    source::{BalanceEventRow, BalanceRow, ClaimRow},
-};
-
+use super::CDC_SOURCE;
+use crate::source::{BalanceEventRow, BalanceRow, ClaimRow};
 use rengine_types::{
     relay::{
         Address, Amount, AssetId, AssetRef, AssetRegistry, Certainty, Claim, ClaimStatus,
-        ConversionError, CoverageGap, CoverageScope, DiscoverySource, ExecutionId, GapKind,
-        HoldingKey, InternalBalance, InternalEvent, LedgerSemantics, LegRole, RawDelta, RawUnits,
-        RelayAction, RequestId, RequestIdSource, TxId, VmKind,
+        ConversionError, CoverageGap, CoverageScope, GapKind, HoldingKey, InternalBalance,
+        InternalEvent, LedgerSemantics, RawDelta, RawUnits, RequestId, RequestIdSource, TxId,
+        VmKind,
     },
     Timestamp,
 };
-use std::sync::Arc;
-use tracing::{debug, info};
 
 /// `balance_events.context` → most plausible meaning. Always paired with
 /// `Certainty::Inferred` by the caller.
@@ -131,7 +121,7 @@ pub(crate) fn map_balance_event(
     let key =
         decode_holding(row.chain_id, &row.wallet, &row.currency, registry).map_err(|detail| {
             skipped_gap(
-                CoverageScope::Source(SQL_SOURCE.into()),
+                CoverageScope::Source(CDC_SOURCE.into()),
                 GapKind::Other,
                 &what,
                 &detail,
@@ -180,7 +170,7 @@ pub(crate) fn map_balance(
     let key =
         decode_holding(row.chain_id, &row.wallet, &row.currency, registry).map_err(|detail| {
             skipped_gap(
-                CoverageScope::Source(SQL_SOURCE.into()),
+                CoverageScope::Source(CDC_SOURCE.into()),
                 GapKind::Other,
                 &what,
                 &detail,
@@ -222,7 +212,7 @@ pub(crate) fn map_claim(row: &ClaimRow, registry: &AssetRegistry, now: Timestamp
     let mut gaps = Vec::new();
     let source_gap = |detail: String| {
         *skipped_gap(
-            CoverageScope::Source(SQL_SOURCE.into()),
+            CoverageScope::Source(CDC_SOURCE.into()),
             GapKind::Other,
             &what,
             &detail,
@@ -273,7 +263,7 @@ pub(crate) fn map_claim(row: &ClaimRow, registry: &AssetRegistry, now: Timestamp
             Ok(tx) => Some(tx),
             Err(err) => {
                 gaps.push(CoverageGap::new(
-                    CoverageScope::Source(SQL_SOURCE.into()),
+                    CoverageScope::Source(CDC_SOURCE.into()),
                     GapKind::Other,
                     format!("{what}: unparseable payout tx hash `{hash}`: {err}; claim kept without payout link"),
                     now,
@@ -299,257 +289,4 @@ pub(crate) fn map_claim(row: &ClaimRow, registry: &AssetRegistry, now: Timestamp
         }),
         gaps,
     }
-}
-
-/// Polls the internal ledger tables for the configured internal accounts.
-pub(crate) struct LedgerPoller {
-    ctx: Arc<TrackerCtx>,
-    after_id: i64,
-    sweep_after_id: i64,
-    sweep_end: Option<i64>,
-    wallet_bytes: Vec<Vec<u8>>,
-    evm_wallets: Vec<String>,
-    queue: FetchQueue,
-}
-
-impl LedgerPoller {
-    pub(crate) fn new(ctx: Arc<TrackerCtx>) -> Self {
-        let wallet_bytes = ctx
-            .config
-            .internal_accounts
-            .iter()
-            .map(Address::to_bytes)
-            .collect();
-        let evm_wallets = ctx
-            .config
-            .internal_accounts
-            .iter()
-            .filter(|address| address.vm() == VmKind::Evm)
-            .map(|address| address.as_str().to_string())
-            .collect();
-        let (after_id, reason) = recovery::balance_event_start(
-            ctx.cursor(BALANCE_EVENT_CURSOR).as_ref(),
-            BALANCE_EVENT_ID_OVERLAP,
-        );
-        report_start(&ctx, BALANCE_EVENT_CURSOR, &reason);
-        // Claims are persisted before their payout is fetched: restored
-        // claims with a tx but no observed payout are fetched again.
-        let mut queue = FetchQueue::default();
-        let seeded =
-            queue.seed_from_claims(&ctx.state.read().relay, |chain| ctx.chain(chain).is_some());
-        if seeded > 0 {
-            info!(
-                seeded,
-                "relay claim payouts without chain evidence re-queued from restored state"
-            );
-        }
-        Self {
-            ctx,
-            sweep_after_id: sweep_start(after_id),
-            after_id,
-            sweep_end: None,
-            wallet_bytes,
-            evm_wallets,
-            queue,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn after_id(&self) -> i64 {
-        self.after_id
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn queue(&self) -> &FetchQueue {
-        &self.queue
-    }
-
-    fn reset_sweep(&mut self) {
-        self.sweep_after_id = sweep_start(self.after_id);
-        self.sweep_end = None;
-    }
-
-    pub(crate) async fn tick(&mut self) {
-        self.poll_balance_events(false).await;
-        self.poll_balance_events(true).await;
-        self.poll_balances().await;
-        self.poll_claims().await;
-        let ctx = self.ctx.clone();
-        run_fetch_queue(&ctx, &mut self.queue).await;
-    }
-
-    fn sql_gap(&self, detail: String) {
-        self.ctx.gap(
-            CoverageScope::Source(SQL_SOURCE.into()),
-            GapKind::RpcError,
-            detail,
-        );
-    }
-
-    async fn poll_balance_events(&mut self, sweep: bool) {
-        let ctx = self.ctx.clone();
-        let page_size = ctx.page_size();
-        // A separate sweep, one page per tick over the last
-        // `BALANCE_EVENT_SWEEP_LOOKBACK` ids, catches commits behind the
-        // high-water ID, including ones older than the restart overlap.
-        if sweep && self.sweep_end.is_none() {
-            self.sweep_end = Some(self.after_id);
-        }
-        for _ in 0..if sweep { 1 } else { MAX_PAGES_PER_TICK } {
-            let after = if sweep {
-                self.sweep_after_id
-            } else {
-                self.after_id
-            };
-            let rows = match ctx
-                .source
-                .balance_events_after(after, &self.wallet_bytes, ctx.config.sql_page_size)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(err) => {
-                    self.sql_gap(format!("balance_events_after failed: {err:#}"));
-                    return;
-                }
-            };
-            let Some(last_id) = rows.last().map(|row| row.id) else {
-                if sweep {
-                    self.reset_sweep();
-                }
-                break;
-            };
-            let now = Timestamp::now();
-            let mut events = Vec::with_capacity(rows.len());
-            let mut actions = Vec::new();
-            for row in &rows {
-                match map_balance_event(row, &ctx.registry, now) {
-                    Ok(event) => events.push(event),
-                    Err(gap) => actions.push(RelayAction::CoverageGap(*gap)),
-                }
-            }
-            debug!(
-                rows = rows.len(),
-                mapped = events.len(),
-                last_id,
-                "relay balance_events page"
-            );
-            if !events.is_empty() {
-                actions.push(RelayAction::InternalEvents(events));
-            }
-            if !sweep {
-                actions.push(cursor_action(BALANCE_EVENT_CURSOR, last_id.to_string()));
-            }
-            ctx.emit(actions);
-            if sweep {
-                self.sweep_after_id = last_id;
-                if self.sweep_end.is_some_and(|end| last_id >= end) || rows.len() < page_size {
-                    self.reset_sweep();
-                }
-            } else {
-                self.after_id = last_id;
-            }
-            if rows.len() < page_size {
-                break;
-            }
-        }
-    }
-
-    async fn poll_balances(&self) {
-        let ctx = &self.ctx;
-        let rows = match ctx.source.balances_for(&self.wallet_bytes).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                self.sql_gap(format!("balances_for failed: {err:#}"));
-                return;
-            }
-        };
-        let now = Timestamp::now();
-        let mut baselines = Vec::with_capacity(rows.len());
-        let mut actions = Vec::new();
-        for row in &rows {
-            match map_balance(row, &ctx.registry, now) {
-                Ok(baseline) => baselines.push(baseline),
-                Err(gap) => actions.push(RelayAction::CoverageGap(*gap)),
-            }
-        }
-        if !baselines.is_empty() {
-            actions.push(RelayAction::InternalBaselines(baselines));
-        }
-        ctx.emit(actions);
-    }
-
-    async fn poll_claims(&mut self) {
-        if self.evm_wallets.is_empty() {
-            return;
-        }
-        let ctx = self.ctx.clone();
-        let rows = match ctx
-            .source
-            // The source returns all matching claims in one query anyway.
-            // Read the full configured account set so late commits and equal
-            // timestamps cannot fall permanently behind a timestamp cursor.
-            .app_fee_claims_for(&self.evm_wallets, None)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                self.sql_gap(format!("app_fee_claims_for failed: {err:#}"));
-                return;
-            }
-        };
-        if rows.is_empty() {
-            return;
-        }
-        let now = Timestamp::now();
-        let newest = rows.iter().map(|row| row.updated_at).max();
-        let mut claims = Vec::with_capacity(rows.len());
-        let mut actions = Vec::new();
-        for row in &rows {
-            let mapped = map_claim(row, &ctx.registry, now);
-            actions.extend(mapped.gaps.into_iter().map(RelayAction::CoverageGap));
-            if let Some(claim) = mapped.claim {
-                if let Some(tx) = &claim.tx {
-                    let id = ExecutionId {
-                        chain_id: claim.asset.chain_id,
-                        tx: tx.clone(),
-                    };
-                    let already_linked = ctx
-                        .state
-                        .read()
-                        .relay
-                        .internal
-                        .claims
-                        .get(&claim.claim_id)
-                        .is_some_and(|known| known.payout_execution.is_some());
-                    if !already_linked {
-                        self.queue.push(
-                            id,
-                            DiscoverySource::RelayClaim,
-                            Some(LegRole::ClaimPayout),
-                            None,
-                        );
-                    }
-                }
-                claims.push(claim);
-            }
-        }
-        if !claims.is_empty() {
-            actions.push(RelayAction::ClaimsUpserted(claims));
-        }
-        if let Some(newest) = newest {
-            // Informational only (last claim update seen): claims are always
-            // re-read in full, so nothing resumes from this cursor.
-            actions.push(cursor_action(
-                CLAIM_CURSOR,
-                recovery::format_timestamp_cursor(newest),
-            ));
-        }
-        ctx.emit(actions);
-    }
-}
-
-/// Where a balance-event sweep begins: [`BALANCE_EVENT_SWEEP_LOOKBACK`] ids
-/// behind the normal cursor (exclusive lower bound, never negative).
-fn sweep_start(after_id: i64) -> i64 {
-    (after_id - BALANCE_EVENT_SWEEP_LOOKBACK).max(0)
 }

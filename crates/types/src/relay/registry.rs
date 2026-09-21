@@ -1,7 +1,7 @@
 //! Immutable token-metadata registry: the only place that knows an asset's
 //! decimals and turns raw base units into exact [`Amount`]s.
 //!
-//! Loaded once per process from Relay SQL (`currencies`, optionally
+//! Loaded once per process from Relay Kafka CDC (`currencies`, optionally
 //! `swap_currencies`) plus configured native assets. Conflicting records for
 //! the same [`AssetId`] are **detected and kept unsupported** — no fallback is
 //! picked. New metadata takes effect on restart.

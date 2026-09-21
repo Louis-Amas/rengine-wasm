@@ -2,8 +2,7 @@
 //!
 //! Our own fleet: two fresh anvil chains (31337 / 31338) with our own token
 //! pair (RLA 18 dec, RLB 6 dec) deployed at deterministic addresses, one
-//! Postgres snapshot (`fixtures/relay_fleet_snapshot.sql`: schema + the
-//! `currencies` rows), a solver simulator that performs real on-chain
+//! Kafka broker with a currency snapshot, a solver simulator that performs real on-chain
 //! transactions and writes the exact rows the Relay solver writes, and the
 //! real engine with `[relay]` enabled. Every assertion is an exact equality
 //! on amounts the test itself knows.
@@ -33,7 +32,7 @@
 //! currency equals the accumulation hedges. It prints exposure, pairs, fees.
 //!
 //! Requires anvil (`~/.foundry/bin` or `FOUNDRY_BIN`) and Docker
-//! (`postgres:16-alpine`, override with `RELAY_TEST_PG_IMAGE`). `DuckDB`
+//! (`docker.redpanda.com/redpandadata/redpanda:v26.2.2`, override with `RELAY_TEST_KAFKA_IMAGE`). `DuckDB`
 //! linking needs `DUCKDB_LIB_DIR`/`DUCKDB_INCLUDE_DIR` on this machine.
 //!
 //! ```bash
@@ -48,8 +47,8 @@ use alloy::{
 };
 use anyhow::Result;
 use harness::{
-    receipt_fee, units, BalanceEventSpec, Chain, ClaimSpec, FleetDb, FleetEngine, OrderSpec, Role,
-    TxRef, CHAIN_A, CHAIN_B, VENUE_A, VENUE_B,
+    receipt_fee, units, BalanceEventSpec, Chain, ClaimSpec, FleetEngine, FleetKafka, OrderSpec,
+    Role, TxRef, CHAIN_A, CHAIN_B, VENUE_A, VENUE_B,
 };
 use rengine_config::TraceMode;
 use rengine_types::{
@@ -77,14 +76,16 @@ const REPLAY_WAIT: Duration = Duration::from_secs(600);
 #[tokio::test]
 async fn configured_relay_setup_failure_fails_engine_startup() {
     let mut config = rengine_config::Config::default();
-    config.relay = Some(serde_json::from_value(serde_json::json!({"database_url": ""})).unwrap());
+    config.relay = Some(serde_json::from_value(serde_json::json!({"kafka": {"brokers":"", "topic_prefix":"fleet.public", "group_id":"test"}})).unwrap());
     let (events, _) = tokio::sync::broadcast::channel(16);
     match rengine_core::Engine::new(config, events).await {
         Ok((mut engine, _)) => {
             engine.stop().await;
             panic!("configured Relay failure must fail engine startup");
         }
-        Err(error) => assert!(format!("{error:#}").contains("required Relay tracking could not start")),
+        Err(error) => {
+            assert!(format!("{error:#}").contains("required Relay tracking could not start"))
+        }
     }
 }
 
@@ -253,7 +254,7 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     let chain_a = Chain::start(VENUE_A, CHAIN_A).await?;
     let chain_b = Chain::start(VENUE_B, CHAIN_B).await?;
     let chains = [&chain_a, &chain_b];
-    let mut db = FleetDb::start().await?;
+    let mut db = FleetKafka::start().await?;
     let tmp = TempDir::new()?;
     let duckdb_path = tmp.path().join("fleet.duckdb");
 
@@ -264,7 +265,8 @@ async fn relay_fleet_end_to_end() -> Result<()> {
     let token6_b = chain_b.token6;
     let token18_a = chain_a.token18;
 
-    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
+    let engine =
+        FleetEngine::boot(&chains, &db.brokers, &duckdb_path, TraceMode::Off, None).await?;
     let holdings = all_holdings(&chains);
 
     // 1. Opening balances exist for all 12 holdings and equal the chain.
@@ -582,11 +584,23 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         .await?;
 
     // Zero only the trade ledger. Acknowledgment means the boundary is durable.
-    engine.wait_for("fresh balances before ledger reset", WAIT, |state| {
-        state.relay.stale_chains(rengine_types::Timestamp::now()).is_empty().then_some(())
-    }).await?;
+    engine
+        .wait_for("fresh balances before ledger reset", WAIT, |state| {
+            state
+                .relay
+                .stale_chains(rengine_types::Timestamp::now())
+                .is_empty()
+                .then_some(())
+        })
+        .await?;
     let ledger_reset = engine.api.venue_configurator.reset_relay_exposure().await?;
-    assert!(engine.state.read().relay.trade_exposure(rengine_types::Timestamp::now())?.assets.is_empty());
+    assert!(engine
+        .state
+        .read()
+        .relay
+        .trade_exposure(rengine_types::Timestamp::now())?
+        .assets
+        .is_empty());
 
     // 7. Restart without double counting.
     //
@@ -619,10 +633,20 @@ async fn relay_fleet_end_to_end() -> Result<()> {
         )
     };
     engine.stop().await?;
-    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
+    let engine =
+        FleetEngine::boot(&chains, &db.brokers, &duckdb_path, TraceMode::Off, None).await?;
     wait_balances_match(&engine, &holdings, "reconciliation after restart").await?;
-    assert_eq!(engine.state.read().relay.exposure_reset()?, Some(ledger_reset));
-    assert!(engine.state.read().relay.trade_exposure(rengine_types::Timestamp::now())?.assets.is_empty());
+    assert_eq!(
+        engine.state.read().relay.exposure_reset()?,
+        Some(ledger_reset)
+    );
+    assert!(engine
+        .state
+        .read()
+        .relay
+        .trade_exposure(rengine_types::Timestamp::now())?
+        .assets
+        .is_empty());
     // Give the pollers a couple of ticks to re-read their overlap windows.
     sleep(Duration::from_secs(4)).await;
     {
@@ -815,11 +839,12 @@ async fn relay_fleet_replay_real_trades() -> Result<()> {
         owned.push(Chain::start_real(spec).await?);
     }
     let chains: Vec<&Chain> = owned.iter().collect();
-    let db = FleetDb::start().await?;
+    let db = FleetKafka::start().await?;
     db.insert_currencies(&fixture.currency_rows()?).await?;
     let tmp = TempDir::new()?;
     let duckdb_path = tmp.path().join("fleet-replay.duckdb");
-    let engine = FleetEngine::boot(&chains, &db.url, &duckdb_path, TraceMode::Off, None).await?;
+    let engine =
+        FleetEngine::boot(&chains, &db.brokers, &duckdb_path, TraceMode::Off, None).await?;
     // Automine: one block per chain so the readers see a head before any trade.
     for chain in &chains {
         chain.mine(1).await?;
@@ -1002,5 +1027,94 @@ async fn relay_fleet_replay_real_trades() -> Result<()> {
 
     engine.stop().await?;
     drop(db);
+    Ok(())
+}
+
+/// Exercises the actual broker without chain RPC: complete bootstrap, restart
+/// backlog, all partitions, retention bounds and poison-record refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker"]
+async fn relay_kafka_bootstrap_restart_and_failure_boundaries() -> Result<()> {
+    use relay::{
+        kafka::{decode::Row, KafkaSource, Projection},
+        source::BalanceRow,
+    };
+    use rengine_types::relay::RelayAction;
+    use serde_json::json;
+    let broker = FleetKafka::start().await?;
+    let config = rengine_config::RelayKafkaConfig {
+        brokers: broker.brokers.clone(),
+        topic_prefix: "fleet.public".into(),
+        group_id: "bootstrap-test".into(),
+        liquidity_operations_topic: None,
+        startup_timeout: Duration::from_secs(30),
+        properties: Default::default(),
+    };
+    let source = KafkaSource::connect(&config, false, &BTreeMap::new()).await?;
+    assert_eq!(source.projection.currencies()?.len(), 6);
+    assert_eq!(
+        source.projection.offsets.len(),
+        12,
+        "all partitions of all six required topics"
+    );
+    let cursors = source
+        .snapshot_actions()?
+        .into_iter()
+        .map(|a| {
+            let RelayAction::SetCursor(c) = a else {
+                panic!()
+            };
+            (c.name.clone(), c)
+        })
+        .collect();
+    drop(source);
+    let wallet: EvmAddress = "0x1111111111111111111111111111111111111111".parse()?;
+    let amount = "999999999999999999999999999999999999999999999999999999999999999999999999999999";
+    broker
+        .write_balance(CHAIN_A, wallet, EvmAddress::ZERO, amount)
+        .await?;
+    let source = KafkaSource::connect(&config, false, &cursors).await?;
+    assert!(source.caught_up().await?);
+    let balance = source
+        .projection
+        .rows
+        .values()
+        .find(|r| r.table == "balances")
+        .unwrap();
+    assert!(
+        matches!(relay::kafka::decode::decode("balances",&balance.row)?,Row::Balance(BalanceRow{amount:a,..}) if a == amount)
+    );
+    let saved: BTreeMap<_, _> = source
+        .snapshot_actions()?
+        .into_iter()
+        .map(|a| {
+            let RelayAction::SetCursor(c) = a else {
+                panic!()
+            };
+            (c.name.clone(), c)
+        })
+        .collect();
+    let balance = balance.row.clone();
+    drop(source);
+    // No automatic latest/earliest fallback when an offset is outside retention.
+    let mut invalid = saved.clone();
+    let RelayAction::SetCursor(offset) =
+        Projection::offset_action("fleet.public.balances", 0, i64::MAX)
+    else {
+        panic!()
+    };
+    invalid.insert(offset.name.clone(), offset);
+    assert!(KafkaSource::connect(&config, false, &invalid)
+        .await
+        .is_err());
+    // A poison record never replaces the last durable offset or disappears on restart.
+    let key = json!({"chain_id":balance["chain_id"],"wallet":balance["wallet"],"currency":balance["currency"]});
+    let mut bad = balance;
+    bad["amount"] = json!(1.5);
+    broker
+        .publish("balances", key, json!({"op":"u","after":bad}))
+        .await?;
+    assert!(KafkaSource::connect(&config, false, &saved).await.is_err());
+    assert!(KafkaSource::connect(&config, false, &saved).await.is_err());
     Ok(())
 }

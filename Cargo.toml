@@ -113,6 +113,8 @@ significant_drop_tightening = "allow"
 too_long_first_doc_paragraph = "allow"
 
 [workspace.dependencies]
+rdkafka = { version = "0.39", features = ["cmake-build", "ssl"] }
+
 evm = { path = "crates/evm" }
 evm-multicall-api = { path = "crates/evm_multicall_api" }
 evm-logs-api = { path = "crates/evm_logs_api" }

@@ -1,13 +1,5 @@
-//! Relay `PostgreSQL` source contract.
-//!
-//! Rows are *decoded* (bytes, text, JSON) but **not** converted: `NUMERIC`
-//! columns arrive as text and become `Amount`s only through the
-//! `AssetRegistry`. Address bytes are decoded per VM by the tracker, which
-//! knows the chain → VM mapping. The concrete implementation lives in
-//! [`crate::sql`].
+//! Typed projections decoded from Kafka CDC records. Amounts remain exact text.
 
-use anyhow::Result;
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rengine_types::relay::MetadataSource;
 
@@ -137,49 +129,4 @@ pub struct ClaimRow {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-}
-
-/// Keyset cursor over `(updated_at, request_id)`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OrderCursor {
-    pub updated_at: DateTime<Utc>,
-    pub request_id: String,
-}
-
-#[async_trait]
-pub trait RelaySource: Send + Sync {
-    /// `currencies` rows, plus `swap_currencies` when `include_swap`.
-    async fn load_currencies(&self, include_swap: bool) -> Result<Vec<CurrencyRow>>;
-
-    /// Orders whose `updated_at` moved past `cursor` and whose origin or
-    /// destination chain is in `chain_ids`, oldest first, `limit` rows.
-    async fn orders_updated_since(
-        &self,
-        cursor: &OrderCursor,
-        chain_ids: &[i64],
-        limit: i64,
-    ) -> Result<Vec<OrderRow>>;
-
-    /// Indexed legs for the given request ids.
-    async fn order_entries(&self, request_ids: &[String]) -> Result<Vec<OrderEntryRow>>;
-
-    /// `balance_events` with `id > after_id` for the given wallets (raw
-    /// bytes), ascending by id, `limit` rows.
-    async fn balance_events_after(
-        &self,
-        after_id: i64,
-        wallets: &[Vec<u8>],
-        limit: i64,
-    ) -> Result<Vec<BalanceEventRow>>;
-
-    /// Current `balances` rows for the given wallets.
-    async fn balances_for(&self, wallets: &[Vec<u8>]) -> Result<Vec<BalanceRow>>;
-
-    /// `app_fee_claims` for the given lowercased wallet texts, optionally
-    /// only those updated after `updated_after`.
-    async fn app_fee_claims_for(
-        &self,
-        wallets_lowercase: &[String],
-        updated_after: Option<DateTime<Utc>>,
-    ) -> Result<Vec<ClaimRow>>;
 }

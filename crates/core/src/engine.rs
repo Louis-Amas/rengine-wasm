@@ -35,8 +35,7 @@ use relay::{
     },
     load_registry,
     persistence::persist_batches,
-    restore_from_repository, PostgresRelaySource, RelaySource, RelayTracker, RelayTrackerDeps,
-    ResolvedRelayConfig,
+    restore_from_repository, KafkaSource, RelayTracker, RelayTrackerDeps, ResolvedRelayConfig,
 };
 use rengine_config::{
     Config, DefaultTokens, EvmExecutionConfig, EvmReaderConfig, ExchangeConfig,
@@ -1599,6 +1598,11 @@ impl Engine {
 
         {
             let mut state = self.state.write();
+            anyhow::ensure!(
+                state.relay.liquidity_error.is_none(),
+                "cannot restore liquidity journal: {:?}",
+                state.relay.liquidity_error
+            );
             state
                 .relay
                 .exposure_reset()
@@ -1635,22 +1639,30 @@ impl Engine {
         // gone and the channel is empty (`stop()` relies on that to drain).
         let (persist_tx, persist_rx) = unbounded_channel::<Vec<RelayEvent>>();
         let duckdb = self.db.duckdb.clone();
+        let (receipt_tx, receipt_rx) = tokio::sync::watch::channel(0_u64);
         self.relay_persist_task = Some(tokio::spawn(persist_batches(
             duckdb,
             persist_rx,
             self.changes_tx.clone(),
+            Some(receipt_tx),
         )));
         self.relay_persist_tx = Some(persist_tx);
 
-        let source: Arc<dyn RelaySource> = Arc::new(
-            PostgresRelaySource::connect(&resolved.database_url)
-                .await
-                .context("could not connect to required Relay database")?,
+        let cursors = self.state.read().relay.cursors.clone();
+        self.state.write().relay.cursors.insert(
+            relay::kafka::HEALTH.into(),
+            rengine_types::relay::Cursor {
+                name: relay::kafka::HEALTH.into(),
+                value: "starting".into(),
+                updated_at: Timestamp::now(),
+            },
         );
+        let source = KafkaSource::connect(&resolved.kafka, resolved.load_swap_currencies, &cursors)
+            .await
+            .context("could not bootstrap required Relay Kafka stream")?;
         let registry = Arc::new(
-            load_registry(source.as_ref(), &resolved)
-                .await
-                .context("could not load required Relay asset registry")?,
+            load_registry(&source.projection.currencies()?, &resolved)
+                .context("could not load required Relay asset registry from Kafka")?,
         );
         info!(
             assets = registry.supported_len(),
@@ -1723,14 +1735,17 @@ impl Engine {
             }
         }
 
-        let tracker = RelayTracker::start(RelayTrackerDeps {
-            config: resolved,
+        let tracker = RelayTracker::start(
+            RelayTrackerDeps {
+                config: resolved,
+                registry,
+                chains,
+                changes_tx: self.changes_tx.clone(),
+                state: self.state.clone(),
+            },
             source,
-            registry,
-            chains,
-            changes_tx: self.changes_tx.clone(),
-            state: self.state.clone(),
-        });
+            receipt_rx,
+        );
         info!(tasks = tracker.task_count(), "relay tracking started");
         self.relay_tracker = Some(tracker);
         Ok(())
@@ -2249,6 +2264,8 @@ impl Engine {
                     records.extend(
                         events
                             .iter()
+                            // Raw CDC projections are recovery material, not analytics.
+                            .filter(|event| !matches!(event, RelayEvent::Cursor(c) if c.name.starts_with("relay:kafka:row:")))
                             .map(|event| Record::RelayEvent(RelayEventDb::from_event(event, now))),
                     );
                     relay_events.extend(events);

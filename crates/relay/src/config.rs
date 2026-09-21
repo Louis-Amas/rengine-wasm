@@ -38,26 +38,42 @@ impl ResolvedChain {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRelayConfig {
-    pub database_url: String,
+    pub kafka: rengine_config::RelayKafkaConfig,
+    pub targets: Option<rengine_config::RelayTargetsConfig>,
     pub load_swap_currencies: bool,
     pub internal_accounts: BTreeSet<Address>,
-    pub order_poll_interval: Duration,
-    pub order_lookback: Duration,
-    pub fee_poll_interval: Duration,
     pub balance_poll_interval: Duration,
     pub activity_poll_interval: Duration,
-    pub recovery_overlap: Duration,
-    pub sql_page_size: i64,
+    pub activity_page_size: usize,
     pub chains: BTreeMap<ChainId, ResolvedChain>,
 }
 
 impl ResolvedRelayConfig {
     pub fn resolve(config: &RelayConfig) -> Result<Self> {
-        if config.database_url.trim().is_empty() {
-            bail!("[relay].database_url is empty");
+        if let Some(targets) = &config.targets {
+            anyhow::ensure!(
+                !targets.database_url.trim().is_empty(),
+                "target database URL is required"
+            );
+            anyhow::ensure!(
+                targets.poll_interval >= Duration::from_secs(1)
+                    && targets.ttl > targets.poll_interval
+                    && targets.ttl.as_millis() <= i64::MAX as u128,
+                "target TTL must exceed a positive poll interval"
+            );
+            anyhow::ensure!(
+                targets.aws_profile.is_some() == targets.aws_region.is_some(),
+                "RDS auth requires both aws_profile and aws_region"
+            );
         }
-        if config.sql_page_size <= 0 {
-            bail!("[relay].sql_page_size must be positive");
+        if config.kafka.brokers.trim().is_empty()
+            || config.kafka.topic_prefix.trim().is_empty()
+            || config.kafka.group_id.trim().is_empty()
+        {
+            bail!("[relay.kafka] requires brokers, topic_prefix and group_id");
+        }
+        if config.kafka.startup_timeout.is_zero() || config.activity_page_size == 0 {
+            bail!("Relay startup_timeout and activity_page_size must be positive");
         }
         let internal_accounts = config
             .internal_accounts
@@ -86,16 +102,13 @@ impl ResolvedRelayConfig {
             }
         }
         Ok(Self {
-            database_url: config.database_url.clone(),
+            kafka: config.kafka.clone(),
+            targets: config.targets.clone(),
             load_swap_currencies: config.load_swap_currencies,
             internal_accounts,
-            order_poll_interval: config.order_poll_interval,
-            order_lookback: config.order_lookback,
-            fee_poll_interval: config.fee_poll_interval,
             balance_poll_interval: config.balance_poll_interval,
             activity_poll_interval: config.activity_poll_interval,
-            recovery_overlap: config.recovery_overlap,
-            sql_page_size: config.sql_page_size,
+            activity_page_size: config.activity_page_size,
             chains,
         })
     }
@@ -172,7 +185,7 @@ mod tests {
     fn base() -> RelayConfig {
         toml::from_str(
             r#"
-database_url = "postgres://ro@localhost/relay"
+kafka = { brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }
 internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
 
 [chains.arbitrum]

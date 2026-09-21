@@ -16,6 +16,32 @@ export const DEFAULT_FLEET_URL = 'http://127.0.0.1:5184';
 /** `VITE_FLEET_URL` wins; otherwise the service's default port on localhost. */
 export const FLEET_BASE = (import.meta.env.VITE_FLEET_URL ?? DEFAULT_FLEET_URL).replace(/\/+$/, '');
 
+export type LiquidityPosition = {
+  asset: string;
+  chain_id: number | null;
+  amount: string;
+  target_amount: string | null;
+  deviation: string | null;
+  target_source: string | null;
+  risk_group: string;
+};
+
+export type LiquidityExposure = {
+  scale_decimals: number;
+  operations: number;
+  unreconciled_operations: number;
+  positions: LiquidityPosition[];
+  chain_positions: LiquidityPosition[];
+  risk_groups: { risk_group: string; deviation: string | null; missing_targets: string[] }[];
+  targets_fresh: boolean;
+  complete: boolean;
+  caveats: string[];
+};
+
+export function fetchLiquidityExposure(base: string): Promise<LiquidityExposure> {
+  return request(base, '/relay/liquidity');
+}
+
 /* ------------------------------------------------------------------ status */
 
 export type FleetChain = {

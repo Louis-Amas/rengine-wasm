@@ -3,7 +3,7 @@
 //!
 //! Rules:
 //! * Rows for chains that are not in `config.chains` are skipped (the
-//!   [`RelaySource`] contract returns every chain).
+//!   CDC stream returns every chain).
 //! * `address` bytes are decoded with the configured VM of the chain
 //!   ([`AssetRef::from_relay_bytes`]): the all-zero address becomes
 //!   [`AssetRef::Native`]; a length that does not match the VM (e.g. a
@@ -17,10 +17,7 @@
 //! [`build_registry`] is the pure, unit-tested core; [`load_registry`] adds
 //! the I/O and logging.
 
-use crate::{
-    config::ResolvedRelayConfig,
-    source::{CurrencyRow, RelaySource},
-};
+use crate::{config::ResolvedRelayConfig, source::CurrencyRow};
 use anyhow::{bail, Result};
 use rengine_types::relay::{
     AssetId, AssetRef, AssetRegistry, AssetRow, ChainId, MetadataSource, VmKind,
@@ -71,19 +68,15 @@ pub struct InvalidDecimals {
 /// configured `native_decimals` becomes a `MetadataSource::Config` row so a
 /// disagreement with the DB is detected as a conflict instead of resolved
 /// silently.
-pub async fn load_registry(
-    source: &dyn RelaySource,
-    config: &ResolvedRelayConfig,
-) -> Result<AssetRegistry> {
-    let rows = source.load_currencies(config.load_swap_currencies).await?;
+pub fn load_registry(rows: &[CurrencyRow], config: &ResolvedRelayConfig) -> Result<AssetRegistry> {
     if rows.is_empty() {
         bail!(
             "Relay `currencies` returned no rows (swap_currencies included: {}); \
-             refusing to start with an empty asset registry — wrong database?",
+             refusing to start with an empty asset registry — missing CDC snapshot?",
             config.load_swap_currencies
         );
     }
-    let (registry, report) = build_registry(&rows, config);
+    let (registry, report) = build_registry(rows, config);
     log_report(&registry, &report);
     Ok(registry)
 }
@@ -253,11 +246,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{
-        BalanceEventRow, BalanceRow, ClaimRow, OrderCursor, OrderEntryRow, OrderRow,
-    };
-    use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
+
     use rengine_config::RelayConfig;
     use rengine_types::relay::{
         Address, AssetStatus, ConversionError, RawUnits, UnsupportedReason, SOLANA_CHAIN_ID,
@@ -278,7 +267,7 @@ mod tests {
             .unwrap_or_default();
         config(&format!(
             r#"
-database_url = "postgres://ro@localhost/relay"
+kafka = {{ brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }}
 
 [chains.base]
 chain_id = 8453
@@ -513,86 +502,5 @@ tokens = ["{SOL_USDC}"]
             registry.lookup(&base_usdc()),
             AssetStatus::Unsupported(UnsupportedReason::DecimalsOutOfRange(29))
         );
-    }
-
-    struct FakeSource(Vec<CurrencyRow>);
-
-    #[async_trait]
-    impl RelaySource for FakeSource {
-        async fn load_currencies(&self, include_swap: bool) -> Result<Vec<CurrencyRow>> {
-            Ok(self
-                .0
-                .iter()
-                .filter(|row| include_swap || row.source == MetadataSource::Currencies)
-                .cloned()
-                .collect())
-        }
-
-        async fn orders_updated_since(
-            &self,
-            _cursor: &OrderCursor,
-            _chain_ids: &[i64],
-            _limit: i64,
-        ) -> Result<Vec<OrderRow>> {
-            Ok(Vec::new())
-        }
-
-        async fn order_entries(&self, _request_ids: &[String]) -> Result<Vec<OrderEntryRow>> {
-            Ok(Vec::new())
-        }
-
-        async fn balance_events_after(
-            &self,
-            _after_id: i64,
-            _wallets: &[Vec<u8>],
-            _limit: i64,
-        ) -> Result<Vec<BalanceEventRow>> {
-            Ok(Vec::new())
-        }
-
-        async fn balances_for(&self, _wallets: &[Vec<u8>]) -> Result<Vec<BalanceRow>> {
-            Ok(Vec::new())
-        }
-
-        async fn app_fee_claims_for(
-            &self,
-            _wallets_lowercase: &[String],
-            _updated_after: Option<DateTime<Utc>>,
-        ) -> Result<Vec<ClaimRow>> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn load_registry_reads_swap_rows_per_config_and_refuses_empty_sources() {
-        let rows = vec![
-            row(8453, evm(BASE_USDC), "USDC", 6, MetadataSource::Currencies),
-            row(
-                8453,
-                evm(BASE_USDC),
-                "USDC",
-                18,
-                MetadataSource::SwapCurrencies,
-            ),
-        ];
-        let source = FakeSource(rows);
-
-        let with_swap = load_registry(&source, &base_and_solana(None))
-            .await
-            .unwrap();
-        assert!(matches!(
-            with_swap.lookup(&base_usdc()),
-            AssetStatus::Unsupported(UnsupportedReason::ConflictingMetadata(_))
-        ));
-
-        let mut without_swap_cfg = base_and_solana(None);
-        without_swap_cfg.load_swap_currencies = false;
-        let without_swap = load_registry(&source, &without_swap_cfg).await.unwrap();
-        assert_eq!(without_swap.decimals(&base_usdc()).unwrap(), 6);
-
-        let error = load_registry(&FakeSource(Vec::new()), &base_and_solana(None))
-            .await
-            .expect_err("an empty currencies table is a misconfiguration");
-        assert!(error.to_string().contains("no rows"), "{error}");
     }
 }

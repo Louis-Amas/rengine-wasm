@@ -1,40 +1,6 @@
-//! Orchestration: polls Relay SQL and the chain readers, plans recovery
-//! overlap from persisted cursors, and emits `Action::Relay` through the
-//! engine's `ChangesTx`.
-//!
-//! One tokio task per concern, each on its own interval:
-//!
-//! * **orders** (`processed_requests` + `processed_request_entries`) →
-//!   `OrderUpserted`, then `ExecutionObserved` for every leg on a tracked
-//!   chain (`DiscoverySource::RelayOrder`); legs the chain does not know yet
-//!   stay in a retry set and are reported as `LateCommit` gaps.
-//! * **ledger** (`balance_events`, `balances`, `app_fee_claims` of the
-//!   configured `internal_accounts`) → `InternalEvents`, `InternalBaselines`,
-//!   `ClaimsUpserted` (+ payout executions, `DiscoverySource::RelayClaim`).
-//! * **Solana balances** → `BalanceObserved` per tracked holding (EVM
-//!   checkpoints ride the venue's pinned multicall registered by the engine).
-//! * **activity** per chain → `discover_activity` per tracked wallet, then
-//!   `ExecutionObserved` (`LogScan` on EVM, `WalletHistory` on Solana). A
-//!   wallet's activity cursor is persisted only once every transaction of
-//!   the page it closes has been fetched (or explicitly given up), so a
-//!   restart during a fetch backlog re-discovers instead of skipping.
-//! * **finality** → re-fetch executions still `Pending` (or `Reorged`),
-//!   rotating through the backlog; a moved block or a vanished receipt
-//!   becomes `ReorgDetected`, and a reorged execution the chain keeps not
-//!   knowing is dropped from the refresh set after a bounded number of
-//!   attempts (with a final gap).
-//!
-//! Errors never end a task: they become `CoverageGap(.., RpcError)` and the
-//! tick is retried on the next interval. The engine state is only *read*
-//! (short `state.read()`, never across an `.await`); every mutation goes
-//! through `changes_tx` so `RelayState::apply` stays the single owner of
-//! dedup and reconciliation.
-//!
-//! Cursors are persisted per SQL page *before* the legs of that page have
-//! chain evidence, so the order and ledger pollers seed their fetch queues
-//! from the restored state at construction (legs without a `Final`
-//! execution, claims without an observed payout).
+//! Kafka CDC ingestion and independent on-chain evidence/reconciliation.
 
+mod cdc;
 mod ledger;
 mod orders;
 #[cfg(test)]
@@ -44,7 +10,6 @@ use crate::{
     chain::{DiscoveryWindow, ExecutionEvidence, RelayChainReader, TrackedSet},
     config::{ResolvedChain, ResolvedRelayConfig},
     recovery::{self, StartReason, ACTIVITY_OVERLAP_BLOCKS},
-    source::RelaySource,
 };
 use parking_lot::RwLock;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
@@ -70,8 +35,6 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-/// SQL pages read per poll tick before yielding to the next interval.
-pub(crate) const MAX_PAGES_PER_TICK: usize = 20;
 /// Activity pages (log chunks / signature pages) per wallet per tick.
 pub(crate) const MAX_ACTIVITY_PAGES_PER_TICK: usize = 50;
 /// Chain `fetch_execution` calls per task per tick; the rest waits.
@@ -88,19 +51,10 @@ pub(crate) const MAX_REORG_REFRESH_ATTEMPTS: u32 = 60;
 /// zero).
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) const SQL_SOURCE: &str = "relay_sql";
-
-/// How far behind the normal cursor the bounded history sweeps look for rows
-/// committed late (an `updated_at` or id the cursor had already passed).
-/// Orders: by `updated_at`; balance events: by id. One page per tick, then
-/// the sweep restarts, so this bounds the steady-state read load on Relay's
-/// Postgres instead of rescanning its whole history forever.
-pub(crate) const ORDER_SWEEP_LOOKBACK: Duration = Duration::from_secs(24 * 60 * 60);
-pub(crate) const BALANCE_EVENT_SWEEP_LOOKBACK: i64 = 100_000;
+pub(crate) const CDC_SOURCE: &str = "relay_kafka";
 
 pub struct RelayTrackerDeps {
     pub config: ResolvedRelayConfig,
-    pub source: Arc<dyn RelaySource>,
     pub registry: Arc<AssetRegistry>,
     pub chains: BTreeMap<ChainId, Arc<dyn RelayChainReader>>,
     pub changes_tx: ChangesTx,
@@ -116,16 +70,22 @@ pub struct RelayTracker {
 impl RelayTracker {
     /// Spawn the polling tasks. Never fails: setup problems become coverage
     /// gaps emitted through `changes_tx`.
-    pub fn start(deps: RelayTrackerDeps) -> Self {
+    pub fn start(
+        deps: RelayTrackerDeps,
+        source: crate::kafka::KafkaSource,
+        receipts: tokio::sync::watch::Receiver<u64>,
+    ) -> Self {
         let ctx = Arc::new(TrackerCtx::new(deps));
         ctx.emit(bootstrap_actions(&ctx));
 
         let mut handles = Vec::new();
-        handles.push(tokio::spawn(run_orders(ctx.clone())));
-        if ctx.config.internal_accounts.is_empty() {
-            info!("[relay].internal_accounts is empty; internal ledger polling disabled");
-        } else {
-            handles.push(tokio::spawn(run_ledger(ctx.clone())));
+        handles.push(tokio::spawn(cdc::run(ctx.clone(), source, receipts)));
+        if let Some(config) = ctx.config.targets.clone() {
+            handles.push(tokio::spawn(crate::targets::run(
+                config,
+                ctx.config.chain_ids(),
+                ctx.changes_tx.clone(),
+            )));
         }
         for (chain_id, reader) in &ctx.chains {
             if reader.vm() == VmKind::Svm {
@@ -152,7 +112,6 @@ impl RelayTracker {
 /// Shared, immutable dependencies of every tracker task.
 pub(crate) struct TrackerCtx {
     pub(crate) config: ResolvedRelayConfig,
-    pub(crate) source: Arc<dyn RelaySource>,
     pub(crate) registry: Arc<AssetRegistry>,
     pub(crate) chains: BTreeMap<ChainId, Arc<dyn RelayChainReader>>,
     pub(crate) tracked: BTreeMap<ChainId, TrackedSet>,
@@ -170,7 +129,6 @@ impl TrackerCtx {
             .collect();
         Self {
             config: deps.config,
-            source: deps.source,
             registry: deps.registry,
             chains: deps.chains,
             tracked,
@@ -195,7 +153,7 @@ impl TrackerCtx {
     }
 
     pub(crate) fn page_size(&self) -> usize {
-        usize::try_from(self.config.sql_page_size).unwrap_or(500)
+        self.config.activity_page_size
     }
 
     pub(crate) fn chain(&self, chain_id: ChainId) -> Option<&ResolvedChain> {
@@ -293,7 +251,7 @@ pub(crate) fn report_start(ctx: &TrackerCtx, poller: &str, reason: &StartReason)
         StartReason::Unparseable { persisted } => {
             warn!(poller, persisted = %persisted, "persisted relay cursor unparseable; starting fresh");
             ctx.gap(
-                CoverageScope::Source(SQL_SOURCE.into()),
+                CoverageScope::Source(CDC_SOURCE.into()),
                 GapKind::Other,
                 format!(
                     "{poller}: persisted cursor `{persisted}` unparseable; restarted from scratch"
@@ -530,6 +488,7 @@ impl FetchQueue {
         seeded
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
@@ -671,24 +630,6 @@ fn retry_or_drop(
 // ---------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------
-
-async fn run_orders(ctx: Arc<TrackerCtx>) {
-    let mut poller = orders::OrderPoller::new(ctx.clone());
-    let mut ticker = poll_interval(ctx.config.order_poll_interval);
-    loop {
-        ticker.tick().await;
-        poller.tick().await;
-    }
-}
-
-async fn run_ledger(ctx: Arc<TrackerCtx>) {
-    let mut poller = ledger::LedgerPoller::new(ctx.clone());
-    let mut ticker = poll_interval(ctx.config.fee_poll_interval);
-    loop {
-        ticker.tick().await;
-        poller.tick().await;
-    }
-}
 
 async fn run_solana_balances(ctx: Arc<TrackerCtx>, chain_id: ChainId) {
     let mut ticker = poll_interval(ctx.config.balance_poll_interval);

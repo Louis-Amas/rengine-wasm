@@ -23,6 +23,7 @@ import {
 } from './fleet';
 import { EngineExposure } from './components/EngineExposure';
 import { EnginePanel } from './components/EnginePanel';
+import { LiquidityPanel } from './components/LiquidityPanel';
 import { EngineTradeView } from './components/EngineTradeView';
 import { ExposurePanel } from './components/ExposurePanel';
 import { PairsTable } from './components/PairsTable';
@@ -493,6 +494,7 @@ export default function App() {
           )}
 
           {live && <EnginePanel summary={summary} error={summaryError} base={FLEET_BASE} />}
+          {live && <LiquidityPanel base={FLEET_BASE} />}
           <TotalsPanel
             fixture={fixture}
             totals={totals}

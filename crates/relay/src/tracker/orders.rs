@@ -15,29 +15,20 @@
 //!
 //! Hashes are parsed with the chain's VM convention (`TxId::parse`); a hash
 //! that does not parse is skipped **and** reported as an `Order` gap, as is
-//! every `inTxs` / `outTxs` element the SQL layer could not decode
+//! every `inTxs` / `outTxs` element the CDC decoder could not decode
 //! (`OrderRow::malformed_tx_refs`), so an order with an undecodable leg is
 //! visibly incomplete. A request id is never treated as a transaction
 //! locator.
 
-use super::{
-    cursor_action, report_start, run_fetch_queue, FetchQueue, TrackerCtx, MAX_PAGES_PER_TICK,
-    ORDER_SWEEP_LOOKBACK, SQL_SOURCE,
-};
-use chrono::Utc;
-use crate::{
-    recovery::{self, ORDER_CURSOR},
-    source::{OrderCursor, OrderEntryRow, OrderRow},
-};
+use crate::source::{OrderEntryRow, OrderRow};
 use rengine_types::{
     relay::{
-        Address, ChainId, CoverageGap, CoverageScope, DiscoverySource, ExecutionStatus, GapKind,
-        LegRole, OrderLeg, OrderLink, RelayAction, TxId, VmKind,
+        Address, ChainId, CoverageGap, CoverageScope, ExecutionStatus, GapKind, LegRole, OrderLeg,
+        OrderLink, TxId, VmKind,
     },
     Timestamp,
 };
-use std::{collections::BTreeMap, sync::Arc};
-use tracing::{debug, info};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MappedOrder {
@@ -313,7 +304,7 @@ pub(crate) fn map_order(
         }
     }
 
-    // Elements of `fill_data.inTxs/outTxs` the SQL layer could not decode:
+    // Elements of `fill_data.inTxs/outTxs` the CDC decoder could not decode:
     // there may be a leg here that nothing above could see.
     for malformed in &row.malformed_tx_refs {
         builder.order_gap(format!(
@@ -340,192 +331,5 @@ pub(crate) fn map_order(
     MappedOrder {
         link,
         gaps: builder.gaps,
-    }
-}
-
-/// Keyset-paged poll of `processed_requests`.
-pub(crate) struct OrderPoller {
-    ctx: Arc<TrackerCtx>,
-    cursor: OrderCursor,
-    sweep_cursor: OrderCursor,
-    sweep_end: Option<OrderCursor>,
-    chain_ids: Vec<i64>,
-    chain_vms: BTreeMap<ChainId, VmKind>,
-    queue: FetchQueue,
-}
-
-impl OrderPoller {
-    pub(crate) fn new(ctx: Arc<TrackerCtx>) -> Self {
-        let persisted = ctx.cursor(ORDER_CURSOR);
-        let start = recovery::order_start(
-            persisted.as_ref(),
-            Utc::now(),
-            ctx.config.order_lookback,
-            ctx.config.recovery_overlap,
-        );
-        report_start(&ctx, ORDER_CURSOR, &start.reason);
-        let chain_vms = ctx.config.chain_vms();
-        // The cursor is persisted per page before the legs are fetched:
-        // whatever the restored state links but does not hold as `Final`
-        // is fetched again.
-        let mut queue = FetchQueue::default();
-        let seeded = queue.seed_from_orders(&ctx.state.read().relay, |chain| {
-            chain_vms.contains_key(&chain)
-        });
-        if seeded > 0 {
-            info!(
-                seeded,
-                "relay order legs without final chain evidence re-queued from restored state"
-            );
-        }
-        Self {
-            chain_ids: ctx.config.chain_ids(),
-            chain_vms,
-            ctx,
-            sweep_cursor: sweep_start(&start.cursor),
-            cursor: start.cursor,
-            sweep_end: None,
-            queue,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn cursor(&self) -> &OrderCursor {
-        &self.cursor
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn queue(&self) -> &FetchQueue {
-        &self.queue
-    }
-
-    pub(crate) async fn tick(&mut self) {
-        if self.poll_orders(false).await {
-            self.poll_orders(true).await;
-        }
-        let ctx = self.ctx.clone();
-        run_fetch_queue(&ctx, &mut self.queue).await;
-    }
-
-    async fn poll_orders(&mut self, sweep: bool) -> bool {
-        let ctx = self.ctx.clone();
-        let page_size = ctx.page_size();
-        if sweep && self.sweep_end.is_none() {
-            self.sweep_end = Some(self.cursor.clone());
-        }
-        for _ in 0..if sweep { 1 } else { MAX_PAGES_PER_TICK } {
-            let cursor = if sweep {
-                &self.sweep_cursor
-            } else {
-                &self.cursor
-            };
-            let rows = match ctx
-                .source
-                .orders_updated_since(cursor, &self.chain_ids, ctx.config.sql_page_size)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(err) => {
-                    ctx.gap(
-                        CoverageScope::Source(SQL_SOURCE.into()),
-                        GapKind::RpcError,
-                        format!("orders_updated_since failed: {err:#}"),
-                    );
-                    return false;
-                }
-            };
-            let Some(last) = rows.last() else {
-                if sweep {
-                    self.reset_sweep();
-                }
-                break;
-            };
-            let next_cursor = OrderCursor {
-                updated_at: last.updated_at,
-                request_id: last.request_id.clone(),
-            };
-            let ids: Vec<String> = rows.iter().map(|r| r.request_id.clone()).collect();
-            let entries = match ctx.source.order_entries(&ids).await {
-                Ok(entries) => entries,
-                Err(err) => {
-                    ctx.gap(
-                        CoverageScope::Source(SQL_SOURCE.into()),
-                        GapKind::RpcError,
-                        format!("order_entries failed: {err:#}"),
-                    );
-                    return false;
-                }
-            };
-
-            let now = Timestamp::now();
-            let mut actions = Vec::with_capacity(rows.len() + 1);
-            for row in &rows {
-                let mapped = map_order(row, &entries, &self.chain_vms, now);
-                actions.extend(mapped.gaps.into_iter().map(RelayAction::CoverageGap));
-                let relay = ctx.state.read();
-                for leg in &mapped.link.legs {
-                    // The sweep is after rows the cursor missed; legs the
-                    // state already holds (final or being verified by the
-                    // finality poller) are not fetched again for it.
-                    if sweep && relay.relay.executions.contains_key(&leg.execution_id()) {
-                        continue;
-                    }
-                    self.queue.push(
-                        leg.execution_id(),
-                        DiscoverySource::RelayOrder,
-                        Some(leg.role),
-                        Some(mapped.link.request_id.clone()),
-                    );
-                }
-                let unchanged = relay.relay.orders.get(&mapped.link.request_id) == Some(&mapped.link);
-                drop(relay);
-                if !unchanged {
-                    actions.push(RelayAction::OrderUpserted(mapped.link));
-                }
-            }
-            if !sweep {
-                actions.push(cursor_action(
-                    ORDER_CURSOR,
-                    recovery::format_order_cursor(&next_cursor),
-                ));
-            }
-            debug!(
-                rows = rows.len(),
-                cursor = %recovery::format_order_cursor(&next_cursor),
-                queued = self.queue.len(),
-                "relay orders page"
-            );
-            ctx.emit(actions);
-            if sweep {
-                let completed = self
-                    .sweep_end
-                    .as_ref()
-                    .is_some_and(|end| &next_cursor >= end);
-                self.sweep_cursor = next_cursor;
-                if completed || rows.len() < page_size {
-                    self.reset_sweep();
-                }
-            } else {
-                self.cursor = next_cursor;
-            }
-            if rows.len() < page_size {
-                break;
-            }
-        }
-        true
-    }
-
-    fn reset_sweep(&mut self) {
-        self.sweep_cursor = sweep_start(&self.cursor);
-        self.sweep_end = None;
-    }
-}
-
-/// Where a history sweep begins: [`ORDER_SWEEP_LOOKBACK`] behind the normal
-/// cursor, from the first request id at that instant.
-fn sweep_start(cursor: &OrderCursor) -> OrderCursor {
-    OrderCursor {
-        updated_at: recovery::rewind(cursor.updated_at, ORDER_SWEEP_LOOKBACK),
-        request_id: String::new(),
     }
 }

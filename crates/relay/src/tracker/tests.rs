@@ -1,5 +1,4 @@
-//! Tracker tests on fakes: a `RelaySource` backed by in-memory rows and a
-//! `RelayChainReader` backed by canned evidence. No live Relay DB or RPC.
+//! Tracker tests with CDC projections and canned chain evidence.
 
 use super::{
     bootstrap_actions, ledger::*, orders::*, rotate_keys, run_fetch_queue, ActivityPoller,
@@ -11,13 +10,10 @@ use crate::{
         ActivityPage, ChainHead, DiscoveryWindow, ExecutionEvidence, RelayChainReader, TrackedSet,
     },
     config::ResolvedRelayConfig,
-    recovery::{self, BALANCE_EVENT_CURSOR, CLAIM_CURSOR, ORDER_CURSOR},
-    source::{
-        BalanceEventRow, BalanceRow, ClaimRow, CurrencyRow, OrderCursor, OrderEntryRow, OrderRow,
-        RelaySource, TxRefRow,
-    },
+    recovery,
+    source::{BalanceEventRow, BalanceRow, ClaimRow, OrderEntryRow, OrderRow, TxRefRow},
 };
-use anyhow::{bail, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use parking_lot::{Mutex, RwLock};
@@ -25,17 +21,16 @@ use rengine_config::RelayConfig;
 use rengine_types::{
     relay::{
         Address, Amount, AssetId, AssetRegistry, AssetRow, BalanceCheckpoint, Certainty, ChainId,
-        ChainPoint, Claim, ClaimStatus, CoverageScope, Cursor, DiscoverySource, Execution,
-        ExecutionFee, ExecutionId, ExecutionStatus, Finality, GapKind, HoldingKey, LedgerSemantics,
-        LegRole, MetadataSource, Movement, MovementId, MovementKind, MovementSource,
-        ObservationSource, OrderLeg, OrderLink, RawUnits, RelayAction, RelayEvent, RequestIdSource,
-        ReservationLifecycle, TxId, VmKind, WalletAddress, WalletKey, SOLANA_CHAIN_ID,
+        ChainPoint, ClaimStatus, CoverageScope, Cursor, DiscoverySource, Execution, ExecutionFee,
+        ExecutionId, ExecutionStatus, Finality, GapKind, HoldingKey, LedgerSemantics, LegRole,
+        MetadataSource, Movement, MovementId, MovementKind, MovementSource, ObservationSource,
+        OrderLeg, OrderLink, RawUnits, RelayAction, RelayEvent, RequestIdSource, TxId, VmKind,
+        WalletAddress, WalletKey, SOLANA_CHAIN_ID,
     },
     Action, State, Timestamp,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    slice,
     sync::Arc,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -74,11 +69,9 @@ fn evm(text: &str) -> Address {
 fn config() -> ResolvedRelayConfig {
     let raw: RelayConfig = toml::from_str(&format!(
         r#"
-database_url = "postgres://ro@localhost/relay"
+kafka = {{ brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }}
 internal_accounts = ["{SOLVER}"]
-order_lookback = "24h"
-recovery_overlap = "2h"
-sql_page_size = 100
+activity_page_size = 100
 
 [chains.arbitrum]
 chain_id = {ARBITRUM}
@@ -166,112 +159,7 @@ fn amount(registry: &AssetRegistry, asset: &AssetId, raw: &str) -> Amount {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct FakeSource {
-    orders: Vec<OrderRow>,
-    entries: Vec<OrderEntryRow>,
-    events: Vec<BalanceEventRow>,
-    balances: Vec<BalanceRow>,
-    claims: Vec<ClaimRow>,
-    late_events: Arc<Mutex<Vec<BalanceEventRow>>>,
-    late_orders: Arc<Mutex<Vec<OrderRow>>>,
-    late_claims: Arc<Mutex<Vec<ClaimRow>>>,
-    fail: bool,
-    calls: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl RelaySource for FakeSource {
-    async fn load_currencies(&self, _include_swap: bool) -> Result<Vec<CurrencyRow>> {
-        Ok(Vec::new())
-    }
-
-    async fn orders_updated_since(
-        &self,
-        cursor: &OrderCursor,
-        chain_ids: &[i64],
-        limit: i64,
-    ) -> Result<Vec<OrderRow>> {
-        self.calls.lock().push("orders".into());
-        if self.fail {
-            bail!("connection reset");
-        }
-        let mut rows: Vec<OrderRow> = self
-            .orders
-            .iter()
-            .chain(self.late_orders.lock().iter())
-            .filter(|row| {
-                (row.updated_at, row.request_id.as_str())
-                    > (cursor.updated_at, cursor.request_id.as_str())
-            })
-            .filter(|row| {
-                row.origin_chain_id.is_some_and(|c| chain_ids.contains(&c))
-                    || row
-                        .destination_chain_id
-                        .is_some_and(|c| chain_ids.contains(&c))
-            })
-            .cloned()
-            .collect();
-        rows.sort_by(|a, b| {
-            (a.updated_at, a.request_id.as_str()).cmp(&(b.updated_at, b.request_id.as_str()))
-        });
-        rows.truncate(usize::try_from(limit).unwrap());
-        Ok(rows)
-    }
-
-    async fn order_entries(&self, request_ids: &[String]) -> Result<Vec<OrderEntryRow>> {
-        Ok(self
-            .entries
-            .iter()
-            .filter(|entry| request_ids.contains(&entry.request_id))
-            .cloned()
-            .collect())
-    }
-
-    async fn balance_events_after(
-        &self,
-        after_id: i64,
-        wallets: &[Vec<u8>],
-        limit: i64,
-    ) -> Result<Vec<BalanceEventRow>> {
-        self.calls.lock().push("balance_events".into());
-        let mut rows: Vec<BalanceEventRow> = self
-            .events
-            .iter()
-            .chain(self.late_events.lock().iter())
-            .filter(|row| row.id > after_id && wallets.contains(&row.wallet))
-            .cloned()
-            .collect();
-        rows.sort_by_key(|row| row.id);
-        rows.truncate(usize::try_from(limit).unwrap());
-        Ok(rows)
-    }
-
-    async fn balances_for(&self, wallets: &[Vec<u8>]) -> Result<Vec<BalanceRow>> {
-        Ok(self
-            .balances
-            .iter()
-            .filter(|row| wallets.contains(&row.wallet))
-            .cloned()
-            .collect())
-    }
-
-    async fn app_fee_claims_for(
-        &self,
-        wallets_lowercase: &[String],
-        updated_after: Option<DateTime<Utc>>,
-    ) -> Result<Vec<ClaimRow>> {
-        let mut rows: Vec<ClaimRow> = self
-            .claims
-            .iter()
-            .chain(self.late_claims.lock().iter())
-            .filter(|row| wallets_lowercase.contains(&row.wallet))
-            .filter(|row| updated_after.is_none_or(|after| row.updated_at > after))
-            .cloned()
-            .collect();
-        rows.sort_by(|a, b| (a.updated_at, &a.claim_id).cmp(&(b.updated_at, &b.claim_id)));
-        Ok(rows)
-    }
-}
+struct FakeSource;
 
 struct FakeChain {
     chain_id: ChainId,
@@ -380,7 +268,7 @@ struct Harness {
     state: Arc<RwLock<State>>,
 }
 
-fn harness(source: FakeSource, chains: Vec<FakeChain>, state: Arc<RwLock<State>>) -> Harness {
+fn harness(_source: FakeSource, chains: Vec<FakeChain>, state: Arc<RwLock<State>>) -> Harness {
     let config = config();
     let registry = registry(&config);
     let (tx, rx) = unbounded_channel();
@@ -390,7 +278,6 @@ fn harness(source: FakeSource, chains: Vec<FakeChain>, state: Arc<RwLock<State>>
         .collect();
     let ctx = Arc::new(TrackerCtx::new(RelayTrackerDeps {
         config,
-        source: Arc::new(source),
         registry,
         chains,
         changes_tx: tx,
@@ -874,7 +761,7 @@ fn unsupported_or_unrepresentable_ledger_amounts_become_gaps_never_zero() {
 
     let foreign_chain = balance_event(12, 1_337, vec![0u8; 20], "1", "claim", None, None);
     let gap = map_balance_event(&foreign_chain, &registry, now()).unwrap_err();
-    assert_eq!(gap.scope, CoverageScope::Source("relay_sql".into()));
+    assert_eq!(gap.scope, CoverageScope::Source("relay_kafka".into()));
     assert_eq!(gap.kind, GapKind::Other);
 
     let baseline = BalanceRow {
@@ -986,340 +873,6 @@ fn bootstrap_registers_assets_wallets_and_known_coverage_limits() {
 // ---------------------------------------------------------------------------
 // Pollers
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn order_tick_emits_orders_fetches_executions_and_survives_restart() {
-    let recent = Utc::now() - ChronoDuration::hours(1);
-    let cfg = config();
-    let registry = registry(&cfg);
-    let deposit = TxId::evm(TX_DEPOSIT).unwrap();
-    let fill = TxId::evm(TX_FILL).unwrap();
-    let usdc_arb = AssetId::token(ARBITRUM, evm(USDC_ARB));
-    let usdc_base = AssetId::token(BASE, evm(USDC_BASE));
-    let arbitrum = FakeChain::new(ARBITRUM, VmKind::Evm, 250_000_500).with_execution(evidence(
-        &registry,
-        ARBITRUM,
-        &deposit,
-        250_000_000,
-        ExecutionStatus::Success,
-        vec![(
-            MovementSource::EvmLog { log_index: 3 },
-            usdc_arb.clone(),
-            "100000000",
-            false,
-        )],
-    ));
-    let base = FakeChain::new(BASE, VmKind::Evm, 30_000_500).with_execution(evidence(
-        &registry,
-        BASE,
-        &fill,
-        30_000_000,
-        ExecutionStatus::Success,
-        vec![
-            (
-                MovementSource::EvmLog { log_index: 1 },
-                usdc_base.clone(),
-                "99900000",
-                true,
-            ),
-            (
-                MovementSource::EvmGasFee,
-                AssetId::native(BASE),
-                "21000000000000",
-                true,
-            ),
-        ],
-    ));
-    let source = FakeSource {
-        orders: vec![
-            order_row("req-1", "success", recent),
-            order_row("req-2", "success", recent + ChronoDuration::seconds(1)),
-        ],
-        entries: vec![entry("req-1", "fill", BASE, TX_FILL, 30_000_000)],
-        ..FakeSource::default()
-    };
-    let state = Arc::new(RwLock::new(State::default()));
-    let mut h = harness(source, vec![arbitrum, base], state.clone());
-
-    let mut poller = OrderPoller::new(h.ctx.clone());
-    poller.tick().await;
-    let (actions, _) = h.crank();
-
-    let orders = actions
-        .iter()
-        .filter_map(|a| match a {
-            RelayAction::OrderUpserted(order) => Some(&order.request_id),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    assert_eq!(orders.len(), 2);
-    let observed: Vec<&Execution> = actions
-        .iter()
-        .filter_map(|a| match a {
-            RelayAction::ExecutionObserved { execution, .. } => Some(execution),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        observed.len(),
-        2,
-        "one fetch per distinct tx, not per order"
-    );
-    for execution in &observed {
-        assert!(execution
-            .discovered_via
-            .contains(&DiscoverySource::RelayOrder));
-        assert_eq!(
-            execution.order_refs,
-            BTreeSet::from(["req-1".into(), "req-2".into()]),
-            "both orders referencing the tx are linked"
-        );
-    }
-    let fill_exec = observed.iter().find(|e| e.id.chain_id == BASE).unwrap();
-    assert_eq!(fill_exec.roles, BTreeSet::from([LegRole::Fill]));
-
-    let expected_cursor = recovery::format_order_cursor(&OrderCursor {
-        updated_at: recent + ChronoDuration::seconds(1),
-        request_id: "req-2".to_string(),
-    });
-    assert_eq!(poller.cursor().request_id, "req-2");
-    {
-        let relay = &state.read().relay;
-        assert_eq!(relay.orders.len(), 2);
-        assert_eq!(relay.executions.len(), 2);
-        assert_eq!(relay.movements.len(), 3);
-        assert_eq!(
-            relay.cursor(ORDER_CURSOR).unwrap().value,
-            expected_cursor.as_str()
-        );
-        let fill_movement = relay
-            .movements
-            .values()
-            .find(|m| m.asset == usdc_base)
-            .unwrap();
-        assert_eq!(fill_movement.delta.to_string(), "-99.900000");
-    }
-    assert!(poller.queue().is_empty());
-
-    // Second tick: cursor is past every row, nothing new is emitted.
-    poller.tick().await;
-    assert!(h.drain().is_empty());
-
-    // Restart: a fresh poller plans from the persisted cursor minus the
-    // overlap, re-reads the same rows, and the state does not grow.
-    let mut restarted = OrderPoller::new(h.ctx.clone());
-    assert!(
-        restarted.cursor().updated_at < recent,
-        "overlap rewinds behind the rows"
-    );
-    restarted.tick().await;
-    let (actions, _) = h.crank();
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, RelayAction::SetCursor(c) if c.name == ORDER_CURSOR)),
-        "overlap re-reads the orders and advances through the unchanged rows"
-    );
-    let relay = &state.read().relay;
-    assert_eq!(relay.orders.len(), 2);
-    assert_eq!(relay.executions.len(), 2);
-    assert_eq!(relay.movements.len(), 3);
-    assert_eq!(
-        relay
-            .executions
-            .values()
-            .filter(|e| e.roles.contains(&LegRole::Unlinked))
-            .count(),
-        0
-    );
-}
-
-#[tokio::test]
-async fn order_tick_reports_sql_errors_and_unknown_executions_as_gaps() {
-    let recent = Utc::now() - ChronoDuration::hours(1);
-    let state = Arc::new(RwLock::new(State::default()));
-    // Chain without the referenced transactions.
-    let mut h = harness(
-        FakeSource {
-            orders: vec![order_row("req-late", "pending", recent)],
-            ..FakeSource::default()
-        },
-        vec![
-            FakeChain::new(ARBITRUM, VmKind::Evm, 1),
-            FakeChain::new(BASE, VmKind::Evm, 1),
-        ],
-        state.clone(),
-    );
-    let mut poller = OrderPoller::new(h.ctx.clone());
-    poller.tick().await;
-    let (actions, _) = h.crank();
-    let late: Vec<_> = gaps(&actions)
-        .into_iter()
-        .filter(|(_, kind)| **kind == GapKind::LateCommit)
-        .collect();
-    assert_eq!(late.len(), 2, "{actions:?}");
-    assert_eq!(poller.queue().len(), 2, "kept for retry");
-    assert!(state.read().relay.executions.is_empty());
-
-    // SQL failure: one RpcError gap on the source scope, cursor unchanged.
-    let mut failing = harness(
-        FakeSource {
-            fail: true,
-            ..FakeSource::default()
-        },
-        vec![],
-        Arc::new(RwLock::new(State::default())),
-    );
-    let mut poller = OrderPoller::new(failing.ctx.clone());
-    let before = poller.cursor().clone();
-    poller.tick().await;
-    let actions = failing.drain();
-    assert_eq!(
-        gaps(&actions),
-        vec![(
-            &CoverageScope::Source("relay_sql".into()),
-            &GapKind::RpcError
-        )]
-    );
-    assert_eq!(poller.cursor(), &before);
-}
-
-#[tokio::test]
-async fn ledger_tick_emits_internal_ledger_claims_and_payouts_idempotently() {
-    let cfg = config();
-    let registry = registry(&cfg);
-    let payout = TxId::evm(TX_PAYOUT).unwrap();
-    let base = FakeChain::new(BASE, VmKind::Evm, 30_001_000).with_execution(evidence(
-        &registry,
-        BASE,
-        &payout,
-        30_000_900,
-        ExecutionStatus::Success,
-        vec![(
-            MovementSource::EvmLog { log_index: 0 },
-            AssetId::token(BASE, evm(USDC_BASE)),
-            "1500000",
-            true,
-        )],
-    ));
-    let usdc = evm(USDC_ARB).to_bytes();
-    let source = FakeSource {
-        events: vec![
-            balance_event(
-                1,
-                ARBITRUM,
-                usdc.clone(),
-                "-2500000",
-                "set-pending-amount",
-                None,
-                Some("req-p"),
-            ),
-            balance_event(
-                2,
-                ARBITRUM,
-                usdc.clone(),
-                "2500000",
-                "unset-pending-amount",
-                None,
-                Some("req-p"),
-            ),
-            balance_event(
-                3,
-                ARBITRUM,
-                evm(UNKNOWN_TOKEN).to_bytes(),
-                "5",
-                "pay-fees",
-                Some("req-u"),
-                None,
-            ),
-            balance_event(
-                4,
-                BASE,
-                evm(USDC_BASE).to_bytes(),
-                "1500000",
-                "pay-fees",
-                Some("req-f"),
-                None,
-            ),
-        ],
-        balances: vec![BalanceRow {
-            chain_id: i64::try_from(BASE).unwrap(),
-            wallet: evm(SOLVER).to_bytes(),
-            currency: evm(USDC_BASE).to_bytes(),
-            amount: "1500000".to_string(),
-            updated_at: ts(1),
-        }],
-        claims: vec![claim_row(
-            "claim-1",
-            "confirmed",
-            Some(TX_PAYOUT),
-            ts(1_700_000_500),
-        )],
-        ..FakeSource::default()
-    };
-    let state = Arc::new(RwLock::new(State::default()));
-    let mut h = harness(source, vec![base], state.clone());
-
-    let mut poller = LedgerPoller::new(h.ctx.clone());
-    poller.tick().await;
-    let (actions, _) = h.crank();
-    assert_eq!(poller.after_id(), 4);
-    let gap_list = gaps(&actions);
-    assert!(gap_list.contains(&(
-        &CoverageScope::Asset(AssetId::token(ARBITRUM, evm(UNKNOWN_TOKEN))),
-        &GapKind::UnsupportedAsset
-    )));
-    {
-        let relay = &state.read().relay;
-        assert_eq!(
-            relay.internal.events.len(),
-            3,
-            "unsupported row skipped, not zeroed"
-        );
-        let reservation = &relay.internal.reservations["req-p"];
-        assert_eq!(reservation.lifecycle, ReservationLifecycle::Released);
-        assert_eq!(relay.internal.baselines.len(), 1);
-        let claim = &relay.internal.claims["claim-1"];
-        assert_eq!(claim.amount.to_string(), "1.500000");
-        assert_eq!(relay.executions.len(), 1, "payout fetched via RelayClaim");
-        let execution = relay.executions.values().next().unwrap();
-        assert!(execution
-            .discovered_via
-            .contains(&DiscoverySource::RelayClaim));
-        assert!(execution.roles.contains(&LegRole::ClaimPayout));
-        assert_eq!(relay.cursor(BALANCE_EVENT_CURSOR).unwrap().value, "4");
-        assert_eq!(
-            relay.cursor(CLAIM_CURSOR).unwrap().value,
-            recovery::format_timestamp_cursor(ts(1_700_000_500)).as_str()
-        );
-    }
-
-    // Second tick sees nothing new: baselines re-read but unchanged.
-    poller.tick().await;
-    let (_, events) = h.crank();
-    assert!(
-        events
-            .iter()
-            .all(|e| !matches!(e, RelayEvent::InternalEvent(_) | RelayEvent::Claim(_))),
-        "{events:?}"
-    );
-
-    // Restart with the persisted cursors: overlap re-reads everything, the
-    // state stays identical.
-    let mut restarted = LedgerPoller::new(h.ctx.clone());
-    assert_eq!(restarted.after_id(), 0, "id overlap saturates at zero");
-    restarted.tick().await;
-    h.crank();
-    let relay = &state.read().relay;
-    assert_eq!(relay.internal.events.len(), 3);
-    assert_eq!(relay.internal.claims.len(), 1);
-    assert_eq!(relay.executions.len(), 1);
-    assert_eq!(relay.movements.len(), 1);
-    assert!(
-        relay.internal.claims["claim-1"].payout_execution.is_some(),
-        "claim re-upsert links the now-known payout execution"
-    );
-}
 
 #[tokio::test]
 async fn activity_tick_reports_unscanned_history_and_fetches_discovered_txs() {
@@ -1567,16 +1120,6 @@ fn restored_order(request_id: &str, legs: Vec<OrderLeg>) -> OrderLink {
     }
 }
 
-fn observed_executions(actions: &[RelayAction]) -> Vec<&Execution> {
-    actions
-        .iter()
-        .filter_map(|action| match action {
-            RelayAction::ExecutionObserved { execution, .. } => Some(execution),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn malformed_fill_data_refs_become_order_gaps() {
     let cfg = config();
@@ -1742,198 +1285,6 @@ async fn activity_cursor_is_persisted_only_after_the_page_is_fetched() {
     assert_eq!(
         state.read().relay.cursor(&cursor_name).unwrap().value,
         "250000500"
-    );
-}
-
-#[tokio::test]
-async fn order_poller_seeds_its_queue_from_restored_legs_without_final_evidence() {
-    let cfg = config();
-    let registry = registry(&cfg);
-    let deposit = TxId::evm(TX_DEPOSIT).unwrap();
-    let fill = TxId::evm(TX_FILL).unwrap();
-    let refund = TxId::evm(TX_REFUND).unwrap();
-    let state = Arc::new(RwLock::new(State::default()));
-    {
-        let relay = &mut state.write().relay;
-        relay.restore_event(RelayEvent::Order(restored_order(
-            "req-restored",
-            vec![
-                // Final in the state: nothing to fetch.
-                leg(LegRole::Deposit, ARBITRUM, &deposit),
-                // Never fetched before the restart.
-                leg(LegRole::Fill, BASE, &fill),
-                // Reorged: not final, fetched again.
-                leg(LegRole::Refund, ARBITRUM, &refund),
-                // Untracked chain: not ours to verify.
-                leg(LegRole::Fill, 1, &fill),
-            ],
-        )));
-        relay.restore_event(RelayEvent::Execution(
-            evidence(
-                &registry,
-                ARBITRUM,
-                &deposit,
-                250_000_000,
-                ExecutionStatus::Success,
-                vec![],
-            )
-            .execution,
-        ));
-        let mut reorged = evidence(
-            &registry,
-            ARBITRUM,
-            &refund,
-            250_000_010,
-            ExecutionStatus::Success,
-            vec![],
-        )
-        .execution;
-        reorged.finality = Finality::Reorged;
-        relay.restore_event(RelayEvent::Execution(reorged));
-        // Order cursor at "now": the SQL source has nothing new to page.
-        relay.restore_event(RelayEvent::Cursor(Cursor {
-            name: ORDER_CURSOR.into(),
-            value: recovery::format_order_cursor(&OrderCursor {
-                updated_at: Utc::now(),
-                request_id: String::new(),
-            })
-            .into(),
-            updated_at: now(),
-        }));
-    }
-    let base = FakeChain::new(BASE, VmKind::Evm, 30_000_500).with_execution(evidence(
-        &registry,
-        BASE,
-        &fill,
-        30_000_000,
-        ExecutionStatus::Success,
-        vec![],
-    ));
-    // Knows neither the deposit (must not be asked) nor the refund.
-    let arbitrum = FakeChain::new(ARBITRUM, VmKind::Evm, 250_000_500);
-    let arbitrum_log = arbitrum.fetch_log();
-    let mut h = harness(FakeSource::default(), vec![arbitrum, base], state.clone());
-
-    let mut poller = OrderPoller::new(h.ctx.clone());
-    assert_eq!(
-        poller.queue().len(),
-        2,
-        "fill (unknown) and refund (reorged) re-queued; final deposit and untracked chain skipped"
-    );
-    poller.tick().await;
-    let (actions, _) = h.crank();
-    let observed = observed_executions(&actions);
-    assert_eq!(observed.len(), 1, "{actions:?}");
-    let fill_execution = observed[0];
-    assert_eq!(
-        fill_execution.id,
-        ExecutionId {
-            chain_id: BASE,
-            tx: fill.clone()
-        }
-    );
-    assert!(fill_execution
-        .discovered_via
-        .contains(&DiscoverySource::RelayOrder));
-    assert_eq!(fill_execution.roles, BTreeSet::from([LegRole::Fill]));
-    assert_eq!(
-        fill_execution.order_refs,
-        BTreeSet::from(["req-restored".into()])
-    );
-    assert_eq!(
-        arbitrum_log.lock().as_slice(),
-        slice::from_ref(&refund),
-        "the reorged refund is re-fetched, the final deposit is not"
-    );
-    let refund_id = ExecutionId {
-        chain_id: ARBITRUM,
-        tx: refund,
-    };
-    assert!(
-        gaps(&actions).contains(&(&CoverageScope::Execution(refund_id), &GapKind::LateCommit)),
-        "{actions:?}"
-    );
-    assert_eq!(poller.queue().len(), 1, "unknown refund kept for retry");
-    let relay = &state.read().relay;
-    assert_eq!(relay.executions.len(), 3);
-    assert_eq!(
-        relay.executions[&fill_execution.id].finality,
-        Finality::Final
-    );
-}
-
-#[tokio::test]
-async fn ledger_poller_seeds_its_queue_from_restored_claims_without_payout() {
-    let cfg = config();
-    let registry = registry(&cfg);
-    let payout = TxId::evm(TX_PAYOUT).unwrap();
-    let linked_tx = TxId::evm(TX_FILL).unwrap();
-    let usdc_base = AssetId::token(BASE, evm(USDC_BASE));
-    let claim = |claim_id: &str, tx: Option<&TxId>, payout_execution: Option<ExecutionId>| Claim {
-        claim_id: claim_id.into(),
-        wallet: evm(SOLVER),
-        recipient: evm(USER),
-        asset: usdc_base.clone(),
-        amount: amount(&registry, &usdc_base, "1500000"),
-        tx: tx.cloned(),
-        status: ClaimStatus::Confirmed,
-        created_at: now(),
-        source_updated_at: now(),
-        payout_execution,
-    };
-    let state = Arc::new(RwLock::new(State::default()));
-    {
-        let relay = &mut state.write().relay;
-        relay.restore_event(RelayEvent::Claim(claim(
-            "claim-unpaid",
-            Some(&payout),
-            None,
-        )));
-        relay.restore_event(RelayEvent::Claim(claim(
-            "claim-linked",
-            Some(&linked_tx),
-            Some(ExecutionId {
-                chain_id: BASE,
-                tx: linked_tx.clone(),
-            }),
-        )));
-        relay.restore_event(RelayEvent::Claim(claim("claim-pending", None, None)));
-    }
-    let base = FakeChain::new(BASE, VmKind::Evm, 30_001_000).with_execution(evidence(
-        &registry,
-        BASE,
-        &payout,
-        30_000_900,
-        ExecutionStatus::Success,
-        vec![],
-    ));
-    let log = base.fetch_log();
-    let mut h = harness(FakeSource::default(), vec![base], state.clone());
-
-    let mut poller = LedgerPoller::new(h.ctx.clone());
-    assert_eq!(
-        poller.queue().len(),
-        1,
-        "only the claim with a payout tx and no observed payout"
-    );
-    poller.tick().await;
-    h.crank();
-    assert_eq!(log.lock().as_slice(), slice::from_ref(&payout));
-    assert!(poller.queue().is_empty());
-    let relay = &state.read().relay;
-    let payout_id = ExecutionId {
-        chain_id: BASE,
-        tx: payout,
-    };
-    let execution = &relay.executions[&payout_id];
-    assert!(execution
-        .discovered_via
-        .contains(&DiscoverySource::RelayClaim));
-    assert!(execution.roles.contains(&LegRole::ClaimPayout));
-    assert_eq!(
-        relay.internal.claims["claim-unpaid"].payout_execution,
-        Some(payout_id),
-        "the restored claim is back-linked once its payout is observed"
     );
 }
 
@@ -2106,109 +1457,87 @@ fn registry_conversion_is_exact_for_fixture_assets() {
     assert_eq!(entry_role("refund"), None, "there is no refund entry kind");
 }
 
-#[tokio::test]
-async fn historical_sweeps_recover_late_commits_without_restart_or_cursor_regression() {
-    let source = FakeSource {
-        events: vec![balance_event(
-            5000,
-            BASE,
-            evm(USDC_BASE).to_bytes(),
-            "1",
-            "pay-fees",
-            None,
-            None,
-        )],
-        orders: vec![order_row(
-            "new",
-            "success",
-            Utc::now() - ChronoDuration::seconds(1),
-        )],
-        claims: vec![claim_row("new", "pending", None, Utc::now())],
-        ..FakeSource::default()
+#[test]
+fn cdc_entry_arrival_remaps_an_unchanged_parent_and_parent_arrival_joins_early_entries() {
+    use crate::kafka::{
+        decode::{decode, Row},
+        CachedRow, Projection,
     };
-    let late_events = source.late_events.clone();
-    let late_orders = source.late_orders.clone();
-    let late_claims = source.late_claims.clone();
+    use serde_json::json;
     let state = Arc::new(RwLock::new(State::default()));
-    let mut h = harness(source, vec![], state.clone());
-    let mut ledger = LedgerPoller::new(h.ctx.clone());
-    let mut orders = OrderPoller::new(h.ctx.clone());
-    ledger.tick().await;
-    orders.tick().await;
-    h.crank();
-    let order_cursor = orders.cursor().clone();
-    assert_eq!(ledger.after_id(), 5000);
-
-    // Commits appear *after* both normal cursors passed them, well outside
-    // the configured restart overlap but inside the sweep lookback.
-    late_events.lock().push(balance_event(
-        10,
-        BASE,
-        evm(USDC_BASE).to_bytes(),
-        "2",
-        "pay-fees",
-        None,
-        None,
-    ));
-    late_orders.lock().push(order_row(
-        "late",
-        "success",
-        Utc::now() - ChronoDuration::hours(10),
-    ));
-    late_claims.lock().push(claim_row(
-        "late",
-        "pending",
-        None,
-        Utc::now() - ChronoDuration::days(10),
-    ));
-    ledger.tick().await;
-    orders.tick().await;
-    h.crank();
-    assert_eq!(ledger.after_id(), 5000);
-    assert_eq!(orders.cursor(), &order_cursor);
-    let relay = &state.read().relay;
-    assert!(relay.internal.events.contains_key(&10));
-    assert!(relay.orders.contains_key("late"));
-    assert!(relay.internal.claims.contains_key("late"));
+    let h = harness(FakeSource, vec![], state);
+    let mut projection = Projection::default();
+    let parent = json!({"request_id":"late-entry","status":"success","origin_chain_id":ARBITRUM,"destination_chain_id":BASE,"request_data":{},"fill_data":{"inTxs":[],"outTxs":[]},"created_at":"2020-01-01T00:00:00Z","updated_at":"2020-01-01T00:00:00Z"});
+    let entry = json!({"request_id":"late-entry","kind":"fill","chain_id":BASE,"transaction_id":TX_FILL,"block":100,"wallet":SOLVER,"updated_at":"2020-01-01T00:00:00Z"});
+    let mut queue = FetchQueue::default();
+    projection.rows.insert(
+        "parent".into(),
+        CachedRow {
+            table: "processed_requests".into(),
+            row: parent.clone(),
+            deleted: false,
+        },
+    );
+    let first = super::cdc::map_change(
+        &h.ctx,
+        decode("processed_requests", &parent).unwrap(),
+        &projection,
+        &mut queue,
+    )
+    .unwrap();
+    assert!(first
+        .iter()
+        .any(|a| matches!(a,RelayAction::OrderUpserted(o) if o.legs.is_empty())));
+    projection.rows.insert(
+        "entry".into(),
+        CachedRow {
+            table: "processed_request_entries".into(),
+            row: entry.clone(),
+            deleted: false,
+        },
+    );
+    let later = super::cdc::map_change(
+        &h.ctx,
+        decode("processed_request_entries", &entry).unwrap(),
+        &projection,
+        &mut queue,
+    )
+    .unwrap();
+    let RelayAction::OrderUpserted(link) = later.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(link.legs.len(), 1);
+    assert_eq!(link.legs[0].role, LegRole::Fill);
+    assert_eq!(queue.len(), 1);
+    let Row::Order(row) = decode("processed_requests", &parent).unwrap() else {
+        panic!()
+    };
+    projection.rows.remove("parent");
+    let early = super::cdc::map_change(
+        &h.ctx,
+        decode("processed_request_entries", &entry).unwrap(),
+        &projection,
+        &mut queue,
+    )
+    .unwrap();
+    assert!(early.is_empty());
+    let joined = super::cdc::map_change(&h.ctx, Row::Order(row), &projection, &mut queue).unwrap();
+    assert_eq!(
+        joined.last(),
+        later.last(),
+        "both topic arrival orders produce the same order"
+    );
 }
 
-#[tokio::test]
-async fn late_commit_behind_a_sweep_is_found_on_the_next_bounded_pass() {
-    let source = FakeSource {
-        events: (1..=205)
-            .map(|id| {
-                balance_event(
-                    id * 10,
-                    BASE,
-                    evm(USDC_BASE).to_bytes(),
-                    "1",
-                    "pay-fees",
-                    None,
-                    None,
-                )
-            })
-            .collect(),
-        ..FakeSource::default()
-    };
-    let late = source.late_events.clone();
-    let state = Arc::new(RwLock::new(State::default()));
-    let mut h = harness(source, vec![], state.clone());
-    let mut ledger = LedgerPoller::new(h.ctx.clone());
-    ledger.tick().await;
-    h.crank();
-    late.lock().push(balance_event(
-        1,
-        BASE,
-        evm(USDC_BASE).to_bytes(),
-        "2",
-        "pay-fees",
-        None,
-        None,
-    ));
-    for _ in 0..3 {
-        ledger.tick().await;
-        h.crank();
-    }
-    assert!(state.read().relay.internal.events.contains_key(&1));
-    assert_eq!(ledger.after_id(), 2050);
+#[test]
+fn kafka_restart_requeues_unfetched_order_legs() {
+    let mut relay = rengine_types::relay::RelayState::default();
+    let id = TxId::evm(TX_FILL).unwrap();
+    relay.orders.insert(
+        "restore".into(),
+        restored_order("restore", vec![leg(LegRole::Fill, BASE, &id)]),
+    );
+    let mut queue = FetchQueue::default();
+    assert_eq!(queue.seed_from_orders(&relay, |chain| chain == BASE), 1);
+    assert_eq!(queue.len(), 1);
 }

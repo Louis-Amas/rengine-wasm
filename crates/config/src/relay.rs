@@ -1,4 +1,4 @@
-//! `[relay]` configuration: Relay `PostgreSQL` access plus the chains, wallets
+//! `[relay]` configuration: Kafka CDC access plus the chains, wallets
 //! and assets to track. Addresses are kept as text here and validated per VM
 //! by the `relay` crate at startup (`relay::config::ResolvedRelayConfig`).
 
@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayConfig {
-    /// Relay `PostgreSQL` connection string (a read-only role is sufficient).
-    /// `$VAR` is resolved from the environment at config-load time.
-    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
-    pub database_url: String,
+    pub kafka: RelayKafkaConfig,
+    #[serde(default)]
+    pub targets: Option<RelayTargetsConfig>,
     /// Also load `swap_currencies` (in addition to `currencies`) into the
     /// asset registry. Conflicting decimals across the two make the asset
     /// unsupported rather than picking one.
@@ -23,15 +23,6 @@ pub struct RelayConfig {
     /// with off-chain balances. Text per VM convention (EVM hex or base58).
     #[serde(default)]
     pub internal_accounts: Vec<String>,
-    /// Poll cadence for `processed_requests` / `processed_request_entries`.
-    #[serde(default = "default_order_poll", with = "duration_serde")]
-    pub order_poll_interval: Duration,
-    /// How far back the order cursor starts on the very first boot.
-    #[serde(default = "default_order_lookback", with = "duration_serde")]
-    pub order_lookback: Duration,
-    /// Poll cadence for `balance_events` / `balances` / `app_fee_claims`.
-    #[serde(default = "default_fee_poll", with = "duration_serde")]
-    pub fee_poll_interval: Duration,
     /// Poll cadence for Solana balance checkpoints (EVM checkpoints ride the
     /// multicall block cadence, see `every_x_block`).
     #[serde(default = "default_balance_poll", with = "duration_serde")]
@@ -40,19 +31,72 @@ pub struct RelayConfig {
     /// signature history, transfer-log scans).
     #[serde(default = "default_activity_poll", with = "duration_serde")]
     pub activity_poll_interval: Duration,
-    /// After a restart, re-read this much history behind every persisted
-    /// cursor. Cursors alone are not proof of completeness; dedup makes the
-    /// overlap harmless.
-    #[serde(default = "default_recovery_overlap", with = "duration_serde")]
-    pub recovery_overlap: Duration,
-    /// Rows per SQL page.
+    /// Maximum chain activity page size.
     #[serde(default = "default_page_size")]
-    pub sql_page_size: i64,
+    pub activity_page_size: usize,
     /// Chains to track. For EVM the key **must** equal the venue of an
     /// `[evm_readers.<venue>]` entry — the tracker reuses that reader's RPC
     /// provider and block feed. For Solana the key is free-form.
     #[serde(default)]
     pub chains: HashMap<String, RelayChainConfig>,
+}
+
+/// Read-only target lookup. This does not read orders or write to production.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayTargetsConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    pub database_url: String,
+    /// Generate a fresh RDS token for each poll instead of embedding a password.
+    #[serde(default)]
+    pub aws_profile: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    #[serde(default)]
+    pub root_certificate: Option<String>,
+    #[serde(default = "default_targets_poll", with = "duration_serde")]
+    pub poll_interval: Duration,
+    #[serde(default = "default_targets_ttl", with = "duration_serde")]
+    pub ttl: Duration,
+    /// Use liquidity_positions / liquidity_chain_balances rather than legacy
+    /// chains.balanceConfiguration. Requires the separate liquidity database.
+    #[serde(default)]
+    pub liquidity_database: bool,
+    /// Explicit canonical precision for currencies whose DB rows disagree.
+    #[serde(default)]
+    pub canonical_decimals: std::collections::BTreeMap<String, u8>,
+}
+
+fn default_targets_poll() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_targets_ttl() -> Duration {
+    Duration::from_secs(90)
+}
+
+/// Debezium JSON topics. Each engine consumes every partition independently;
+/// its local recovery store is the authoritative offset checkpoint.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayKafkaConfig {
+    #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
+    pub brokers: String,
+    pub topic_prefix: String,
+    pub group_id: String,
+    /// Optional ordered canonical liquidity commands (Solver producer contract).
+    /// Must have exactly one partition and retain the complete accounting history.
+    #[serde(default)]
+    pub liquidity_operations_topic: Option<String>,
+    #[serde(default = "default_kafka_timeout", with = "duration_serde")]
+    pub startup_timeout: Duration,
+    /// librdkafka security/transport properties (SASL, TLS, etc.).
+    /// Reserved offset/assignment settings cannot be overridden.
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, String>,
+}
+
+fn default_kafka_timeout() -> Duration {
+    Duration::from_secs(60)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -124,18 +168,6 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_order_poll() -> Duration {
-    Duration::from_secs(30)
-}
-
-const fn default_order_lookback() -> Duration {
-    Duration::from_secs(24 * 60 * 60)
-}
-
-const fn default_fee_poll() -> Duration {
-    Duration::from_secs(60)
-}
-
 const fn default_balance_poll() -> Duration {
     Duration::from_secs(1)
 }
@@ -144,11 +176,7 @@ const fn default_activity_poll() -> Duration {
     Duration::from_secs(60)
 }
 
-const fn default_recovery_overlap() -> Duration {
-    Duration::from_secs(2 * 60 * 60)
-}
-
-const fn default_page_size() -> i64 {
+const fn default_page_size() -> usize {
     500
 }
 
@@ -171,9 +199,8 @@ mod tests {
     #[test]
     fn parses_example_section() {
         let toml_str = r#"
-database_url = "postgres://ro:pw@localhost:5432/relay"
+kafka = { brokers = "localhost:9092", topic_prefix = "solver.public", group_id = "rengine" }
 internal_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
-order_poll_interval = "15s"
 
 [chains.arbitrum]
 chain_id = 42161
@@ -194,8 +221,7 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
 "#;
         let cfg: RelayConfig = toml::from_str(toml_str).unwrap();
         assert!(cfg.load_swap_currencies);
-        assert_eq!(cfg.order_poll_interval, Duration::from_secs(15));
-        assert_eq!(cfg.order_lookback, Duration::from_secs(86_400));
+        assert_eq!(cfg.kafka.topic_prefix, "solver.public");
         let arb = &cfg.chains["arbitrum"];
         assert_eq!(arb.vm, VmKind::Evm);
         assert_eq!(arb.every_x_block, 1);
