@@ -27,6 +27,31 @@ world strategy {
   /// Returns 0 when nothing is pending. Used to chain dependent txs
   /// (e.g. wait for an `approve` to mine before submitting `supply`).
   import pending-transactions: func(key: string) -> u32;
+  /// Relay tracking views (docs/relay-tracking.md, "Strategy access").
+  /// Every result is borsh-encoded `rengine_types::relay` data; single-key
+  /// lookups encode `Option<T>` (`None` = unknown key, `Err` = malformed
+  /// key). Keys: holding `<chain_id>:<native|token>|<wallet>`, execution
+  /// `<chain_id>|<tx>`, order = Relay request id, cursor = cursor name.
+  import relay-summary: func() -> result<list<u8>, string>;
+  import relay-holdings: func(chain-id: option<u64>, wallet: option<string>) -> result<list<u8>, string>;
+  import relay-holding: func(key: string) -> result<list<u8>, string>;
+  import relay-balance: func(key: string) -> result<list<u8>, string>;
+  import relay-opening-balance: func(key: string) -> result<list<u8>, string>;
+  import relay-reconciliation: func(key: string) -> result<list<u8>, string>;
+  import relay-reconciliations: func(status: option<string>) -> result<list<u8>, string>;
+  import relay-executions: func(chain-id: option<u64>, wallet: option<string>, limit: u32) -> result<list<u8>, string>;
+  import relay-execution: func(id: string) -> result<list<u8>, string>;
+  import relay-order: func(request-id: string) -> result<list<u8>, string>;
+  import relay-coverage: func() -> result<list<u8>, string>;
+  import relay-exposure: func() -> result<list<u8>, string>;
+  import relay-liquidity: func() -> result<list<u8>, string>;
+  import relay-internal-balance: func(key: string) -> result<list<u8>, string>;
+  import relay-internal-events: func(key: string, limit: u32) -> result<list<u8>, string>;
+  import relay-claims: func() -> result<list<u8>, string>;
+  import relay-reservations: func() -> result<list<u8>, string>;
+  import relay-wallets: func() -> result<list<u8>, string>;
+  import relay-assets: func() -> result<list<u8>, string>;
+  import relay-cursor: func(name: string) -> result<list<u8>, string>;
   import trace: func(value: string);
   import record-latency: func(key: string, value: u64);
 

@@ -829,7 +829,7 @@ pub enum ReservationLifecycle {
 /// Derived (inferred) view of `set-pending-amount` / `unset-pending-amount`
 /// events for one request. One reservation can debit several
 /// chain/currency rows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct Reservation {
     pub request_id: RequestId,
     pub debits: BTreeMap<HoldingKey, Amount>,
@@ -2290,7 +2290,7 @@ impl RelayState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct HoldingSummary {
     pub key: HoldingKey,
     pub symbol: Option<SmolStr>,
@@ -2300,7 +2300,7 @@ pub struct HoldingSummary {
     pub reconciliation: Option<Reconciliation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct RelaySummary {
     pub stale_chains: Vec<ChainId>,
     pub complete: bool,

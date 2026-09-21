@@ -1,6 +1,8 @@
 //! Relay tracking routes. Read views are served straight from
 //! `State.relay` under a short read lock; monetary values are exact
-//! fixed-scale decimal strings (`Amount`'s serde form).
+//! fixed-scale decimal strings (`Amount`'s serde form). The query logic
+//! lives in `rengine_types::relay::views` and is shared with the strategy
+//! host imports (`strategy_api::relay`).
 //!
 //! * `GET /relay/exposure`                        — trade ledger totals, excluding stale chains
 //! * `POST /relay/exposure/reset`                 — persist a new ledger boundary
@@ -19,15 +21,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rengine_types::relay::{
-    Address, Execution, ExecutionId, HoldingKey, Movement, ReconciliationStatus, WalletAddress,
+use rengine_types::{
+    relay::{parse_status_filter, parse_wallet_filter, DEFAULT_EXECUTION_LIMIT},
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-
-const DEFAULT_EXECUTION_LIMIT: usize = 100;
-const MAX_EXECUTION_LIMIT: usize = 1_000;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -55,24 +54,6 @@ fn ok<T: Serialize>(value: &T) -> (StatusCode, Json<Value>) {
     }
 }
 
-/// Canonical wallet from a query parameter (`0x…` EVM or base58 SVM).
-fn parse_wallet(text: Option<&str>) -> Result<Option<WalletAddress>, String> {
-    match text.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(text) => Address::infer(text)
-            .map(Some)
-            .map_err(|err| format!("invalid wallet `{text}`: {err}")),
-        None => Ok(None),
-    }
-}
-
-fn holding_matches(
-    key: &HoldingKey,
-    chain_id: Option<u64>,
-    wallet: Option<&WalletAddress>,
-) -> bool {
-    chain_id.is_none_or(|c| key.chain_id() == c) && wallet.is_none_or(|w| &key.wallet == w)
-}
-
 #[derive(Deserialize)]
 struct HoldingsQuery {
     chain_id: Option<u64>,
@@ -91,12 +72,6 @@ struct ReconciliationQuery {
     status: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ExecutionView {
-    execution: Execution,
-    movements: Vec<Movement>,
-}
-
 /// `GET /relay/summary`
 async fn summary(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let summary = state.state.read().relay.summary();
@@ -108,19 +83,16 @@ async fn holdings(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<HoldingsQuery>,
 ) -> impl IntoResponse {
-    let wallet = match parse_wallet(params.wallet.as_deref()) {
+    let wallet = match parse_wallet_filter(params.wallet.as_deref()) {
         Ok(wallet) => wallet,
         Err(err) => return bad_request(err),
     };
-    let holdings: Vec<_> = state
-        .state
-        .read()
-        .relay
-        .summary()
-        .holdings
-        .into_iter()
-        .filter(|holding| holding_matches(&holding.key, params.chain_id, wallet.as_ref()))
-        .collect();
+    let holdings =
+        state
+            .state
+            .read()
+            .relay
+            .holdings_view(Timestamp::now(), params.chain_id, wallet.as_ref());
     ok(&holdings)
 }
 
@@ -132,51 +104,16 @@ async fn executions(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<ExecutionsQuery>,
 ) -> impl IntoResponse {
-    let wallet = match parse_wallet(params.wallet.as_deref()) {
+    let wallet = match parse_wallet_filter(params.wallet.as_deref()) {
         Ok(wallet) => wallet,
         Err(err) => return bad_request(err),
     };
-    let limit = params
-        .limit
-        .unwrap_or(DEFAULT_EXECUTION_LIMIT)
-        .clamp(1, MAX_EXECUTION_LIMIT);
-
-    let views: Vec<ExecutionView> = {
-        let guard = state.state.read();
-        let relay = &guard.relay;
-        let mut movements_by_execution: BTreeMap<&ExecutionId, Vec<&Movement>> = BTreeMap::new();
-        for movement in relay.movements.values() {
-            movements_by_execution
-                .entry(&movement.id.execution)
-                .or_default()
-                .push(movement);
-        }
-        let mut selected: Vec<&Execution> = relay
-            .executions
-            .values()
-            .filter(|execution| params.chain_id.is_none_or(|c| execution.id.chain_id == c))
-            .filter(|execution| {
-                wallet.as_ref().is_none_or(|w| {
-                    execution.fee.as_ref().is_some_and(|fee| &fee.payer == w)
-                        || movements_by_execution
-                            .get(&execution.id)
-                            .is_some_and(|ms| ms.iter().any(|m| &m.wallet == w))
-                })
-            })
-            .collect();
-        selected.sort_by(|a, b| b.block.cmp(&a.block).then_with(|| a.id.cmp(&b.id)));
-        selected
-            .into_iter()
-            .take(limit)
-            .map(|execution| ExecutionView {
-                execution: execution.clone(),
-                movements: movements_by_execution
-                    .get(&execution.id)
-                    .map(|ms| ms.iter().map(|m| (*m).clone()).collect())
-                    .unwrap_or_default(),
-            })
-            .collect()
-    };
+    let limit = params.limit.unwrap_or(DEFAULT_EXECUTION_LIMIT);
+    let views = state
+        .state
+        .read()
+        .relay
+        .executions_view(params.chain_id, wallet.as_ref(), limit);
     ok(&views)
 }
 
@@ -185,30 +122,9 @@ async fn order(
     AxumState(state): AxumState<AppState>,
     Path(request_id): Path<String>,
 ) -> impl IntoResponse {
-    let found = {
-        let guard = state.state.read();
-        let relay = &guard.relay;
-        relay.orders.get(request_id.as_str()).map(|order| {
-            let executions: Vec<Execution> = order
-                .legs
-                .iter()
-                .filter_map(|leg| relay.executions.get(&leg.execution_id()).cloned())
-                .collect();
-            let missing: Vec<String> = order
-                .legs
-                .iter()
-                .filter(|leg| !relay.executions.contains_key(&leg.execution_id()))
-                .map(|leg| leg.execution_id().to_string())
-                .collect();
-            json!({
-                "order": order,
-                "executions": executions,
-                "legs_without_chain_evidence": missing,
-            })
-        })
-    };
+    let found = state.state.read().relay.order_view(&request_id);
     match found {
-        Some(body) => (StatusCode::OK, Json(body)),
+        Some(view) => ok(&view),
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("unknown relay order `{request_id}`") })),
@@ -218,14 +134,7 @@ async fn order(
 
 /// `GET /relay/coverage`
 async fn coverage(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
-    let gaps: Vec<_> = state
-        .state
-        .read()
-        .relay
-        .coverage
-        .values()
-        .cloned()
-        .collect();
+    let gaps = state.state.read().relay.coverage_view();
     ok(&gaps)
 }
 
@@ -234,46 +143,21 @@ async fn reconciliation(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<ReconciliationQuery>,
 ) -> impl IntoResponse {
-    let wanted = match params.status.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some("reconciled") => Some(0u8),
-        Some("discrepancy") => Some(1),
-        Some("unverifiable") => Some(2),
-        Some(other) => {
-            return bad_request(format!(
-                "invalid status `{other}`; expected reconciled|discrepancy|unverifiable"
-            ))
-        }
+    let status = match parse_status_filter(params.status.as_deref()) {
+        Ok(status) => status,
+        Err(err) => return bad_request(err.to_string()),
     };
-    let guard = state.state.read();
-    let now = rengine_types::Timestamp::now();
-    let rows: Vec<_> = guard
+    let rows = state
+        .state
+        .read()
         .relay
-        .reconciliations
-        .values()
-        .filter(|r| guard.relay.chain_is_fresh(r.key.chain_id(), now))
-        .filter(|reconciliation| {
-            wanted.is_none_or(|w| {
-                w == match reconciliation.status {
-                    ReconciliationStatus::Reconciled => 0,
-                    ReconciliationStatus::Discrepancy => 1,
-                    ReconciliationStatus::Unverifiable(_) => 2,
-                }
-            })
-        })
-        .cloned()
-        .collect();
+        .reconciliations_view(Timestamp::now(), status);
     ok(&rows)
 }
 
 /// Trade-only totals; stale chains are explicitly excluded, never replaced with zero.
 async fn exposure(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
-    match state
-        .state
-        .read()
-        .relay
-        .trade_exposure(rengine_types::Timestamp::now())
-    {
+    match state.state.read().relay.trade_exposure(Timestamp::now()) {
         Ok(view) => ok(&view),
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,

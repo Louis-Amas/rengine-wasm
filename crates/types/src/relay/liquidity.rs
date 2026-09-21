@@ -605,7 +605,7 @@ impl TargetSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct Position {
     pub asset: String,
     pub chain_id: Option<u64>,
@@ -616,14 +616,14 @@ pub struct Position {
     pub risk_group: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct RiskGroup {
     pub risk_group: String,
     pub deviation: Option<String>,
     pub missing_targets: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, BorshSerialize, BorshDeserialize)]
 pub struct Exposure {
     pub scale_decimals: u8,
     pub operations: usize,
