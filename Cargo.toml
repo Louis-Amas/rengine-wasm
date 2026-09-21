@@ -124,6 +124,7 @@ binance-spot = { path = "crates/binance-spot" }
 binance-perp = { path = "crates/binance-perp" }
 mock-exchange = { path = "crates/mock-exchange" }
 rengine-api = { path = "crates/api" }
+rengine-bridge = { path = "crates/bridge" }
 rengine-config = { path = "crates/config" }
 rengine-core = { path = "crates/core" }
 rengine-db = { path = "crates/db" }

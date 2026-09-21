@@ -1,3 +1,4 @@
+mod bridge_events;
 mod evm_logs;
 mod evm_readers;
 mod market_metadata;
@@ -11,15 +12,16 @@ mod utils;
 use anyhow::{anyhow, Result};
 use duckdb::Connection;
 use rengine_interfaces::db::{
-    EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository, MarketSelectionRepository,
-    MultiCallRepository, StrategyRepository, TradesRepository, TransformerRepository,
+    BridgeRepository, EvmLogsRepository, EvmReaderRepository, MarketMetadataRepository,
+    MarketSelectionRepository, MultiCallRepository, StrategyRepository, TradesRepository,
+    TransformerRepository,
 };
 use rengine_types::{
     db::{
-        EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb, MarketSelectionDb,
-        MultiCallDb, StrategyDb, TradeDb, TransformerDb,
+        BridgeEventDb, EvmLogsDb, EvmReaderDb, Exposure, InitialCexBalance, MarketMetadataDb,
+        MarketSelectionDb, MultiCallDb, StrategyDb, TradeDb, TransformerDb,
     },
-    Account, Instrument, MultiCallId, Symbol, Venue,
+    Account, BridgeProtocol, Instrument, MultiCallId, Symbol, Venue,
 };
 use rust_decimal::Decimal;
 use tokio::{
@@ -179,6 +181,10 @@ async fn run_duckdb_actor(
         "#,
         [],
     )?;
+
+    // Durable cross-chain bridge event log. Deposits without a matching
+    // receive/failed row are the in-flight set restored at boot.
+    conn.execute(bridge_events::CREATE_SQL, [])?;
 
     let handle = tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
@@ -412,6 +418,29 @@ impl EvmReaderRepository for DuckDb {
 
     async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>> {
         self.call(|conn| evm_readers::list(conn)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl BridgeRepository for DuckDb {
+    async fn insert_bridge_event(&self, event: BridgeEventDb) -> Result<()> {
+        self.call(move |conn| bridge_events::insert(conn, event))
+            .await
+    }
+
+    async fn set_bridge_transfer_id(
+        &self,
+        protocol: BridgeProtocol,
+        tx_hash: String,
+        transfer_id: String,
+    ) -> Result<()> {
+        self.call(move |conn| bridge_events::set_transfer_id(conn, protocol, tx_hash, transfer_id))
+            .await
+    }
+
+    async fn pending_bridge_deposits(&self) -> Result<Vec<BridgeEventDb>> {
+        self.call(|conn| bridge_events::pending_deposits(conn))
+            .await
     }
 }
 
@@ -739,5 +768,71 @@ mod tests {
 
         let date: DateTime<Utc> = exposure.latest_emitted_at.into();
         assert_eq!(date.timestamp_micros(), latest_time.timestamp_micros());
+    }
+
+    fn bridge_deposit(tx_hash: &str, label: &str) -> BridgeEventDb {
+        BridgeEventDb {
+            label: label.to_string(),
+            protocol: "cctp".to_string(),
+            event_type: "deposit".to_string(),
+            src_venue: "arbitrum".to_string(),
+            dst_venue: "base".to_string(),
+            src_chain_id: 42161,
+            dst_chain_id: 8453,
+            symbol: "usdc".to_string(),
+            amount: dec!(1000),
+            expected_out: Some(dec!(999.5)),
+            tx_hash: tx_hash.to_string(),
+            deposit_tx_hash: None,
+            transfer_id: None,
+            request_json: Some("{}".to_string()),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_events_pending_derivation() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+
+        // No events → nothing pending.
+        assert!(db.pending_bridge_deposits().await.unwrap().is_empty());
+
+        // Two deposits in flight.
+        db.insert_bridge_event(bridge_deposit("0xaaa", "bridge:a"))
+            .await
+            .unwrap();
+        db.insert_bridge_event(bridge_deposit("0xbbb", "bridge:b"))
+            .await
+            .unwrap();
+        let pending = db.pending_bridge_deposits().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].expected_out, Some(dec!(999.5)));
+
+        // Backfill the CCTP nonce on one of them.
+        db.set_bridge_transfer_id(BridgeProtocol::Cctp, "0xaaa".to_string(), "42".to_string())
+            .await
+            .unwrap();
+        let pending = db.pending_bridge_deposits().await.unwrap();
+        let a = pending.iter().find(|e| e.tx_hash == "0xaaa").unwrap();
+        assert_eq!(a.transfer_id.as_deref(), Some("42"));
+
+        // A receive row settles deposit 0xaaa; only 0xbbb stays pending.
+        let mut receive = bridge_deposit("0xccc", "bridge:a");
+        receive.event_type = "receive".to_string();
+        receive.deposit_tx_hash = Some("0xaaa".to_string());
+        receive.expected_out = None;
+        db.insert_bridge_event(receive).await.unwrap();
+
+        let pending = db.pending_bridge_deposits().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tx_hash, "0xbbb");
+
+        // A failed row settles the other one.
+        let mut failed = bridge_deposit("", "bridge:b");
+        failed.event_type = "failed".to_string();
+        failed.deposit_tx_hash = Some("0xbbb".to_string());
+        db.insert_bridge_event(failed).await.unwrap();
+
+        assert!(db.pending_bridge_deposits().await.unwrap().is_empty());
     }
 }

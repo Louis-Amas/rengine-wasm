@@ -11,8 +11,8 @@ use polymarket::{config::DEFAULT_GAMMA_BASE_URL, gamma::GammaClient};
 use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_interfaces::db::TradesRepository;
 use rengine_types::{
-    db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument, MarketType,
-    OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
+    bridge::BridgeRequest, db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument,
+    MarketType, OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
 };
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
@@ -614,6 +614,67 @@ async fn get_state_market_specs(
         })
         .collect();
     (StatusCode::OK, Json(serde_json::json!(entries)))
+}
+
+/// GET `/state/pending_operations`
+///
+/// In-flight multi-step operations (cross-chain bridges) keyed by execution
+/// label, with full lifecycle payload — protocol, endpoints, amounts,
+/// status, source tx hash and transfer id.
+async fn get_state_pending_operations(
+    AxumState(state): AxumState<AppState>,
+) -> impl IntoResponse {
+    let pending = state.state.read().pending_operations.clone();
+    let entries: serde_json::Map<String, serde_json::Value> = pending
+        .iter()
+        .map(|(label, op)| {
+            (
+                label.to_string(),
+                serde_json::to_value(op).unwrap_or(serde_json::Value::Null),
+            )
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::Value::Object(entries)))
+}
+
+/// Body of `POST /bridge` — a manually-triggered cross-chain bridge, the
+/// rengine equivalent of the legacy engine's `TriggerRebalanceRequest`
+/// manual operation.
+#[derive(Deserialize)]
+struct TriggerBridgeRequest {
+    /// Execution label the operation is tracked under. One in-flight
+    /// operation per label; a duplicate is rejected by the engine.
+    label: String,
+    request: BridgeRequest,
+}
+
+/// POST /bridge
+async fn post_bridge(
+    AxumState(state): AxumState<AppState>,
+    Json(body): Json<TriggerBridgeRequest>,
+) -> impl IntoResponse {
+    if state
+        .state
+        .read()
+        .pending_operations
+        .contains_key(body.label.as_str())
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "operation already pending for label" })),
+        );
+    }
+    let request = ExecutionRequest::Bridge((body.label.into(), body.request));
+    match state.external_requests_tx.send(request) {
+        Ok(_) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "status": "dispatched" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 /// POST /orders
@@ -1280,6 +1341,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/state/book", get(get_state_book))
         .route("/state/open_orders", get(get_state_open_orders))
         .route("/state/indicators", get(get_state_indicators))
+        .route(
+            "/state/pending_operations",
+            get(get_state_pending_operations),
+        )
+        .route("/bridge", post(post_bridge))
         .route("/state/market_specs", get(get_state_market_specs))
         .route(
             "/state/market_specs/{venue}/{instrument}",

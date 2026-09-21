@@ -1,4 +1,5 @@
 use crate::{
+    bridge::BridgeRequest,
     identifiers::EvmAccount,
     keys::{ExecutionLabel, IndicatorKey, StrategyId, TransformerId},
     order::{OrderActions, OrderbookResults},
@@ -15,6 +16,10 @@ pub enum ExecutionRequest {
     EvmTx((ExecutionLabel, EvmAccount, HexBytes)),
     SetIndicator(IndicatorKey, Decimal),
     Nothing,
+    /// Start a cross-chain bridge tracked as a pending operation under the
+    /// label. Appended after `Nothing` — borsh enum tags are positional and
+    /// already-compiled WASM components must keep encoding correctly.
+    Bridge((ExecutionLabel, BridgeRequest)),
 }
 
 #[derive(
