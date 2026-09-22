@@ -361,11 +361,12 @@ pub struct Engine {
     /// FIFO hand-off of Relay recovery events to the single `DuckDB` persist
     /// task. A full handoff backpressures the crank instead of growing without bound.
     /// `None` when `[relay]` is not configured.
-    relay_persist_tx: Option<tokio::sync::mpsc::Sender<rengine_types::db::RelayWriteBatch>>,
+    relay_persist_tx: Option<tokio::sync::mpsc::Sender<relay::persistence::PersistenceRequest>>,
     /// The persist task itself. It exits once `relay_persist_tx` is dropped
     /// and the channel is drained; `stop()` awaits it (bounded) *before*
     /// closing the database so queued recovery batches are not discarded.
     relay_persist_task: Option<JoinHandle<()>>,
+    relay_compaction: rengine_config::RelayCompactionConfig,
     /// Relay tracker tasks (`[relay]`); aborted in `stop()`. `None` when
     /// Relay tracking is not configured or its setup failed.
     relay_tracker: Option<RelayTracker>,
@@ -1492,6 +1493,7 @@ impl Engine {
             hyperliquid_ws_hub: HyperliquidWsHub::new(),
             relay_persist_tx: None,
             relay_persist_task: None,
+            relay_compaction: Default::default(),
             relay_tracker: None,
         };
 
@@ -1575,6 +1577,7 @@ impl Engine {
     /// the pinned `relay_balance` multicall), then start the tracker tasks.
     /// Relay is required when configured: any setup or restore failure aborts startup.
     async fn setup_relay(&mut self, config: RelayConfig) -> Result<()> {
+        self.relay_compaction = config.compaction.clone();
         let resolved =
             ResolvedRelayConfig::resolve(&config).context("invalid [relay] configuration")?;
         let report = restore_from_repository(self.db.duckdb.as_ref(), &self.state)
@@ -1625,11 +1628,11 @@ impl Engine {
                 .collect();
         }
 
-        // One FIFO persist task: DuckDB upserts keep action order and the
-        // crank never waits on the database. It ends when every sender is
-        // gone and the channel is empty (`stop()` relies on that to drain).
+        // One bounded FIFO persist task keeps DuckDB upserts in action order.
+        // Compaction fences this queue before pruning. The task ends when all
+        // senders are gone and the queue is empty (`stop()` relies on that).
         let (persist_tx, persist_rx) =
-            tokio::sync::mpsc::channel::<rengine_types::db::RelayWriteBatch>(64);
+            tokio::sync::mpsc::channel::<relay::persistence::PersistenceRequest>(64);
         let duckdb = self.db.duckdb.clone();
         let (receipt_tx, receipt_rx) = tokio::sync::watch::channel(0_u64);
         self.relay_persist_task = Some(tokio::spawn(persist_batches(
@@ -2282,7 +2285,7 @@ impl Engine {
                     return;
                 }
                 tokio::select! {
-                    result = tx.send(rengine_types::db::RelayWriteBatch { events, recorded_at: Utc::now() }) => if result.is_err() {
+                    result = tx.send(relay::persistence::PersistenceRequest::Events(rengine_types::db::RelayWriteBatch { events, recorded_at: Utc::now() })) => if result.is_err() {
                         error!("relay persist task gone; recovery events were not committed");
                     },
                     _ = stopping.changed() => warn!("shutdown before Relay batch was queued"),
@@ -2512,6 +2515,40 @@ impl Engine {
         Ok(())
     }
 
+    async fn compact_relay_recovery(&mut self) -> Result<()> {
+        let Some(tx) = &self.relay_persist_tx else {
+            return Ok(());
+        };
+        // FIFO fence: no queued recovery upsert may resurrect a row after pruning.
+        let (reply, done) = oneshot::channel();
+        time::timeout(Duration::from_secs(30), async {
+            tx.send(relay::persistence::PersistenceRequest::Barrier(reply))
+                .await?;
+            done.await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let before: Timestamp =
+            (Utc::now() - chrono::Duration::from_std(self.relay_compaction.retain_for)?).into();
+        let candidates = self.db.duckdb.relay_compaction_candidates(before).await?;
+        let plan = self.state.read().relay.plan_compaction(
+            before,
+            self.relay_compaction.retain_blocks,
+            &candidates,
+        )?;
+        if let Some(plan) = plan {
+            if self.db.duckdb.compact_relay(plan.clone()).await? {
+                self.state.write().relay.install_compaction(&plan);
+                info!(
+                    generation = plan.snapshot.generation,
+                    rows = plan.remove.len(),
+                    "compacted exported Relay recovery history"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub async fn crank(&mut self, shutdown_request: oneshot::Receiver<()>) -> Result<()> {
         let stop_analytics = self.db.analytics_shutdown_signal();
         let (shutdown_tx, mut shutdown) = oneshot::channel();
@@ -2520,6 +2557,8 @@ impl Engine {
             stop_analytics.send_replace(true);
             let _ = shutdown_tx.send(());
         });
+        let mut compaction_timer = time::interval(self.relay_compaction.interval);
+        compaction_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut actions = Vec::with_capacity(Self::BUFFER_SIZE);
         let mut exposure_timer = time::interval(Duration::from_secs(5));
         exposure_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -2527,6 +2566,9 @@ impl Engine {
         loop {
             let outer_instant = Instant::now();
             tokio::select! {
+                _ = compaction_timer.tick(), if self.relay_tracker.is_some() && self.relay_compaction.enabled => {
+                    if let Err(err) = self.compact_relay_recovery().await { warn!(?err, "Relay recovery compaction skipped"); }
+                }
                 _ = exposure_timer.tick(), if self.relay_tracker.is_some() => {
                     let now = Utc::now();
                     let row = rengine_types::db::RelayExposureDb::from_result(

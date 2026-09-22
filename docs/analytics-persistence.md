@@ -129,7 +129,9 @@ FROM (
 GROUP BY table_name;
 ```
 
-Do not delete recovery state when clearing or exporting analytic queue entries.
+Do not manually delete recovery state when clearing or exporting analytic queue entries.
+Relay now has a separate [recovery compactor](relay-recovery-compaction.md) that
+folds eligible exported history into an exact restart snapshot before pruning it.
 Do not clear `analytics_delivery` after a failed request: its stable ID is needed
 for safe retries.
 

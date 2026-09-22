@@ -91,8 +91,15 @@ pub async fn restore_from_repository(
     repo: &dyn RelayRepository,
     state: &RwLock<State>,
 ) -> Result<RestoreReport> {
+    let snapshot = repo.load_relay_snapshot().await?;
+    anyhow::ensure!(
+        snapshot.version == 1,
+        "unsupported Relay recovery snapshot version {}",
+        snapshot.version
+    );
     let events = repo.load_relay_events().await?;
     let mut guard = state.write();
+    guard.relay.recovery = snapshot;
     Ok(restore_events(&mut guard.relay, events))
 }
 
@@ -112,6 +119,8 @@ mod tests {
     #[tokio::test]
     async fn failed_restore_leaves_existing_ledger_untouched() {
         let mut repo = rengine_interfaces::db::MockRelayRepository::new();
+        repo.expect_load_relay_snapshot()
+            .return_once(|| Box::pin(async { Ok(Default::default()) }));
         repo.expect_load_relay_events()
             .return_once(|| Box::pin(async { anyhow::bail!("corrupt recovery store") }));
         let mut initial = State::default();

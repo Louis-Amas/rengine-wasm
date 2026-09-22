@@ -341,7 +341,7 @@ pub(super) fn commit_batches(
     let pending = crate::outbox::encode(&records)?;
     let events = batches.into_iter().flat_map(|batch| batch.events).collect();
     let tx = conn.transaction()?;
-    crate::outbox::append(&tx, &pending, outbox_limit)?;
+    let export_sequence = crate::outbox::append(&tx, &pending, outbox_limit)?;
     let (events, invalidated) = collapse_batch(events);
     // Evidence observed and invalidated within one crank never reaches the
     // projection tables; archive it like evidence invalidated later.
@@ -358,6 +358,14 @@ pub(super) fn commit_batches(
     }
     bulk.flush()?;
     drop(bulk);
+    if let Some(sequence) = export_sequence {
+        let mut receipt = tx.prepare("INSERT INTO relay_export_receipt VALUES (?, ?) ON CONFLICT (event_key) DO UPDATE SET required_sequence = excluded.required_sequence")?;
+        for event in &events {
+            if let Some(key) = rengine_types::relay::compaction::recovery_key(event) {
+                receipt.execute(params![key, sequence])?;
+            }
+        }
+    }
     tx.commit().context("commit relay upsert")
 }
 

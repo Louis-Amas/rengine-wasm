@@ -4,6 +4,7 @@ mod market_metadata;
 mod market_selection;
 mod multicalls;
 mod relay;
+mod relay_compaction;
 mod strategies;
 mod trades;
 mod transformers;
@@ -186,6 +187,7 @@ async fn run_duckdb_actor(
     // Relay tracking recovery store: one table per `RelayEvent` variant,
     // amounts as exact decimal text. See `relay.rs`.
     relay::create_tables(&conn)?;
+    conn.execute_batch(relay_compaction::CREATE_SQL)?;
     conn.execute_batch(crate::outbox::CREATE_SQL)?;
 
     let handle = tokio::spawn(async move {
@@ -252,10 +254,31 @@ impl DuckDb {
 
     pub(crate) async fn acknowledge_analytics(&self, id: String) -> Result<()> {
         self.call(move |conn| {
-            conn.execute("DELETE FROM analytics_delivery WHERE id = ?", [id])?;
+            let tx = conn.transaction()?;
+            let through: Option<i64> = tx.query_row("SELECT max(source_through) FROM analytics_delivery WHERE id = ?", [&id], |r| r.get(0))?;
+            tx.execute("DELETE FROM analytics_delivery WHERE id = ?", [&id])?;
+            let remaining: i64 = tx.query_row("SELECT count(*) FROM analytics_delivery", [], |r| r.get(0))?;
+            if remaining == 0 {
+                if let Some(through) = through {
+                    tx.execute("UPDATE analytics_export_progress SET through_sequence = greatest(through_sequence, ?)", [through])?;
+                }
+            }
+            tx.commit()?;
             Ok(())
-        })
-        .await
+        }).await
+    }
+
+    pub async fn relay_compaction_candidates(
+        &self,
+        before: rengine_types::Timestamp,
+    ) -> Result<rengine_types::relay::CompactionCandidates> {
+        self.call(move |conn| relay_compaction::candidates(conn, before))
+            .await
+    }
+
+    pub async fn compact_relay(&self, plan: rengine_types::relay::CompactionPlan) -> Result<bool> {
+        self.call(move |conn| relay_compaction::compact(conn, plan))
+            .await
     }
 
     /// Wait until work already submitted to the connection has completed.
@@ -505,6 +528,10 @@ impl RelayRepository for DuckDb {
         let limit = self.outbox_limit;
         self.call(move |conn| relay::commit_batches(conn, batches, limit))
             .await
+    }
+
+    async fn load_relay_snapshot(&self) -> Result<rengine_types::relay::RecoverySnapshot> {
+        self.call(|conn| relay_compaction::load(conn)).await
     }
 
     async fn load_relay_events(&self) -> Result<Vec<RelayEvent>> {
