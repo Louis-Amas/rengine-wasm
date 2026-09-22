@@ -167,7 +167,6 @@ mod tests {
         sol_types::SolCall,
     };
     use evm_types::erc20::ERC20Mock;
-    use rengine_types::State;
     use std::{sync::Arc, time::Duration};
 
     const TEST_LOGS_WASM: &[u8] = include_bytes!("../../../evm_logs_wasm/test_logs.cwasm");
@@ -197,8 +196,8 @@ mod tests {
         );
 
         // 3. Setup Runtime and LogReader
-        // State uses parking_lot::RwLock (from wasm_runtime)
-        let state = Arc::new(wasm_runtime::RwLock::new(State::default()));
+        // Engine state is an immutable published snapshot
+        let state = Arc::new(rengine_types::SharedState::default());
         // Runtime uses tokio::sync::RwLock (local import)
         let mut runtime = Runtime::new(state).unwrap();
         let evm_logs = runtime.instantiate_evm_logs(TEST_LOGS_WASM).unwrap();

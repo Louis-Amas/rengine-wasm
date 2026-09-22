@@ -43,6 +43,8 @@ async fn read_inner(
         }
         // Table identifiers come only from the fixed list above; chain ids are parameters.
         let sql = format!("SELECT chain_id::bigint AS chain_id, address, symbol, name, decimals::smallint AS decimals FROM {table} WHERE chain_id = ANY($1::bigint[]) ORDER BY chain_id, address");
+        let started = std::time::Instant::now();
+        let initial_rows = rows.len();
         for row in transaction
             .query(&sql, &[&chain_ids])
             .await
@@ -57,6 +59,7 @@ async fn read_inner(
                 source,
             });
         }
+        tracing::info!(table, rows = rows.len() - initial_rows, elapsed_ms = started.elapsed().as_millis(), "metadata transfer complete");
     }
     transaction.commit().await?;
     ensure!(

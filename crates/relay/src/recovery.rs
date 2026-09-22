@@ -1,11 +1,7 @@
 //! Local ledger recovery and chain activity overlap. Kafka offsets are recovered exactly.
 use anyhow::Result;
-use parking_lot::RwLock;
 use rengine_interfaces::db::RelayRepository;
-use rengine_types::{
-    relay::{ChainId, Cursor, RelayEvent, RelayState, VmKind, WalletAddress},
-    State,
-};
+use rengine_types::relay::{ChainId, Cursor, RelayEvent, RelayState, VmKind, WalletAddress};
 
 /// EVM activity cursors are block numbers; rewind this many blocks after a
 /// restart. Solana cursors are signatures and cannot be rewound.
@@ -89,7 +85,7 @@ pub fn restore_events(relay: &mut RelayState, events: Vec<RelayEvent>) -> Restor
 /// `state.relay`. The write lock is only taken after the load completed.
 pub async fn restore_from_repository(
     repo: &dyn RelayRepository,
-    state: &RwLock<State>,
+    state: &rengine_types::SharedState,
 ) -> Result<RestoreReport> {
     let snapshot = repo.load_relay_snapshot().await?;
     anyhow::ensure!(
@@ -98,7 +94,7 @@ pub async fn restore_from_repository(
         snapshot.version
     );
     let events = repo.load_relay_events().await?;
-    let mut guard = state.write();
+    let mut guard = state.edit();
     guard.relay.recovery = snapshot;
     Ok(restore_events(&mut guard.relay, events))
 }
@@ -123,12 +119,13 @@ mod tests {
             .return_once(|| Box::pin(async { Ok(Default::default()) }));
         repo.expect_load_relay_events()
             .return_once(|| Box::pin(async { anyhow::bail!("corrupt recovery store") }));
-        let mut initial = State::default();
+        let mut initial = rengine_types::State::default();
         initial
             .relay
             .cursors
             .insert("sentinel".into(), cursor("sentinel", "keep"));
-        let state = RwLock::new(initial.clone());
+        let state = rengine_types::SharedState::default();
+        state.publish(initial.clone());
         assert!(restore_from_repository(&repo, &state).await.is_err());
         assert_eq!(state.read().relay, initial.relay);
     }

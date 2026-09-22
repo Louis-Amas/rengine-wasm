@@ -16,7 +16,7 @@ use crate::{
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rengine_config::RelayConfig;
 use rengine_types::{
     relay::{
@@ -27,13 +27,13 @@ use rengine_types::{
         OrderLeg, OrderLink, RawUnits, RelayAction, RelayEvent, RequestIdSource, TxId, VmKind,
         WalletAddress, WalletKey, SOLANA_CHAIN_ID,
     },
-    Action, State, Timestamp,
+    Action, Timestamp,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::unbounded_channel;
 
 const ARBITRUM: ChainId = 42_161;
 const BASE: ChainId = 8_453;
@@ -264,11 +264,15 @@ impl RelayChainReader for FakeChain {
 
 struct Harness {
     ctx: Arc<TrackerCtx>,
-    rx: UnboundedReceiver<Vec<Action>>,
-    state: Arc<RwLock<State>>,
+    rx: rengine_non_wasm_types::ChangesRx,
+    state: Arc<rengine_types::SharedState>,
 }
 
-fn harness(_source: FakeSource, chains: Vec<FakeChain>, state: Arc<RwLock<State>>) -> Harness {
+fn harness(
+    _source: FakeSource,
+    chains: Vec<FakeChain>,
+    state: Arc<rengine_types::SharedState>,
+) -> Harness {
     let config = config();
     let registry = registry(&config);
     let (tx, rx) = unbounded_channel();
@@ -306,7 +310,7 @@ impl Harness {
     fn crank(&mut self) -> (Vec<RelayAction>, Vec<RelayEvent>) {
         let actions = self.drain();
         let mut events = Vec::new();
-        let mut state = self.state.write();
+        let mut state = self.state.edit();
         for action in &actions {
             events.extend(state.relay.apply(action.clone(), now()));
         }
@@ -828,7 +832,7 @@ fn claim_rows_decode_lowercased_evm_text() {
 
 #[test]
 fn bootstrap_registers_assets_wallets_and_known_coverage_limits() {
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let mut h = harness(
         FakeSource::default(),
         vec![FakeChain::new(ARBITRUM, VmKind::Evm, 1)],
@@ -858,9 +862,12 @@ fn bootstrap_registers_assets_wallets_and_known_coverage_limits() {
         )),
         "tracked token without metadata is reported, not defaulted: {gap_list:?}"
     );
-    assert!(gap_list.contains(&(&CoverageScope::Source("evm:base".into()), &GapKind::Other)));
     assert!(gap_list.contains(&(
-        &CoverageScope::Source("solana:solana".into()),
+        &CoverageScope::Source(format!("chain:{BASE}").into()),
+        &GapKind::Other
+    )));
+    assert!(gap_list.contains(&(
+        &CoverageScope::Source(format!("chain:{SOLANA_CHAIN_ID}").into()),
         &GapKind::Other
     )));
 
@@ -893,7 +900,7 @@ async fn activity_tick_reports_unscanned_history_and_fetches_discovered_txs() {
         )],
     ));
     arbitrum.activity = vec![scan.clone()];
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let mut h = harness(FakeSource::default(), vec![arbitrum], state.clone());
 
     let mut poller = ActivityPoller::new(h.ctx.clone(), ARBITRUM);
@@ -954,7 +961,7 @@ async fn finality_tick_refreshes_pending_and_flags_vanished_receipts_as_reorg() 
     );
     confirmed.execution.finality = Finality::Final;
     let base = FakeChain::new(BASE, VmKind::Evm, 30_000_500).with_execution(confirmed.clone());
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     {
         let mut pending = confirmed.execution.clone();
         pending.finality = Finality::Pending { confirmations: 3 };
@@ -965,7 +972,7 @@ async fn finality_tick_refreshes_pending_and_flags_vanished_receipts_as_reorg() 
         };
         gone.block = 30_000_100;
         gone.finality = Finality::Pending { confirmations: 1 };
-        let relay = &mut state.write().relay;
+        let relay = &mut state.edit().relay;
         relay.apply(
             RelayAction::ExecutionObserved {
                 execution: pending,
@@ -1037,7 +1044,7 @@ async fn solana_balance_tick_emits_reader_checkpoints_verbatim() {
         observed_at: now(),
         source: ObservationSource::SolanaAccount,
     }];
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let mut h = harness(FakeSource::default(), vec![solana], state.clone());
     super::solana_balance_tick(&h.ctx, SOLANA_CHAIN_ID).await;
     h.crank();
@@ -1049,7 +1056,7 @@ async fn solana_balance_tick_emits_reader_checkpoints_verbatim() {
 
 #[tokio::test]
 async fn fetch_queue_merges_roles_and_gives_up_after_max_attempts() {
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let mut h = harness(
         FakeSource::default(),
         vec![FakeChain::new(ARBITRUM, VmKind::Evm, 1)],
@@ -1199,7 +1206,7 @@ async fn activity_cursor_is_persisted_only_after_the_page_is_fetched() {
     }
     arbitrum.activity = txs.clone();
     let fetched = arbitrum.fetch_log();
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let mut h = harness(FakeSource::default(), vec![arbitrum], state.clone());
     let wallet = evm(SOLVER);
     let cursor_name = recovery::activity_cursor_name(ARBITRUM, &wallet);
@@ -1294,7 +1301,7 @@ async fn finality_poller_rotates_through_a_backlog_larger_than_its_batch() {
     let registry = registry(&cfg);
     let txs: Vec<TxId> = (1..=5).map(numbered_tx).collect();
     let mut base = FakeChain::new(BASE, VmKind::Evm, 30_000_500);
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     for tx in &txs {
         let mut pending = evidence(
             &registry,
@@ -1305,7 +1312,7 @@ async fn finality_poller_rotates_through_a_backlog_larger_than_its_batch() {
             vec![],
         );
         pending.execution.finality = Finality::Pending { confirmations: 2 };
-        state.write().relay.apply(
+        state.edit().relay.apply(
             RelayAction::ExecutionObserved {
                 execution: pending.execution.clone(),
                 movements: vec![],
@@ -1343,9 +1350,9 @@ async fn finality_poller_stops_refreshing_vanished_reorged_executions_after_the_
     let registry = registry(&cfg);
     let vanished = numbered_tx(1);
     let known = numbered_tx(2);
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     {
-        let relay = &mut state.write().relay;
+        let relay = &mut state.edit().relay;
         for tx in [&vanished, &known] {
             let mut reorged = evidence(
                 &registry,
@@ -1464,7 +1471,7 @@ fn cdc_entry_arrival_remaps_an_unchanged_parent_and_parent_arrival_joins_early_e
         CachedRow, Projection,
     };
     use serde_json::json;
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let h = harness(FakeSource, vec![], state);
     let mut projection = Projection::default();
     let parent = json!({"request_id":"late-entry","status":"success","origin_chain_id":ARBITRUM,"destination_chain_id":BASE,"request_data":{},"fill_data":{"inTxs":[],"outTxs":[]},"created_at":"2020-01-01T00:00:00Z","updated_at":"2020-01-01T00:00:00Z"});
@@ -1544,9 +1551,9 @@ fn kafka_restart_requeues_unfetched_order_legs() {
 
 #[test]
 fn compaction_bootstrap_skips_archived_orders_but_keeps_new_entry_changes() {
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     {
-        let mut guard = state.write();
+        let mut guard = state.edit();
         guard.relay.recovery.closed_orders_before = Some(ts(1_700_100_000).into());
         guard.relay.recovery.through_blocks.insert(ARBITRUM, 1000);
         guard.relay.recovery.through_blocks.insert(BASE, 1000);
@@ -1562,4 +1569,40 @@ fn compaction_bootstrap_skips_archived_orders_but_keeps_new_entry_changes() {
     changed.updated_at = ts(1_700_200_000);
     let actions = super::cdc::map_order_actions(&h.ctx, &row, &[changed], &mut queue, true);
     assert!(actions.iter().any(|a| matches!(a, RelayAction::OrderUpserted(order) if order.source_updated_at == ts(1_700_200_000).into())), "new entry is not silently discarded at bootstrap");
+}
+
+#[tokio::test]
+async fn postgres_snapshot_paces_source_batches_on_durable_receipts() {
+    use futures::FutureExt;
+    let mut h = harness(
+        FakeSource,
+        vec![],
+        Arc::new(rengine_types::SharedState::default()),
+    );
+    let actions = (0..4097)
+        .map(|n| super::cursor_action(format!("fixture:{n}"), "seen"))
+        .collect();
+    let (ack, mut receipts) = tokio::sync::watch::channel(0_u64);
+    let mut ticket = 0;
+    let ctx = h.ctx.clone();
+    let pending = super::postgres::emit_snapshot(&ctx, actions, &mut ticket, &mut receipts);
+    tokio::pin!(pending);
+    for (expected_ticket, expected_actions) in [(1, 2048), (2, 2048), (3, 1)] {
+        assert!(
+            pending.as_mut().now_or_never().is_none(),
+            "producer waits for durable receipt"
+        );
+        let batch = h.drain();
+        assert_eq!(batch.len(), expected_actions + 1);
+        assert!(
+            matches!(batch.last().unwrap(), RelayAction::SetCursor(c) if c.name == crate::kafka::ACK && c.value == expected_ticket.to_string())
+        );
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert!(
+            h.drain().is_empty(),
+            "next chunk must not reach crank before prior commit"
+        );
+        ack.send_replace(expected_ticket);
+    }
+    pending.await.unwrap();
 }

@@ -39,6 +39,7 @@ impl ResolvedChain {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRelayConfig {
+    pub tracking_only: bool,
     pub kafka: Option<rengine_config::RelayKafkaConfig>,
     pub postgres: Option<rengine_config::RelayPostgresConfig>,
     pub metadata: rengine_config::RelayMetadataConfig,
@@ -89,6 +90,10 @@ impl ResolvedRelayConfig {
             );
         }
         if let Some(pg) = &config.postgres {
+            anyhow::ensure!(
+                (Duration::from_secs(1)..=Duration::from_secs(300)).contains(&pg.snapshot_timeout),
+                "PostgreSQL snapshot_timeout must be between 1s and 300s"
+            );
             anyhow::ensure!((Duration::from_secs(1)..=Duration::from_secs(10)).contains(&pg.poll_interval),
                 "PostgreSQL poll_interval must be between 1s and 10s (source health expires after 15s)");
             anyhow::ensure!(
@@ -97,8 +102,8 @@ impl ResolvedRelayConfig {
                 "PostgreSQL initial_lookback must be positive and at most 7 days"
             );
             anyhow::ensure!(
-                (1..=5000).contains(&pg.page_size) && (1..=100_000).contains(&pg.max_orders),
-                "PostgreSQL page_size must be 1..5000 and max_orders 1..100000"
+                (1..=5000).contains(&pg.page_size) && (2..=100_000).contains(&pg.max_orders),
+                "PostgreSQL page_size must be 1..5000 and max_orders 2..100000"
             );
         }
         if config.activity_page_size == 0 {
@@ -127,6 +132,11 @@ impl ResolvedRelayConfig {
             }
         }
 
+        if config.tracking_only {
+            for chain in chains.values_mut() {
+                chain.trace_mode = rengine_config::TraceMode::Off;
+            }
+        }
         if chains.is_empty() {
             bail!("[relay.chains] must configure at least one required chain");
         }
@@ -152,6 +162,7 @@ impl ResolvedRelayConfig {
                     canonical_decimals: targets.canonical_decimals.clone(),
                     liquidity_database: false,
                 }),
+            tracking_only: config.tracking_only,
             load_swap_currencies: config.load_swap_currencies,
             balance_poll_interval: config.balance_poll_interval,
             activity_poll_interval: config.activity_poll_interval,
@@ -253,6 +264,38 @@ tokens = ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn snapshot_deadline_is_configurable_and_bounded() {
+        let mut cfg = base();
+        cfg.kafka = None;
+        cfg.postgres = Some(toml::from_str("").unwrap());
+        assert_eq!(
+            cfg.postgres.as_ref().unwrap().snapshot_timeout,
+            Duration::from_secs(25)
+        );
+        for seconds in [0, 301] {
+            cfg.postgres.as_mut().unwrap().snapshot_timeout = Duration::from_secs(seconds);
+            assert!(ResolvedRelayConfig::resolve(&cfg).is_err());
+        }
+        cfg.postgres.as_mut().unwrap().snapshot_timeout = Duration::from_secs(180);
+        assert!(ResolvedRelayConfig::resolve(&cfg).is_ok());
+    }
+
+    #[test]
+    fn tracking_mode_overrides_trace_configuration() {
+        let mut cfg = base();
+        cfg.tracking_only = true;
+        for chain in cfg.chains.values_mut() {
+            chain.trace_internal_transfers = TraceMode::Auto;
+        }
+        let resolved = ResolvedRelayConfig::resolve(&cfg).unwrap();
+        assert!(resolved.tracking_only);
+        assert!(resolved
+            .chains
+            .values()
+            .all(|chain| chain.trace_mode == TraceMode::Off));
     }
 
     #[test]

@@ -1,9 +1,8 @@
-use parking_lot::RwLock;
-use rengine_types::{PublicTrade, State, VenueBookKey};
+use rengine_types::{PublicTrade, VenueBookKey};
 use std::{collections::HashMap, sync::Arc};
 
 pub struct WasmStateWrapper {
-    pub state: Arc<RwLock<State>>,
+    pub state: Arc<rengine_types::SharedState>,
     pub logs: Vec<String>,
     /// Aggregated trade flows passed to transformers for this execution cycle.
     /// Behind an `Arc` so the per-tick map is built once and shared (cheap

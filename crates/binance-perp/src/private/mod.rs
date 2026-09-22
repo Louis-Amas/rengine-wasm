@@ -24,7 +24,7 @@ use frunk_ws::{
 };
 use futures::{future::BoxFuture, stream, FutureExt, SinkExt};
 use rengine_interfaces::ExchangePrivateReader;
-use rengine_types::{identifiers::Account, state::Action, Mapping};
+use rengine_types::{identifiers::Account, Mapping};
 use std::{
     collections::BTreeMap,
     env,
@@ -41,7 +41,7 @@ use tracing::error;
 
 static PARSER: JsonParser<BinancePrivateMessage> = JsonParser::new();
 
-type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
+type ChangesTx = rengine_non_wasm_types::ChangesTx;
 type State = frunk::HList![ForwarderState<BinancePrivateMessage>, ContextState];
 
 struct KeyState {

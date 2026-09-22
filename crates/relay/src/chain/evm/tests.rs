@@ -1128,12 +1128,20 @@ async fn trace_mode_off_needs_no_rpc_and_wallet_gaps_are_reported_once_per_chain
     assert_eq!(reader.vm(), VmKind::Evm);
 
     let trace = reader.fetch_trace(B256::ZERO).await;
-    assert_eq!(
-        trace,
-        TraceEvidence::Unsupported {
-            detail: "trace_internal_transfers = off".into(),
-        }
-    );
+    assert_eq!(trace, TraceEvidence::Disabled);
+    let disabled = derive(TX_SUCCESS, RECEIPT_SUCCESS, trace, &tracked());
+    assert!(disabled
+        .gaps
+        .iter()
+        .all(|g| g.kind != GapKind::TraceUnavailable));
+    assert!(!disabled
+        .execution
+        .gaps
+        .contains(&EvidenceGap::TraceUnavailable));
+    // An endpoint which actually lacks tracing still reports its limitation once.
+    let trace = TraceEvidence::Unsupported {
+        detail: "method unavailable".into(),
+    };
 
     let set = tracked();
     let mut first = derive(TX_SUCCESS, RECEIPT_SUCCESS, trace.clone(), &set);

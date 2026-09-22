@@ -6,13 +6,12 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use parking_lot::RwLock;
 use polymarket::{config::DEFAULT_GAMMA_BASE_URL, gamma::GammaClient};
 use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConfigurator};
 use rengine_interfaces::db::TradesRepository;
 use rengine_types::{
     db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument, MarketType,
-    OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
+    OrderActions, StrategyId, Symbol, TransformerId, Venue,
 };
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
@@ -34,7 +33,7 @@ pub struct AppState {
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     pub evm_readers: EvmReaders,
-    pub state: Arc<RwLock<State>>,
+    pub state: Arc<rengine_types::SharedState>,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
     pub venue_configurator: VenueConfigurator,
     /// Shared handle to the trades / exposures store. Used by the UI to
@@ -60,7 +59,7 @@ impl AppState {
         strategies_handler: StrategiesHandler,
         transformers_handler: TransformersHandler,
         evm_readers: EvmReaders,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
         venue_configurator: VenueConfigurator,
         trades_repo: Arc<dyn TradesRepository>,

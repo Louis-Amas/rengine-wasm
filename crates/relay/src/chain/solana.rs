@@ -413,6 +413,10 @@ impl RelayChainReader for SolanaRelayReader {
         tx: &TxId,
         tracked: &TrackedSet,
     ) -> Result<Option<ExecutionEvidence>> {
+        let network_timer = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|execution_network",
+            self.chain.chain_id
+        ));
         let Some(transaction) = self
             .rpc
             .get_transaction(tx.as_str())
@@ -423,6 +427,11 @@ impl RelayChainReader for SolanaRelayReader {
         };
         let head_slot = self.rpc.get_slot().await.context("getSlot")?;
         let known = self.known_token_accounts();
+        drop(network_timer);
+        let _decode = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|execution_decode",
+            self.chain.chain_id
+        ));
         let derived = derive_execution(
             tx,
             &transaction,

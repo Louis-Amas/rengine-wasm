@@ -144,7 +144,7 @@ impl RelayState {
     }
 
     pub fn chain_is_fresh(&self, chain_id: ChainId, now: Timestamp) -> bool {
-        if !self.source_is_fresh(now) {
+        if !self.tracking_only && !self.source_is_fresh(now) {
             return false;
         }
         let Some(policy) = self.balance_policies.get(&chain_id) else {

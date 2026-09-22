@@ -33,6 +33,8 @@ where
 #[derive(Deserialize, Debug, Clone)]
 #[allow(dead_code)]
 pub struct NewHead {
+    #[serde(skip, default = "Timestamp::now")]
+    pub received_at: Timestamp,
     #[serde(deserialize_with = "from_hex_to_u64")]
     pub number: u64,
     pub hash: B256,
@@ -43,6 +45,7 @@ pub struct NewHead {
 impl From<Header> for NewHead {
     fn from(value: Header) -> Self {
         Self {
+            received_at: Timestamp::now(),
             number: value.number(),
             hash: value.hash,
             timestamp: Utc

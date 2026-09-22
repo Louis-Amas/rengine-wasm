@@ -98,12 +98,15 @@ pub async fn read_inventory_snapshot(
     chain_ids: &[i64],
 ) -> Result<TargetPollSnapshot> {
     // Bound the entire read, including IAM auth, connection and SQL.
-    timeout(
-        Duration::from_secs(25),
-        read_snapshot_inner(config, chain_ids),
-    )
+    rengine_metrics::observe("relay|postgres|targets", async {
+        timeout(
+            Duration::from_secs(25),
+            read_snapshot_inner(config, chain_ids),
+        )
+        .await
+        .context("target snapshot timed out")?
+    })
     .await
-    .context("target snapshot timed out")?
 }
 
 async fn read_snapshot_inner(
@@ -203,6 +206,7 @@ async fn read_snapshot_inner(
 }
 
 pub async fn run(config: RelayTargetsConfig, chain_ids: Vec<i64>, changes: ChangesTx) {
+    let task = rengine_metrics::operational::Task::new("inventory_targets");
     let mut timer = interval(config.poll_interval);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -214,6 +218,7 @@ pub async fn run(config: RelayTargetsConfig, chain_ids: Vec<i64>, changes: Chang
                 None
             }
         };
+        task.progress();
         send_changes(
             &changes,
             vec![Action::Relay(RelayAction::RefreshTargets(snapshot))],

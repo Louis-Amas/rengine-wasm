@@ -32,11 +32,10 @@ use rengine_config::EvmReaderConfig;
 use rengine_interfaces::db::{
     MockAnalyticRepository, MockEvmLogsRepository, MockMultiCallRepository,
 };
-use rengine_types::{Action, State};
+use rengine_types::{Action};
 use safe_wallet::create_test_safe;
 use std::{env, sync::Arc, time::Duration};
 use tokio::sync::mpsc::unbounded_channel;
-use wasm_runtime::RwLock;
 
 const BASE_CHAIN_ID: u64 = 8453;
 
@@ -121,7 +120,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         pin_multicall_to_trigger_block: false,
     };
 
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let (changes_tx, mut changes_rx) = unbounded_channel();
 
     let mut mock_repo = MockMultiCallRepository::default();

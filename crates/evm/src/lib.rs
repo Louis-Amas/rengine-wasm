@@ -28,7 +28,7 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     db::{EvmLogsDb, EvmTxDb, MultiCallDb, Record},
     evm::MulticallPluginConfig,
-    Action, Decimal, ExecutionLabel, MultiCallId, State, Venue,
+    Action, Decimal, ExecutionLabel, MultiCallId, Venue,
 };
 use safe_executor::SafeExecutor;
 use serde_json::json;
@@ -49,7 +49,7 @@ use tokio::{
 };
 use tracing::info;
 use wasm_runtime::{
-    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, FuelConfig, Multicall, Runtime, RwLock,
+    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, FuelConfig, Multicall, Runtime,
 };
 
 pub mod logs;
@@ -196,7 +196,7 @@ impl EvmReaderHandler {
     pub async fn try_new(
         venue: Venue,
         config: EvmReaderConfig,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         multicall_repo: Arc<dyn MultiCallRepository>,
         evm_logs_repo: Arc<dyn EvmLogsRepository>,
         analytic_repo: Option<Arc<dyn AnalyticRepository>>,
@@ -223,8 +223,17 @@ impl EvmReaderHandler {
                     latest_block = Some(block);
                     break;
                 }
-                _ if attempt < 2 => tokio::time::sleep(Duration::from_secs(1)).await,
-                _ => {}
+                result => {
+                    tracing::warn!(
+                        chain_id = config.chain_id,
+                        attempt,
+                        ?result,
+                        "initial HTTP head read failed"
+                    );
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
             }
         }
         let latest_block = latest_block.with_context(|| {
@@ -253,12 +262,19 @@ impl EvmReaderHandler {
                     ticks.tick().await;
                     match tokio::time::timeout(
                         Duration::from_secs(10),
-                        poll_provider.get_block(BlockId::latest()).into_future(),
+                        rengine_metrics::observe(
+                            format!("relay|{}|head_poll", config.chain_id),
+                            poll_provider.get_block(BlockId::latest()).into_future(),
+                        ),
                     )
                     .await
                     {
                         Ok(Ok(Some(block))) => {
                             let head: NewHead = block.header.into();
+                            rengine_metrics::operational::progress(
+                                &format!("relay|{}|head_poll", config.chain_id),
+                                "progress",
+                            );
                             latest_block_tx.send_if_modified(|previous| {
                                 if previous.hash == head.hash {
                                     false
@@ -768,17 +784,25 @@ impl EvmReader {
             .input(bytes.into());
 
         if self.pin_multicall_to_trigger_block {
-            match self
-                .provider
-                .call(tx_request.clone())
-                .block(BlockId::number(trigger_block))
-                .await
+            match rengine_metrics::observe(
+                format!("relay|{}|rpc_multicall_pinned", self.chain_id),
+                async {
+                    self.provider
+                        .call(tx_request.clone())
+                        .block(BlockId::number(trigger_block))
+                        .await
+                },
+            )
+            .await
             {
                 Ok(res) => {
+                    increment_counter(format!("relay|{}|multicall|pinned_ok", self.chain_id));
                     let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
                     return Ok((decoded, true));
                 }
                 Err(err) => {
+                    increment_counter(format!("relay|{}|multicall|pinned_failed", self.chain_id));
+                    increment_counter(format!("relay|{}|multicall|retry", self.chain_id));
                     tracing::warn!(
                         venue = %self.venue,
                         chain_id = self.chain_id,
@@ -790,7 +814,12 @@ impl EvmReader {
             }
         }
 
-        let res = self.provider.call(tx_request).await?;
+        let res = rengine_metrics::observe(
+            format!("relay|{}|rpc_multicall_unpinned", self.chain_id),
+            async { self.provider.call(tx_request).await },
+        )
+        .await?;
+        increment_counter(format!("relay|{}|multicall|unpinned_ok", self.chain_id));
         let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
         Ok((decoded, false))
     }
@@ -804,6 +833,10 @@ impl EvmReader {
         trigger_block: u64,
         pinned: bool,
     ) -> Result<()> {
+        let _timer = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|multicall_decode_dispatch",
+            self.chain_id
+        ));
         let expected: usize = plan.iter().map(|e| e.len).sum();
         if expected != results.len() {
             bail!(
@@ -861,6 +894,10 @@ impl EvmReader {
     ) -> bool {
         match changed {
             Ok(()) => {
+                rengine_metrics::operational::progress(
+                    &format!("relay|{}|block_reader", self.chain_id),
+                    "progress",
+                );
                 increment_counter(format!("{}|evm", self.venue));
 
                 // Publish the new head as an indicator before dispatching
@@ -883,7 +920,12 @@ impl EvmReader {
                     return true;
                 }
 
-                match self.do_call(call, latest_block_number).await {
+                match rengine_metrics::observe(
+                    format!("relay|{}|multicall", self.chain_id),
+                    self.do_call(call, latest_block_number),
+                )
+                .await
+                {
                     Ok((results, pinned)) => {
                         increment_counter(format!("{}|evm", self.venue));
                         if let Err(err) = self
@@ -914,6 +956,9 @@ impl EvmReader {
         mut reconnect_rx: broadcast::Receiver<()>,
         mut pending_tx_rx: Receiver<PendingTx>,
     ) {
+        let task =
+            rengine_metrics::operational::Task::new(format!("block_reader|{}", self.chain_id));
+        let mut previous_processed = None;
         loop {
             tokio::select! {
                 // Reconnect signal received
@@ -927,6 +972,21 @@ impl EvmReader {
                 changed = latest_block_rx.changed() => {
                     let latest_block_number = {
                         let latest_block = latest_block_rx.borrow_and_update();
+                        if changed.is_ok() {
+                            let received: chrono::DateTime<Utc> = latest_block.received_at.into();
+                            let produced: chrono::DateTime<Utc> = latest_block.timestamp.into();
+                            if let Some(ns) = (received - produced).num_nanoseconds().filter(|n| *n >= 0) {
+                                rengine_metrics::latencies::record_latency_nanos(format!("relay|{}|block_detection", self.chain_id), ns as u64);
+                            }
+                            rengine_metrics::operational::age_since(format!("relay|{}|head_delivery_to_processing", self.chain_id), received);
+                            if let Some(previous) = previous_processed {
+                                let skipped = latest_block.number.saturating_sub(previous).saturating_sub(1);
+                                rengine_metrics::counters::add_counter(format!("relay|{}|blocks_coalesced_or_missed", self.chain_id), skipped);
+                            }
+                            previous_processed = Some(latest_block.number);
+                            rengine_metrics::counters::set_gauge(format!("relay|{}|processed_block", self.chain_id), latest_block.number);
+                            task.progress();
+                        }
                         latest_block.number
                     };
 
@@ -1058,6 +1118,7 @@ mod tests {
         let (reconnect_tx, _reconnect_rx) = broadcast::channel::<()>(8);
 
         let init_head = NewHead {
+            received_at: rengine_types::Timestamp::now(),
             number: 0,
             timestamp: Timestamp::now(),
             hash: B256::ZERO,
@@ -1142,7 +1203,7 @@ mod tests {
         };
 
         // State for WASM runtime (assumes Default)
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
 
         let (tx, mut rx) = unbounded_channel();
 

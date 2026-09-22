@@ -10,6 +10,9 @@ use std::{collections::HashMap, time::Duration};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
+    /// Track balances and order-referenced transactions without wallet auditing.
+    #[serde(default)]
+    pub tracking_only: bool,
     /// Local recovery compaction. Default keeps 24 hours and at least 256 blocks.
     #[serde(default)]
     pub compaction: RelayCompactionConfig,
@@ -64,6 +67,9 @@ pub struct RelayMetadataConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayPostgresConfig {
+    /// Bound the complete paginated snapshot, independently of the per-statement timeout.
+    #[serde(default = "default_snapshot_timeout", with = "duration_serde")]
+    pub snapshot_timeout: Duration,
     #[serde(default = "default_order_poll", with = "duration_serde")]
     pub poll_interval: Duration,
     /// First startup includes orders created this far back. The lower bound
@@ -72,9 +78,13 @@ pub struct RelayPostgresConfig {
     pub initial_lookback: Duration,
     #[serde(default = "default_page_size")]
     pub page_size: usize,
-    /// Bound memory and database work for this local observation session.
+    /// Bound each incremental batch and its in-memory comparison cache.
     #[serde(default = "default_max_orders")]
     pub max_orders: usize,
+}
+
+fn default_snapshot_timeout() -> Duration {
+    Duration::from_secs(25)
 }
 
 fn default_order_poll() -> Duration {
@@ -215,7 +225,7 @@ pub enum TraceMode {
     /// the endpoint refuses.
     #[default]
     Auto,
-    /// Never trace; internal native transfers are reported as a gap.
+    /// Never trace; tracing is intentionally outside scope, not an RPC error.
     Off,
     DebugTrace,
     TraceFilter,

@@ -364,7 +364,7 @@ impl PolymarketPublicStreamer {
         let _ = self
             .http
             .changes_tx()
-            .send(vec![Action::SetOrderbook(key, book)]);
+            .send(vec![Action::SetOrderbook(key, book)].into());
     }
 }
 

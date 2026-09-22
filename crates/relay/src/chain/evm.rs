@@ -191,14 +191,12 @@ impl EvmRelayReader {
     /// Internal-call evidence according to `trace_internal_transfers`.
     /// `Auto` tries the `callTracer` first, then flat traces. The result is
     /// `Unsupported` only when every method the mode allows is missing on
-    /// the endpoint (or tracing is off); any other failure concerns this
+    /// the endpoint; Off returns Disabled without RPC. Any other failure concerns this
     /// execution alone and the next one asks again.
     async fn fetch_trace(&self, hash: B256) -> TraceEvidence {
         let mode = self.chain.trace_mode;
         if mode == TraceMode::Off {
-            return TraceEvidence::Unsupported {
-                detail: "trace_internal_transfers = off".to_string(),
-            };
+            return TraceEvidence::Disabled;
         }
         let mut failures = Vec::new();
         if matches!(mode, TraceMode::Auto | TraceMode::DebugTrace) {
@@ -594,7 +592,19 @@ impl RelayChainReader for EvmRelayReader {
             },
             now,
         );
+        rengine_metrics::counters::add_counter(
+            format!("relay|{}|balances|pinned_ok", self.chain.chain_id),
+            round.entries.len() as u64,
+        );
+        rengine_metrics::counters::add_counter(
+            format!("relay|{}|balances|pinned_failed", self.chain.chain_id),
+            round.failed.len() as u64,
+        );
         if !round.failed.is_empty() {
+            rengine_metrics::counters::add_counter(
+                format!("relay|{}|balances|retry", self.chain.chain_id),
+                round.failed.len() as u64,
+            );
             for (entry, err) in &round.failed {
                 warn!(
                     chain_id = self.chain.chain_id,
@@ -610,6 +620,10 @@ impl RelayChainReader for EvmRelayReader {
                     .map(|entry| self.read_balance(entry, BlockId::latest())),
             )
             .await?;
+            rengine_metrics::counters::add_counter(
+                format!("relay|{}|balances|unpinned_ok", self.chain.chain_id),
+                units.len() as u64,
+            );
             checkpoints.extend(checkpoints_from_raw(
                 &retry,
                 &units,
@@ -630,6 +644,10 @@ impl RelayChainReader for EvmRelayReader {
         tx: &TxId,
         tracked: &TrackedSet,
     ) -> Result<Option<ExecutionEvidence>> {
+        let network_timer = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|execution_network",
+            self.chain.chain_id
+        ));
         let hash: B256 = tx
             .as_str()
             .parse()
@@ -660,6 +678,11 @@ impl RelayChainReader for EvmRelayReader {
         } else {
             TraceEvidence::NotAttempted
         };
+        drop(network_timer);
+        let _decode = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|execution_decode",
+            self.chain.chain_id
+        ));
         let mut evidence = derive_execution(
             ExecutionInputs {
                 chain_id: self.chain.chain_id,

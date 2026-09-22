@@ -15,6 +15,48 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
+/// Immutable published snapshots. The engine alone owns the mutable State;
+/// readers never acquire a lock that can delay the crank.
+#[derive(Default)]
+pub struct SharedState(arc_swap::ArcSwap<State>);
+
+impl SharedState {
+    pub fn read(&self) -> std::sync::Arc<State> {
+        self.0.load_full()
+    }
+    pub fn publish(&self, state: State) {
+        self.0.store(std::sync::Arc::new(state));
+    }
+    /// Startup/fixture editing only. Runtime updates go through the crank MPSC.
+    /// There must be no concurrent editors; this is not a shared writer API.
+    pub fn edit(&self) -> InitialStateEdit<'_> {
+        InitialStateEdit {
+            target: self,
+            state: Some((*self.read()).clone()),
+        }
+    }
+}
+pub struct InitialStateEdit<'a> {
+    target: &'a SharedState,
+    state: Option<State>,
+}
+impl std::ops::Deref for InitialStateEdit<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.state.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for InitialStateEdit<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.state.as_mut().unwrap()
+    }
+}
+impl Drop for InitialStateEdit<'_> {
+    fn drop(&mut self) {
+        self.target.publish(self.state.take().unwrap());
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     pub indicators: HashMap<IndicatorKey, Decimal>,

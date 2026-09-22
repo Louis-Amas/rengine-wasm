@@ -1,3 +1,5 @@
+#[cfg(test)]
+use tokio::sync::mpsc;
 use crate::private::types::{
     BinanceOrderStatus, BinanceOrderType, BinanceSide, BinanceTimeInForce,
 };
@@ -19,7 +21,6 @@ use std::{
     fmt::{self, Debug},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
 
 /// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
 /// reader saw. Seeded by the REST sync on connect and refreshed by every
@@ -35,7 +36,7 @@ pub struct BinancePerpPrivateReader {
     api_key: String,
     signer: Option<SigningKey>,
     account: Account,
-    changes_tx: mpsc::UnboundedSender<Vec<Action>>,
+    changes_tx: rengine_non_wasm_types::ChangesTx,
     mapping: Mapping,
     /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
     /// merged against the last full REST snapshot. Successful polls reconcile
@@ -49,7 +50,7 @@ impl BinancePerpPrivateReader {
         api_key: String,
         secret_key: String,
         account: Account,
-        changes_tx: mpsc::UnboundedSender<Vec<Action>>,
+        changes_tx: rengine_non_wasm_types::ChangesTx,
         mapping: Mapping,
     ) -> Result<Self> {
         let http = Client::builder().build()?;

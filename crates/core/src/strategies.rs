@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use parking_lot::RwLock as ParkingLotRwLock;
 use rengine_interfaces::db::StrategyRepository;
 use rengine_metrics::latencies::record_latency;
 use rengine_types::{
-    db::StrategyDb, ExecutionRequestsWithLogs, State, StateUpdateKey, StrategyConfiguration,
+    db::StrategyDb, ExecutionRequestsWithLogs, StateUpdateKey, StrategyConfiguration,
     StrategyExecutionResult, StrategyId,
 };
 use serde::{Deserialize, Serialize};
@@ -175,7 +174,7 @@ pub struct StrategiesHandler {
 
 impl StrategiesHandler {
     pub(crate) async fn new(
-        state: Arc<ParkingLotRwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         db: Arc<dyn StrategyRepository>,
     ) -> Result<Self> {
         let handler = Self {
@@ -218,8 +217,11 @@ impl StrategiesHandler {
         // Build a sibling runtime (own Store, shared Engine) so this instance's
         // memory is reclaimed when the wrapper is dropped on the next redeploy,
         // rather than accumulating in a single process-wide store.
-        let mut runtime =
-            Runtime::new_with_engine(lock.runtime.engine(), lock.runtime.state(), FuelConfig::default())?;
+        let mut runtime = Runtime::new_with_engine(
+            lock.runtime.engine(),
+            lock.runtime.state(),
+            FuelConfig::default(),
+        )?;
         let strategy = runtime.instantiate_strategy(wasm)?;
 
         let config = runtime.subscriptions(&strategy, &config_toml)?;
@@ -390,9 +392,9 @@ mod tests {
     const TEST_STRATEGY_BYTES: &[u8] =
         include_bytes!("../../../strategies-wasm/test_strategy_state.cwasm");
 
-    // Helper to create a default State behind ParkingLot RwLock
-    fn mk_state() -> Arc<ParkingLotRwLock<State>> {
-        Arc::new(ParkingLotRwLock::new(State::default()))
+    // Helper to create a published state snapshot
+    fn mk_state() -> Arc<rengine_types::SharedState> {
+        Arc::new(rengine_types::SharedState::default())
     }
 
     #[tokio::test]
@@ -466,8 +468,7 @@ mod tests {
 // #[cfg(test)]
 // mod test {
 //     use crate::strategies::StrategyWrapper;
-//     use parking_lot::RwLock;
-//     use rengine_types::{BalanceKey, State, StateUpdateKey};
+//     //     use rengine_types::{BalanceKey, StateUpdateKey};
 //     use std::{collections::HashSet, sync::Arc};
 //     use wasm_runtime::Runtime;
 //
@@ -475,7 +476,7 @@ mod tests {
 //
 //     #[test]
 //     fn test_filter_strategy() {
-//         let state: Arc<RwLock<State>> = Default::default();
+//         let state: Arc<rengine_types::SharedState> = Default::default();
 //         let mut runtime = Runtime::new(state).unwrap();
 //         let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
 //

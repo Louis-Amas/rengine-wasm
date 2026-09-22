@@ -1,0 +1,242 @@
+{
+  "uid": "relay-balances",
+  "title": "Relay \u00b7 Token balances by chain",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": [
+    "relay",
+    "production-observer"
+  ],
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Observed solver balances",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 3
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "One chart per Relay currency ID; one line per chain, summed across configured solver wallets. **These are last observed on-chain balances, not trade exposure.** Incomplete wallet coverage is a gap, never zero. Stale values remain visible by default; select **Fresh only** to hide them. Snapshot cadence: 15 seconds. No USD conversion or wrapped/native merging."
+      }
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Coverage & balance age by chain",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT chain_name AS Chain, count() AS Tokens, countIf(complete) AS Covered, countIf(fresh) AS Fresh,\nmax(dateDiff('second', oldest_observed_at, now())) AS `Oldest balance (s)` FROM\n(SELECT chain_name, token_id, argMax(complete,sampled_at) AS complete, argMax(fresh,sampled_at) AS fresh,\nargMax(oldest_observed_at,sampled_at) AS oldest_observed_at FROM observer_balance_snapshot\nWHERE sampled_at>now()-INTERVAL 2 MINUTE GROUP BY chain_name,token_id) GROUP BY chain_name ORDER BY Chain"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "$token \u2014 balance by chain",
+      "description": "Token units. Each line sums one latest checkpoint per configured solver wallet on the chain. No partial sums. Chart values are floating point for display; persisted balances remain exact decimal strings.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT time, chain_name AS chain,\nif(tupleElement(snapshot,2) AND ('${fresh_only}'='No' OR tupleElement(snapshot,3)),\n   toFloat64OrNull(tupleElement(snapshot,1)), NULL) AS balance\nFROM (SELECT $__timeInterval(sampled_at) AS time, chain_name,\nargMax(tuple(balance,complete,fresh),sampled_at) AS snapshot\nFROM observer_balance_snapshot WHERE $__timeFilter(sampled_at) AND token_id IN (${token:sqlstring})\nGROUP BY time, chain_name) ORDER BY time, chain"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "repeat": "token",
+      "repeatDirection": "h",
+      "maxPerRow": 2
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "token",
+        "label": "Token",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "relay-observer"
+        },
+        "definition": "SELECT DISTINCT token_id FROM observer_balance_snapshot WHERE balance IS NOT NULL AND toDecimal256OrZero(balance,28) != 0 ORDER BY token_id",
+        "query": {
+          "refId": "ClickHouseVariableQueryEditor-VariableQuery",
+          "rawSql": "SELECT DISTINCT token_id FROM observer_balance_snapshot WHERE balance IS NOT NULL AND toDecimal256OrZero(balance,28) != 0 ORDER BY token_id"
+        },
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1
+      },
+      {
+        "name": "fresh_only",
+        "label": "Fresh only",
+        "type": "custom",
+        "query": "No,Yes",
+        "current": {
+          "selected": true,
+          "text": "No",
+          "value": "No"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "No",
+            "value": "No"
+          },
+          {
+            "selected": false,
+            "text": "Yes",
+            "value": "Yes"
+          }
+        ]
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Token balances",
+      "type": "link",
+      "url": "/d/relay-balances",
+      "keepTime": true
+    },
+    {
+      "title": "Performance & health",
+      "type": "link",
+      "url": "/d/relay-performance",
+      "keepTime": true
+    }
+  ]
+}

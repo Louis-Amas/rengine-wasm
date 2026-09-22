@@ -1,0 +1,4959 @@
+{
+  "uid": "relay-performance",
+  "title": "Relay \u00b7 Performance & health",
+  "schemaVersion": 39,
+  "version": 2,
+  "editable": true,
+  "tags": [
+    "relay",
+    "production-observer"
+  ],
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 100,
+      "type": "row",
+      "title": "Chain health and balance coverage",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 101,
+      "type": "table",
+      "title": "Per-chain balance health",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT chain_name AS chain,\ncount() AS holdings,countIf(present) AS observed,countIf(NOT present) AS missing,\ncountIf(present AND dateDiff('millisecond',observed_at,now64(3))<=ttl_ms) AS fresh,\ncountIf(present AND NOT pinned) AS unpinned,\nmax(dateDiff('second',observed_at,now64(3))) AS oldest_balance_s,\ndateDiff('second',max(last_sample_at),now64(3)) AS sample_age_s,\nmultiIf(sample_age_s>60,'unknown',missing>0,'degraded',fresh<holdings,'stale','healthy') AS status\nFROM (SELECT chain_id,chain_name,wallet,asset,argMax(present,sampled_at) AS present,\nargMax(pinned,sampled_at) AS pinned,argMax(tuple(observed_at),sampled_at).1 AS observed_at,\nargMax(ttl_ms,sampled_at) AS ttl_ms,max(sampled_at) AS last_sample_at\nFROM observer_holding_snapshot FINAL GROUP BY chain_id,chain_name,wallet,asset)\nGROUP BY chain_name ORDER BY missing DESC,oldest_balance_s DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 102,
+      "type": "table",
+      "title": "Stale or missing holdings \u2014 wallet and token",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT chain_name,wallet,token_id,asset,present,pinned,\ndateDiff('second',observed_at,now64(3)) AS balance_age_s,ttl_ms,\ndateDiff('second',last_sample_at,now64(3)) AS sample_age_s,\nmultiIf(sample_age_s>60,'unknown',NOT present,'missing',balance_age_s*1000>ttl_ms,'stale','healthy') AS status\nFROM (SELECT chain_name,wallet,token_id,asset,argMax(present,sampled_at) AS present,\nargMax(pinned,sampled_at) AS pinned,argMax(tuple(observed_at),sampled_at).1 AS observed_at,\nargMax(ttl_ms,sampled_at) AS ttl_ms,max(sampled_at) AS last_sample_at\nFROM observer_holding_snapshot FINAL GROUP BY chain_name,wallet,token_id,asset)\nWHERE status!='healthy' ORDER BY present,balance_age_s DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 103,
+      "type": "table",
+      "title": "Per-chain RPC health \u2014 last 5 minutes",
+      "description": "RPC p99 covers balance operations; error ratio covers completed/cancelled top-level RPC operations. Missing statistics are NULL, never healthy zeros. Chains without recent RPC samples remain visible in the balance-health table.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT n.chain_name, r.chain,\nr.samples,r.p99_ms,e.error_percent,\nq.pending_transactions,q.queue_sample_age_s\nFROM (SELECT splitByChar('|',latency_id)[2] AS chain,sum(weight) AS samples,\nquantileExactWeighted(0.99)(upper,weight)/1000 AS p99_ms\nFROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper,counts AS weight\nWHERE sampled_at>now()-INTERVAL 5 MINUTE AND (endsWith(latency_id,'|multicall') OR endsWith(latency_id,'|balances')) GROUP BY chain) r\nLEFT JOIN (SELECT toString(chain_id) AS chain,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n USING chain\nLEFT JOIN (SELECT splitByChar('|',name)[2] AS chain,\n100*sumIf(delta,endsWith(name,'|error') OR endsWith(name,'|cancelled'))/nullIf(sum(delta),0) AS error_percent\nFROM observer_counter_delta FINAL WHERE sampled_at>now()-INTERVAL 5 MINUTE\nAND startsWith(name,'relay|') AND splitByChar('|',name)[3] IN ('multicall','balances','head_poll','execution')\nAND (endsWith(name,'|ok') OR endsWith(name,'|error') OR endsWith(name,'|cancelled')) GROUP BY chain) e USING chain\nLEFT JOIN (SELECT splitByChar('|',label)[3] AS chain,value AS pending_transactions,sample_age_seconds AS queue_sample_age_s\nFROM observer_current WHERE metric='engine_metric' AND endsWith(label,'|fetch_pending')) q USING chain\nORDER BY p99_ms DESC SETTINGS join_use_nulls=1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 104,
+      "type": "row",
+      "title": "RPC producers \u2014 one line per chain",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 105,
+      "type": "timeseries",
+      "title": "Multicall per chain \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|multicall')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 106,
+      "type": "timeseries",
+      "title": "Multicall per chain \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|multicall')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 107,
+      "type": "timeseries",
+      "title": "Multicall per chain \u2014 p95",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.95)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|multicall')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 108,
+      "type": "timeseries",
+      "title": "Multicall per chain \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|multicall')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 109,
+      "type": "timeseries",
+      "title": "Direct balance reads per chain \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|balances')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 110,
+      "type": "timeseries",
+      "title": "Direct balance reads per chain \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 69,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|balances')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 111,
+      "type": "timeseries",
+      "title": "Direct balance reads per chain \u2014 p95",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 77,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.95)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|balances')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 112,
+      "type": "timeseries",
+      "title": "Direct balance reads per chain \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 85,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|') AND endsWith(latency_id,'|balances')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 113,
+      "type": "timeseries",
+      "title": "Head detection and scheduling \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 93,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|block_detection') OR endsWith(latency_id,'|head_delivery_to_processing')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 114,
+      "type": "timeseries",
+      "title": "Head detection and scheduling \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 101,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|block_detection') OR endsWith(latency_id,'|head_delivery_to_processing')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 115,
+      "type": "timeseries",
+      "title": "RPC errors, cancellations, timeouts and rate-limit indications",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 109,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'relay|') AND (endsWith(name,'|error') OR endsWith(name,'|timeout') OR endsWith(name,'|cancelled') OR endsWith(name,'|rate_limited'))) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 116,
+      "type": "timeseries",
+      "title": "RPC completed operations and multicall subcall outcomes",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 117,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'relay|') AND (endsWith(name,'|ok') OR endsWith(name,'|error') OR endsWith(name,'|decode_error') OR endsWith(name,'|cancelled'))) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 117,
+      "type": "timeseries",
+      "title": "Pinned successes, fallback and retry counts",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 125,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (endsWith(name,'|pinned_ok') OR endsWith(name,'|pinned_failed') OR endsWith(name,'|unpinned_ok') OR endsWith(name,'|retry')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 118,
+      "type": "timeseries",
+      "title": "Block heights skipped between processed heads",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 133,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (endsWith(name,'|blocks_coalesced_or_missed')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 119,
+      "type": "row",
+      "title": "Order and transaction producers",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 141,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 120,
+      "type": "timeseries",
+      "title": "PostgreSQL query, decode and mapping \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 142,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|postgres|') AND NOT endsWith(latency_id,'durable_receipt')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 121,
+      "type": "timeseries",
+      "title": "PostgreSQL query, decode and mapping \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 150,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|postgres|') AND NOT endsWith(latency_id,'durable_receipt')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 122,
+      "type": "timeseries",
+      "title": "PostgreSQL query, decode and mapping \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 158,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'relay|postgres|') AND NOT endsWith(latency_id,'durable_receipt')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 123,
+      "type": "timeseries",
+      "title": "Changed order source timestamp to observation \u2014 replay excluded \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 166,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='relay|postgres|source_timestamp_to_observed') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 124,
+      "type": "timeseries",
+      "title": "Changed order source timestamp to observation \u2014 replay excluded \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 174,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='relay|postgres|source_timestamp_to_observed') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 125,
+      "type": "timeseries",
+      "title": "Changed order source timestamp to observation \u2014 replay excluded \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 182,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='relay|postgres|source_timestamp_to_observed') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 126,
+      "type": "timeseries",
+      "title": "PostgreSQL rows read and changed orders",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 190,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (name IN ('relay|postgres|order_rows_read','relay|postgres|entry_rows_read','relay|postgres|changed_orders')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 127,
+      "type": "table",
+      "title": "Order-source observation age and last successful query",
+      "description": "Age of the last accepted snapshot start is source freshness, not an exact database commit watermark. Last successful query excludes the subsequent durable-receipt wait.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 198,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT label,\nif(endsWith(label,'_unix_ms'),(toUnixTimestamp64Milli(now64(3))-value)/1000,NULL) AS age_s,\ndateDiff('second',last_sample_at,now()) AS sample_age_s\nFROM observer_current WHERE metric='engine_metric' AND label IN (\n'gauge|relay|postgres|last_snapshot_started_unix_ms','gauge|relay|postgres|snapshot|last_ok_unix_ms')"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 128,
+      "type": "timeseries",
+      "title": "Transaction network and decode per chain \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 207,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|execution_network') OR endsWith(latency_id,'|execution_decode')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 129,
+      "type": "timeseries",
+      "title": "Transaction network and decode per chain \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 215,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|execution_network') OR endsWith(latency_id,'|execution_decode')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 130,
+      "type": "timeseries",
+      "title": "Transaction network and decode per chain \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 223,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|execution_network') OR endsWith(latency_id,'|execution_decode')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 131,
+      "type": "timeseries",
+      "title": "Pending transaction fetches",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 231,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (label='gauge|relay|fetch|pending') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 132,
+      "type": "timeseries",
+      "title": "Oldest pending transaction",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 239,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (label='gauge|relay|fetch|oldest_age_ms') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 133,
+      "type": "timeseries",
+      "title": "Transaction retries and terminal failures",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 247,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (endsWith(name,'|fetch|retry') OR endsWith(name,'|fetch|terminal_failure')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 134,
+      "type": "row",
+      "title": "Crank \u2014 queueing and CPU work",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 255,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 135,
+      "type": "timeseries",
+      "title": "Crank queue wait and action processing \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 256,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='crank|queue_wait' OR startsWith(latency_id,'crank|apply|') OR latency_id IN ('crank_loop','state_publish')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 136,
+      "type": "timeseries",
+      "title": "Crank queue wait and action processing \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 264,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='crank|queue_wait' OR startsWith(latency_id,'crank|apply|') OR latency_id IN ('crank_loop','state_publish')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 137,
+      "type": "timeseries",
+      "title": "Crank queue wait and action processing \u2014 p95",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 272,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.95)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='crank|queue_wait' OR startsWith(latency_id,'crank|apply|') OR latency_id IN ('crank_loop','state_publish')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 138,
+      "type": "timeseries",
+      "title": "Crank queue wait and action processing \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 280,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='crank|queue_wait' OR startsWith(latency_id,'crank|apply|') OR latency_id IN ('crank_loop','state_publish')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 139,
+      "type": "timeseries",
+      "title": "Crank throughput",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 288,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'crank|actions') OR name='crank|batches') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 140,
+      "type": "timeseries",
+      "title": "Actions per crank batch",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 296,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (label='gauge|crank|batch_actions') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 141,
+      "type": "row",
+      "title": "Queues, durability and export",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 304,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 142,
+      "type": "timeseries",
+      "title": "Queued batches",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 305,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (startsWith(label,'gauge|queue|') AND endsWith(label,'|batches')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 143,
+      "type": "timeseries",
+      "title": "Oldest queued batch",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 313,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (startsWith(label,'gauge|queue|') AND endsWith(label,'|oldest_age_ms')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 144,
+      "type": "timeseries",
+      "title": "Queued allocation estimate \u2014 excludes nested payloads",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 321,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (startsWith(label,'gauge|queue|') AND endsWith(label,'|payload_bytes_estimate')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 145,
+      "type": "timeseries",
+      "title": "Writer queue, encoding and database commit \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 329,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id IN ('relay|persistence|queue_wait','analytics|writer|queue_wait','relay|persistence|encode','analytics|encode','relay|persistence|duckdb_transaction','relay|persistence|commit','analytics|writer|commit')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 146,
+      "type": "timeseries",
+      "title": "Writer queue, encoding and database commit \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 337,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id IN ('relay|persistence|queue_wait','analytics|writer|queue_wait','relay|persistence|encode','analytics|encode','relay|persistence|duckdb_transaction','relay|persistence|commit','analytics|writer|commit')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 147,
+      "type": "timeseries",
+      "title": "Writer queue, encoding and database commit \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 345,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id IN ('relay|persistence|queue_wait','analytics|writer|queue_wait','relay|persistence|encode','analytics|encode','relay|persistence|duckdb_transaction','relay|persistence|commit','analytics|writer|commit')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 148,
+      "type": "timeseries",
+      "title": "ClickHouse export per table \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 353,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'analytics|clickhouse|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 149,
+      "type": "timeseries",
+      "title": "ClickHouse export per table \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 361,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'analytics|clickhouse|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 150,
+      "type": "timeseries",
+      "title": "ClickHouse export per table \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 369,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (startsWith(latency_id,'analytics|clickhouse|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 151,
+      "type": "timeseries",
+      "title": "Persisted rows and events per second",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 377,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (name IN ('relay|persistence|events_committed','analytics|writer|rows_committed')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 152,
+      "type": "timeseries",
+      "title": "ClickHouse exported rows per second",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 385,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'analytics|exported_rows|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 153,
+      "type": "timeseries",
+      "title": "ClickHouse exported bytes per second",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 393,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'analytics|exported_bytes|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 154,
+      "type": "timeseries",
+      "title": "Export failures",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 401,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'analytics|clickhouse|') AND (endsWith(name,'|error') OR endsWith(name,'|timeout') OR endsWith(name,'|cancelled'))) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 155,
+      "type": "timeseries",
+      "title": "Events per recovery commit",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 409,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (label='gauge|relay|persistence|batch_events') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 156,
+      "type": "timeseries",
+      "title": "ClickHouse backlog bytes",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 417,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,label AS stage,argMax(value,sampled_at) AS value FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND (label='gauge|analytics|pending_bytes') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 157,
+      "type": "timeseries",
+      "title": "Free disk space",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 425,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,'free disk' AS stage,value FROM observer_monitor WHERE metric='disk_free_bytes' AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 158,
+      "type": "timeseries",
+      "title": "DuckDB and WAL growth",
+      "description": "Signed file-size delta per elapsed second. Negative values reflect truncation/compaction. Missing first samples are not zero.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 433,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,metric AS stage,value FROM observer_monitor WHERE endsWith(metric,'_growth_bytes_per_second') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 159,
+      "type": "row",
+      "title": "End-to-end checkpoint observation age",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 441,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 160,
+      "type": "timeseries",
+      "title": "Observation to published, durable and ClickHouse \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 442,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|observation_to_publish') OR endsWith(latency_id,'|observation_to_durable') OR endsWith(latency_id,'|observation_to_clickhouse')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 161,
+      "type": "timeseries",
+      "title": "Observation to published, durable and ClickHouse \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 450,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|observation_to_publish') OR endsWith(latency_id,'|observation_to_durable') OR endsWith(latency_id,'|observation_to_clickhouse')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 162,
+      "type": "timeseries",
+      "title": "Observation to published, durable and ClickHouse \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 458,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, concat(if(empty(n.chain_name),splitByChar('|',latency_id)[2],n.chain_name), ' / ', splitByChar('|',latency_id)[3]) AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL  LEFT JOIN (SELECT toString(chain_id) AS chain, anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id) n ON splitByChar('|',latency_id)[2]=n.chain  ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (endsWith(latency_id,'|observation_to_publish') OR endsWith(latency_id,'|observation_to_durable') OR endsWith(latency_id,'|observation_to_clickhouse')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 163,
+      "type": "row",
+      "title": "Task liveness and runtime resources",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 466,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 164,
+      "type": "table",
+      "title": "Producer and writer task liveness",
+      "description": "Running is not proof of progress. Compare progress age below. Stopped includes cancellation and normal shutdown.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 467,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT replaceOne(replaceOne(label,'gauge|task|',''),'|alive','') AS task,value AS alive,\ndateDiff('second',last_sample_at,now()) AS sample_age_s,\nmultiIf(sample_age_s>60,'unknown',value=0,'stopped','running') AS status\nFROM observer_current WHERE metric='engine_metric' AND startsWith(label,'gauge|task|') AND endsWith(label,'|alive') ORDER BY task"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 165,
+      "type": "table",
+      "title": "Task progress age",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 476,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT replaceOne(replaceOne(label,'gauge|task|',''),'|last_progress_unix_ms','') AS task,\n(toUnixTimestamp64Milli(now64(3))-value)/1000 AS progress_age_s,\ndateDiff('second',last_sample_at,now()) AS sample_age_s\nFROM observer_current WHERE metric='engine_metric' AND startsWith(label,'gauge|task|') AND endsWith(label,'|last_progress_unix_ms') ORDER BY progress_age_s DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 166,
+      "type": "timeseries",
+      "title": "Tokio scheduling delay \u2014 p50",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 485,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='runtime|scheduler_delay') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 167,
+      "type": "timeseries",
+      "title": "Tokio scheduling delay \u2014 p90",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 493,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='runtime|scheduler_delay') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 168,
+      "type": "timeseries",
+      "title": "Tokio scheduling delay \u2014 p99",
+      "description": "Weighted operation histogram. Includes errors/cancellations. No samples means missing data. See sample counts table; percentiles are bucket upper bounds (up to 3.125% rounding).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 501,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper,weight)/1000 AS ms FROM observer_latency_histogram FINAL   ARRAY JOIN upper_us AS upper,counts AS weight WHERE $__timeFilter(sampled_at) AND (latency_id='runtime|scheduler_delay') GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 169,
+      "type": "timeseries",
+      "title": "Data quality \u2014 no reorg monitoring",
+      "description": "Counter deltas divided by measured collection duration. Restarts establish a new baseline; unavailable intervals are not zeros.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 509,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time,name AS stage,sum(delta)/sum(interval_seconds) AS per_second FROM observer_counter_delta FINAL WHERE $__timeFilter(sampled_at) AND (startsWith(name,'relay|quality|')) GROUP BY time,stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 2,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 170,
+      "type": "row",
+      "title": "Existing resources, API, export backlog and all-stage samples",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 517,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Stage duration \u2014 p50",
+      "description": "Operation latency histograms, merged with sample weights. Rounded upward by at most 3.125% (microsecond resolution). Counts include completed, failed and cancelled timed operations. Empty intervals are missing data, not zero. New collection only; historical means cannot produce percentiles.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 518,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.5)(upper, weight)/1000 AS ms FROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper, counts AS weight WHERE $__timeFilter(sampled_at) AND latency_id IN ('crank_loop','handle_changes','state_publish','analytics|writer|commit','relay|postgres|snapshot','relay|postgres|durable_receipt','relay|persistence|commit','analytics|local_commit','analytics|claim','analytics|acknowledge') GROUP BY time, stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Stage duration \u2014 p90",
+      "description": "Operation latency histograms, merged with sample weights. Rounded upward by at most 3.125% (microsecond resolution). Counts include completed, failed and cancelled timed operations. Empty intervals are missing data, not zero. New collection only; historical means cannot produce percentiles.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 526,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.9)(upper, weight)/1000 AS ms FROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper, counts AS weight WHERE $__timeFilter(sampled_at) AND latency_id IN ('crank_loop','handle_changes','state_publish','analytics|writer|commit','relay|postgres|snapshot','relay|postgres|durable_receipt','relay|persistence|commit','analytics|local_commit','analytics|claim','analytics|acknowledge') GROUP BY time, stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Stage duration \u2014 p95",
+      "description": "Operation latency histograms, merged with sample weights. Rounded upward by at most 3.125% (microsecond resolution). Counts include completed, failed and cancelled timed operations. Empty intervals are missing data, not zero. New collection only; historical means cannot produce percentiles.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 534,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.95)(upper, weight)/1000 AS ms FROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper, counts AS weight WHERE $__timeFilter(sampled_at) AND latency_id IN ('crank_loop','handle_changes','state_publish','analytics|writer|commit','relay|postgres|snapshot','relay|postgres|durable_receipt','relay|persistence|commit','analytics|local_commit','analytics|claim','analytics|acknowledge') GROUP BY time, stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Stage duration \u2014 p99",
+      "description": "Operation latency histograms, merged with sample weights. Rounded upward by at most 3.125% (microsecond resolution). Counts include completed, failed and cancelled timed operations. Empty intervals are missing data, not zero. New collection only; historical means cannot produce percentiles.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 542,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT $__timeInterval(sampled_at) AS time, latency_id AS stage, quantileExactWeighted(0.99)(upper, weight)/1000 AS ms FROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper, counts AS weight WHERE $__timeFilter(sampled_at) AND latency_id IN ('crank_loop','handle_changes','state_publish','analytics|writer|commit','relay|postgres|snapshot','relay|postgres|durable_receipt','relay|persistence|commit','analytics|local_commit','analytics|claim','analytics|acknowledge') GROUP BY time, stage ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Observer / API availability",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 550,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time, if(metric='process_up','Rust process',label) AS component, value FROM observer_monitor WHERE metric IN ('process_up','api_up','clickhouse_up') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API response time",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 558,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time, label AS series, value FROM observer_monitor WHERE metric='api_latency_ms' AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Stage duration \u2014 mean",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 566,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT recorded_at AS time, latency_id AS stage, total_us/greatest(count,1)/1000 AS ms FROM latency WHERE $__timeFilter(recorded_at) AND latency_id IN ('crank_loop','handle_changes','state_publish','analytics|writer|commit','relay|postgres|snapshot','relay|postgres|durable_receipt','relay|persistence|commit','analytics|local_commit','analytics|claim','analytics|acknowledge') ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "RPC / persistence / export \u2014 slowest stages",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 574,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT * FROM observer_latency_5m ORDER BY worst_ms DESC LIMIT 30"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Crank input, writer and RPC queue sizes",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 582,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,label,value FROM observer_monitor WHERE metric='engine_metric' AND label IN ('gauge|analytics|pending_rows','gauge|relay|persistence|queued_batches','gauge|relay|postgres|fetch_queue','gauge|crank|incoming_batches','gauge|crank|pending_actions','gauge|analytics|writer|queued_batches') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Export & backlog sample age",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 590,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,label,if(label='gauge|analytics|oldest_pending_age_ms',value,greatest(toUnixTimestamp64Milli(sampled_at)-value,0)) AS ms FROM observer_monitor WHERE metric='engine_metric' AND label IN ('gauge|analytics|oldest_pending_age_ms','gauge|analytics|last_export_unix_ms','gauge|analytics|status_sample_unix_ms') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Rust process CPU",
+      "description": "Host ps CPU sampling; can exceed 100% across multiple cores.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 598,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time, 'CPU' AS series, value FROM observer_monitor WHERE metric='process_cpu_percent' AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Memory & local storage",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 606,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,metric,value FROM observer_monitor WHERE metric IN ('process_rss_bytes','duckdb_bytes','duckdb_wal_bytes','clickhouse_memory_bytes','clickhouse_data_bytes') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Current chain freshness (1 = fresh)",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 614,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,toString(chain_id) AS chain,value FROM observer_monitor WHERE metric='chain_fresh' AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Rows held by the observer",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 622,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT sampled_at AS time,metric,value FROM observer_monitor WHERE metric IN ('orders','executions','movements','checkpoints','coverage_gaps') AND $__timeFilter(sampled_at) ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "Latest errors / timeouts \u2014 cumulative per process",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 630,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT label,value,sample_age_seconds FROM observer_current WHERE metric='engine_metric' AND (endsWith(label,'|error') OR endsWith(label,'|cancelled') OR endsWith(label,'|not_found')) ORDER BY value DESC LIMIT 30"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "title": "Newest stored records \u2014 not export delay",
+      "description": "Record age can increase when no events are produced. Exposure is disabled in tracking-only mode; unknown means runtime-mode telemetry is missing or stale. Use export backlog and export failures for delivery health.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 638,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH (SELECT argMax(value,sampled_at) FROM observer_monitor WHERE metric='tracking_only') AS tracking,\n(SELECT max(sampled_at) FROM observer_monitor WHERE metric='tracking_only') AS mode_at\nSELECT stream,latest_recorded_at,\nif(stream='exposure' AND tracking=1 AND dateDiff('second',mode_at,now())<=60,NULL,f.age_seconds) AS age_seconds,\nmultiIf(stream!='exposure','record age only',dateDiff('second',mode_at,now())>60,'unknown',tracking=1,'disabled in tracking-only mode','enabled') AS status\nFROM observer_export_freshness f"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "age_seconds"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Balance coverage & age",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 646,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT chain_name AS Chain, count() AS Tokens, countIf(complete) AS Covered, countIf(fresh) AS Fresh,\nmax(dateDiff('second', oldest_observed_at, now())) AS `Oldest balance (s)` FROM\n(SELECT chain_name, token_id, argMax(complete,sampled_at) AS complete, argMax(fresh,sampled_at) AS fresh,\nargMax(oldest_observed_at,sampled_at) AS oldest_observed_at FROM observer_balance_snapshot\nWHERE sampled_at>now()-INTERVAL 2 MINUTE GROUP BY chain_name,token_id) GROUP BY chain_name ORDER BY Chain"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 3,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "table",
+      "title": "Latency percentiles by operation \u2014 selected time range",
+      "description": "Weighted histogram percentiles over the selected time range. Samples are operation counts; p99 from few samples is a noisy tail estimate. Upper bounds have at most 3.125% rounding error. Max is the largest observed bucket upper bound.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 654,
+        "w": 24,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT latency_id AS stage, sum(weight) AS samples, quantileExactWeighted(0.5)(upper, weight)/1000 AS p50_ms, quantileExactWeighted(0.9)(upper, weight)/1000 AS p90_ms, quantileExactWeighted(0.95)(upper, weight)/1000 AS p95_ms, quantileExactWeighted(0.99)(upper, weight)/1000 AS p99_ms, max(upper)/1000 AS max_ms, dateDiff('second',max(sampled_at),now()) AS sample_age_s FROM observer_latency_histogram FINAL ARRAY JOIN upper_us AS upper, counts AS weight WHERE $__timeFilter(sampled_at) GROUP BY stage ORDER BY p99_ms DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*_ms$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sample_age_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "samples"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "p99_ms",
+            "desc": true
+          }
+        ]
+      }
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Token balances",
+      "type": "link",
+      "url": "/d/relay-balances",
+      "keepTime": true
+    },
+    {
+      "title": "Performance & health",
+      "type": "link",
+      "url": "/d/relay-performance",
+      "keepTime": true
+    }
+  ],
+  "description": "Per-chain RPC percentiles, source and holding freshness, runtime-only queue timing, writer/export health, task liveness, and checkpoint observation-to-stage timings. Reorg monitoring excluded. Empty intervals mean unknown/no observations, never zero. All-stage table provides sample counts."
+}

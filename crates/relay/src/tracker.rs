@@ -13,7 +13,6 @@ use crate::{
     config::{ResolvedChain, ResolvedRelayConfig},
     recovery::{self, StartReason, ACTIVITY_OVERLAP_BLOCKS},
 };
-use parking_lot::RwLock;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     relay::{
@@ -21,7 +20,7 @@ use rengine_types::{
         DiscoverySource, Execution, ExecutionId, Finality, GapKind, LegRole, RelayAction,
         RelayState, RequestId, TrackedWallet, VmKind, WalletAddress, WalletKey,
     },
-    Action, State, Timestamp,
+    Action, Timestamp,
 };
 use smol_str::SmolStr;
 use std::{
@@ -62,7 +61,7 @@ pub struct RelayTrackerDeps {
     pub changes_tx: ChangesTx,
     /// Read-only access to the engine state (cursors, known executions) for
     /// planning; all mutations go through `changes_tx`.
-    pub state: Arc<RwLock<State>>,
+    pub state: Arc<rengine_types::SharedState>,
 }
 
 pub struct RelayTracker {
@@ -101,7 +100,9 @@ impl RelayTracker {
             if reader.vm() == VmKind::Svm || ctx.config.chains[chain_id].rpc_balance_poll {
                 handles.push(tokio::spawn(run_solana_balances(ctx.clone(), *chain_id)));
             }
-            handles.push(tokio::spawn(run_activity(ctx.clone(), *chain_id)));
+            if !ctx.config.tracking_only {
+                handles.push(tokio::spawn(run_activity(ctx.clone(), *chain_id)));
+            }
         }
         handles.push(tokio::spawn(run_finality(ctx)));
         info!(tasks = handles.len(), "relay tracker started");
@@ -126,7 +127,7 @@ pub(crate) struct TrackerCtx {
     pub(crate) chains: BTreeMap<ChainId, Arc<dyn RelayChainReader>>,
     pub(crate) tracked: BTreeMap<ChainId, TrackedSet>,
     pub(crate) changes_tx: ChangesTx,
-    pub(crate) state: Arc<RwLock<State>>,
+    pub(crate) state: Arc<rengine_types::SharedState>,
 }
 
 impl TrackerCtx {
@@ -140,7 +141,17 @@ impl TrackerCtx {
         Self {
             config: deps.config,
             registry: deps.registry,
-            chains: deps.chains,
+            chains: deps
+                .chains
+                .into_iter()
+                .map(|(id, reader)| {
+                    (
+                        id,
+                        Arc::new(crate::chain::monitored::MonitoredReader(reader))
+                            as Arc<dyn RelayChainReader>,
+                    )
+                })
+                .collect(),
             tracked,
             changes_tx: deps.changes_tx,
             state: deps.state,
@@ -152,10 +163,43 @@ impl TrackerCtx {
         if actions.is_empty() {
             return;
         }
-        send_changes(
-            &self.changes_tx,
-            actions.into_iter().map(Action::Relay).collect(),
-        );
+        // Bound each message by individual actions, and large registration
+        // actions by their payload length. All splitting is producer-side.
+        let mut output = Vec::with_capacity(128);
+        for action in actions {
+            let split = match action {
+                RelayAction::RegisterAssets(values) => values
+                    .chunks(128)
+                    .map(|part| RelayAction::RegisterAssets(part.to_vec()))
+                    .collect(),
+                RelayAction::RegisterWallets(values) => values
+                    .chunks(128)
+                    .map(|part| RelayAction::RegisterWallets(part.to_vec()))
+                    .collect(),
+                RelayAction::InternalEvents(values) => values
+                    .chunks(128)
+                    .map(|part| RelayAction::InternalEvents(part.to_vec()))
+                    .collect(),
+                RelayAction::InternalBaselines(values) => values
+                    .chunks(128)
+                    .map(|part| RelayAction::InternalBaselines(part.to_vec()))
+                    .collect(),
+                RelayAction::ClaimsUpserted(values) => values
+                    .chunks(128)
+                    .map(|part| RelayAction::ClaimsUpserted(part.to_vec()))
+                    .collect(),
+                action => vec![action],
+            };
+            for action in split {
+                output.push(Action::Relay(action));
+                if output.len() == 128 {
+                    send_changes(&self.changes_tx, std::mem::take(&mut output));
+                }
+            }
+        }
+        if !output.is_empty() {
+            send_changes(&self.changes_tx, output);
+        }
     }
 
     pub(crate) fn gap(&self, scope: CoverageScope, kind: GapKind, detail: impl Into<SmolStr>) {
@@ -170,13 +214,10 @@ impl TrackerCtx {
         self.config.chains.get(&chain_id)
     }
 
-    /// `CoverageScope::Source` for a chain (`evm:<venue>` / `solana:<venue>`)
-    /// or for a chain id that is not configured (`chain:<id>`).
+    /// Numeric scope is understood by reconciliation's chain filter. Venue
+    /// labels such as `evm:base` are otherwise treated as global source gaps.
     pub(crate) fn chain_scope(&self, chain_id: ChainId) -> CoverageScope {
-        CoverageScope::Source(SmolStr::new(match self.chain(chain_id) {
-            Some(chain) => source_name(chain),
-            None => format!("chain:{chain_id}"),
-        }))
+        CoverageScope::Source(format!("chain:{chain_id}").into())
     }
 
     pub(crate) fn cursor(&self, name: &str) -> Option<Cursor> {
@@ -207,13 +248,6 @@ impl TrackerCtx {
             .filter(|(key, _)| key.chain_id() == chain_id && &key.wallet == wallet)
             .map(|(_, checkpoint)| checkpoint.at.number)
             .min()
-    }
-}
-
-pub(crate) fn source_name(chain: &ResolvedChain) -> String {
-    match chain.vm {
-        VmKind::Evm => format!("evm:{}", chain.venue),
-        VmKind::Svm => format!("solana:{}", chain.venue),
     }
 }
 
@@ -280,7 +314,18 @@ pub(crate) fn report_start(ctx: &TrackerCtx, poller: &str, reason: &StartReason)
 pub(crate) fn bootstrap_actions(ctx: &TrackerCtx) -> Vec<RelayAction> {
     let mut actions = Vec::new();
 
-    let mut assets: Vec<AssetMetaAction> = ctx.registry.supported().map(Into::into).collect();
+    let tracked_assets: std::collections::BTreeSet<_> = ctx
+        .config
+        .chains
+        .values()
+        .flat_map(|chain| chain.checkpoint_assets())
+        .collect();
+    let mut assets: Vec<AssetMetaAction> = ctx
+        .registry
+        .supported()
+        .filter(|meta| !ctx.config.tracking_only || tracked_assets.contains(&meta.id))
+        .map(Into::into)
+        .collect();
     assets.sort_by(|a, b| a.id.cmp(&b.id));
     if !assets.is_empty() {
         actions.push(RelayAction::RegisterAssets(assets));
@@ -323,7 +368,7 @@ pub(crate) fn bootstrap_actions(ctx: &TrackerCtx) -> Vec<RelayAction> {
     for chain in ctx.config.chains.values() {
         if !ctx.chains.contains_key(&chain.chain_id) {
             actions.push(gap_action(
-                CoverageScope::Source(source_name(chain).into()),
+                ctx.chain_scope(chain.chain_id),
                 GapKind::Other,
                 format!(
                     "no chain reader for chain {}; executions and balances there cannot be verified",
@@ -356,6 +401,7 @@ pub(crate) struct FetchRequest {
     pub(crate) roles: BTreeSet<LegRole>,
     pub(crate) order_refs: BTreeSet<RequestId>,
     pub(crate) attempts: u32,
+    pub(crate) queued_at: std::time::Instant,
 }
 
 impl FetchRequest {
@@ -397,6 +443,7 @@ impl FetchQueue {
                 roles: BTreeSet::new(),
                 order_refs: BTreeSet::new(),
                 attempts: 0,
+                queued_at: std::time::Instant::now(),
             });
         entry.roles.extend(role);
         entry.order_refs.extend(order_ref);
@@ -408,6 +455,7 @@ impl FetchQueue {
                 existing.roles.extend(request.roles);
                 existing.order_refs.extend(request.order_refs);
                 existing.attempts = existing.attempts.max(request.attempts);
+                existing.queued_at = existing.queued_at.min(request.queued_at);
             }
             None => {
                 self.items.insert(request.id.clone(), request);
@@ -532,6 +580,22 @@ pub(crate) fn evidence_actions(
 /// `RpcError` gap until [`MAX_FETCH_ATTEMPTS`]. Every queued entry is taken
 /// at most once per call: retries are re-inserted only at the end.
 pub(crate) async fn run_fetch_queue(ctx: &TrackerCtx, queue: &mut FetchQueue) {
+    let mut per_chain = std::collections::BTreeMap::<u64, (u64, u64)>::new();
+    for request in queue.items.values() {
+        let entry = per_chain.entry(request.id.chain_id).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.max(request.queued_at.elapsed().as_millis() as u64);
+    }
+    for chain in ctx.chains.keys() {
+        let (count, age) = per_chain.get(chain).copied().unwrap_or_default();
+        rengine_metrics::counters::set_gauge(format!("relay|{chain}|fetch_pending"), count);
+        rengine_metrics::counters::set_gauge(format!("relay|{chain}|fetch_oldest_age_ms"), age);
+    }
+    rengine_metrics::counters::set_gauge("relay|fetch|pending", queue.items.len() as u64);
+    rengine_metrics::counters::set_gauge(
+        "relay|fetch|oldest_age_ms",
+        per_chain.values().map(|(_, age)| *age).max().unwrap_or(0),
+    );
     if queue.is_empty() {
         return;
     }
@@ -553,6 +617,10 @@ pub(crate) async fn run_fetch_queue(ctx: &TrackerCtx, queue: &mut FetchQueue) {
             .collect();
         fetches += pending.len();
         let mut results = stream::iter(pending.into_iter().map(|request| async move {
+            rengine_metrics::latencies::record_latency(
+                format!("relay|{}|fetch_queue_age_at_attempt", request.id.chain_id),
+                request.queued_at,
+            );
             let reader = &ctx.chains[&request.id.chain_id];
             let tracked = &ctx.tracked[&request.id.chain_id];
             let result = tokio::time::timeout(
@@ -560,7 +628,13 @@ pub(crate) async fn run_fetch_queue(ctx: &TrackerCtx, queue: &mut FetchQueue) {
                 reader.fetch_execution(&request.id.tx, tracked),
             )
             .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("execution RPC timed out")));
+            .unwrap_or_else(|_| {
+                rengine_metrics::counters::increment_counter(format!(
+                    "relay|{}|execution|timeout",
+                    request.id.chain_id
+                ));
+                Err(anyhow::anyhow!("execution RPC timed out"))
+            });
             (request, result)
         }))
         .buffer_unordered(16);
@@ -606,6 +680,15 @@ fn retry_or_drop(
     detail: String,
 ) {
     let scope = CoverageScope::Execution(request.id.clone());
+    rengine_metrics::counters::increment_counter(format!(
+        "relay|{}|fetch|{}",
+        request.id.chain_id,
+        if request.attempts < MAX_FETCH_ATTEMPTS {
+            "retry"
+        } else {
+            "terminal_failure"
+        }
+    ));
     if request.attempts < MAX_FETCH_ATTEMPTS {
         ctx.gap(scope, kind, detail);
         retries.push(request);
@@ -623,6 +706,7 @@ fn retry_or_drop(
 // ---------------------------------------------------------------------------
 
 async fn run_solana_balances(ctx: Arc<TrackerCtx>, chain_id: ChainId) {
+    let task = rengine_metrics::operational::Task::new(format!("balance|{chain_id}"));
     let chain = &ctx.config.chains[&chain_id];
     let mut ticker = if chain.vm == VmKind::Evm {
         let mut ticks = interval(chain.block_time.max(Duration::from_millis(50)));
@@ -640,6 +724,7 @@ async fn run_solana_balances(ctx: Arc<TrackerCtx>, chain_id: ChainId) {
     loop {
         ticker.tick().await;
         solana_balance_tick(&ctx, chain_id).await;
+        task.progress();
     }
 }
 

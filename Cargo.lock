@@ -6495,6 +6495,7 @@ dependencies = [
  "rdkafka",
  "rengine-config",
  "rengine-interfaces",
+ "rengine-metrics",
  "rengine-non-wasm-types",
  "rengine-types",
  "rust_decimal",
@@ -6532,6 +6533,7 @@ dependencies = [
  "rengine-api",
  "rengine-config",
  "rengine-core",
+ "rengine-metrics",
  "rengine-types",
  "reqwest",
  "serde",
@@ -6734,6 +6736,7 @@ dependencies = [
 name = "rengine-non-wasm-types"
 version = "0.0.1"
 dependencies = [
+ "rengine-metrics",
  "rengine-types",
  "rust_decimal",
  "tokio",

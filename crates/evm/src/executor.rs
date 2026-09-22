@@ -379,10 +379,8 @@ mod tests {
     use rengine_interfaces::db::{
         MockAnalyticRepository, MockEvmLogsRepository, MockMultiCallRepository,
     };
-    use rengine_types::State;
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
-    use wasm_runtime::RwLock;
 
     #[tokio::test]
     async fn test_failed_tx_resets_nonce() {
@@ -416,7 +414,7 @@ mod tests {
             pin_multicall_to_trigger_block: false,
         };
 
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
         let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
@@ -517,7 +515,7 @@ mod tests {
             pin_multicall_to_trigger_block: false,
         };
 
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
         let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
@@ -626,7 +624,7 @@ mod tests {
             pin_multicall_to_trigger_block: false,
         };
 
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
         let (changes_tx, _changes_rx) = unbounded_channel();
         let mut mock_repo = MockMultiCallRepository::default();
         mock_repo
@@ -675,11 +673,11 @@ mod tests {
         let wasm_bytes = include_bytes!("../../../strategies-wasm/test_strategy_evm.cwasm");
 
         // Initialize runtime
-        use rengine_types::{ExecutionRequest, State};
+        use rengine_types::ExecutionRequest;
         use std::sync::Arc;
-        use wasm_runtime::{strategy::StrategyRuntime, Runtime, RwLock};
+        use wasm_runtime::{strategy::StrategyRuntime, Runtime};
 
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
         let mut runtime = Runtime::new(state).unwrap();
 
         let instance = runtime.instantiate_strategy(wasm_bytes).unwrap();

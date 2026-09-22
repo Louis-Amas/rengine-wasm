@@ -292,7 +292,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
         .send(vec![
             Action::SetTopBook(hl_spot_venue_book_key(), same_spot),
             Action::SetTopBook(hl_perp_venue_book_key(), same_perp),
-        ])
+        ].into())
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     // Give the engine plenty of time to (not) react.

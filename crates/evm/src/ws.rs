@@ -199,6 +199,7 @@ mod test {
         let (reconnect_tx, _reconnect_rx) = broadcast::channel::<()>(8);
 
         let init_head = NewHead {
+            received_at: rengine_types::Timestamp::now(),
             number: 0,
             timestamp: Timestamp::now(),
             hash: B256::ZERO,
