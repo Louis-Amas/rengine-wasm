@@ -7,8 +7,11 @@ the fleet simulator, seed trading strategies, or expose MCP. Production
 PostgreSQL sessions and transactions are read-only; local DuckDB is writable.
 An optional `[db.clickhouse]` sink may write to a loopback HTTP(S) address
 (`localhost`, `127.0.0.1`, or `::1`) for local inspection of production observations.
-The engine applies migrations and writes the `relay_*` history tables there;
-use a dedicated local ClickHouse database. Remote sink addresses are rejected.
+A background Tokio task applies migrations and exports committed DuckDB analytics
+into the `relay_*` history tables there. The crank only writes locally, and an
+unavailable ClickHouse does not prevent startup. Use a dedicated local ClickHouse
+database. Remote sink addresses are rejected. See [analytics persistence](analytics-persistence.md)
+for retry guarantees, pending-data limits and offline operation.
 
 Use a private configuration outside the checkout, with a dedicated DuckDB file,
 the existing solver wallet addresses, chain RPCs, and exactly one order source.
@@ -74,8 +77,9 @@ snapshots or their health markers to DuckDB or ClickHouse. The targets API inclu
 See [target semantics](relay-liquidity.md); `/relay/exposure` remains observed trade
 flow rather than inventory-minus-target or expected pending ledger positions.
 
-With ClickHouse enabled, `relay_exposure` records the same calculated observed
-trade-exposure view every five seconds (plus the configured offload delay). The
+The same calculated observed trade-exposure view is committed to the DuckDB
+outbox every five seconds. With ClickHouse configured, the background worker
+exports it to `relay_exposure` after the configured offload delay. The
 Rust rows use named `AssetExposureRow` / `HoldingExposureRow` structs with typed
 asset IDs, wallets and exact amounts. ClickHouse stores their monetary values as
 decimal strings. Each row is a complete snapshot: empty or partial snapshots

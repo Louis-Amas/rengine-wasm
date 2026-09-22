@@ -1048,6 +1048,7 @@ impl FleetEngine {
             db: DbConfig {
                 duck_db_path: duckdb_path.to_string_lossy().into_owned(),
                 clickhouse,
+                ..DbConfig::default()
             },
             ..Config::default()
         };

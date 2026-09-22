@@ -25,7 +25,7 @@ pub struct ClickHouseSink {
 }
 
 impl ClickHouseSink {
-    pub async fn try_new(config: &ClickHouseConfig) -> Result<Self> {
+    pub(crate) fn new(config: &ClickHouseConfig) -> Self {
         let client = Client::default()
             .with_url(&config.url)
             .with_user(&config.user)
@@ -35,13 +35,33 @@ impl ClickHouseSink {
             .with_option("input_format_binary_read_json_as_string", "1")
             .with_option("output_format_binary_write_json_as_string", "1");
 
-        let client = Arc::new(client);
-        Migration::new(client.clone())
+        Self {
+            client: Arc::new(client),
+        }
+    }
+
+    pub async fn try_new(config: &ClickHouseConfig) -> Result<Self> {
+        let sink = Self::new(config);
+        sink.initialize().await?;
+        Ok(sink)
+    }
+
+    pub(crate) async fn initialize(&self) -> Result<()> {
+        Migration::new(self.client.clone())
             .run()
             .await
             .context("ClickHouse migrations")?;
-
-        Ok(Self { client })
+        // Existing tables also need retry deduplication. Keep this idempotent:
+        // a restart after a partial schema setup must finish the remaining tables.
+        for table in ANALYTIC_TABLES {
+            self.client
+                .query(&format!(
+                "ALTER TABLE {table} MODIFY SETTING non_replicated_deduplication_window = 100000"
+            ))
+                .execute()
+                .await?;
+        }
+        Ok(())
     }
 
     /// Insert a batch of records as a single commit. Returns the number of rows accepted.
@@ -76,6 +96,36 @@ macro_rules! batch_tables {
         /// A short-lived group of per-table inserters. Created per flush, destroyed on commit.
         struct Batch {
             $( $field: Inserter<$row>, )+
+        }
+
+        pub(crate) const ANALYTIC_TABLES: &[&str] = &[$($table,)+];
+
+        /// Serialize the concrete row directly. Going through a serde JSON Value
+        /// or tagged-enum Content would lose support for the i128 money columns.
+        pub(crate) fn encode_record(record: &Record) -> Result<(&'static str, String)> {
+            match record {
+                $(Record::$variant(row) => Ok(($table, serde_json::to_string(row)?)),)+
+            }
+        }
+
+        impl ClickHouseSink {
+            /// One immutable, single-table delivery; identity and rows survive retries.
+            pub(crate) async fn deliver(&self, batch: &crate::outbox::Delivery) -> Result<()> {
+                match batch.table.as_str() {
+                    $($table => {
+                        let mut insert = self.client.insert::<$row>($table).await?
+                            .with_option("insert_deduplicate", "1")
+                            .with_option("insert_deduplication_token", &batch.id);
+                        for payload in &batch.rows {
+                            let row: $row = serde_json::from_str(payload)?;
+                            insert.write(&row).await?;
+                        }
+                        insert.end().await?;
+                    },)+
+                    table => anyhow::bail!("unknown analytic outbox table: {table}"),
+                }
+                Ok(())
+            }
         }
 
         impl Batch {

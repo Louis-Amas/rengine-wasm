@@ -50,7 +50,7 @@ use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
-        relay_records, BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
+        BalanceDb, EvmReaderDb, ExposureDb, IndicatorDb, L2BookDb, MarketMetadataDb,
         MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
         TransformerLogsDb,
     },
@@ -359,9 +359,9 @@ pub struct Engine {
     // instances on the same wallet (spot + perp) reuse it instead of double-connecting.
     hyperliquid_ws_hub: HyperliquidWsHub,
     /// FIFO hand-off of Relay recovery events to the single `DuckDB` persist
-    /// task, so upserts keep action order without blocking the crank.
+    /// task. A full handoff backpressures the crank instead of growing without bound.
     /// `None` when `[relay]` is not configured.
-    relay_persist_tx: Option<UnboundedSender<Vec<RelayEvent>>>,
+    relay_persist_tx: Option<tokio::sync::mpsc::Sender<rengine_types::db::RelayWriteBatch>>,
     /// The persist task itself. It exits once `relay_persist_tx` is dropped
     /// and the channel is drained; `stop()` awaits it (bounded) *before*
     /// closing the database so queued recovery batches are not discarded.
@@ -1201,7 +1201,7 @@ impl Engine {
             self.state.clone(),
             self.db.duckdb.clone(),
             self.db.duckdb.clone(),
-            self.db.analytic_repo(),
+            Some(self.db.analytics()),
             self.changes_tx.clone(),
         )
         .await
@@ -1284,18 +1284,8 @@ impl Engine {
 
         let state: Arc<RwLock<State>> = Default::default();
 
-        let save_public_trades = config
-            .db
-            .clickhouse
-            .as_ref()
-            .map(|c| c.save_public_trade)
-            .unwrap_or(false);
-        let save_l2_book = config
-            .db
-            .clickhouse
-            .as_ref()
-            .map(|c| c.save_l2_book)
-            .unwrap_or(false);
+        let save_public_trades = config.db.record_public_trades();
+        let save_l2_book = config.db.record_l2_books();
 
         let db_config = mem::take(&mut config.db);
         let db = Db::new(db_config).await?;
@@ -1458,7 +1448,7 @@ impl Engine {
         let evm_readers = Self::setup_evm_readers(
             multicall_repo,
             evm_logs_repo,
-            db.analytic_repo(),
+            Some(db.analytics()),
             tx.clone(),
             state.clone(),
             config.evm_readers,
@@ -1638,7 +1628,8 @@ impl Engine {
         // One FIFO persist task: DuckDB upserts keep action order and the
         // crank never waits on the database. It ends when every sender is
         // gone and the channel is empty (`stop()` relies on that to drain).
-        let (persist_tx, persist_rx) = unbounded_channel::<Vec<RelayEvent>>();
+        let (persist_tx, persist_rx) =
+            tokio::sync::mpsc::channel::<rengine_types::db::RelayWriteBatch>(64);
         let duckdb = self.db.duckdb.clone();
         let (receipt_tx, receipt_rx) = tokio::sync::watch::channel(0_u64);
         self.relay_persist_task = Some(tokio::spawn(persist_batches(
@@ -1830,7 +1821,7 @@ impl Engine {
     /// already trimmed to the configured max depth.
     ///
     /// Returns an `L2Book` record so the caller can ship the snapshot to
-    /// `ClickHouse` when `save_l2_book` is on. Serializing here costs one JSON
+    /// DuckDB analytics when `save_l2_book` is on. Serializing here costs one JSON
     /// encode per snapshot; the caller decides whether to keep the record.
     fn handle_set_orderbook(
         &self,
@@ -2091,7 +2082,7 @@ impl Engine {
                 }
                 Action::SetIndicator(key, indicator) => {
                     // Multicalls fire every block and re-emit the same value
-                    // most of the time; without a dedup we'd hammer ClickHouse
+                    // most of the time; without a dedup we'd flood local analytics
                     // with identical rows and re-trigger any subscribed
                     // strategy on every tick. Only persist + announce when
                     // the value actually moves.
@@ -2267,19 +2258,9 @@ impl Engine {
                     }
                 }
                 Action::Relay(action) => {
-                    // `RelayState::apply` owns dedup and reconciliation; it
-                    // returns exactly the events that changed something. Each
-                    // one becomes an analytic `relay_event` row plus its typed
-                    // `relay_*` row(s) (`relay_records`), and a DuckDB recovery
-                    // upsert (via `relay_persist_tx`).
+                    // Recovery and analytic outbox rows commit atomically in DuckDB.
+                    // Do not also send Relay events to the generic analytics path.
                     let events = state.relay.apply(action, now.into());
-                    records.extend(
-                        events
-                            .iter()
-                            // Raw CDC projections are recovery material, not analytics.
-                            .filter(|event| !matches!(event, RelayEvent::Cursor(c) if c.name.starts_with("relay:kafka:row:")))
-                            .flat_map(|event| relay_records(event, now)),
-                    );
                     relay_events.extend(events);
                 }
             }
@@ -2290,14 +2271,21 @@ impl Engine {
 
     /// Hand Relay recovery events to the persist task. Dropped (with a log)
     /// when Relay tracking is not configured or the task is gone.
-    fn persist_relay_events(&self, events: Vec<RelayEvent>) {
+    async fn persist_relay_events(&self, events: Vec<RelayEvent>) {
         if events.is_empty() {
             return;
         }
         match &self.relay_persist_tx {
             Some(tx) => {
-                if tx.send(events).is_err() {
-                    error!("relay persist task gone; recovery events dropped");
+                let mut stopping = self.db.analytics_shutdown_signal().subscribe();
+                if *stopping.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    result = tx.send(rengine_types::db::RelayWriteBatch { events, recorded_at: Utc::now() }) => if result.is_err() {
+                        error!("relay persist task gone; recovery events were not committed");
+                    },
+                    _ = stopping.changed() => warn!("shutdown before Relay batch was queued"),
                 }
             }
             None => warn!(
@@ -2347,7 +2335,7 @@ impl Engine {
 
                     let chain_id = executor.chain_id();
                     let changes_tx = self.changes_tx.clone();
-                    let analytic_repo = self.db.analytic_repo();
+                    let analytic_repo = self.db.analytics();
                     let tx_bytes = tx.0.clone();
                     let task_label = label.clone();
 
@@ -2404,8 +2392,8 @@ impl Engine {
                         // its own. The crank loop's batch-insert at the end
                         // of `handle_changes` no longer sees these records,
                         // which is fine — they're independent of the rest.
-                        if let (Some(repo), Ok(Some(record))) = (analytic_repo, result) {
-                            if let Err(err) = repo.batch_insert(vec![record]).await {
+                        if let Ok(Some(record)) = result {
+                            if let Err(err) = analytic_repo.batch_insert(vec![record]).await {
                                 error!(?err, label = ?task_label, "couldn't persist evm tx record");
                             }
                         }
@@ -2442,7 +2430,7 @@ impl Engine {
 
         let (mut records, mut updated_keys, aggregated_trades, relay_events) =
             self.handle_actions(actions)?;
-        self.persist_relay_events(relay_events);
+        self.persist_relay_events(relay_events).await;
         record_latency(LatencyId::HandleChanges, instant);
 
         let mut all_requests = vec![];
@@ -2483,7 +2471,7 @@ impl Engine {
         if !transformer_actions.is_empty() {
             let (new_records, new_keys, _, relay_events) =
                 self.handle_actions(transformer_actions)?;
-            self.persist_relay_events(relay_events);
+            self.persist_relay_events(relay_events).await;
             records.extend(new_records);
             updated_keys.extend(new_keys);
         }
@@ -2518,18 +2506,20 @@ impl Engine {
         records.extend(request_records);
         record_latency(LatencyId::HandleRequests, instant);
 
-        if let Some(repo) = self.db.analytic_repo() {
-            tokio::spawn(async move {
-                if let Err(err) = repo.batch_insert(records).await {
-                    error!(?err, "couldn't batch insert record");
-                }
-            });
-        }
+        // The crank only awaits a local DuckDB commit. Export runs independently.
+        self.db.record_analytics(records).await?;
 
         Ok(())
     }
 
-    pub async fn crank(&mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
+    pub async fn crank(&mut self, shutdown_request: oneshot::Receiver<()>) -> Result<()> {
+        let stop_analytics = self.db.analytics_shutdown_signal();
+        let (shutdown_tx, mut shutdown) = oneshot::channel();
+        let shutdown_forwarder = tokio::spawn(async move {
+            let _ = shutdown_request.await;
+            stop_analytics.send_replace(true);
+            let _ = shutdown_tx.send(());
+        });
         let mut actions = Vec::with_capacity(Self::BUFFER_SIZE);
         let mut exposure_timer = time::interval(Duration::from_secs(5));
         exposure_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -2537,15 +2527,13 @@ impl Engine {
         loop {
             let outer_instant = Instant::now();
             tokio::select! {
-                _ = exposure_timer.tick(), if self.relay_tracker.is_some() && self.db.analytic_repo().is_some() => {
+                _ = exposure_timer.tick(), if self.relay_tracker.is_some() => {
                     let now = Utc::now();
                     let row = rengine_types::db::RelayExposureDb::from_result(
                         self.state.read().relay.trade_exposure(now.into()), now,
                     );
-                    if let Some(repo) = self.db.analytic_repo() {
-                        if let Err(err) = repo.batch_insert(vec![Record::RelayExposure(row)]).await {
-                            error!(?err, "couldn't persist Relay exposure snapshot");
-                        }
+                    if let Err(err) = self.db.record_analytics(vec![Record::RelayExposure(row)]).await {
+                        error!(?err, "couldn't persist Relay exposure snapshot locally");
                     }
                 }
                 _ = &mut shutdown => {
@@ -2696,10 +2684,8 @@ impl Engine {
                 Some(request) = self.external_requests_rx.recv() => {
                     let instant = Instant::now();
                     let records = self.handle_requests(iter::once(request)).await;
-                    if let Some(repo) = self.db.analytic_repo() {
-                        if let Err(err) = repo.batch_insert(records).await {
-                            error!(?err, "couldn't batch insert record");
-                        }
+                    if let Err(err) = self.db.record_analytics(records).await {
+                        error!(?err, "couldn't commit analytic records locally");
                     }
                     record_latency(LatencyId::HandleRequests, instant);
                 }
@@ -2713,6 +2699,7 @@ impl Engine {
             record_latency(LatencyId::OuterCrankLoop, outer_instant);
         }
 
+        shutdown_forwarder.abort();
         self.stop().await;
         Ok(())
     }

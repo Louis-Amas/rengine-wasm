@@ -221,6 +221,10 @@ static MIGRATIONS: &[(&str, &str)] = &[
         "0051_relay_exposure.sql",
         include_str!("../clickhouse_migrations/0051_relay_exposure.sql"),
     ),
+    (
+        "0052_open_order.sql",
+        include_str!("../clickhouse_migrations/0052_open_order.sql"),
+    ),
 ];
 
 impl Migration {

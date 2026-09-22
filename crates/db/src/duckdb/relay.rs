@@ -21,9 +21,11 @@
 //! UPDATE` per table using vectorized staging, keyed as documented on each payload type. A batch that
 //! carries the same key twice (an execution re-emitted after an order linked
 //! it, a coverage gap bumped twice in one crank) collapses to its last
-//! occurrence before writing, so replaying a batch is a plain no-op and
+//! occurrence before writing, so replaying a batch leaves the recovery projection unchanged and
 //! mutable rows (orders, claims, executions, coverage counters,
-//! reconciliations, cursors) are updated in place.
+//! reconciliations, cursors) are updated in place. Analytic history is appended
+//! before this collapse, in the same transaction; source deduplication belongs
+//! to RelayState.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -312,8 +314,34 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
 /// Persist a batch in one transaction. Duplicate keys inside the batch keep
 /// their last occurrence; a key that already exists in the table is updated
 /// in place. An empty batch commits nothing.
-pub(super) fn upsert(conn: &mut Connection, events: Vec<RelayEvent>) -> Result<()> {
+pub(super) fn upsert(
+    conn: &mut Connection,
+    events: Vec<RelayEvent>,
+    outbox_limit: u64,
+) -> Result<()> {
+    commit_batches(
+        conn,
+        vec![rengine_types::db::RelayWriteBatch {
+            events,
+            recorded_at: chrono::Utc::now(),
+        }],
+        outbox_limit,
+    )
+}
+
+pub(super) fn commit_batches(
+    conn: &mut Connection,
+    batches: Vec<rengine_types::db::RelayWriteBatch>,
+    outbox_limit: u64,
+) -> Result<()> {
+    // Capture every transition before collapsing the recovery projection.
+    let records: Vec<_> = batches.iter().flat_map(|batch| batch.events.iter()
+        .filter(|event| !matches!(event, RelayEvent::Cursor(c) if c.name.starts_with("relay:kafka:row:")))
+        .flat_map(|event| rengine_types::db::relay_records(event, batch.recorded_at))).collect();
+    let pending = crate::outbox::encode(&records)?;
+    let events = batches.into_iter().flat_map(|batch| batch.events).collect();
     let tx = conn.transaction()?;
+    crate::outbox::append(&tx, &pending, outbox_limit)?;
     let (events, invalidated) = collapse_batch(events);
     // Evidence observed and invalidated within one crank never reaches the
     // projection tables; archive it like evidence invalidated later.

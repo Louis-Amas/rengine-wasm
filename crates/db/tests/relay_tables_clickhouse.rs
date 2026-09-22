@@ -14,7 +14,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use rengine_config::ClickHouseConfig;
-use rengine_db::ClickHouseSink;
+use rengine_db::Db;
 use rengine_types::{
     db::{
         relay_records, Record, RelayCheckpointDb, RelayExecutionDb, RelayExposureDb,
@@ -639,13 +639,16 @@ async fn typed_relay_rows_round_trip_through_clickhouse() -> Result<()> {
         user: USER.to_string(),
         password: PASSWORD.to_string(),
         metrics_interval: Duration::from_secs(60),
-        offload_interval: Duration::from_secs(60),
+        offload_interval: Duration::from_millis(100),
         save_public_trade: false,
         save_l2_book: false,
     };
-    let sink = ClickHouseSink::try_new(&config)
-        .await
-        .context("sink + migrations")?;
+    let mut db = Db::new(rengine_config::DbConfig {
+        clickhouse: Some(config),
+        ..rengine_config::DbConfig::default()
+    })
+    .await
+    .context("local analytics + background exporter")?;
 
     let mut expected_rows: BTreeMap<&str, u64> = BTreeMap::new();
     let mut written = Vec::new();
@@ -659,8 +662,17 @@ async fn typed_relay_rows_round_trip_through_clickhouse() -> Result<()> {
     let snapshots = exposure_snapshots();
     expected_rows.insert("relay_exposure", snapshots.len() as u64);
     written.extend(snapshots.into_iter().map(Record::RelayExposure));
-    let inserted = sink.flush(written.clone()).await?;
-    assert_eq!(inserted, written.len());
+    db.record_analytics(written.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if db.duckdb.analytics_status().await?.pending_rows == 0 {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    db.stop().await;
 
     let client = clickhouse::Client::default()
         .with_url(&url)

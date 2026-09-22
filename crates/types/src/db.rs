@@ -553,6 +553,14 @@ impl RelayEventDb {
     }
 }
 
+/// One engine update's Relay transitions. Preserve its timestamp while recovery
+/// batches are coalesced, so historical parent/leg versions remain distinguishable.
+#[derive(Clone, Debug)]
+pub struct RelayWriteBatch {
+    pub recorded_at: DateTime<Utc>,
+    pub events: Vec<RelayEvent>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
 pub enum Record {

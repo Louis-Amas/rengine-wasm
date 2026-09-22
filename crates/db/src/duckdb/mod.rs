@@ -186,6 +186,7 @@ async fn run_duckdb_actor(
     // Relay tracking recovery store: one table per `RelayEvent` variant,
     // amounts as exact decimal text. See `relay.rs`.
     relay::create_tables(&conn)?;
+    conn.execute_batch(crate::outbox::CREATE_SQL)?;
 
     let handle = tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
@@ -198,16 +199,77 @@ async fn run_duckdb_actor(
 }
 
 pub struct DuckDb {
+    outbox_limit: u64,
     tx: mpsc::UnboundedSender<Job>,
     handle: JoinHandle<()>,
 }
 
 impl DuckDb {
     pub async fn new(db_path: &str) -> Result<Self> {
+        Self::with_outbox_limit(db_path, 1024 * 1024 * 1024).await
+    }
+
+    pub(crate) async fn with_outbox_limit(db_path: &str, outbox_limit: u64) -> Result<Self> {
+        anyhow::ensure!(
+            outbox_limit > 0,
+            "analyticsMaxPendingBytes must be positive"
+        );
         let (tx, rx) = unbounded_channel::<Job>();
         let handle = run_duckdb_actor(rx, db_path).await?;
 
-        Ok(Self { tx, handle })
+        Ok(Self {
+            tx,
+            handle,
+            outbox_limit,
+        })
+    }
+
+    pub async fn analytics_status(&self) -> Result<crate::AnalyticsStatus> {
+        self.call(|conn| crate::outbox::status(conn)).await
+    }
+
+    pub(crate) fn outbox_limit(&self) -> u64 {
+        self.outbox_limit
+    }
+
+    pub(crate) async fn append_analytics(
+        &self,
+        pending: Vec<crate::outbox::Pending>,
+    ) -> Result<()> {
+        let limit = self.outbox_limit;
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            crate::outbox::append(&tx, &pending, limit)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn claim_analytics(&self) -> Result<Option<crate::outbox::Delivery>> {
+        self.call(crate::outbox::claim).await
+    }
+
+    pub(crate) async fn acknowledge_analytics(&self, id: String) -> Result<()> {
+        self.call(move |conn| {
+            conn.execute("DELETE FROM analytics_delivery WHERE id = ?", [id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Wait until work already submitted to the connection has completed.
+    pub(crate) async fn barrier(&self) -> Result<()> {
+        self.call(|_| Ok(())).await
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        self.barrier().await?;
+        self.stop();
+        while !self.handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -323,7 +385,8 @@ impl TransformerRepository for DuckDb {
 #[async_trait::async_trait]
 impl MultiCallRepository for DuckDb {
     async fn add_multicall_reader(&self, multicall: MultiCallDb) -> Result<()> {
-        self.call(move |conn| multicalls::add(conn, multicall)).await
+        self.call(move |conn| multicalls::add(conn, multicall))
+            .await
     }
     async fn remove_multicall_reader(&self, venue: Venue, name: MultiCallId) -> Result<()> {
         self.call(move |conn| multicalls::remove(conn, venue, name))
@@ -410,11 +473,13 @@ impl EvmLogsRepository for DuckDb {
 #[async_trait::async_trait]
 impl EvmReaderRepository for DuckDb {
     async fn upsert_evm_reader(&self, reader: EvmReaderDb) -> Result<()> {
-        self.call(move |conn| evm_readers::upsert(conn, reader)).await
+        self.call(move |conn| evm_readers::upsert(conn, reader))
+            .await
     }
 
     async fn remove_evm_reader(&self, venue: Venue) -> Result<()> {
-        self.call(move |conn| evm_readers::remove(conn, venue)).await
+        self.call(move |conn| evm_readers::remove(conn, venue))
+            .await
     }
 
     async fn list_evm_readers(&self) -> Result<Vec<EvmReaderDb>> {
@@ -428,7 +493,18 @@ impl RelayRepository for DuckDb {
         if events.is_empty() {
             return Ok(());
         }
-        self.call(move |conn| relay::upsert(conn, events)).await
+        let limit = self.outbox_limit;
+        self.call(move |conn| relay::upsert(conn, events, limit))
+            .await
+    }
+
+    async fn commit_relay_batches(
+        &self,
+        batches: Vec<rengine_types::db::RelayWriteBatch>,
+    ) -> Result<()> {
+        let limit = self.outbox_limit;
+        self.call(move |conn| relay::commit_batches(conn, batches, limit))
+            .await
     }
 
     async fn load_relay_events(&self) -> Result<Vec<RelayEvent>> {

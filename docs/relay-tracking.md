@@ -276,18 +276,17 @@ are ordinary movements without a claim association.
 
 ## 5. Persistence
 
-Each `RelayEvent` returned by `RelayState::apply` becomes:
+Each `RelayEvent` returned by `RelayState::apply` is handed to a bounded
+64-batch local persistence queue. One DuckDB transaction updates recovery
+projections and appends the corresponding generic `relay_event` and typed rows
+to the durable analytics outbox. History is recorded before recovery upserts
+collapse versions, and source acknowledgements wait for the commit.
 
-* ClickHouse rows (`rengine_types::db::relay_records`): the generic
-  `relay_event` row (`RelayEventDb`, shared query keys + the full event in
-  `payload_json`; migration `0033_relay_event.sql`) **and** one typed row per
-  struct the event carries in its own `relay_*` table (below; migrations
-  `0034` … `0050`). All append-only analytics: `amount` columns are exact
-  decimal text, enum columns hold the variant name, timestamps are
-  `DateTime64(9)`;
-* a DuckDB upsert through **one** dedicated persist task fed by an
-  unbounded channel from the crank (`Engine::persist_relay_events`), so
-  writes keep action order and never block the crank.
+A separate Tokio task reads that outbox and exports immutable, retryable batches
+to ClickHouse. The crank performs no ClickHouse calls. All other enabled engine
+analytics, including metrics and calculated exposure snapshots, use the same
+local-first path. See [analytics persistence](analytics-persistence.md) for
+backpressure, restart and deduplication details.
 
 ClickHouse typed tables (`crates/types/src/db/relay.rs`). Every table is
 history: one row per emission stamped `recorded_at`, so mutable rows
@@ -574,8 +573,8 @@ PostgreSQL with captured currencies and simulated orders, optional Kafka CDC, an
 
 The service also starts a `ClickHouse` container (`clickhouse/clickhouse-server:25.8-alpine`,
 `RELAY_FLEET_CLICKHOUSE=0` to skip) and configures the engine's analytic
-offload to it, so every Relay event lands in `relay_event` every 2 s exactly
-as in production. `GET /fleet/clickhouse` returns the connection info, rows
+offload to it. Relay events commit locally first, then the background exporter
+attempts delivery to `relay_event` every 2 s, as in production. `GET /fleet/clickhouse` returns the connection info, rows
 per event kind and the solver's movement sums per asset recomputed exactly
 from the text amounts; `GET /fleet/clickhouse/query?sql=SELECT ...` is a
 read-only passthrough (`FORMAT PrettyCompact` / `JSONEachRow`). Executions

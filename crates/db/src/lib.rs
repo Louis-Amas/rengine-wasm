@@ -3,78 +3,85 @@ mod duckdb;
 mod metrics;
 mod migrate;
 mod offload;
+mod outbox;
 
-use crate::{metrics::spawn_metrics_drainer, offload::OffloadSink};
-pub use crate::{clickhouse::ClickHouseSink, duckdb::DuckDb};
+pub use crate::{clickhouse::ClickHouseSink, duckdb::DuckDb, outbox::AnalyticsStatus};
+use crate::{
+    metrics::spawn_metrics_drainer,
+    offload::{spawn_offload_drainer, DurableSink},
+};
 use anyhow::Result;
 use rengine_config::DbConfig;
 use rengine_interfaces::db::AnalyticRepository;
-use std::sync::Arc;
-use tokio::task::JoinHandle;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle};
 
-/// Aggregates the `DuckDb` actor (used for local persistence — strategies,
-/// transformers, trades, market metadata, …) and an optional `ClickHouse`
-/// sink that records (top books, trades, indicators, …) are flushed to
-/// through a buffering offload sink.
+/// DuckDB owns recovery state and all pending analytics. ClickHouse is an
+/// optional asynchronous export destination; it is not required at startup.
 pub struct Db {
     pub duckdb: Arc<DuckDb>,
-    clickhouse: Option<Arc<ClickHouseSink>>,
-    analytic: Option<Arc<dyn AnalyticRepository>>,
+    analytic: Arc<dyn AnalyticRepository>,
+    stopping: watch::Sender<bool>,
     metrics_handle: Option<JoinHandle<()>>,
     offload_handle: Option<JoinHandle<()>>,
 }
 
 impl Db {
     pub async fn new(config: DbConfig) -> Result<Self> {
-        let duckdb = Arc::new(DuckDb::new(&config.duck_db_path).await?);
-
-        let (clickhouse, analytic, metrics_handle, offload_handle) =
-            if let Some(ch_cfg) = config.clickhouse {
-                let sink = Arc::new(ClickHouseSink::try_new(&ch_cfg).await?);
-                let metrics_handle = spawn_metrics_drainer(sink.clone(), ch_cfg.metrics_interval);
-                // Analytic records go through the offload sink: buffered and
-                // flushed once per `offload_interval` rather than committing a
-                // ClickHouse part on every crank cycle.
-                let (offload, offload_handle) =
-                    OffloadSink::new(sink.clone(), ch_cfg.offload_interval);
-                let analytic: Arc<dyn AnalyticRepository> = Arc::new(offload);
-                (
-                    Some(sink),
-                    Some(analytic),
-                    Some(metrics_handle),
-                    Some(offload_handle),
-                )
-            } else {
-                (None, None, None, None)
-            };
-
+        let duckdb = Arc::new(
+            DuckDb::with_outbox_limit(&config.duck_db_path, config.analytics_max_pending_bytes)
+                .await?,
+        );
+        let (stopping, stopped) = watch::channel(false);
+        let analytic: Arc<dyn AnalyticRepository> = Arc::new(DurableSink {
+            db: duckdb.clone(),
+            stopping: stopped,
+        });
+        let metrics_interval = config
+            .clickhouse
+            .as_ref()
+            .map_or(Duration::from_secs(10), |c| c.metrics_interval);
+        let metrics_handle = Some(spawn_metrics_drainer(analytic.clone(), metrics_interval));
+        let offload_handle = config
+            .clickhouse
+            .map(|ch_cfg| spawn_offload_drainer(duckdb.clone(), ch_cfg));
         Ok(Self {
             duckdb,
-            clickhouse,
             analytic,
+            stopping,
             metrics_handle,
             offload_handle,
         })
     }
 
-    /// `ClickHouse` sink if configured, for direct access (e.g. in tests).
-    pub const fn clickhouse(&self) -> Option<&Arc<ClickHouseSink>> {
-        self.clickhouse.as_ref()
-    }
-
-    /// Returns an analytic sink if `ClickHouse` is configured. Records are
-    /// buffered by the offload sink and flushed on `offload_interval`.
-    pub fn analytic_repo(&self) -> Option<Arc<dyn AnalyticRepository>> {
+    /// Local DuckDB writer, independent of the optional exporter.
+    pub fn analytics(&self) -> Arc<dyn AnalyticRepository> {
         self.analytic.clone()
     }
 
+    pub async fn record_analytics(&self, records: Vec<rengine_types::db::Record>) -> Result<()> {
+        self.analytic.batch_insert(records).await
+    }
+
+    /// Wake blocked producers when the engine receives a shutdown request.
+    pub fn analytics_shutdown_signal(&self) -> watch::Sender<bool> {
+        self.stopping.clone()
+    }
+
     pub async fn stop(&mut self) {
+        self.stopping.send_replace(true);
         if let Some(h) = self.metrics_handle.take() {
             h.abort();
+            let _ = h.await;
         }
         if let Some(h) = self.offload_handle.take() {
             h.abort();
+            let _ = h.await;
         }
-        self.duckdb.stop();
+        // Claimed deliveries survive cancellation, including a lost remote ACK.
+        // Finish transactions already handed to the actor before closing it.
+        if let Err(err) = self.duckdb.shutdown().await {
+            tracing::error!(?err, "DuckDB shutdown barrier failed");
+        }
     }
 }
