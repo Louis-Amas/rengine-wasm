@@ -24,8 +24,8 @@ use tracing::{info, warn};
 
 pub mod relay;
 pub use relay::{
-    RelayChainConfig, RelayConfig, RelayKafkaConfig, RelayMetadataConfig, RelayPostgresConfig,
-    RelayTargetsConfig, TraceMode,
+    RelayChainConfig, RelayCompactionConfig, RelayConfig, RelayKafkaConfig, RelayMetadataConfig,
+    RelayPostgresConfig, RelayTargetsConfig, TraceMode,
 };
 
 /// Reader config for an in-process `mock-exchange`.

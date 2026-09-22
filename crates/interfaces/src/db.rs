@@ -150,5 +150,6 @@ pub trait RelayRepository: Send + Sync {
     /// rebuild the working state (assets, wallets, checkpoints, executions,
     /// movements, orders, internal ledger, claims, coverage,
     /// reconciliations, cursors).
+    async fn load_relay_snapshot(&self) -> Result<rengine_types::relay::RecoverySnapshot>;
     async fn load_relay_events(&self) -> Result<Vec<RelayEvent>>;
 }

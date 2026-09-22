@@ -9,16 +9,37 @@ use rengine_types::{
     Action, Timestamp,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc::Receiver, time::sleep};
+use tokio::{
+    sync::{mpsc::Receiver, oneshot},
+    time::sleep,
+};
+
+pub enum PersistenceRequest {
+    Events(RelayWriteBatch),
+    Barrier(oneshot::Sender<()>),
+}
+impl From<RelayWriteBatch> for PersistenceRequest {
+    fn from(batch: RelayWriteBatch) -> Self {
+        Self::Events(batch)
+    }
+}
 
 pub async fn persist_batches(
     repository: Arc<dyn RelayRepository>,
-    mut batches: Receiver<RelayWriteBatch>,
+    mut batches: Receiver<PersistenceRequest>,
     changes: ChangesTx,
     receipts: Option<tokio::sync::watch::Sender<u64>>,
 ) {
     let mut reported_healthy = false;
-    while let Some(first) = batches.recv().await {
+    while let Some(request) = batches.recv().await {
+        let first = match request {
+            PersistenceRequest::Events(batch) => batch,
+            PersistenceRequest::Barrier(reply) => {
+                let _ = reply.send(());
+                continue;
+            }
+        };
+        let mut barrier = None;
         let mut count = first.events.len();
         let mut batch = vec![first];
         // At production block rates hundreds of tiny crank batches can arrive
@@ -30,7 +51,11 @@ pub async fn persist_batches(
                 break;
             }
             match batches.try_recv() {
-                Ok(next) => {
+                Ok(PersistenceRequest::Barrier(reply)) => {
+                    barrier = Some(reply);
+                    break;
+                }
+                Ok(PersistenceRequest::Events(next)) => {
                     count += next.events.len();
                     batch.push(next);
                 }
@@ -56,6 +81,9 @@ pub async fn persist_batches(
                     if !reported_healthy {
                         report_health(&changes, "healthy");
                         reported_healthy = true;
+                    }
+                    if let Some(reply) = barrier.take() {
+                        let _ = reply.send(());
                     }
                     break;
                 }
@@ -121,14 +149,14 @@ mod tests {
         let (tx, rx) = channel(64);
         let (changes, mut health) = unbounded_channel();
         for value in ["first", "second"] {
-            tx.send(RelayWriteBatch {
+            tx.send(PersistenceRequest::Events(RelayWriteBatch {
                 recorded_at: chrono::Utc::now(),
                 events: vec![RelayEvent::Cursor(Cursor {
                     name: "scan".into(),
                     value: value.into(),
                     updated_at: Timestamp::now(),
                 })],
-            })
+            }))
             .await
             .unwrap();
         }
@@ -165,16 +193,18 @@ mod tests {
         let (tx, rx) = channel(64);
         let (changes, _health) = unbounded_channel();
         let (receipts, mut received) = tokio::sync::watch::channel(0_u64);
-        tx.send(RelayWriteBatch {
+        tx.send(PersistenceRequest::Events(RelayWriteBatch {
             recorded_at: chrono::Utc::now(),
             events: vec![RelayEvent::Cursor(Cursor {
                 name: crate::kafka::ACK.into(),
                 value: "7".into(),
                 updated_at: Timestamp::now(),
             })],
-        })
+        }))
         .await
         .unwrap();
+        let (reply, mut barrier) = oneshot::channel();
+        tx.send(PersistenceRequest::Barrier(reply)).await.unwrap();
         drop(tx);
         let worker = tokio::spawn(persist_batches(Arc::new(repo), rx, changes, Some(receipts)));
         timeout(Duration::from_secs(2), entered.notified())
@@ -185,12 +215,20 @@ mod tests {
             0,
             "must not acknowledge an in-flight write"
         );
+        assert!(matches!(
+            barrier.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         gate.notify_one();
         timeout(Duration::from_secs(2), received.changed())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(*received.borrow(), 7);
+        timeout(Duration::from_secs(2), barrier)
+            .await
+            .unwrap()
+            .unwrap();
         worker.await.unwrap();
     }
 }

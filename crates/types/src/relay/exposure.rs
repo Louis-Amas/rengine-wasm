@@ -116,7 +116,8 @@ impl RelayState {
                 matches!(o.status.as_str(), "success" | "fallback")
                     && !self.liquidity.by_source.contains_key(o.request_id.as_str())
             })
-            .count();
+            .count() as u64
+            + self.recovery.missing_liquidity_orders;
         if missing > 0 {
             view.complete = false;
             view.caveats.push(format!(
@@ -244,6 +245,10 @@ impl RelayState {
     /// Sum canonical, successful Relay trade movements once per movement ID.
     /// Opening inventory, unlinked treasury transfers, gas and claims are excluded.
     pub fn trade_exposure(&self, now: Timestamp) -> Result<ExposureView> {
+        ensure!(
+            self.cursor(super::compaction::COMPACTION_ERROR).is_none(),
+            "compacted recovery boundary was crossed; archived replay required"
+        );
         let reset = self.exposure_reset()?;
         let fresh: BTreeSet<_> = self
             .balance_policies
@@ -252,6 +257,14 @@ impl RelayState {
             .filter(|chain| self.chain_is_fresh(*chain, now))
             .collect();
         let mut totals = BTreeMap::<HoldingKey, Amount>::new();
+        for carry in &self.recovery.holdings {
+            if fresh.contains(&carry.key.chain_id()) {
+                let amount = self.carried_trade_flow(carry, &reset)?;
+                if carry.has_trade_flow && reset == self.recovery.exposure_reset {
+                    add(&mut totals, carry.key.clone(), amount)?;
+                }
+            }
+        }
         let mut fees_removed = BTreeSet::new();
         for movement in self.movements.values() {
             let Some(execution) = self.executions.get(&movement.id.execution) else {

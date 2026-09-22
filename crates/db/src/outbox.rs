@@ -27,8 +27,12 @@ CREATE TABLE IF NOT EXISTS analytics_delivery (
     payload VARCHAR NOT NULL,
     row_count BIGINT NOT NULL,
     payload_bytes BIGINT NOT NULL,
-    created_at TIMESTAMP NOT NULL
+    created_at TIMESTAMP NOT NULL,
+    source_through BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE analytics_delivery ADD COLUMN IF NOT EXISTS source_through BIGINT DEFAULT 0;
+CREATE TABLE IF NOT EXISTS analytics_export_progress (singleton BOOLEAN PRIMARY KEY, through_sequence BIGINT NOT NULL);
+INSERT INTO analytics_export_progress VALUES (true, 0) ON CONFLICT DO NOTHING;
 "#;
 
 #[derive(Clone, Debug)]
@@ -109,9 +113,9 @@ pub(crate) fn size(pending: &[Pending]) -> u64 {
 }
 
 /// Caller supplies a transaction so a Relay projection and its history commit together.
-pub(crate) fn append(conn: &Connection, pending: &[Pending], limit: u64) -> Result<()> {
+pub(crate) fn append(conn: &Connection, pending: &[Pending], limit: u64) -> Result<Option<i64>> {
     if pending.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = size(pending);
     ensure!(
@@ -135,7 +139,11 @@ pub(crate) fn append(conn: &Connection, pending: &[Pending], limit: u64) -> Resu
             p.payload.len() as i64
         ])?;
     }
-    Ok(())
+    Ok(Some(conn.query_row(
+        "SELECT max(sequence) FROM analytics_outbox",
+        [],
+        |r| r.get(0),
+    )?))
 }
 
 /// Freeze bounded rows into stable delivery batches. Always retry the oldest
@@ -164,6 +172,7 @@ pub(crate) fn claim(conn: &mut Connection) -> Result<Option<Delivery>> {
         let mut tables: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
         let mut bytes = 0;
         let mut count = 0;
+        let mut source_through = 0;
         for (sequence, table, payload, created_at, payload_bytes, row_count) in pending {
             if count > 0
                 && (bytes + payload_bytes > MAX_BYTES as i64 || count + row_count > MAX_ROWS as i64)
@@ -183,13 +192,14 @@ pub(crate) fn claim(conn: &mut Connection) -> Result<Option<Delivery>> {
             )?;
             bytes += payload_bytes;
             count += row_count;
+            source_through = sequence;
         }
         for (table, (rows, created_at)) in tables {
             let payload = serde_json::to_string(&rows)?;
             tx.execute(
-                "INSERT INTO analytics_delivery (id, table_name, payload, row_count, payload_bytes, created_at)
-                 VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP))",
-                params![uuid::Uuid::new_v4().to_string(), table, payload, rows.len() as i64, payload.len() as i64, created_at],
+                "INSERT INTO analytics_delivery (id, table_name, payload, row_count, payload_bytes, created_at, source_through)
+                 VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), ?)",
+                params![uuid::Uuid::new_v4().to_string(), table, payload, rows.len() as i64, payload.len() as i64, created_at, source_through],
             )?;
         }
     }

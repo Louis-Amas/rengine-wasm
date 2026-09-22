@@ -53,6 +53,18 @@ pub struct ResolvedRelayConfig {
 impl ResolvedRelayConfig {
     pub fn resolve(config: &RelayConfig) -> Result<Self> {
         anyhow::ensure!(
+            config.compaction.interval >= Duration::from_secs(1),
+            "compaction interval must be at least one second"
+        );
+        anyhow::ensure!(
+            config.compaction.retain_for >= Duration::from_secs(3600),
+            "compaction must retain at least one hour"
+        );
+        anyhow::ensure!(
+            config.compaction.retain_blocks >= 256,
+            "compaction must retain at least 256 blocks"
+        );
+        anyhow::ensure!(
             !config.metadata.database_url.trim().is_empty(),
             "metadata database URL is required"
         );

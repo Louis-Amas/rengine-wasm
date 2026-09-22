@@ -50,6 +50,7 @@ async fn ingest(
         tokio::select! {
             _ = polls.tick() => {
                 // A slow query/persist must not make an old snapshot look fresh.
+                let historical_replay = pending.is_some();
                 let observed_at = if pending.is_some() { source.initial_at } else { Timestamp::now() };
                 let snapshot = match pending.take() {
                     Some(initial) => Ok(initial),
@@ -66,7 +67,7 @@ async fn ingest(
                 let mut actions = vec![source.window_action()?, cursor_action(MODE, "postgres")];
                 for (id, row) in &snapshot {
                     if seen.get(id) != Some(row) {
-                        actions.extend(map_order_actions(ctx, &row.order, &row.entries, &mut queue));
+                        actions.extend(map_order_actions(ctx, &row.order, &row.entries, &mut queue, historical_replay));
                     }
                 }
                 // Snapshot and recovery boundary become durable before we mark

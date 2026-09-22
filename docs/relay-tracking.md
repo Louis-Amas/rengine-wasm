@@ -486,7 +486,9 @@ exposure responses include `stale_chains` and `complete`; partial sums must not
 be interpreted as complete totals. Exposure also provides `expires_at` for
 client caches. Re-reading the same block does not renew the TTL. A new block
 with fresh observations restores the chain automatically. Raw state retains
-all observations and trades for audit/recovery; TTL never deletes the ledger.
+current evidence for recovery; TTL itself never deletes evidence. The separate
+[recovery compactor](relay-recovery-compaction.md) archives old finalized history
+in ClickHouse and retains exact aggregate carries in DuckDB.
 
 The live fleet uses the same trade ledger, maps assets to fixture currency IDs,
 and applies the same reset boundaries to its expected comparison. The UI has

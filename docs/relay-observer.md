@@ -182,3 +182,11 @@ original `raw_amount`, source and reason. They do not acquire a guessed normaliz
 amount. The poll can be `fresh` while `complete` is false; valid targets remain
 available. An unresolved target that is removed or repaired disappears on the next
 successful poll. Neither resolved nor unresolved targets are persisted.
+
+## Local recovery retention
+
+[Relay recovery compaction](relay-recovery-compaction.md) runs every minute by
+default, retaining at least 24 hours and a 256-block overlap. Only history with
+a durable ClickHouse export receipt can be pruned. Open/unresolved work remains
+local, and exact exposure/reconciliation carries support restart without
+querying ClickHouse. No production observer is started by the compaction tests.
