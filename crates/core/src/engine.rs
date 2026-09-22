@@ -25,7 +25,6 @@ use hyperliquid::{
     private::HyperLiquidPrivate, public::HyperLiquidPublic, HyperliquidAssetIndex, HyperliquidWsHub,
 };
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
-use parking_lot::RwLock;
 use polymarket::gamma::GammaClient;
 use relay::{
     chain::{
@@ -303,7 +302,11 @@ type ActionResult = (
 use crate::events::{LiveEvent, LiveEventTx};
 
 pub struct Engine {
-    state: Arc<RwLock<State>>,
+    owned_state: State,
+    observer_only: bool,
+    analytics_tx: Option<tokio::sync::mpsc::Sender<rengine_metrics::queue::Queued<Vec<Record>>>>,
+    analytics_task: Option<JoinHandle<()>>,
+    state: Arc<rengine_types::SharedState>,
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     changes_tx: ChangesTx,
@@ -373,7 +376,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    const BUFFER_SIZE: usize = 2048;
+    const BUFFER_SIZE: usize = 128;
     /// How long `stop()` waits for the Relay persist task to flush the
     /// recovery batches already queued before the database is closed.
     const RELAY_PERSIST_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -577,7 +580,7 @@ impl Engine {
                 info!(?exposure, "init_exposure exposure {key}");
                 let _ = self
                     .state
-                    .write()
+                    .edit()
                     .spot_exposures
                     .insert(key.clone(), exposure)
                     .unwrap_or_default();
@@ -952,7 +955,7 @@ impl Engine {
     /// keeps showing unselected markets with stale quotes after the reader
     /// restart. The WS pump has already been aborted, so no new updates land
     /// for these keys; we just remove the last-known values.
-    fn purge_unsubscribed_state(&self, venue: &Venue, markets: &[MarketSelectionDb]) {
+    fn purge_unsubscribed_state(&mut self, venue: &Venue, markets: &[MarketSelectionDb]) {
         let allowed: HashSet<Instrument> = markets
             .iter()
             .filter_map(|row| {
@@ -962,7 +965,7 @@ impl Engine {
                     .map(|d| d.key())
             })
             .collect();
-        let mut state = self.state.write();
+        let state = &mut self.owned_state;
         state
             .book
             .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
@@ -975,6 +978,7 @@ impl Engine {
         state
             .orderbooks
             .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
+        self.publish_state();
     }
 
     /// Read the current persisted selection for `venue` straight from the DB.
@@ -1129,7 +1133,7 @@ impl Engine {
         evm_logs_repo: Arc<dyn EvmLogsRepository>,
         analytic_repo: Option<Arc<dyn AnalyticRepository>>,
         changes_tx: ChangesTx,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         evm_readers_config: HashMap<Venue, EvmReaderConfig>,
     ) -> HashMap<Venue, Arc<EvmReaderHandler>> {
         let futures = evm_readers_config.into_iter().map(|(venue, config)| {
@@ -1295,7 +1299,7 @@ impl Engine {
         let (tx, rx) = unbounded_channel();
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
 
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
 
         let save_public_trades = config.db.record_public_trades();
         let save_l2_book = config.db.record_l2_books();
@@ -1472,7 +1476,14 @@ impl Engine {
         let (md_registry, md_receivers) = MarketDataRegistry::new();
         let (venue_cmd_tx, venue_cmd_rx) = unbounded_channel::<VenueCommand>();
 
+        let (analytics_tx, analytics_rx) = tokio::sync::mpsc::channel(512);
+        let analytics_task =
+            tokio::spawn(crate::analytics_writer::run(db.analytics(), analytics_rx));
         let mut engine = Self {
+            owned_state: State::default(),
+            observer_only: false,
+            analytics_tx: Some(analytics_tx),
+            analytics_task: Some(analytics_task),
             state: state.clone(),
             strategies_handler: StrategiesHandler::new(state.clone(), db.duckdb.clone()).await?,
             transformers_handler: TransformersHandler::new(state.clone(), db.duckdb.clone())
@@ -1527,10 +1538,17 @@ impl Engine {
         // Wait a bit to read state from exchanges
         // tokio::time::sleep(Duration::from_secs(5)).await;
 
+        engine.owned_state = (*engine.state.read()).clone();
         Ok((engine, external_requests_tx))
     }
 
-    pub fn state(&self) -> Arc<RwLock<State>> {
+    /// A read-only observer never takes strategy/transformer locks or dispatches trades.
+    /// Call during setup before starting the crank.
+    pub fn set_observer_only(&mut self) {
+        self.observer_only = true;
+    }
+
+    pub fn state(&self) -> Arc<rengine_types::SharedState> {
         self.state.clone()
     }
 
@@ -1547,22 +1565,6 @@ impl Engine {
         if let Some(tracker) = self.relay_tracker.take() {
             tracker.abort();
         }
-        drop(self.relay_persist_tx.take());
-        if let Some(task) = self.relay_persist_task.take() {
-            let abort = task.abort_handle();
-            match time::timeout(Self::RELAY_PERSIST_DRAIN_TIMEOUT, task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => error!(?err, "relay persist task failed while draining"),
-                Err(_) => {
-                    abort.abort();
-                    error!(
-                        timeout = ?Self::RELAY_PERSIST_DRAIN_TIMEOUT,
-                        "relay persist task did not drain in time; remaining recovery batches dropped"
-                    );
-                }
-            }
-        }
-        self.db.stop().await;
         self.reader_exchanges.stop();
 
         for handle in &self.handles {
@@ -1579,6 +1581,34 @@ impl Engine {
         for (_, handler) in self.evm_readers.snapshot().await {
             handler.abort();
         }
+        drop(self.relay_persist_tx.take());
+        if let Some(task) = self.relay_persist_task.take() {
+            let abort = task.abort_handle();
+            match time::timeout(Self::RELAY_PERSIST_DRAIN_TIMEOUT, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => error!(?err, "relay persist task failed while draining"),
+                Err(_) => {
+                    abort.abort();
+                    error!(
+                        timeout = ?Self::RELAY_PERSIST_DRAIN_TIMEOUT,
+                        "relay persist task did not drain in time; remaining recovery batches dropped"
+                    );
+                }
+            }
+        }
+        drop(self.analytics_tx.take());
+        if let Some(task) = self.analytics_task.take() {
+            let abort = task.abort_handle();
+            match time::timeout(Self::RELAY_PERSIST_DRAIN_TIMEOUT, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => error!(?error, "analytics writer failed while draining"),
+                Err(_) => {
+                    abort.abort();
+                    error!("analytics writer did not drain before shutdown timeout");
+                }
+            }
+        }
+        self.db.stop().await;
     }
 
     /// Wire Relay tracking (`[relay]`): restore the recovery store into
@@ -1603,7 +1633,12 @@ impl Engine {
         );
 
         {
-            let mut state = self.state.write();
+            let mut state = self.state.edit();
+            state.relay.tracking_only = config.tracking_only;
+            if config.tracking_only {
+                state.relay.enable_tracking();
+                state.relay.assets.clear();
+            }
             anyhow::ensure!(
                 state.relay.liquidity_error.is_none(),
                 "cannot restore liquidity journal: {:?}",
@@ -1644,7 +1679,7 @@ impl Engine {
         // Compaction fences this queue before pruning. The task ends when all
         // senders are gone and the queue is empty (`stop()` relies on that).
         let (persist_tx, persist_rx) =
-            tokio::sync::mpsc::channel::<relay::persistence::PersistenceRequest>(64);
+            tokio::sync::mpsc::channel::<relay::persistence::PersistenceRequest>(512);
         let duckdb = self.db.duckdb.clone();
         let (receipt_tx, receipt_rx) = tokio::sync::watch::channel(0_u64);
         self.relay_persist_task = Some(tokio::spawn(persist_batches(
@@ -1656,7 +1691,7 @@ impl Engine {
         self.relay_persist_tx = Some(persist_tx);
 
         let cursors = self.state.read().relay.cursors.clone();
-        self.state.write().relay.cursors.insert(
+        self.state.edit().relay.cursors.insert(
             relay::order_source::HEALTH.into(),
             rengine_types::relay::Cursor {
                 name: relay::order_source::HEALTH.into(),
@@ -1792,9 +1827,9 @@ impl Engine {
             .upsert_relay_events(vec![event.clone(), RelayEvent::Cursor(audit)])
             .await
             .context("could not persist exposure reset")?;
-        let mut state = self.state.write();
-        state.relay.restore_event(event);
-        state
+        self.owned_state.relay.restore_event(event);
+        self.publish_state();
+        self.owned_state
             .relay
             .exposure_reset()?
             .context("missing committed reset")
@@ -1856,7 +1891,7 @@ impl Engine {
 
         // Only pay the JSON encode + String allocation when the snapshot is
         // actually going to be persisted. This runs on the per-update hot path
-        // under the engine-wide `state.write()` lock, so doing it for nothing
+        // on the crank, so doing it for nothing
         // (the default `save_l2_book = false`) stalls every reader/strategy.
         let record = if self.save_l2_book {
             Some(Record::L2Book(L2BookDb {
@@ -2038,7 +2073,7 @@ impl Engine {
         updated_keys.insert(StateUpdateKey::SetTradeFlow(key.clone()));
 
         // Public trade streams are among the highest-rate inputs and this runs
-        // under the engine-wide `state.write()` lock. Skip building the
+        // on the crank. Skip building the
         // persisted rows entirely when persistence is off — the aggregated
         // trade flow fed to transformers below is unaffected.
         let records = if self.save_public_trades {
@@ -2080,7 +2115,10 @@ impl Engine {
     }
 
     fn handle_actions(&mut self, actions: Vec<Action>) -> Result<ActionResult> {
-        let mut state = self.state.write();
+        if actions.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut state = std::mem::take(&mut self.owned_state);
         let mut records = Vec::new();
         let mut aggregated_trades: HashMap<VenueBookKey, Vec<PublicTrade>> = HashMap::new();
         let mut relay_events: Vec<RelayEvent> = Vec::new();
@@ -2275,39 +2313,169 @@ impl Engine {
                 Action::Relay(action) => {
                     // Recovery and analytic outbox rows commit atomically in DuckDB.
                     // Do not also send Relay events to the generic analytics path.
+                    if let RelayAction::BalanceObserved(c) = &action {
+                        if let Some(old) = state.relay.latest.get(&c.key) {
+                            if c.at.number < old.at.number {
+                                rengine_metrics::counters::increment_counter(
+                                    "relay|quality|older_balance_rejected",
+                                );
+                            } else if c.at == old.at && c.balance == old.balance {
+                                rengine_metrics::counters::increment_counter(
+                                    "relay|quality|duplicate_balance",
+                                );
+                            }
+                        }
+                    }
+                    let kind = match &action {
+                        RelayAction::BalanceObserved(_) => "balance",
+                        RelayAction::ExecutionObserved { .. } => "execution",
+                        RelayAction::OrderUpserted(_) => "order",
+                        RelayAction::ReorgDetected { .. } => "other",
+                        _ => "other",
+                    };
+                    let _timer =
+                        rengine_metrics::operational::Timer::new(format!("crank|apply|{kind}"));
+                    rengine_metrics::counters::increment_counter(format!("crank|actions|{kind}"));
+                    let old_execution =
+                        if let RelayAction::ExecutionObserved { execution, .. } = &action {
+                            state.relay.executions.get(&execution.id).map(|old| {
+                                (
+                                    old.block,
+                                    old.block_hash.clone(),
+                                    old.status.clone(),
+                                    old.fee.clone(),
+                                    execution.block,
+                                    execution.block_hash.clone(),
+                                    execution.status.clone(),
+                                    execution.fee.clone(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
                     let events = state.relay.apply(action, now.into());
+                    if let Some((
+                        block,
+                        hash,
+                        status,
+                        fee,
+                        new_block,
+                        new_hash,
+                        new_status,
+                        new_fee,
+                    )) = old_execution
+                    {
+                        if block == new_block
+                            && hash == new_hash
+                            && (status != new_status || fee != new_fee)
+                            && !events.iter().any(|e| matches!(e, RelayEvent::Execution(_)))
+                        {
+                            rengine_metrics::counters::increment_counter(
+                                "relay|quality|conflicting_execution_rejected",
+                            );
+                        }
+                    }
+                    if events.is_empty() {
+                        rengine_metrics::counters::increment_counter(format!(
+                            "relay|quality|no_change|{kind}"
+                        ));
+                    }
+                    for event in &events {
+                        if let RelayEvent::Coverage(_) = event {
+                            rengine_metrics::counters::increment_counter(
+                                "relay|quality|coverage_gap_updates",
+                            );
+                        }
+                        if let RelayEvent::Execution(execution) = event {
+                            rengine_metrics::counters::add_counter(
+                                "relay|quality|execution_evidence_gaps",
+                                execution.gaps.len() as u64,
+                            );
+                        }
+                    }
                     relay_events.extend(events);
                 }
             }
         }
 
+        self.owned_state = state;
+        self.publish_state();
+        for event in &relay_events {
+            if let RelayEvent::Checkpoint(c) = event {
+                rengine_metrics::operational::age_since(
+                    format!("relay|{}|observation_to_publish", c.key.chain_id()),
+                    c.observed_at.into(),
+                );
+            }
+        }
         Ok((records, updated_keys, aggregated_trades, relay_events))
     }
 
-    /// Hand Relay recovery events to the persist task. Dropped (with a log)
-    /// when Relay tracking is not configured or the task is gone.
-    async fn persist_relay_events(&self, events: Vec<RelayEvent>) {
+    /// Enqueue recovery events without waiting. Stop ingestion on overload or
+    /// writer failure so later source cursors cannot acknowledge missing data.
+    fn persist_relay_events(&self, events: Vec<RelayEvent>) -> Result<()> {
         if events.is_empty() {
-            return;
+            return Ok(());
         }
-        match &self.relay_persist_tx {
-            Some(tx) => {
-                let mut stopping = self.db.analytics_shutdown_signal().subscribe();
-                if *stopping.borrow() {
-                    return;
-                }
-                tokio::select! {
-                    result = tx.send(relay::persistence::PersistenceRequest::Events(rengine_types::db::RelayWriteBatch { events, recorded_at: Utc::now() })) => if result.is_err() {
-                        error!("relay persist task gone; recovery events were not committed");
-                    },
-                    _ = stopping.changed() => warn!("shutdown before Relay batch was queued"),
-                }
+        let tx = self
+            .relay_persist_tx
+            .as_ref()
+            .context("Relay writer is not configured")?;
+        tx.try_send(relay::persistence::PersistenceRequest::from(rengine_types::db::RelayWriteBatch { events, recorded_at: Utc::now() }))
+            .map_err(|_| anyhow!("Relay writer queue full or closed; stop ingestion before acknowledging further source data"))?;
+        rengine_metrics::counters::set_gauge(
+            "relay|persistence|queued_batches",
+            (tx.max_capacity() - tx.capacity()) as u64,
+        );
+        Ok(())
+    }
+
+    /// Apply backpressure before taking an observer action frame. Only the
+    /// crank sends to these channels, so capacity cannot be stolen between
+    /// this check and handle_changes. Waiting in select keeps shutdown and
+    /// commands responsive, and never publishes an unqueueable source cursor.
+    fn observer_ingestion_ready(&self) -> impl std::future::Future<Output = Result<()>> + use<> {
+        let observer_only = self.observer_only;
+        let relay_persist_tx = self.relay_persist_tx.clone();
+        let analytics_tx = self.analytics_tx.clone();
+        async move {
+            if !observer_only {
+                return Ok(());
             }
-            None => warn!(
-                count = events.len(),
-                "relay events produced without [relay] persistence configured"
-            ),
+            let _recovery = match &relay_persist_tx {
+                Some(tx) => Some(tx.reserve().await.context("Relay writer closed")?),
+                None => None,
+            };
+            let _analytics = analytics_tx
+                .as_ref()
+                .context("analytics writer stopped")?
+                .reserve()
+                .await
+                .context("analytics writer closed")?;
+            Ok(())
         }
+    }
+
+    fn enqueue_analytics(&self, records: Vec<Record>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let bytes = records.capacity() * std::mem::size_of::<Record>();
+        self.analytics_tx
+            .as_ref()
+            .context("analytics writer stopped")?
+            .try_send(rengine_metrics::queue::Queued::new(
+                "analytics_writer",
+                records,
+                bytes,
+            ))
+            .map_err(|_| anyhow!("analytics writer queue full or closed; stopping ingestion"))
+    }
+
+    fn publish_state(&self) {
+        let started = Instant::now();
+        self.state.publish(self.owned_state.clone());
+        record_latency("state_publish", started);
     }
 
     /// Dispatch each request and return immediately. EVM submissions get
@@ -2318,11 +2486,14 @@ impl Engine {
     ///
     /// Returns an empty `Vec<Record>` to preserve the call shape — per-tx
     /// records are now persisted from inside the spawned tasks.
-    pub async fn handle_requests<I>(&self, requests: I) -> Vec<Record>
+    pub async fn handle_requests<I>(&mut self, requests: I) -> Vec<Record>
     where
         I: Iterator<Item = ExecutionRequest>,
     {
         let records = Vec::new();
+        if self.observer_only {
+            return records;
+        }
 
         for request in requests {
             match request {
@@ -2342,12 +2513,12 @@ impl Engine {
                     };
 
                     *self
-                        .state
-                        .write()
+                        .owned_state
                         .pending_transactions
                         .entry(label.clone())
                         .or_insert(0) += 1;
 
+                    self.publish_state();
                     let chain_id = executor.chain_id();
                     let changes_tx = self.changes_tx.clone();
                     let analytic_repo = self.db.analytics();
@@ -2445,8 +2616,11 @@ impl Engine {
 
         let (mut records, mut updated_keys, aggregated_trades, relay_events) =
             self.handle_actions(actions)?;
-        self.persist_relay_events(relay_events).await;
+        self.persist_relay_events(relay_events)?;
         record_latency(LatencyId::HandleChanges, instant);
+        if self.observer_only {
+            return self.enqueue_analytics(records);
+        }
 
         let mut all_requests = vec![];
 
@@ -2486,7 +2660,7 @@ impl Engine {
         if !transformer_actions.is_empty() {
             let (new_records, new_keys, _, relay_events) =
                 self.handle_actions(transformer_actions)?;
-            self.persist_relay_events(relay_events).await;
+            self.persist_relay_events(relay_events)?;
             records.extend(new_records);
             updated_keys.extend(new_keys);
         }
@@ -2521,8 +2695,8 @@ impl Engine {
         records.extend(request_records);
         record_latency(LatencyId::HandleRequests, instant);
 
-        // The crank only awaits a local DuckDB commit. Export runs independently.
-        self.db.record_analytics(records).await?;
+        // Queue the records; serialization, commit and export run independently.
+        self.enqueue_analytics(records)?;
 
         Ok(())
     }
@@ -2550,7 +2724,8 @@ impl Engine {
         )?;
         if let Some(plan) = plan {
             if self.db.duckdb.compact_relay(plan.clone()).await? {
-                self.state.write().relay.install_compaction(&plan);
+                self.owned_state.relay.install_compaction(&plan);
+                self.publish_state();
                 info!(
                     generation = plan.snapshot.generation,
                     rows = plan.remove.len(),
@@ -2562,33 +2737,33 @@ impl Engine {
     }
 
     pub async fn crank(&mut self, shutdown_request: oneshot::Receiver<()>) -> Result<()> {
-        let stop_analytics = self.db.analytics_shutdown_signal();
+        self.owned_state = (*self.state.read()).clone();
         let (shutdown_tx, mut shutdown) = oneshot::channel();
         let shutdown_forwarder = tokio::spawn(async move {
             let _ = shutdown_request.await;
-            stop_analytics.send_replace(true);
             let _ = shutdown_tx.send(());
         });
         let mut compaction_timer = time::interval(self.relay_compaction.interval);
         compaction_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut actions = Vec::with_capacity(Self::BUFFER_SIZE);
+        let mut pending_actions = std::collections::VecDeque::new();
         let mut exposure_timer = time::interval(Duration::from_secs(5));
         exposure_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
+        let result: Result<()> = async {
         loop {
             let outer_instant = Instant::now();
+            let ingestion_ready = self.observer_ingestion_ready();
             tokio::select! {
                 _ = compaction_timer.tick(), if self.relay_tracker.is_some() && self.relay_compaction.enabled => {
                     if let Err(err) = self.compact_relay_recovery().await { warn!(?err, "Relay recovery compaction skipped"); }
                 }
-                _ = exposure_timer.tick(), if self.relay_tracker.is_some() => {
+                _ = exposure_timer.tick(), if self.relay_tracker.is_some() && !self.owned_state.relay.tracking_only => {
                     let now = Utc::now();
                     let row = rengine_types::db::RelayExposureDb::from_result(
                         self.state.read().relay.trade_exposure(now.into()), now,
                     );
-                    if let Err(err) = self.db.record_analytics(vec![Record::RelayExposure(row)]).await {
-                        error!(?err, "couldn't persist Relay exposure snapshot locally");
-                    }
+                    self.enqueue_analytics(vec![Record::RelayExposure(row)])?;
                 }
                 _ = &mut shutdown => {
                     break;
@@ -2615,9 +2790,7 @@ impl Engine {
                         }
                     }
 
-                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
-                        error!(?err, "couldn't handle changes from l2 depth stream");
-                    }
+                    self.handle_changes(actions.len(), &mut actions).await?;
                     actions.clear();
                 }
                 Some((key, update)) = self.top_book_streams.next() => {
@@ -2638,24 +2811,41 @@ impl Engine {
                         }
                     }
 
-                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
-                        error!(?err, "couldn't handle changes from top book stream");
-                    }
+                    self.handle_changes(actions.len(), &mut actions).await?;
                     actions.clear();
                 }
-                size = self.changes_rx.recv_many(&mut actions, Self::BUFFER_SIZE) => {
-                    if size == 0 {
-                        break;
+                batch = self.changes_rx.recv(), if pending_actions.is_empty() => {
+                    let Some(batch) = batch else { break; };
+                    let ticket = batch.ticket.clone();
+                    pending_actions.extend(batch.into_iter().map(|action| (action, ticket.clone())));
+                    // Coalesce already-ready producer messages into one bounded
+                    // action frame. A burst of one-action messages must not
+                    // become hundreds of individual persistence transactions.
+                    while pending_actions.len() < Self::BUFFER_SIZE {
+                        match self.changes_rx.try_recv() {
+                            Ok(batch) => { let ticket = batch.ticket.clone(); pending_actions.extend(batch.into_iter().map(|action| (action, ticket.clone()))); },
+                            Err(_) => break,
+                        }
                     }
+                    rengine_metrics::counters::set_gauge("crank|incoming_batches", self.changes_rx.len() as u64);
+                }
+                ready = ingestion_ready, if !pending_actions.is_empty() => {
+                    ready?;
+                    let count = pending_actions.len().min(Self::BUFFER_SIZE);
+                    actions.push(pending_actions.drain(..count).map(|(action, at)| {
+                        record_latency("crank|queue_wait", at.at);
+                        action
+                    }).collect());
+                    rengine_metrics::counters::add_counter("crank|actions", count as u64);
+                    rengine_metrics::counters::increment_counter("crank|batches");
+                    rengine_metrics::counters::set_gauge("crank|batch_actions", count as u64);
                     let instant = Instant::now();
-
-                    if let Err(err) = self.handle_changes(size, &mut actions).await {
-                        error!(?err, "couldn't handle changes");
-                    }
-
-
+                    self.handle_changes(1, &mut actions).await?;
                     actions.clear();
                     record_latency(LatencyId::CrankLoop, instant);
+                    rengine_metrics::counters::set_gauge("crank|pending_actions", pending_actions.len() as u64);
+                    rengine_metrics::counters::set_gauge("crank|pending_oldest_age_ms", pending_actions.front().map_or(0, |(_, at)| at.at.elapsed().as_millis() as u64));
+                    rengine_metrics::operational::progress("crank", "progress");
                 }
                 Some(cmd) = self.venue_cmd_rx.recv() => {
                     match cmd {
@@ -2738,24 +2928,22 @@ impl Engine {
                 Some(request) = self.external_requests_rx.recv() => {
                     let instant = Instant::now();
                     let records = self.handle_requests(iter::once(request)).await;
-                    if let Err(err) = self.db.record_analytics(records).await {
-                        error!(?err, "couldn't commit analytic records locally");
-                    }
+                    self.enqueue_analytics(records)?;
                     record_latency(LatencyId::HandleRequests, instant);
                 }
                 _ = time::sleep(Duration::from_millis(10)) => {
                     // We want to trigger the timers
-                    if let Err(err) = self.handle_changes(0, &mut actions).await {
-                        error!(?err, "couldn't handle changes");
-                    }
+                    self.handle_changes(0, &mut actions).await?;
                 }
             }
             record_latency(LatencyId::OuterCrankLoop, outer_instant);
         }
 
+        Ok(())
+        }.await;
         shutdown_forwarder.abort();
         self.stop().await;
-        Ok(())
+        result
     }
 }
 
@@ -2764,6 +2952,214 @@ mod helper_tests {
     use super::*;
     use rengine_types::{Level, Side, TimeInForce};
     use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn observer_waits_for_both_writers_before_consuming_more_actions() {
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        engine.set_observer_only();
+        let (writer, mut recovery) = tokio::sync::mpsc::channel(1);
+        engine.relay_persist_tx = Some(writer);
+        let (writer, mut analytics) = tokio::sync::mpsc::channel(1);
+        engine.analytics_tx = Some(writer);
+        let (reply, _) = oneshot::channel();
+        engine.relay_persist_tx.as_ref().unwrap().try_send(
+            relay::persistence::PersistenceRequest::Barrier(reply)
+        ).unwrap();
+        engine.analytics_tx.as_ref().unwrap().try_send(
+            rengine_metrics::queue::Queued::new("analytics_writer", Vec::new(), 0)
+        ).unwrap();
+        assert!(engine.observer_ingestion_ready().now_or_never().is_none());
+        recovery.recv().await.unwrap();
+        // Analytics pressure also blocks ingestion; reserve cancellation must
+        // release the recovery slot for the next select iteration.
+        assert!(engine.observer_ingestion_ready().now_or_never().is_none());
+        assert_eq!(engine.relay_persist_tx.as_ref().unwrap().capacity(), 1);
+        analytics.recv().await.unwrap();
+        engine.observer_ingestion_ready().now_or_never().unwrap().unwrap();
+        drop(recovery);
+        assert!(engine.observer_ingestion_ready().await.unwrap_err().to_string().contains("Relay writer closed"));
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn crank_updates_ledger_while_persistence_is_not_consumed() {
+        use rengine_types::relay::{Cursor, RelayAction};
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        engine.set_observer_only();
+        engine.owned_state.relay.enable_tracking();
+        let old_snapshot = engine.state.read();
+        // A stalled writer: capacity for one batch, intentionally never polled.
+        let (writer, mut receiver) = tokio::sync::mpsc::channel(1);
+        engine.relay_persist_tx = Some(writer);
+        let action = |value: &str| {
+            Action::Relay(RelayAction::SetCursor(Cursor {
+                name: "test:producer".into(),
+                value: value.into(),
+                updated_at: Timestamp::now(),
+            }))
+        };
+        let mut first = vec![vec![action("first")]];
+        engine
+            .handle_changes(1, &mut first)
+            .now_or_never()
+            .expect("crank must not yield to persistence")
+            .unwrap();
+        assert_eq!(
+            engine.state.read().relay.cursors["test:producer"].value,
+            "first"
+        );
+        assert!(!old_snapshot.relay.cursors.contains_key("test:producer"));
+        let mut second = vec![vec![action("second")]];
+        let error = engine
+            .handle_changes(1, &mut second)
+            .now_or_never()
+            .expect("a full writer must fail immediately")
+            .unwrap_err();
+        assert!(error.to_string().contains("queue full or closed"));
+        // The accepted batch survives overload; the later cursor wasn't sent.
+        let relay::persistence::PersistenceRequest::Events(batch) = receiver.try_recv().unwrap()
+        else {
+            panic!("expected event batch")
+        };
+        assert!(matches!(&batch.events[0], RelayEvent::Cursor(c) if c.value == "first"));
+        assert!(receiver.try_recv().is_err());
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn crank_mixed_batch_latency_with_large_history() {
+        use rengine_types::relay::*;
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        engine.set_observer_only();
+        let wallet = Address::evm("0x1111111111111111111111111111111111111111").unwrap();
+        let make_execution = |n: u64| Execution {
+            id: ExecutionId {
+                chain_id: n % 52 + 1,
+                tx: TxId::evm(&format!("0x{n:064x}")).unwrap(),
+            },
+            block: n,
+            block_hash: None,
+            timestamp: None,
+            status: ExecutionStatus::Success,
+            fee: None,
+            fee_included_in_movements: false,
+            finality: Finality::Final,
+            order_refs: Default::default(),
+            roles: Default::default(),
+            discovered_via: Default::default(),
+            gaps: Default::default(),
+        };
+        for n in 1..=50_000 {
+            let execution = make_execution(n);
+            engine
+                .owned_state
+                .relay
+                .executions
+                .insert(execution.id.clone(), execution);
+        }
+        for chain in 1..=52 {
+            engine.owned_state.relay.balance_policies.insert(
+                chain,
+                ChainBalancePolicy {
+                    ttl_ms: 6000,
+                    holdings: [HoldingKey {
+                        wallet: wallet.clone(),
+                        asset: AssetId::native(chain),
+                    }]
+                    .into(),
+                },
+            );
+        }
+        engine.owned_state.relay.enable_tracking();
+        engine.publish_state();
+        let reader = engine.state.read();
+        let (writer, mut receiver) = tokio::sync::mpsc::channel(512);
+        engine.relay_persist_tx = Some(writer);
+        let mut samples = Vec::new();
+        for frame in 0..1000 {
+            // Prepared messages: measure only crank processing, not producer construction.
+            let mut batch = Vec::new();
+            for item in 0..64 {
+                let n = 50_001 + frame * 64 + item;
+                let execution = make_execution(n);
+                let chain = execution.id.chain_id;
+                batch.push(Action::Relay(RelayAction::ExecutionObserved {
+                    execution,
+                    movements: Vec::new(),
+                }));
+                batch.push(Action::Relay(RelayAction::BalanceObserved(
+                    BalanceCheckpoint {
+                        key: HoldingKey {
+                            wallet: wallet.clone(),
+                            asset: AssetId::native(chain),
+                        },
+                        balance: Amount::zero(18).unwrap(),
+                        at: ChainPoint {
+                            number: n,
+                            hash: None,
+                            pinned: true,
+                        },
+                        observed_at: Timestamp::now(),
+                        source: ObservationSource::EvmMulticall,
+                    },
+                )));
+            }
+            let mut actions = vec![batch];
+            let start = Instant::now();
+            engine
+                .handle_changes(1, &mut actions)
+                .now_or_never()
+                .expect("observer must not wait for strategy locks or storage")
+                .unwrap();
+            samples.push(start.elapsed().as_micros());
+            // Simulate writer consumption after the timed crank invocation.
+            let accepted = receiver.try_recv().unwrap();
+            assert!(matches!(
+                accepted,
+                relay::persistence::PersistenceRequest::Events(_)
+            ));
+        }
+        assert_eq!(reader.relay.executions.len(), 50_000);
+        assert_eq!(engine.state.read().relay.executions.len(), 114_000);
+        samples.sort_unstable();
+        eprintln!("offline full handle_changes: 1000 frames of 128 mixed actions, 50k initial executions, 52 chain policies, held snapshot: p50={}us p90={}us p99={}us max={}us", samples[499], samples[899], samples[989], samples[999]);
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn incoming_burst_is_coalesced_before_writer_handoff() {
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        engine.set_observer_only();
+        let state = engine.state();
+        let (writer, mut records) = tokio::sync::mpsc::channel(100);
+        engine.analytics_tx = Some(writer);
+        for n in 1..=10_000 {
+            engine
+                .changes_tx
+                .send(vec![Action::SetIndicator("burst".into(), Decimal::from(n))].into())
+                .unwrap();
+        }
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move { engine.crank(stopped).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.read().indicators.get("burst") != Some(&Decimal::from(10_000)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = stop.send(());
+        task.await.unwrap().unwrap();
+        let mut count = 0;
+        while let Ok(batch) = records.try_recv() {
+            assert!(batch.len() <= 128);
+            count += batch.len();
+        }
+        assert_eq!(
+            count, 10_000,
+            "all messages fit without a writer consuming during the burst"
+        );
+    }
 
     fn acc() -> Account {
         Account {

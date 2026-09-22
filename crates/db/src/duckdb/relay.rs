@@ -334,11 +334,19 @@ pub(super) fn commit_batches(
     batches: Vec<rengine_types::db::RelayWriteBatch>,
     outbox_limit: u64,
 ) -> Result<()> {
+    let encoding_started = std::time::Instant::now();
     // Capture every transition before collapsing the recovery projection.
     let records: Vec<_> = batches.iter().flat_map(|batch| batch.events.iter()
         .filter(|event| !matches!(event, RelayEvent::Cursor(c) if c.name.starts_with("relay:kafka:row:")))
         .flat_map(|event| rengine_types::db::relay_records(event, batch.recorded_at))).collect();
     let pending = crate::outbox::encode(&records)?;
+    rengine_metrics::latencies::record_latency("relay|persistence|encode", encoding_started);
+    rengine_metrics::counters::add_counter(
+        "relay|persistence|encoded_bytes",
+        crate::outbox::size(&pending),
+    );
+    let _commit_timer =
+        rengine_metrics::operational::Timer::new("relay|persistence|duckdb_transaction");
     let events = batches.into_iter().flat_map(|batch| batch.events).collect();
     let tx = conn.transaction()?;
     let export_sequence = crate::outbox::append(&tx, &pending, outbox_limit)?;
@@ -359,12 +367,22 @@ pub(super) fn commit_batches(
     bulk.flush()?;
     drop(bulk);
     if let Some(sequence) = export_sequence {
-        let mut receipt = tx.prepare("INSERT INTO relay_export_receipt VALUES (?, ?) ON CONFLICT (event_key) DO UPDATE SET required_sequence = excluded.required_sequence")?;
+        // Receipts are part of the same recovery transaction. Appending them
+        // as a vector avoids one DuckDB statement execution per event.
+        let mut receipts = BulkUpserts::new(&tx);
+        let mut keys = std::collections::BTreeSet::new();
         for event in &events {
             if let Some(key) = rengine_types::relay::compaction::recovery_key(event) {
-                receipt.execute(params![key, sequence])?;
+                keys.insert(key);
             }
         }
+        for key in keys {
+            receipts.append(
+                "INSERT INTO relay_export_receipt VALUES (?, ?) ON CONFLICT (event_key) DO UPDATE SET required_sequence = excluded.required_sequence;",
+                params![key, sequence],
+            )?;
+        }
+        receipts.flush()?;
     }
     tx.commit().context("commit relay upsert")
 }

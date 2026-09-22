@@ -34,7 +34,7 @@ use types::{
     BinanceWsRequest, ExtraData,
 };
 
-type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
+type ChangesTx = rengine_non_wasm_types::ChangesTx;
 
 pub struct BinancePerpExecutor {
     api_key: String,
@@ -97,7 +97,7 @@ impl BinancePerpExecutor {
 
                 if let Some(extra_data) = extra_data {
                     let actions = execution_actions(extra_data, msg);
-                    if let Err(e) = changes_tx.send(actions) {
+                    if let Err(e) = changes_tx.send(actions.into()) {
                         error!("Failed to send execution result: {}", e);
                     }
                 } else {

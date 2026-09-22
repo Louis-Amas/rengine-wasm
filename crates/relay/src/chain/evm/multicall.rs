@@ -94,6 +94,10 @@ pub(crate) fn decode_balance_results(
     for (entry, result) in plan.iter().zip(results) {
         let key = &entry.key;
         if !result.success {
+            rengine_metrics::counters::increment_counter(format!(
+                "relay|{}|multicall_subcall|error",
+                key.chain_id()
+            ));
             actions.push(gap(
                 CoverageScope::Holding(key.clone()),
                 GapKind::RpcError,
@@ -105,6 +109,10 @@ pub(crate) fn decode_balance_results(
             continue;
         }
         let Ok(value) = U256::abi_decode(&result.returnData) else {
+            rengine_metrics::counters::increment_counter(format!(
+                "relay|{}|multicall_subcall|decode_error",
+                key.chain_id()
+            ));
             actions.push(gap(
                 CoverageScope::Holding(key.clone()),
                 GapKind::RpcError,
@@ -115,6 +123,10 @@ pub(crate) fn decode_balance_results(
             ));
             continue;
         };
+        rengine_metrics::counters::increment_counter(format!(
+            "relay|{}|multicall_subcall|ok",
+            key.chain_id()
+        ));
         match registry.convert(&key.asset, &u256_to_raw(value)) {
             Ok(balance) => actions.push(Action::Relay(RelayAction::BalanceObserved(
                 BalanceCheckpoint {

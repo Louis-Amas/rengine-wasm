@@ -21,10 +21,9 @@ use rengine_config::{EvmReaderConfig, TokenConfig};
 use rengine_interfaces::db::{
     MockAnalyticRepository, MockEvmLogsRepository, MockMultiCallRepository,
 };
-use rengine_types::{Action, Decimal, State};
+use rengine_types::{Action, Decimal};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::unbounded_channel;
-use wasm_runtime::RwLock;
 
 #[tokio::test]
 async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
@@ -57,7 +56,7 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
         pin_multicall_to_trigger_block: false,
     };
 
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let (changes_tx, mut changes_rx) = unbounded_channel();
 
     let mut mock_repo = MockMultiCallRepository::default();

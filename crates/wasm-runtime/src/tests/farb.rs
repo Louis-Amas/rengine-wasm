@@ -1,8 +1,7 @@
 use crate::{strategy::StrategyRuntime, Runtime};
-use parking_lot::RwLock;
 use rengine_types::{
-    BalanceKey, BookKey, ExecutionRequest, Level, MarketType, OrderActions, Side, State,
-    TopBookUpdate, VenueBookKey,
+    BalanceKey, BookKey, ExecutionRequest, Level, MarketType, OrderActions, Side, TopBookUpdate,
+    VenueBookKey,
 };
 use rust_decimal_macros::dec;
 use std::sync::Arc;
@@ -11,7 +10,7 @@ const STRATEGY_BYTES: &[u8] = include_bytes!("../../../../strategies-wasm/farb.c
 
 #[test]
 fn wasm_strategy_farb() {
-    let state: Arc<RwLock<State>> = Default::default();
+    let state: Arc<rengine_types::SharedState> = Default::default();
     let mut runtime = Runtime::new(state.clone()).unwrap();
     let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
     let config_toml = r#"
@@ -24,7 +23,7 @@ funding_indicator = "hyperliquid-funding-eth"
     runtime.subscriptions(&strategy, config_toml).unwrap();
 
     // 0.0000125 * 100 * 24 * 365
-    let mut guard = state.write();
+    let mut guard = state.edit();
 
     guard
         .indicators
@@ -111,7 +110,7 @@ funding_indicator = "hyperliquid-funding-eth"
     let spot_exposure_key: BalanceKey = "hyperliquid|spot|hotwallet|eth".parse().unwrap();
     let position_key: BookKey = "hyperliquid|perp|hotwallet|eth/usdc-perp".parse().unwrap();
 
-    let mut guard = state.write();
+    let mut guard = state.edit();
     guard.spot_exposures.insert(spot_exposure_key, dec!(0.0054));
     guard.positions.insert(
         position_key,
@@ -125,7 +124,7 @@ funding_indicator = "hyperliquid-funding-eth"
     let result = runtime.execute(&strategy, None).unwrap();
     assert!(result.requests.is_empty());
 
-    let mut guard = state.write();
+    let mut guard = state.edit();
     guard
         .indicators
         .insert("hyperliquid-funding-eth".into(), -dec!(0.00001));
@@ -174,7 +173,7 @@ funding_indicator = "hyperliquid-funding-eth"
     assert_eq!(perp_order.price, dec!(3990));
     assert_eq!(perp_order.size, dec!(0.0044));
 
-    let mut guard = state.write();
+    let mut guard = state.edit();
     guard.positions.clear();
     guard.spot_exposures.clear();
     drop(guard);

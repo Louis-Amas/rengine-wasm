@@ -13,6 +13,7 @@
 //!   gaps instead of silently omitting it.
 
 pub mod evm;
+pub(crate) mod monitored;
 pub mod solana;
 
 use anyhow::Result;

@@ -1,12 +1,12 @@
 mod tools;
 
 use anyhow::Result;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rengine_core::{
     EvmReaders, LiveEvent, StrategiesHandler, TransformersHandler, VenueConfigurator,
 };
 use rengine_interfaces::db::TradesRepository;
-use rengine_types::{ExecutionRequest, State};
+use rengine_types::ExecutionRequest;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -29,7 +29,7 @@ pub struct McpState {
     pub(crate) strategies_handler: StrategiesHandler,
     pub(crate) transformers_handler: TransformersHandler,
     pub(crate) evm_readers: EvmReaders,
-    pub(crate) state: Arc<RwLock<State>>,
+    pub(crate) state: Arc<rengine_types::SharedState>,
     pub(crate) external_requests_tx: UnboundedSender<ExecutionRequest>,
     pub(crate) venue_configurator: VenueConfigurator,
     /// Mirror of `AppState::trades_repo` — MCP tool handlers share the same
@@ -50,7 +50,7 @@ impl McpState {
         strategies_handler: StrategiesHandler,
         transformers_handler: TransformersHandler,
         evm_readers: EvmReaders,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         external_requests_tx: UnboundedSender<ExecutionRequest>,
         venue_configurator: VenueConfigurator,
         trades_repo: Arc<dyn TradesRepository>,

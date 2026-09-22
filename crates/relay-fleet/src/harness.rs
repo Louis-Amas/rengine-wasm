@@ -17,7 +17,6 @@ use evm::test_utils::{deploy_erc20_mock, deploy_multicall3};
 use evm_types::erc20::ERC20Mock;
 use futures::{stream, StreamExt};
 use mock_exchange::utils::get_available_port;
-use parking_lot::RwLock;
 use rengine_api::events as api_events;
 use rengine_config::{
     ClickHouseConfig, Config, DbConfig, EvmReaderConfig, RelayChainConfig, RelayConfig, TraceMode,
@@ -978,7 +977,7 @@ pub struct OrderSpec {
 // ---------------------------------------------------------------------------
 
 pub struct FleetEngine {
-    pub state: Arc<RwLock<State>>,
+    pub state: Arc<rengine_types::SharedState>,
     /// The production HTTP API state, built exactly as `bin/trader` does, so
     /// a fleet service can serve the same routes (`/relay/*`, `/state`, ...).
     pub api: rengine_api::AppState,
@@ -1060,6 +1059,7 @@ impl FleetEngine {
             relay_chains.insert(chain.venue.clone(), chain_config(chain, trace));
         }
         config.relay = Some(RelayConfig {
+            tracking_only: false,
             compaction: Default::default(),
             targets: None,
             metadata: rengine_config::RelayMetadataConfig {
@@ -1082,6 +1082,7 @@ impl FleetEngine {
                 .producer
                 .is_none()
                 .then_some(rengine_config::RelayPostgresConfig {
+                    snapshot_timeout: Duration::from_secs(25),
                     poll_interval: Duration::from_secs(1),
                     initial_lookback: Duration::from_secs(600),
                     page_size: 50,

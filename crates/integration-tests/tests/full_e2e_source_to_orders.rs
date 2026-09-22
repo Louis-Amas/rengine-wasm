@@ -441,7 +441,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
                     size: dec!(1),
                 },
             },
-        )])
+        )].into())
         .map_err(|e| anyhow!("re-firing SetTopBook: {e:?}"))?;
 
     let book_key = hl_spot_book_key();

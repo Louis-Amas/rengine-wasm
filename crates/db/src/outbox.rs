@@ -47,13 +47,16 @@ pub struct AnalyticsStatus {
     pub pending_rows: u64,
     pub pending_bytes: u64,
     pub oldest_pending_at: Option<String>,
+    pub oldest_pending_age_ms: u64,
 }
 
 pub(crate) fn status(conn: &Connection) -> Result<AnalyticsStatus> {
     Ok(conn.query_row(
         "SELECT CAST(coalesce(sum(row_count), 0) AS BIGINT),
                 CAST(coalesce(sum(payload_bytes), 0) AS BIGINT),
-                CAST(min(created_at) AS VARCHAR)
+                CAST(min(created_at) AS VARCHAR),
+                CAST(coalesce(greatest(date_diff('millisecond', min(created_at),
+                    CAST(current_timestamp AS TIMESTAMP)), 0), 0) AS BIGINT)
          FROM (SELECT row_count, payload_bytes, created_at FROM analytics_outbox
                UNION ALL SELECT row_count, payload_bytes, created_at FROM analytics_delivery)",
         [],
@@ -62,6 +65,7 @@ pub(crate) fn status(conn: &Connection) -> Result<AnalyticsStatus> {
                 pending_rows: row.get::<_, i64>(0)? as u64,
                 pending_bytes: row.get::<_, i64>(1)? as u64,
                 oldest_pending_at: row.get(2)?,
+                oldest_pending_age_ms: row.get::<_, i64>(3)? as u64,
             })
         },
     )?)
@@ -154,17 +158,16 @@ pub(crate) fn claim(conn: &mut Connection) -> Result<Option<Delivery>> {
     if active == 0 {
         let pending = {
             let mut stmt = tx.prepare(
-                "SELECT sequence, table_name, payload, CAST(created_at AS VARCHAR), payload_bytes, row_count
-                 FROM analytics_outbox ORDER BY sequence LIMIT 64"
+                "SELECT sequence, table_name, CAST(created_at AS VARCHAR), payload_bytes, row_count
+                 FROM analytics_outbox ORDER BY sequence LIMIT 64",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
                 ))
             })?;
             rows.collect::<duckdb::Result<Vec<_>>>()?
@@ -173,12 +176,19 @@ pub(crate) fn claim(conn: &mut Connection) -> Result<Option<Delivery>> {
         let mut bytes = 0;
         let mut count = 0;
         let mut source_through = 0;
-        for (sequence, table, payload, created_at, payload_bytes, row_count) in pending {
+        for (sequence, table, created_at, payload_bytes, row_count) in pending {
             if count > 0
                 && (bytes + payload_bytes > MAX_BYTES as i64 || count + row_count > MAX_ROWS as i64)
             {
                 break;
             }
+            // Do not load 64 multi-megabyte payloads only to consume the first
+            // bounded chunk. Inspect sizes first, then read selected payloads.
+            let payload: String = tx.query_row(
+                "SELECT payload FROM analytics_outbox WHERE sequence = ?",
+                [sequence],
+                |row| row.get(0),
+            )?;
             let rows: Vec<String> =
                 serde_json::from_str(&payload).context("corrupt analytic outbox payload")?;
             tables
@@ -241,6 +251,18 @@ mod tests {
             name: "outbox-test".into(),
             count: 7,
         })
+    }
+
+    #[test]
+    fn backlog_age_uses_database_wall_clock() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("SET TimeZone='Europe/Paris'")?;
+        conn.execute_batch(CREATE_SQL)?;
+        assert_eq!(status(&conn)?.oldest_pending_age_ms, 0);
+        conn.execute("INSERT INTO analytics_outbox (table_name,payload,row_count,payload_bytes,created_at) VALUES ('latency','[]',1,2,CAST(current_timestamp AS TIMESTAMP) - INTERVAL 5 SECOND)", [])?;
+        let age = status(&conn)?.oldest_pending_age_ms;
+        assert!((5000..10_000).contains(&age), "age={age}");
+        Ok(())
     }
     fn balance() -> BalanceDb {
         BalanceDb {

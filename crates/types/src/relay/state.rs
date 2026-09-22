@@ -840,10 +840,10 @@ pub struct Reservation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalLedger {
-    pub events: BTreeMap<i64, InternalEvent>,
-    pub baselines: BTreeMap<HoldingKey, InternalBalance>,
-    pub claims: BTreeMap<ClaimId, Claim>,
-    pub reservations: BTreeMap<RequestId, Reservation>,
+    pub events: im::OrdMap<i64, InternalEvent>,
+    pub baselines: im::OrdMap<HoldingKey, InternalBalance>,
+    pub claims: im::OrdMap<ClaimId, Claim>,
+    pub reservations: im::OrdMap<RequestId, Reservation>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,6 +1163,17 @@ impl Caveats {
 /// directly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayState {
+    /// Balances/order observation without a full wallet-accounting audit.
+    #[serde(default)]
+    pub tracking_only: bool,
+    #[serde(skip)]
+    pub tracking_executions: im::OrdMap<ChainId, im::OrdMap<u64, im::OrdSet<ExecutionId>>>,
+    #[serde(skip)]
+    pub tracking_checkpoints: im::OrdMap<ChainId, im::OrdMap<u64, im::OrdSet<HoldingKey>>>,
+    #[serde(skip)]
+    pub tracking_movements: im::OrdMap<ExecutionId, im::OrdSet<MovementId>>,
+    #[serde(skip)]
+    pub tracking_order_links: im::OrdMap<ExecutionId, im::OrdMap<RequestId, LegRole>>,
     #[serde(default)]
     pub recovery: super::RecoverySnapshot,
     #[serde(default)]
@@ -1176,27 +1187,287 @@ pub struct RelayState {
     /// Runtime TTL configuration; reinstalled from config after recovery.
     #[serde(default)]
     pub balance_policies: BTreeMap<ChainId, super::ChainBalancePolicy>,
-    pub assets: BTreeMap<AssetId, AssetMetaAction>,
-    pub wallets: BTreeMap<WalletKey, TrackedWallet>,
+    pub assets: im::OrdMap<AssetId, AssetMetaAction>,
+    pub wallets: im::OrdMap<WalletKey, TrackedWallet>,
     /// First checkpoint per holding: the opening balance.
-    pub openings: BTreeMap<HoldingKey, BalanceCheckpoint>,
+    pub openings: im::OrdMap<HoldingKey, BalanceCheckpoint>,
     /// Most recent checkpoint per holding.
-    pub latest: BTreeMap<HoldingKey, BalanceCheckpoint>,
-    pub executions: BTreeMap<ExecutionId, Execution>,
-    pub movements: BTreeMap<MovementId, Movement>,
-    pub orders: BTreeMap<RequestId, OrderLink>,
+    pub latest: im::OrdMap<HoldingKey, BalanceCheckpoint>,
+    pub executions: im::OrdMap<ExecutionId, Execution>,
+    pub movements: im::OrdMap<MovementId, Movement>,
+    pub orders: im::OrdMap<RequestId, OrderLink>,
     pub internal: InternalLedger,
     /// Keyed by [`CoverageGap::key`].
-    pub coverage: BTreeMap<String, CoverageGap>,
-    pub reconciliations: BTreeMap<HoldingKey, Reconciliation>,
+    pub coverage: im::OrdMap<String, CoverageGap>,
+    pub reconciliations: im::OrdMap<HoldingKey, Reconciliation>,
     pub cursors: BTreeMap<SmolStr, Cursor>,
 }
 
 impl RelayState {
+    /// Startup-only rebuild of observation indexes; no audit results are published.
+    pub fn enable_tracking(&mut self) {
+        self.tracking_only = true;
+        self.reconciliations.clear();
+        self.openings.clear();
+        self.tracking_executions.clear();
+        self.tracking_checkpoints.clear();
+        self.tracking_movements.clear();
+        self.tracking_order_links.clear();
+        for order in self.orders.values() {
+            for leg in &order.legs {
+                self.tracking_order_links
+                    .entry(leg.execution_id())
+                    .or_default()
+                    .insert(order.request_id.clone(), leg.role);
+            }
+        }
+        for e in self.executions.values() {
+            self.tracking_executions
+                .entry(e.id.chain_id)
+                .or_default()
+                .entry(e.block)
+                .or_default()
+                .insert(e.id.clone());
+        }
+        for cp in self.latest.values() {
+            self.tracking_checkpoints
+                .entry(cp.key.chain_id())
+                .or_default()
+                .entry(cp.at.number)
+                .or_default()
+                .insert(cp.key.clone());
+        }
+        for m in self.movements.values() {
+            self.tracking_movements
+                .entry(m.id.execution.clone())
+                .or_default()
+                .insert(m.id.clone());
+        }
+    }
+
+    fn tracking_reorg(&mut self, chain_id: ChainId, from_block: u64) -> Vec<RelayEvent> {
+        let mut events = vec![RelayEvent::CheckpointsInvalidated {
+            chain_id,
+            from_block,
+        }];
+        let ids: Vec<_> = self
+            .tracking_executions
+            .get(&chain_id)
+            .into_iter()
+            .flat_map(|blocks| blocks.range(from_block..))
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect();
+        for id in ids {
+            if let Some(e) = self.executions.get_mut(&id) {
+                if e.finality != Finality::Reorged {
+                    e.finality = Finality::Reorged;
+                    events.push(RelayEvent::Execution(e.clone()));
+                }
+            }
+        }
+        if let Some(blocks) = self.tracking_checkpoints.get_mut(&chain_id) {
+            let affected: Vec<_> = blocks
+                .range(from_block..)
+                .map(|(b, keys)| (*b, keys.clone()))
+                .collect();
+            for (block, keys) in affected {
+                blocks.remove(&block);
+                for key in keys {
+                    self.latest.remove(&key);
+                }
+            }
+        }
+        events
+    }
+
     /// Apply a reader action; returns the events to persist. Never panics on
     /// accounting errors: they become [`GapKind::AccountingError`] coverage
     /// entries and the reconciliation is marked unverifiable.
     pub fn apply(&mut self, action: RelayAction, now: Timestamp) -> Vec<RelayEvent> {
+        if self.tracking_only {
+            match action {
+                RelayAction::BalanceObserved(mut checkpoint) => {
+                    let key = checkpoint.key.clone();
+                    if let Some(previous) = self.latest.get(&key) {
+                        if checkpoint.at.number < previous.at.number {
+                            return Vec::new();
+                        }
+                        if checkpoint.at.number == previous.at.number
+                            && checkpoint.at.hash == previous.at.hash
+                        {
+                            checkpoint.observed_at = previous.observed_at;
+                            if previous == &checkpoint {
+                                return Vec::new();
+                            }
+                        }
+                    }
+                    let blocks = self.tracking_checkpoints.entry(key.chain_id()).or_default();
+                    if let Some(old) = self.latest.get(&key) {
+                        if let Some(keys) = blocks.get_mut(&old.at.number) {
+                            keys.remove(&key);
+                            if keys.is_empty() {
+                                blocks.remove(&old.at.number);
+                            }
+                        }
+                    }
+                    blocks
+                        .entry(checkpoint.at.number)
+                        .or_default()
+                        .insert(key.clone());
+                    self.latest.insert(key, checkpoint.clone());
+                    return vec![RelayEvent::Checkpoint(checkpoint)];
+                }
+                RelayAction::CoverageGap(gap) => return self.record_gap(gap).into_iter().collect(),
+                RelayAction::ReorgDetected {
+                    chain_id,
+                    from_block,
+                } => return self.tracking_reorg(chain_id, from_block),
+                RelayAction::ExecutionObserved {
+                    mut execution,
+                    movements,
+                } => {
+                    let mut events = Vec::new();
+                    let replacing = self.executions.get(&execution.id).is_some_and(|old| {
+                        old.block != execution.block || old.finality == Finality::Reorged
+                            || matches!((&old.block_hash, &execution.block_hash), (Some(a), Some(b)) if a != b)
+                    });
+                    if !replacing {
+                        if let Some(old) = self.executions.get(&execution.id) {
+                            let status_conflict = old.status != ExecutionStatus::Unknown
+                                && execution.status != ExecutionStatus::Unknown
+                                && old.status != execution.status;
+                            let fee_conflict =
+                                matches!((&old.fee, &execution.fee), (Some(a), Some(b)) if a != b);
+                            if status_conflict || fee_conflict {
+                                return self
+                                    .record_gap(CoverageGap::new(
+                                        CoverageScope::Execution(execution.id.clone()),
+                                        GapKind::PayloadConflict,
+                                        "execution changed within the same inclusion",
+                                        now,
+                                    ))
+                                    .into_iter()
+                                    .collect();
+                            }
+                        }
+                    }
+                    let mut seen = BTreeMap::new();
+                    for movement in &movements {
+                        let previous = seen.insert(&movement.id, movement).or_else(|| {
+                            if replacing {
+                                None
+                            } else {
+                                self.movements.get(&movement.id)
+                            }
+                        });
+                        if let Some(previous) = previous {
+                            let mut comparable = movement.clone();
+                            comparable.block = previous.block;
+                            comparable.pre_baseline = previous.pre_baseline;
+                            if &comparable != previous {
+                                return self
+                                    .record_gap(CoverageGap::new(
+                                        CoverageScope::Execution(execution.id.clone()),
+                                        GapKind::PayloadConflict,
+                                        "movement changed within the same inclusion",
+                                        now,
+                                    ))
+                                    .into_iter()
+                                    .collect();
+                            }
+                        }
+                    }
+                    if let Some(old) = self.executions.get(&execution.id).cloned() {
+                        let replaced = old.block != execution.block
+                            || old.finality == Finality::Reorged
+                            || matches!((&old.block_hash, &execution.block_hash), (Some(a),Some(b)) if a != b);
+                        if replaced {
+                            if old.finality != Finality::Reorged {
+                                events.extend(self.tracking_reorg(
+                                    execution.id.chain_id,
+                                    old.block.min(execution.block),
+                                ));
+                            }
+                            if let Some(ids) = self.tracking_movements.remove(&execution.id) {
+                                for id in ids {
+                                    self.movements.remove(&id);
+                                }
+                            }
+                            events.push(RelayEvent::MovementsInvalidated(execution.id.clone()));
+                        }
+                        if let Some(blocks) = self.tracking_executions.get_mut(&old.id.chain_id) {
+                            if let Some(ids) = blocks.get_mut(&old.block) {
+                                ids.remove(&old.id);
+                                if ids.is_empty() {
+                                    blocks.remove(&old.block);
+                                }
+                            }
+                        }
+                        if !replaced {
+                            execution.block_hash = execution.block_hash.or(old.block_hash);
+                            execution.fee = execution.fee.or(old.fee);
+                        }
+                        execution.timestamp = execution.timestamp.or(old.timestamp);
+                        execution.order_refs.extend(old.order_refs.iter().cloned());
+                        execution.roles.extend(old.roles.iter().copied());
+                        execution
+                            .discovered_via
+                            .extend(old.discovered_via.iter().cloned());
+                    }
+                    self.tracking_executions
+                        .entry(execution.id.chain_id)
+                        .or_default()
+                        .entry(execution.block)
+                        .or_default()
+                        .insert(execution.id.clone());
+                    if let Some(links) = self.tracking_order_links.get(&execution.id) {
+                        for (request, role) in links {
+                            execution.order_refs.insert(request.clone());
+                            execution.roles.insert(*role);
+                        }
+                    }
+                    if !execution.order_refs.is_empty()
+                        || execution.roles.iter().any(|r| *r != LegRole::Unlinked)
+                    {
+                        execution.roles.remove(&LegRole::Unlinked);
+                    }
+                    for mut movement in movements {
+                        if movement.id.execution != execution.id
+                            || movement.id.wallet != movement.wallet
+                        {
+                            execution.gaps.insert(EvidenceGap::Other { detail: "movement identity does not match its execution or wallet; dropped".into() });
+                            continue;
+                        }
+                        movement.block = execution.block;
+                        if execution.fee_included_in_movements
+                            && (movement.id.source.is_fee() || movement.kind == MovementKind::Fee)
+                        {
+                            execution.gaps.insert(EvidenceGap::FeeDoubleCountPrevented);
+                            continue;
+                        }
+                        self.tracking_movements
+                            .entry(execution.id.clone())
+                            .or_default()
+                            .insert(movement.id.clone());
+                        if self.movements.get(&movement.id) != Some(&movement) {
+                            self.movements.insert(movement.id.clone(), movement.clone());
+                            events.push(RelayEvent::Movement(movement));
+                        }
+                    }
+                    if self.executions.get(&execution.id) != Some(&execution) {
+                        self.executions
+                            .insert(execution.id.clone(), execution.clone());
+                        events.push(RelayEvent::Execution(execution));
+                    }
+                    return events;
+                }
+                other => return self.apply_tracking_other(other, now),
+            }
+        }
+        self.apply_tracking_other(action, now)
+    }
+
+    fn apply_tracking_other(&mut self, action: RelayAction, now: Timestamp) -> Vec<RelayEvent> {
         match action {
             RelayAction::RefreshTargets(snapshot) => {
                 let healthy = snapshot.as_ref().is_some_and(|poll| {
@@ -1542,8 +1813,20 @@ impl RelayState {
                         .is_none_or(|chain| chain == key.chain_id()),
                 })
         {
+            // RPC errors may contain whole JSON responses. Keep that evidence
+            // once in coverage, rather than duplicating it into every balance
+            // reconciliation and both analytic projections on every block.
+            let detail = if gap.detail.len() > 256 {
+                format!(
+                    "{}… [coverage: {}]",
+                    gap.detail.chars().take(256).collect::<String>(),
+                    gap.key()
+                )
+            } else {
+                gap.detail.to_string()
+            };
             caveats.push(
-                format!("{:?}: {}", gap.kind, gap.detail),
+                format!("{:?}: {}", gap.kind, detail),
                 gap_blocks_reconciliation(&gap.kind),
             );
         }
@@ -1611,6 +1894,9 @@ impl RelayState {
     }
 
     pub(super) fn reconcile_all(&mut self, now: Timestamp) -> Vec<RelayEvent> {
+        if self.tracking_only {
+            return Vec::new();
+        }
         let keys: Vec<_> = self.latest.keys().cloned().collect();
         keys.iter()
             .flat_map(|key| self.reconcile(key, now))
@@ -1637,7 +1923,8 @@ impl RelayState {
     fn refresh_pre_baseline(&mut self, key: &HoldingKey) -> Vec<RelayEvent> {
         let opening_block = self.openings.get(key).map(|opening| opening.at.number);
         let mut events = Vec::new();
-        for movement in self.movements.values_mut() {
+        for id in self.movements.keys().cloned().collect::<Vec<_>>() {
+            let movement = self.movements.get_mut(&id).unwrap();
             if &movement.holding() != key {
                 continue;
             }
@@ -1651,6 +1938,9 @@ impl RelayState {
     }
 
     fn reconcile(&mut self, key: &HoldingKey, now: Timestamp) -> Vec<RelayEvent> {
+        if self.tracking_only {
+            return Vec::new();
+        }
         let Some(observed) = self.latest.get(key).cloned() else {
             return Vec::new();
         };
@@ -1947,7 +2237,8 @@ impl RelayState {
         }
         // Link claims whose payout transaction this is (the claim row usually
         // arrives before the chain evidence).
-        for claim in self.internal.claims.values_mut() {
+        for id_key in self.internal.claims.keys().cloned().collect::<Vec<_>>() {
+            let claim = self.internal.claims.get_mut(&id_key).unwrap();
             if claim.asset.chain_id == id.chain_id
                 && claim.tx.as_ref() == Some(&id.tx)
                 && claim.payout_execution.as_ref() != Some(&id)
@@ -2094,6 +2385,12 @@ impl RelayState {
         };
 
         for leg in &order.legs {
+            if self.tracking_only {
+                self.tracking_order_links
+                    .entry(leg.execution_id())
+                    .or_default()
+                    .insert(request_id.clone(), leg.role);
+            }
             if let Some(execution) = self.executions.get_mut(&leg.execution_id()) {
                 let before = (execution.order_refs.len(), execution.roles.len());
                 execution.order_refs.insert(request_id.clone());
@@ -2258,7 +2555,8 @@ impl RelayState {
             from_block,
         }];
         let mut touched: BTreeSet<HoldingKey> = BTreeSet::new();
-        for execution in self.executions.values_mut() {
+        for id in self.executions.keys().cloned().collect::<Vec<_>>() {
+            let execution = self.executions.get_mut(&id).unwrap();
             if execution.id.chain_id == chain_id
                 && execution.block >= from_block
                 && execution.finality != Finality::Reorged
@@ -2523,6 +2821,168 @@ mod tests {
     }
 
     #[test]
+    fn tracking_checkpoints_are_fresh_observations_without_audit_work() {
+        let mut state = RelayState::default();
+        state.enable_tracking();
+        let first = checkpoint(100, "1000");
+        assert_eq!(
+            state.apply(RelayAction::BalanceObserved(first.clone()), now()),
+            vec![RelayEvent::Checkpoint(first.clone())]
+        );
+        let mut repeated = first.clone();
+        repeated.observed_at = (Utc::now()).into();
+        assert!(state
+            .apply(RelayAction::BalanceObserved(repeated), now())
+            .is_empty());
+        assert_eq!(state.latest[&holding()].observed_at, first.observed_at);
+        state.apply(RelayAction::BalanceObserved(checkpoint(99, "900")), now());
+        assert_eq!(state.latest[&holding()].at.number, 100);
+        state.apply(RelayAction::BalanceObserved(checkpoint(101, "1200")), now());
+        assert_eq!(state.latest[&holding()].balance, amt("1200"));
+        assert!(state.openings.is_empty());
+        assert!(state.reconciliations.is_empty());
+    }
+
+    #[test]
+    fn tracking_links_deduplicates_and_rejects_conflicting_payloads() {
+        let mut state = RelayState::default();
+        state.enable_tracking();
+        state.apply(
+            RelayAction::OrderUpserted(order(
+                "request",
+                "success",
+                vec![leg(TX_A, LegRole::Deposit)],
+            )),
+            now(),
+        );
+        let action = RelayAction::ExecutionObserved {
+            execution: execution(TX_A, 101, ExecutionStatus::Success, "2"),
+            movements: vec![movement(
+                TX_A,
+                MovementSource::EvmCallValue,
+                amt("100"),
+                MovementKind::Transfer,
+            )],
+        };
+        state.apply(action.clone(), now());
+        assert!(state.executions[&exec_id(TX_A)]
+            .order_refs
+            .contains("request"));
+        assert!(state.apply(action, now()).is_empty());
+        let conflict = state.apply(
+            RelayAction::ExecutionObserved {
+                execution: execution(TX_A, 101, ExecutionStatus::Success, "2"),
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    amt("999"),
+                    MovementKind::Transfer,
+                )],
+            },
+            now(),
+        );
+        assert!(conflict
+            .iter()
+            .any(|e| matches!(e, RelayEvent::Coverage(g) if g.kind == GapKind::PayloadConflict)));
+        assert_eq!(state.movements.values().next().unwrap().delta, amt("100"));
+        assert_eq!(state.movements.len(), 1);
+    }
+
+    #[test]
+    fn tracking_reorg_and_reinclusion_replay_preserve_other_chains() {
+        let mut state = RelayState::default();
+        state.enable_tracking();
+        let mut history = Vec::new();
+        let mut other = checkpoint(105, "300");
+        other.key.asset = AssetId::native(8453);
+        for action in [
+            RelayAction::BalanceObserved(checkpoint(100, "1000")),
+            RelayAction::BalanceObserved(other.clone()),
+            RelayAction::ExecutionObserved {
+                execution: execution(TX_A, 101, ExecutionStatus::Success, "2"),
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    amt("100"),
+                    MovementKind::Transfer,
+                )],
+            },
+            RelayAction::BalanceObserved(checkpoint(102, "1100")),
+            RelayAction::ReorgDetected {
+                chain_id: 1,
+                from_block: 101,
+            },
+        ] {
+            history.extend(state.apply(action, now()));
+        }
+        assert!(!state.latest.contains_key(&holding()));
+        assert_eq!(state.latest[&other.key], other);
+        assert_eq!(state.executions[&exec_id(TX_A)].finality, Finality::Reorged);
+        history.extend(state.apply(
+            RelayAction::ExecutionObserved {
+                execution: execution(TX_A, 103, ExecutionStatus::Success, "3"),
+                movements: vec![movement(
+                    TX_A,
+                    MovementSource::EvmCallValue,
+                    amt("200"),
+                    MovementKind::Transfer,
+                )],
+            },
+            now(),
+        ));
+        history.extend(state.apply(RelayAction::BalanceObserved(checkpoint(104, "1200")), now()));
+        assert_eq!(state.movements.len(), 1);
+        assert_eq!(state.movements.values().next().unwrap().delta, amt("200"));
+        let mut restored = RelayState::default();
+        for event in history {
+            restored.restore_event(event);
+        }
+        restored.enable_tracking();
+        assert_eq!(restored, state);
+    }
+
+    /// Offline hot-state benchmark; intentionally no RPC or database setup.
+    #[test]
+    fn tracking_large_history_snapshot_latency() {
+        let published = crate::SharedState::default();
+        let mut state = crate::State::default();
+        state.relay.enable_tracking();
+        for n in 1..=50_000 {
+            let tx = format!("0x{n:064x}");
+            state.relay.apply(
+                RelayAction::ExecutionObserved {
+                    execution: execution(&tx, n, ExecutionStatus::Success, "1"),
+                    movements: vec![movement(
+                        &tx,
+                        MovementSource::EvmCallValue,
+                        amt("1"),
+                        MovementKind::Transfer,
+                    )],
+                },
+                now(),
+            );
+        }
+        published.publish(state.clone());
+        let held_reader = published.read();
+        let mut samples = Vec::new();
+        for n in 0..2_000 {
+            let action = RelayAction::BalanceObserved(checkpoint(60_000 + n, "1000"));
+            let started = std::time::Instant::now();
+            let events = state.relay.apply(action, now());
+            published.publish(state.clone());
+            samples.push(started.elapsed().as_nanos());
+            assert_eq!(events.len(), 1);
+        }
+        assert!(
+            held_reader.relay.latest.is_empty(),
+            "a held reader retains its immutable snapshot"
+        );
+        assert_eq!(published.read().relay.latest[&holding()].at.number, 61_999);
+        samples.sort_unstable();
+        eprintln!("offline tracking: 50k executions + 50k movements, 2000 balance updates + snapshot publish: p50={}us p90={}us p99={}us max={}us", samples[999]/1000, samples[1799]/1000, samples[1979]/1000, samples[1999]/1000);
+    }
+
+    #[test]
     fn scoped_gap_updates_match_full_reconciliation() {
         let mut base = RelayState::default();
         for chain_id in [1, 8453] {
@@ -2575,6 +3035,42 @@ mod tests {
             assert_eq!(scoped.reconciliations, full.reconciliations);
             assert_eq!(scoped.coverage, full.coverage);
         }
+    }
+
+    #[test]
+    fn verbose_chain_gap_is_scoped_and_keeps_full_evidence_once() {
+        let mut state = RelayState::default();
+        for chain_id in [1, 8453] {
+            state.apply(
+                RelayAction::BalanceObserved(BalanceCheckpoint {
+                    key: HoldingKey {
+                        wallet: wallet(),
+                        asset: AssetId::native(chain_id),
+                    },
+                    ..checkpoint(100, "100")
+                }),
+                now(),
+            );
+        }
+        let detail = "response-data-🔥".repeat(1000);
+        let gap = CoverageGap::new(
+            CoverageScope::Source("chain:1".into()),
+            GapKind::RpcError,
+            detail.clone(),
+            now(),
+        );
+        let gap_key = gap.key();
+        state.apply(RelayAction::CoverageGap(gap), now());
+        assert_eq!(state.coverage[&gap_key].detail, detail);
+        let affected = &state.reconciliations[&holding()].caveats;
+        assert_eq!(affected.len(), 1);
+        assert!(affected[0].len() < 1500);
+        assert!(affected[0].contains(&gap_key));
+        let other = HoldingKey {
+            wallet: wallet(),
+            asset: AssetId::native(8453),
+        };
+        assert!(state.reconciliations[&other].caveats.is_empty());
     }
 
     #[test]
@@ -3872,5 +4368,21 @@ mod tests {
         assert!(state.chain_is_fresh(1, now()));
         assert!(!state.source_is_fresh(after_ms(15_000)));
         assert_eq!(state.latest, before);
+    }
+}
+
+trait RetainPersistent<K: Ord + Clone, V: Clone> {
+    fn retain(&mut self, keep: impl FnMut(&K, &V) -> bool);
+}
+impl<K: Ord + Clone, V: Clone> RetainPersistent<K, V> for im::OrdMap<K, V> {
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let remove: Vec<_> = self
+            .iter()
+            .filter(|(k, v)| !keep(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in remove {
+            self.remove(&key);
+        }
     }
 }

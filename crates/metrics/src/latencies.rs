@@ -4,9 +4,10 @@ use rengine_types::db::{LatencySnapshotDb, LatencySnapshotRow};
 use scc::HashMap;
 use smol_str::SmolStr;
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Instant,
 };
@@ -35,6 +36,8 @@ pub struct LatencyStat {
     pub max: AtomicU64,
     pub total: AtomicU64,
     pub count: AtomicU64,
+    // Cumulative, disjoint buckets, independent of the interval mean/reset.
+    histogram: Mutex<BTreeMap<u64, u64>>,
 }
 
 impl Default for LatencyStat {
@@ -44,6 +47,7 @@ impl Default for LatencyStat {
             max: <_>::default(),
             total: <_>::default(),
             count: <_>::default(),
+            histogram: <_>::default(),
         }
     }
 }
@@ -67,6 +71,12 @@ impl From<LatencyId> for SmolStr {
 
 impl LatencyStat {
     pub fn record(&self, latency_us: u64) {
+        *self
+            .histogram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(bucket_upper_us(latency_us))
+            .or_default() += 1;
         self.count.fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(latency_us, Ordering::Relaxed);
 
@@ -99,6 +109,80 @@ impl LatencyStat {
     }
 }
 
+/// Round upwards with at most 3.125% bucket error (exact through 64us).
+/// u128 arithmetic preserves the bound even for u64::MAX.
+fn bucket_upper_us(value: u64) -> u64 {
+    if value <= 64 {
+        return value;
+    }
+    let shift = (63 - value.leading_zeros()).saturating_sub(5);
+    let width = 1u128 << shift;
+    (((value as u128 + width - 1) / width) * width).min(u64::MAX as u128) as u64
+}
+
+/// Process identity lets independent collectors discard baselines after restart.
+pub fn histogram_generation() -> &'static str {
+    static GENERATION: Lazy<String> = Lazy::new(|| {
+        format!(
+            "{}:{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        )
+    });
+    &GENERATION
+}
+
+/// Non-destructive cumulative histograms. Never reset with mean snapshots.
+pub fn cumulative_histograms() -> Vec<(String, Vec<(u64, u64)>)> {
+    let mut rows = Vec::new();
+    LATENCIES.scan(|key, stat| {
+        let buckets = stat.histogram.lock().unwrap_or_else(|e| e.into_inner());
+        if !buckets.is_empty() {
+            rows.push((
+                key.to_string(),
+                buckets.iter().map(|(k, v)| (*k, *v)).collect(),
+            ));
+        }
+    });
+    rows
+}
+
+#[cfg(test)]
+mod histogram_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_bounds_include_zero_and_extremes() {
+        for value in (0..100_000).chain([u64::MAX, u64::MAX - 1, 1 << 63]) {
+            let upper = bucket_upper_us(value);
+            assert!(upper >= value);
+            assert!((upper as u128) * 32 <= (value as u128) * 33);
+            if value <= 64 {
+                assert_eq!(upper, value);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_recording_and_mean_reset_preserve_all_samples() {
+        let stat = Arc::new(LatencyStat::default());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let stat = stat.clone();
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        stat.record(i);
+                    }
+                });
+            }
+        });
+        stat.reset();
+        let buckets = stat.histogram.lock().unwrap();
+        assert_eq!(buckets.values().sum::<u64>(), 8000);
+        assert_eq!(buckets[&0], 8);
+    }
+}
+
 /// Static registry of all latency metrics.
 pub static LATENCIES: Lazy<HashMap<SmolStr, Arc<LatencyStat>>> = Lazy::new(|| {
     let map = HashMap::new();
@@ -120,9 +204,11 @@ pub fn record_latency(id: impl Into<SmolStr>, start: Instant) {
         stat.record(latency_us);
     } else {
         // Slow path: insert if missing
-        let stat = Arc::new(LatencyStat::default());
-        stat.record(latency_us);
-        let _ = LATENCIES.insert(key, stat);
+        LATENCIES
+            .entry(key)
+            .or_insert_with(|| Arc::new(LatencyStat::default()))
+            .get()
+            .record(latency_us);
     }
 }
 
@@ -137,9 +223,11 @@ pub fn record_latency_nanos(id: impl Into<SmolStr>, latency_ns: u64) {
         stat.record(latency_us);
     } else {
         // Slow path: insert if missing
-        let stat = Arc::new(LatencyStat::default());
-        stat.record(latency_us);
-        let _ = LATENCIES.insert(key, stat);
+        LATENCIES
+            .entry(key)
+            .or_insert_with(|| Arc::new(LatencyStat::default()))
+            .get()
+            .record(latency_us);
     }
 }
 

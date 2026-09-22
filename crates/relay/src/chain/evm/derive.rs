@@ -140,6 +140,8 @@ pub(crate) fn execution_fee_raw(
 /// Where the reader got (or failed to get) internal-call evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TraceEvidence {
+    /// Deliberately outside the requested observation scope.
+    Disabled,
     /// `debug_traceTransaction` with the `callTracer`: the root frame.
     CallTracer(Box<CallFrame>),
     /// Parity-style flat traces (`trace_transaction`).
@@ -243,6 +245,7 @@ pub(crate) fn derive_execution(
             );
         }
         match &trace {
+            TraceEvidence::Disabled => {}
             TraceEvidence::CallTracer(root) => sink.walk_call_frame(root),
             TraceEvidence::Flat(traces) => sink.walk_flat_traces(traces),
             TraceEvidence::Unsupported { detail } => sink.trace_unsupported(detail),

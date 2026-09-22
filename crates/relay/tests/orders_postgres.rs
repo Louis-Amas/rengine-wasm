@@ -70,13 +70,11 @@ async fn polling_recovers_late_commits_entries_and_persisted_window() -> Result<
     "#
     ))?;
     let mut config = ResolvedRelayConfig::resolve(&raw)?;
-    let source = PostgresSource::connect(&config, &BTreeMap::new()).await?;
+    let mut source = PostgresSource::connect(&config, &BTreeMap::new()).await?;
+    // Each call is bounded, including startup; the sweep eventually covers history.
+    let initial = collect(&mut source, 12).await?;
     assert_eq!(
-        source
-            .initial
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        initial.keys().map(String::as_str).collect::<Vec<_>>(),
         ["a", "b", "c"]
     );
     let mut cursors = BTreeMap::new();
@@ -94,10 +92,10 @@ async fn polling_recovers_late_commits_entries_and_persisted_window() -> Result<
     "#).await?;
     assert!(!source.snapshot().await?.contains_key("late"));
     transaction.commit().await?;
-    assert!(source.snapshot().await?.contains_key("late"));
+    assert!(collect(&mut source, 12).await?.contains_key("late"));
 
     // Parent timestamp stays unchanged while its entry arrives and then changes.
-    let parent_before = source.initial["b"].order.updated_at;
+    let parent_before = initial["b"].order.updated_at;
     client
         .batch_execute(
             r#"
@@ -107,34 +105,38 @@ async fn polling_recovers_late_commits_entries_and_persisted_window() -> Result<
     "#,
         )
         .await?;
-    let snapshot = source.snapshot().await?;
+    let snapshot = collect(&mut source, 12).await?;
     assert_eq!(snapshot["b"].order.updated_at, parent_before);
     assert_eq!(snapshot["b"].entries[0].block, 42);
     assert_eq!(snapshot["a"].order.status, "success");
     client
         .batch_execute("UPDATE processed_request_entries SET block=43 WHERE request_id='b'")
         .await?;
-    assert_eq!(source.snapshot().await?["b"].entries[0].block, 43);
+    assert_eq!(collect(&mut source, 12).await?["b"].entries[0].block, 43);
 
     // A changed lookback cannot reset a persisted boundary or lose offline work.
     config.postgres.as_mut().unwrap().initial_lookback = Duration::from_nanos(1);
-    let restarted = PostgresSource::connect(&config, &cursors).await?;
-    assert_eq!(restarted.initial.len(), 4);
+    let mut restarted = PostgresSource::connect(&config, &cursors).await?;
+    assert_eq!(collect(&mut restarted, 12).await?.len(), 4);
     assert!(PostgresSource::connect(&config, &BTreeMap::new())
         .await?
         .initial
         .is_empty());
     config.postgres.as_mut().unwrap().max_orders = 2;
-    assert!(PostgresSource::connect(&config, &cursors).await.is_err());
+    let mut limited = PostgresSource::connect(&config, &cursors).await?;
+    assert!(limited.initial.len() <= 2);
+    assert_eq!(collect(&mut limited, 12).await?.len(), 4);
     config.postgres.as_mut().unwrap().max_orders = 10_000;
     client
         .batch_execute("ALTER TABLE processed_request_entries RENAME TO unavailable_entries")
         .await?;
+    let before_failure = cursor_value(&source)?;
     assert!(source.snapshot().await.is_err());
+    assert_eq!(before_failure, cursor_value(&source)?);
     client
         .batch_execute("ALTER TABLE unavailable_entries RENAME TO processed_request_entries")
         .await?;
-    assert_eq!(source.snapshot().await?.len(), 4);
+    assert_eq!(collect(&mut source, 12).await?.len(), 4);
     config.metadata.database_url = config
         .metadata
         .database_url
@@ -169,8 +171,59 @@ async fn polling_recovers_late_commits_entries_and_persisted_window() -> Result<
         else {
             panic!("order")
         };
-        assert_eq!(source.snapshot().await?["b"].order, expected);
+        assert_eq!(collect(&mut source, 12).await?["b"].order, expected);
     }
+    // A large old history must not expand one poll or delay an entry-only
+    // update until the historical sweep reaches its parent.
+    client.batch_execute(r#"
+        INSERT INTO order_rows(request_id,status,origin_chain_id,request_data,fill_data,created_at,updated_at)
+        SELECT 'bulk-'||n,'pending',8453,'{}','{}',now()-interval '5 minutes',now()-interval '5 minutes'
+        FROM generate_series(1,100) n;
+        UPDATE processed_request_entries SET block=99,updated_at=now() WHERE request_id='b';
+    "#).await?;
+    let mut found_update = false;
+    for _ in 0..8 {
+        let batch = source.snapshot().await?;
+        assert!(
+            batch.len() <= 2,
+            "history must not grow the per-poll transfer"
+        );
+        found_update |= batch
+            .get("b")
+            .is_some_and(|b| b.entries.first().is_some_and(|e| e.block == 99));
+    }
+    assert!(
+        found_update,
+        "child changes must be selected independently of the sweep"
+    );
+    // Restart at the exact saved positions, including a partially traversed page.
+    let RelayAction::SetCursor(cursor) = source.window_action()? else {
+        panic!("cursor")
+    };
+    cursors.insert(cursor.name.clone(), cursor);
+    config.metadata.database_url = url;
+    let resumed = PostgresSource::connect(&config, &cursors).await?;
+    assert!(resumed.initial.len() <= 2);
     driver.abort();
     Ok(())
+}
+
+fn cursor_value(source: &PostgresSource) -> Result<String> {
+    let RelayAction::SetCursor(cursor) = source.window_action()? else {
+        panic!("cursor")
+    };
+    Ok(cursor.value.to_string())
+}
+
+async fn collect(
+    source: &mut PostgresSource,
+    polls: usize,
+) -> Result<BTreeMap<String, relay::postgres::ObservedOrder>> {
+    let mut rows = source.initial.clone();
+    for _ in 0..polls {
+        let page = source.snapshot().await?;
+        assert!(page.len() <= source.config.page_size * 2);
+        rows.extend(page);
+    }
+    Ok(rows)
 }

@@ -1,3 +1,4 @@
+mod analytics_writer;
 pub(crate) mod engine;
 pub mod events;
 pub(crate) mod execution_exchanges;

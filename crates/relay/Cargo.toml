@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 rengine-types.workspace = true
+rengine-metrics.workspace = true
 rengine-config.workspace = true
 rengine-interfaces.workspace = true
 rengine-non-wasm-types.workspace = true

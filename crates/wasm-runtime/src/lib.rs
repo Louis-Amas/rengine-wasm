@@ -14,14 +14,12 @@ pub use crate::{
     runtime::{FuelConfig, Runtime},
 };
 pub use parking_lot::RwLock;
-
 #[cfg(test)]
 mod test {
     use super::Runtime;
     use crate::{multicall::MulticallRuntime, strategy::StrategyRuntime};
     use alloy::hex::FromHex;
-    use parking_lot::RwLock;
-    use rengine_types::{Action, ExecutionRequest, OrderActions, Side, State};
+    use rengine_types::{Action, ExecutionRequest, OrderActions, Side};
     use rust_decimal_macros::dec;
     use std::sync::Arc;
 
@@ -35,7 +33,7 @@ mod test {
 
     #[test]
     fn wasm_strategy() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state).unwrap();
 
         let strategy = runtime.instantiate_strategy(STRATEGY_BYTES).unwrap();
@@ -45,14 +43,14 @@ mod test {
 
     #[test]
     fn wasm_strategy_state() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
         let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
         runtime.subscriptions(&strategy, "").unwrap();
 
-        state.write().indicators.insert("test".into(), dec!(1));
+        state.edit().indicators.insert("test".into(), dec!(1));
         state
-            .write()
+            .edit()
             .balances
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
@@ -123,9 +121,9 @@ mod test {
             source: ObservationSource::EvmMulticall,
         };
 
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         {
-            let mut guard = state.write();
+            let mut guard = state.edit();
             let relay = &mut guard.relay;
             relay.apply(
                 RelayAction::RegisterAssets(vec![AssetMetaAction {
@@ -294,14 +292,14 @@ mod test {
     /// same instance must yield 1, 2, 3.
     #[test]
     fn wasm_state_persists_across_exec_calls() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
         let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
         runtime.subscriptions(&strategy, "").unwrap();
 
-        state.write().indicators.insert("test".into(), dec!(1));
+        state.edit().indicators.insert("test".into(), dec!(1));
         state
-            .write()
+            .edit()
             .balances
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
@@ -335,14 +333,14 @@ mod test {
     /// lets `update_config` hot-swap without re-instantiation.
     #[test]
     fn wasm_init_resets_state_on_same_instance() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
         let strategy = runtime.instantiate_strategy(TEST_STRATEGY_BYTES).unwrap();
         runtime.subscriptions(&strategy, "").unwrap();
 
-        state.write().indicators.insert("test".into(), dec!(1));
+        state.edit().indicators.insert("test".into(), dec!(1));
         state
-            .write()
+            .edit()
             .balances
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
@@ -374,12 +372,12 @@ mod test {
     /// way to reset plugin state under the new model.
     #[test]
     fn wasm_reinstantiation_resets_state() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
 
-        state.write().indicators.insert("test".into(), dec!(1));
+        state.edit().indicators.insert("test".into(), dec!(1));
         state
-            .write()
+            .edit()
             .balances
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
@@ -412,12 +410,12 @@ mod test {
     /// isolated — advancing one's counter does not affect the other.
     #[test]
     fn wasm_multiple_instances_isolated_state() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
 
-        state.write().indicators.insert("test".into(), dec!(1));
+        state.edit().indicators.insert("test".into(), dec!(1));
         state
-            .write()
+            .edit()
             .balances
             .insert("venue|spot|account|eth".parse().unwrap(), dec!(15));
 
@@ -469,7 +467,7 @@ mod test {
 
     #[test]
     fn wasm_multicall_test() {
-        let state: Arc<RwLock<State>> = Default::default();
+        let state: Arc<rengine_types::SharedState> = Default::default();
         let mut runtime = Runtime::new(state.clone()).unwrap();
 
         let multicall = runtime

@@ -15,12 +15,17 @@ use tokio::{
 };
 
 pub enum PersistenceRequest {
-    Events(RelayWriteBatch),
+    Events(rengine_metrics::queue::Queued<RelayWriteBatch>),
     Barrier(oneshot::Sender<()>),
 }
 impl From<RelayWriteBatch> for PersistenceRequest {
     fn from(batch: RelayWriteBatch) -> Self {
-        Self::Events(batch)
+        let bytes = batch.events.capacity() * std::mem::size_of::<RelayEvent>();
+        Self::Events(rengine_metrics::queue::Queued::new(
+            "relay_writer",
+            batch,
+            bytes,
+        ))
     }
 }
 
@@ -30,10 +35,11 @@ pub async fn persist_batches(
     changes: ChangesTx,
     receipts: Option<tokio::sync::watch::Sender<u64>>,
 ) {
+    let task = rengine_metrics::operational::Task::new("relay_writer");
     let mut reported_healthy = false;
     while let Some(request) = batches.recv().await {
         let first = match request {
-            PersistenceRequest::Events(batch) => batch,
+            PersistenceRequest::Events(batch) => batch.take("relay|persistence|queue_wait"),
             PersistenceRequest::Barrier(reply) => {
                 let _ = reply.send(());
                 continue;
@@ -56,6 +62,7 @@ pub async fn persist_batches(
                     break;
                 }
                 Ok(PersistenceRequest::Events(next)) => {
+                    let next = next.take("relay|persistence|queue_wait");
                     count += next.events.len();
                     batch.push(next);
                 }
@@ -65,8 +72,31 @@ pub async fn persist_batches(
         let mut delay = Duration::from_secs(1);
         let mut failed = false;
         loop {
-            match repository.commit_relay_batches(batch.clone()).await {
+            rengine_metrics::counters::set_gauge(
+                "relay|persistence|queued_batches",
+                batches.len() as u64,
+            );
+            rengine_metrics::counters::set_gauge("relay|persistence|batch_events", count as u64);
+            match rengine_metrics::observe(
+                "relay|persistence|commit",
+                repository.commit_relay_batches(batch.clone()),
+            )
+            .await
+            {
                 Ok(()) => {
+                    task.progress();
+                    rengine_metrics::counters::add_counter(
+                        "relay|persistence|events_committed",
+                        count as u64,
+                    );
+                    for event in batch.iter().flat_map(|b| &b.events) {
+                        if let RelayEvent::Checkpoint(c) = event {
+                            rengine_metrics::operational::age_since(
+                                format!("relay|{}|observation_to_durable", c.key.chain_id()),
+                                c.observed_at.into(),
+                            );
+                        }
+                    }
                     for event in batch.iter().flat_map(|b| &b.events) {
                         if let RelayEvent::Cursor(c) = event {
                             if c.name == crate::kafka::ACK {
@@ -149,7 +179,7 @@ mod tests {
         let (tx, rx) = channel(64);
         let (changes, mut health) = unbounded_channel();
         for value in ["first", "second"] {
-            tx.send(PersistenceRequest::Events(RelayWriteBatch {
+            tx.send(PersistenceRequest::from(RelayWriteBatch {
                 recorded_at: chrono::Utc::now(),
                 events: vec![RelayEvent::Cursor(Cursor {
                     name: "scan".into(),
@@ -193,7 +223,7 @@ mod tests {
         let (tx, rx) = channel(64);
         let (changes, _health) = unbounded_channel();
         let (receipts, mut received) = tokio::sync::watch::channel(0_u64);
-        tx.send(PersistenceRequest::Events(RelayWriteBatch {
+        tx.send(PersistenceRequest::from(RelayWriteBatch {
             recorded_at: chrono::Utc::now(),
             events: vec![RelayEvent::Cursor(Cursor {
                 name: crate::kafka::ACK.into(),

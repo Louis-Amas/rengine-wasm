@@ -52,7 +52,10 @@ async fn read_only(request: Request, next: Next) -> Response {
         || !(request.uri().path().starts_with("/relay/")
             || matches!(
                 request.uri().path(),
-                "/observer/coverage" | "/observer/checkpoints"
+                "/observer/coverage"
+                    | "/observer/checkpoints"
+                    | "/observer/metrics"
+                    | "/observer/health"
             ))
     {
         return (
@@ -74,7 +77,14 @@ async fn main() -> Result<()> {
         .init();
     let path =
         env::var("RENGINE_CONFIG").context("set RENGINE_CONFIG to a private observer config")?;
-    let config = Config::load(&path).await?;
+    let mut config = Config::load(&path).await?;
+    if let Some(relay) = &mut config.relay {
+        relay.tracking_only = true;
+        relay.compaction.enabled = false;
+        for chain in relay.chains.values_mut() {
+            chain.trace_internal_transfers = rengine_config::TraceMode::Off;
+        }
+    }
     validate_observer(&config)?;
     if env::args().any(|arg| arg == "--check-targets") {
         let resolved =
@@ -118,11 +128,12 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&address).await?;
     let events = events::channel();
     let (mut engine, external) = Engine::new(config, events.clone()).await?;
+    engine.set_observer_only();
     // Requested but unsupported chains must keep global totals incomplete.
     // No holdings are fabricated; empty policies remain visibly stale.
     if let Some(chains) = coverage["chains"].as_array() {
         let shared = engine.state();
-        let mut guard = shared.write();
+        let mut guard = shared.edit();
         for chain in chains {
             if let Some(id) = chain["id"].as_u64() {
                 guard
@@ -148,6 +159,7 @@ async fn main() -> Result<()> {
         events,
     );
     let validation_state = engine.state();
+    let health_state = engine.state();
     let app = rengine_api::build_router(state)
         .route(
             "/observer/coverage",
@@ -160,7 +172,47 @@ async fn main() -> Result<()> {
                 "checkpoints": guard.relay.latest.values().collect::<Vec<_>>(),
             }))
         }))
+        .route("/observer/health", get(move || async move {
+            let guard = health_state.read();
+            let relay = &guard.relay;
+            let now = rengine_types::Timestamp::now();
+            let chains = relay.balance_policies.iter().map(|(id, policy)| {
+                let observed = policy.holdings.iter().filter(|key| relay.latest.contains_key(*key)).count();
+                serde_json::json!({"chain_id": id, "fresh": relay.chain_is_fresh(*id, now),
+                    "expected_holdings": policy.holdings.len(), "observed_holdings": observed,
+                    "ttl_ms": policy.ttl_ms})
+            }).collect::<Vec<_>>();
+            Json(serde_json::json!({"sampled_at": chrono::Utc::now(), "chains": chains,
+                "tracking_only": relay.tracking_only,
+                "order_source_healthy": relay.cursors.contains_key(relay::order_source::HEALTH) && relay.source_is_fresh(now),
+                "orders": relay.orders.len(), "executions": relay.executions.len(),
+                "movements": relay.movements.len(), "checkpoints": relay.latest.len(),
+                "coverage_gaps": relay.coverage.len()}))
+        }))
+        .route("/observer/metrics", get(|| async {
+            rengine_metrics::queue::sample();
+            Json(serde_json::json!({
+                "sampled_at": chrono::Utc::now(),
+                "histogram_generation": rengine_metrics::latencies::histogram_generation(),
+                "latency_histograms": rengine_metrics::latencies::cumulative_histograms(),
+                "counters": rengine_metrics::counters::get_all_counters().into_iter()
+                    .map(|c| (c.name.to_string(), c.count)).collect::<std::collections::BTreeMap<_, _>>(),
+            }))
+        }))
         .layer(middleware::from_fn(read_only));
+    let scheduler_probe = tokio::spawn(async {
+        let task = rengine_metrics::operational::Task::new("runtime_probe");
+        loop {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+            tokio::time::sleep_until(deadline).await;
+            rengine_metrics::latencies::record_latency_nanos(
+                "runtime|scheduler_delay",
+                deadline.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            );
+            task.progress();
+        }
+    });
+    let _scheduler_probe = scheduler_probe.abort_handle();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let (stop_tx, stop_rx) = oneshot::channel();
     tokio::spawn(async move {

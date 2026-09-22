@@ -38,8 +38,7 @@ use alloy::{
 };
 use anyhow::Result;
 use evm_types::{EvmTxRequest, Result as MulticallResult};
-use parking_lot::RwLock;
-use rengine_types::{Action, ExecutionRequest, State};
+use rengine_types::{Action, ExecutionRequest};
 use std::{env, fs, path::PathBuf, sync::Arc};
 use wasm_runtime::{multicall::MulticallRuntime, runtime::Runtime, strategy::StrategyRuntime};
 
@@ -232,7 +231,7 @@ dust             = "0.5"
 "#,
     );
 
-    let state: Arc<RwLock<State>> = Default::default();
+    let state: Arc<rengine_types::SharedState> = Default::default();
     let mut runtime = Runtime::new(state.clone()).unwrap();
 
     // 4) First multicall pass: expect wallet=100, aave=0
@@ -328,8 +327,8 @@ dust             = "0.5"
 
 // --- helpers --------------------------------------------------------------
 
-fn apply_actions(state: &Arc<RwLock<State>>, actions: &[Action]) {
-    let mut guard = state.write();
+fn apply_actions(state: &Arc<rengine_types::SharedState>, actions: &[Action]) {
+    let mut guard = state.edit();
     for action in actions {
         if let Action::SetIndicator(key, value) = action {
             guard.indicators.insert(key.clone(), *value);
@@ -337,7 +336,7 @@ fn apply_actions(state: &Arc<RwLock<State>>, actions: &[Action]) {
     }
 }
 
-fn read_indicator(state: &Arc<RwLock<State>>, key: &str) -> rust_decimal::Decimal {
+fn read_indicator(state: &Arc<rengine_types::SharedState>, key: &str) -> rust_decimal::Decimal {
     let key: rengine_types::IndicatorKey = key.into();
     *state
         .read()
@@ -346,7 +345,7 @@ fn read_indicator(state: &Arc<RwLock<State>>, key: &str) -> rust_decimal::Decima
         .expect("indicator not set")
 }
 
-fn assert_indicator(state: &Arc<RwLock<State>>, key: &str, expected: &str) {
+fn assert_indicator(state: &Arc<rengine_types::SharedState>, key: &str, expected: &str) {
     let got = read_indicator(state, key);
     let want: rust_decimal::Decimal = expected.parse().unwrap();
     assert_eq!(got, want, "indicator {key}: got {got} want {want}");
