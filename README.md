@@ -131,6 +131,69 @@ wasmtime compile target/wasm32-wasip1/debug/my_strategy.wasm
 
 ## Running locally
 
+### Simulated order lifecycle tests
+
+```bash
+cargo test -p integration-tests --test order_lifecycle_e2e
+```
+
+Runs the same scenario for spot and perpetuals through the real engine and
+mock exchange HTTP/WebSocket APIs. It places bids and asks far from mid,
+modifies price and quantity, cancels, then partially and fully fills post-only
+maker buys and sells. Checks cover spot totals/locked/available balances,
+perp positions returning to flat, client order IDs, and removal of terminal
+orders from HTTP, WebSocket, engine state, and fresh WebSocket snapshots.
+
+Additional scenarios cover partial-fill cancellation, rejected placements and
+modifications (the original order survives), market orders across multiple
+price levels, long/short reduce-only closes, both cancel/fill race outcomes,
+and maker/taker fees with realized perp profit and loss. A TCP gate interrupts
+only WS while HTTP continues trading; reconnect checks recover missed fills
+and cancellations and verify that persisted trades are not duplicated.
+Failure-injection tests verify cancellation and exposure cleanup for the
+dedicated test accounts.
+
+The mock supports configurable non-negative maker/taker fees in quote currency
+through `ExchangeConfig.fees` (both default to zero). Reduce-only market orders
+reject requests that would increase or reverse exposure. Reduce-only limits
+must be immediately fully executable; resting reduce-only limits are explicitly
+rejected. These are simulator conventions, not claims about every real venue.
+
+The tests start their own local exchange and fund isolated accounts; no
+credentials, external exchange, or prebuilt WASM strategies are needed.
+The integration crate requires the native DuckDB library matching `Cargo.lock`;
+set `DUCKDB_LIB_DIR` and the platform's runtime library path if it is installed
+outside standard search paths.
+
+Submissions use the shared `ExchangeExecution` interface. Running the contract
+against a real venue later requires a venue-specific HTTP/WS observer, fill
+driver, configured instrument/size, and an explicitly enabled live test. The
+mock's funding and counterparty orders are local simulation fixtures.
+
+The Binance and Hyperliquid adapter regressions run offline too:
+
+```bash
+cargo test -p binance-perp -p binance-spot -p hyperliquid -p rengine-non-wasm-types --lib
+```
+
+These cover request serialization/signing, modification responses, partial
+fills, HTTP reconciliation using loopback fixtures, concurrent WS updates,
+and Hyperliquid position accounting. Credential-dependent live tests remain
+ignored. Binance private readers now poll orders and positions every 30 seconds
+by default; `private_exchange_polling_config` can override those intervals.
+Successful snapshots clear missing entries only within the fetched account/dex;
+failed requests preserve state, and concurrent WS changes take precedence.
+
+Binance Spot modification uses
+[`order.cancelReplace`](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-api/trade)
+with `STOP_ON_FAILURE`. Cancellation can still succeed while replacement fails;
+the execution result reports that partial failure. Futures modification uses
+[`order.modify`](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api/trade):
+it changes limit price and total quantity, preserving the existing time-in-force
+and client ID. The venue can cancel a GTX amendment that crosses the book, or
+an amendment whose new total quantity does not exceed the amount already filled.
+These venue behaviors still need live E2E verification before relying on them.
+
 ### Dashboards
 
 Two React/Next.js dashboards live in the repo. Both use Bun.

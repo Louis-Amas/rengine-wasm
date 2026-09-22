@@ -639,6 +639,12 @@ impl Engine {
                     )
                     .await?;
 
+                    self.reader_exchanges.register_private_exchange(
+                        account.clone(),
+                        Arc::new(exchange.http),
+                        config.private_exchange_polling_config,
+                    );
+
                     self.execution_exchanges
                         .register(account, Arc::new(exchange.exchange));
 
@@ -655,6 +661,12 @@ impl Engine {
                         secret_key,
                     )
                     .await?;
+
+                    self.reader_exchanges.register_private_exchange(
+                        account.clone(),
+                        Arc::new(exchange.http),
+                        config.private_exchange_polling_config,
+                    );
 
                     self.execution_exchanges
                         .register(account, Arc::new(exchange.exchange));

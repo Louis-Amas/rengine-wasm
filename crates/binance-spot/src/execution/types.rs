@@ -12,6 +12,8 @@ pub enum ActionPayload<T> {
     Place(T),
     #[serde(rename = "order.cancel")]
     Cancel(T),
+    #[serde(rename = "order.cancelReplace")]
+    Modify(T),
 }
 
 #[derive(Debug, Serialize)]
@@ -35,6 +37,7 @@ pub enum BinanceOrderStatus {
     Filled,
     PartiallyFilled,
     Expired,
+    ExpiredInMatch,
     Rejected,
 }
 
@@ -66,6 +69,7 @@ impl BinanceOrderResponse {
             | BinanceOrderStatus::Filled
             | BinanceOrderStatus::PartiallyFilled
             | BinanceOrderStatus::Expired
+            | BinanceOrderStatus::ExpiredInMatch
             | BinanceOrderStatus::Rejected => self
                 .orig_client_order_id
                 .clone()
@@ -80,7 +84,7 @@ pub enum BinanceIncomingMsg {
     Success {
         id: String,
         status: i64,
-        result: BinanceOrderResponse,
+        result: serde_json::Value,
     },
     Error {
         id: String,
@@ -102,6 +106,8 @@ impl BinanceIncomingMsg {
 pub struct BinanceApiError {
     pub code: i64,
     pub msg: String,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Display)]
@@ -200,13 +206,15 @@ impl BinanceCreateOrderReq {
         };
         let is_pegged = order.order_type == rengine_types::OrderType::Pegged;
         let order_type = match order.order_type {
-            rengine_types::OrderType::Limit => BinanceOrderType::from_tif(&order.tif),
+            rengine_types::OrderType::Limit | rengine_types::OrderType::Pegged => {
+                BinanceOrderType::from_tif(&order.tif)
+            }
             rengine_types::OrderType::Market => BinanceOrderType::Market,
-            // Pegged orders use LIMIT type with peg_price_type field
-            rengine_types::OrderType::Pegged => BinanceOrderType::Limit,
         };
         let time_in_force = BinanceTimeInForce::from_tif_and_order_type(order.tif, &order_type);
-        let (price, peg_price_type) = if is_pegged {
+        let (price, peg_price_type) = if order.order_type == rengine_types::OrderType::Market {
+            (None, None)
+        } else if is_pegged {
             (None, Some(BinancePegPriceType::PrimaryPeg))
         } else {
             (Some(order.price), None)
@@ -318,4 +326,54 @@ pub struct ExecutionReport {
 pub enum ExtraData {
     Order(Instrument, OrderInfo),
     Cancel(Instrument, OrderReference),
+    Modify(Instrument, OrderReference, OrderInfo),
+}
+
+/// Spot price/size changes use cancel-replace. A successful cancel followed
+/// by a rejected replacement is a partial failure, not an unchanged order.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinanceModifyOrderReq {
+    #[serde(flatten)]
+    pub order: BinanceCreateOrderReq,
+    pub cancel_replace_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_order_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_orig_client_order_id: Option<String>,
+}
+impl BinanceModifyOrderReq {
+    pub fn new(
+        instrument: Instrument,
+        reference: OrderReference,
+        order: OrderInfo,
+        api_key: String,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            order.size > Decimal::ZERO,
+            "modify quantity must be positive"
+        );
+        anyhow::ensure!(
+            order.order_type == rengine_types::OrderType::Pegged || order.price > Decimal::ZERO,
+            "modify price must be positive"
+        );
+        anyhow::ensure!(
+            order.order_type != rengine_types::OrderType::Market,
+            "modify requires a resting limit order"
+        );
+        anyhow::ensure!(
+            order.tif != TimeInForce::ReduceOnly,
+            "reduce-only is unavailable on spot"
+        );
+        let (cancel_order_id, cancel_orig_client_order_id) = match reference {
+            OrderReference::ExternalOrderId(id) => (Some(id.parse::<i64>()?), None),
+            OrderReference::ClientOrderId(id) => (None, Some(id.to_string())),
+        };
+        Ok(Self {
+            order: BinanceCreateOrderReq::from_order(instrument, order, api_key),
+            cancel_replace_mode: "STOP_ON_FAILURE",
+            cancel_order_id,
+            cancel_orig_client_order_id,
+        })
+    }
 }

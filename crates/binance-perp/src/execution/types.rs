@@ -40,6 +40,8 @@ pub enum ActionPayload<T> {
     Place(T),
     #[serde(rename = "order.cancel")]
     Cancel(T),
+    #[serde(rename = "order.modify")]
+    Modify(T),
 }
 
 #[derive(Debug, Serialize)]
@@ -88,11 +90,6 @@ pub struct BinancePerpCreateOrderReq {
 impl BinancePerpCreateOrderReq {
     pub fn from_order(instrument: Instrument, order: OrderInfo, api_key: String) -> Self {
         let symbol = instrument.to_string().to_uppercase();
-        let symbol = if symbol.ends_with("USDT") || symbol.ends_with("BUSD") {
-            symbol
-        } else {
-            symbol + "USDT"
-        };
 
         let side = match order.side {
             Side::Bid => BinancePerpSide::Buy,
@@ -101,22 +98,30 @@ impl BinancePerpCreateOrderReq {
 
         let is_pegged = order.order_type == rengine_types::OrderType::Pegged;
 
-        let (order_type, time_in_force) = match order.tif {
-            TimeInForce::PostOnly => (
-                BinancePerpOrderType::Limit,
-                Some(BinancePerpTimeInForce::Gtx),
-            ),
-            TimeInForce::ImmediateOrCancel => (
-                BinancePerpOrderType::Limit,
-                Some(BinancePerpTimeInForce::Ioc),
-            ),
-            TimeInForce::GoodUntilCancelled | TimeInForce::Unknown | TimeInForce::ReduceOnly => (
-                BinancePerpOrderType::Limit,
-                Some(BinancePerpTimeInForce::Gtc),
-            ),
+        let (order_type, time_in_force) = if order.order_type == rengine_types::OrderType::Market {
+            (BinancePerpOrderType::Market, None)
+        } else {
+            match order.tif {
+                TimeInForce::PostOnly => (
+                    BinancePerpOrderType::Limit,
+                    Some(BinancePerpTimeInForce::Gtx),
+                ),
+                TimeInForce::ImmediateOrCancel => (
+                    BinancePerpOrderType::Limit,
+                    Some(BinancePerpTimeInForce::Ioc),
+                ),
+                TimeInForce::GoodUntilCancelled
+                | TimeInForce::Unknown
+                | TimeInForce::ReduceOnly => (
+                    BinancePerpOrderType::Limit,
+                    Some(BinancePerpTimeInForce::Gtc),
+                ),
+            }
         };
 
-        let (price, price_match) = if is_pegged {
+        let (price, price_match) = if order.order_type == rengine_types::OrderType::Market {
+            (None, None)
+        } else if is_pegged {
             (None, Some(SmolStr::new_static("QUEUE")))
         } else {
             (Some(order.price), None)
@@ -165,11 +170,6 @@ pub struct BinancePerpCancelOrderReq {
 impl BinancePerpCancelOrderReq {
     pub fn from_cancel(instrument: Instrument, order_ref: OrderReference, api_key: String) -> Self {
         let symbol = instrument.to_string().to_uppercase();
-        let symbol = if symbol.ends_with("USDT") || symbol.ends_with("BUSD") {
-            symbol
-        } else {
-            symbol + "USDT"
-        };
 
         let (order_id, orig_client_order_id) = match order_ref {
             OrderReference::ExternalOrderId(oid) => (oid.parse().ok(), None),
@@ -192,6 +192,7 @@ impl BinancePerpCancelOrderReq {
 pub enum ExtraData {
     Order(Instrument, OrderInfo),
     Cancel(Instrument, OrderReference),
+    Modify(Instrument, OrderReference, OrderInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +204,7 @@ pub enum BinanceOrderStatus {
     Canceled,
     Rejected,
     Expired,
+    ExpiredInMatch,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,6 +252,8 @@ pub enum BinanceIncomingMsg {
 pub struct BinanceApiError {
     pub code: i64,
     pub msg: String,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
 }
 
 impl BinanceIncomingMsg {
@@ -258,5 +262,53 @@ impl BinanceIncomingMsg {
             Self::Success { id, .. } | Self::Error { id, .. } => id,
         }
         .clone()
+    }
+}
+
+/// Native futures amendment retains the existing order's time-in-force and
+/// client ID. Quantity is the new total, including already executed quantity.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePerpModifyOrderReq {
+    #[serde(flatten)]
+    pub reference: BinancePerpCancelOrderReq,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub side: BinancePerpSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduce_only: Option<&'static str>,
+}
+impl BinancePerpModifyOrderReq {
+    pub fn new(
+        instrument: Instrument,
+        reference: OrderReference,
+        order: OrderInfo,
+        api_key: String,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            order.size > Decimal::ZERO,
+            "modify quantity must be positive"
+        );
+        anyhow::ensure!(
+            order.order_type == rengine_types::OrderType::Pegged || order.price > Decimal::ZERO,
+            "modify price must be positive"
+        );
+        anyhow::ensure!(
+            order.order_type == rengine_types::OrderType::Limit,
+            "futures modify supports limit orders only"
+        );
+        if let OrderReference::ExternalOrderId(id) = &reference {
+            id.parse::<i64>()?;
+        }
+        Ok(Self {
+            reference: BinancePerpCancelOrderReq::from_cancel(instrument, reference, api_key),
+            price: order.price,
+            quantity: order.size,
+            side: match order.side {
+                Side::Bid => BinancePerpSide::Buy,
+                Side::Ask => BinancePerpSide::Sell,
+            },
+            reduce_only: (order.tif == TimeInForce::ReduceOnly).then_some("true"),
+        })
     }
 }

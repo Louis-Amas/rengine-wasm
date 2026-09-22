@@ -54,6 +54,10 @@ pub enum SubscriptionType {
     #[serde(rename_all = "camelCase")]
     Trades {
         account_id: String,
+        /// Opt-in replay for reconnecting consumers. Ordinary subscriptions
+        /// stay live-only so existing UI consumers do not receive duplicates.
+        #[serde(default)]
+        replay_since_ms: Option<i64>,
     },
     #[serde(rename_all = "camelCase")]
     Balances {
@@ -309,12 +313,48 @@ impl WsServer {
 
                                 open_orders_subscriptions.insert(account_id);
                             }
-                            SubscriptionType::Trades { account_id } => {
+                            SubscriptionType::Trades {
+                                account_id,
+                                replay_since_ms,
+                            } => {
                                 state
                                     .trades_subscriptions
                                     .entry(account_id.clone())
                                     .or_default()
                                     .insert(id);
+                                let fills: Vec<_> = state
+                                    .exchange
+                                    .read()
+                                    .await
+                                    .state
+                                    .accounts
+                                    .get(&account_id)
+                                    .map(|a| {
+                                        a.fills
+                                            .iter()
+                                            .filter(|fill| {
+                                                replay_since_ms.is_some_and(|since| {
+                                                    fill.time.timestamp_millis() >= since
+                                                })
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let writer = state
+                                    .writers
+                                    .get_mut(&id)
+                                    .ok_or_else(|| anyhow!("couldn't find id"))?;
+                                for fill in fills {
+                                    writer
+                                        .send(Message::Text(serde_json::to_string(
+                                            &AccountMessage {
+                                                account: account_id.clone(),
+                                                message: fill,
+                                            },
+                                        )?))
+                                        .await?;
+                                }
                                 trades_subscriptions.insert(account_id);
                             }
                             SubscriptionType::Balances { account_id } => {

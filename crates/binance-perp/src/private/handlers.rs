@@ -1,8 +1,8 @@
-use crate::private::{
-    http::PerpPositionCache,
-    types::{AccountUpdateData, BinanceExecutionType, BinanceOrderStatus, OrderTradeUpdateData},
+use crate::private::types::{
+    AccountUpdateData, BinanceExecutionType, BinanceOrderStatus, OrderTradeUpdateData,
 };
 use chrono::{DateTime, TimeZone, Utc};
+use rengine_non_wasm_types::reconciliation::SnapshotCache;
 use rengine_types::{
     identifiers::{Account, BalanceKey, BookKey},
     order::{OpenOrder, OrderInfo},
@@ -24,7 +24,7 @@ pub fn handle_account_update(
     _event_time: DateTime<Utc>,
     update_data: AccountUpdateData,
     account: Account,
-    position_cache: &PerpPositionCache,
+    cache: &mut SnapshotCache<BookKey, PerpPosition>,
 ) -> Vec<Action> {
     let mut actions = vec![];
 
@@ -52,7 +52,6 @@ pub fn handle_account_update(
         // tasks (WS handler + REST poller), never by the crank loop, so
         // it's off the strategy hot path. If size moves to zero, the
         // engine deletes the state entry.
-        let mut cache = position_cache.lock().unwrap();
         // Read the cached scalars by copy — Decimal is Copy — instead of
         // cloning the whole struct just to drop the borrow.
         let (cached_mark, cached_leverage, cached_liq) = cache
@@ -88,7 +87,6 @@ pub fn handle_account_update(
             // the cache needs its own copy for the next merge.
             cache.insert(key.clone(), merged.clone());
         }
-        drop(cache);
         actions.push(Action::SetPerpPosition(key, merged));
     }
 
@@ -115,7 +113,7 @@ pub fn handle_order_trade_update(
     let order_info = OrderInfo::new(
         order.side.clone().into(),
         order.original_price,
-        order.original_quantity,
+        (order.original_quantity - order.accumulated_filled_quantity).max(Decimal::ZERO),
         order.time_in_force.into(),
     )
     .with_client_order_id(order.client_order_id.clone().into());
@@ -181,14 +179,36 @@ pub fn handle_order_trade_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private::http::PerpPositionCache;
     use crate::private::types::{BinanceMarginType, BinancePosition, BinancePositionSide};
     use chrono::TimeZone;
     use rengine_types::{primitive::MarketType as RengineMarketType, AccountId, Venue};
     use rust_decimal_macros::dec;
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+
+    #[test]
+    fn partial_fill_tracks_remaining_quantity_then_terminal_events_remove() {
+        let payload = serde_json::json!({"s":"ETHUSDT","c":"client","S":"BUY","o":"LIMIT","f":"GTC",
+            "q":"2","p":"100","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":42,
+            "l":"0.5","z":"0.5","L":"100","N":"USDT","n":"0","T":1000,"t":1,"m":true});
+        let order: OrderTradeUpdateData = serde_json::from_value(payload).unwrap();
+        let actions =
+            handle_order_trade_update(Utc::now(), order.clone(), account(), &Mapping::default());
+        assert!(
+            matches!(&actions[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == dec!(1.5) && order.original_size == dec!(2))
+        );
+        for status in [
+            BinanceOrderStatus::Filled,
+            BinanceOrderStatus::Canceled,
+            BinanceOrderStatus::Expired,
+            BinanceOrderStatus::ExpiredInMatch,
+        ] {
+            let mut order = order.clone();
+            order.order_status = status;
+            let actions =
+                handle_order_trade_update(Utc::now(), order, account(), &Mapping::default());
+            assert!(matches!(&actions[0], Action::RemoveOpenOrder(_, id) if id == "42"));
+        }
+    }
 
     fn account() -> Account {
         Account {
@@ -221,7 +241,7 @@ mod tests {
     /// Strategies see the merged struct, never partial fields.
     #[test]
     fn account_update_merges_against_cache() {
-        let cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+        let cache: PerpPositionCache = Default::default();
         // Seed the cache as if a prior REST sync populated mark/liq.
         let key = BookKey {
             account: account(),
@@ -244,7 +264,7 @@ mod tests {
             positions: vec![ws_position("ETHUSDT", dec!(1), dec!(3001), dec!(-1))],
         };
         let now = chrono::Utc.timestamp_millis_opt(0).single().unwrap();
-        let actions = handle_account_update(now, update, account(), &cache);
+        let actions = handle_account_update(now, update, account(), &mut cache.lock().unwrap());
         let position = match actions.into_iter().next().unwrap() {
             Action::SetPerpPosition(_, p) => p,
             other => panic!("expected SetPerpPosition, got {other:?}"),
@@ -262,7 +282,7 @@ mod tests {
     /// starts from a clean slate.
     #[test]
     fn account_update_clears_cache_on_flat() {
-        let cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+        let cache: PerpPositionCache = Default::default();
         let key = BookKey {
             account: account(),
             instrument: Instrument::from("ETHUSDT"),
@@ -289,7 +309,7 @@ mod tests {
             )],
         };
         let now = chrono::Utc.timestamp_millis_opt(0).single().unwrap();
-        let _ = handle_account_update(now, update, account(), &cache);
+        let _ = handle_account_update(now, update, account(), &mut cache.lock().unwrap());
         assert!(cache.lock().unwrap().is_empty());
     }
 }

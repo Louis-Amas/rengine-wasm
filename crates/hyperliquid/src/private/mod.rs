@@ -12,12 +12,8 @@ use crate::{
     HyperLiquidPerp,
 };
 use anyhow::Result;
-use rengine_non_wasm_types::ChangesTx;
+use rengine_non_wasm_types::{reconciliation::OrderCache, ChangesTx};
 use rengine_types::{Account, Mapping};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
 use tokio::task::JoinHandle;
 use tracing::info;
 
@@ -46,13 +42,16 @@ impl HyperLiquidPrivate {
         // both `HyperLiquidPrivateReader` clones (the reconnect-loop reader
         // and the one stored on `Self.http` used by polling). Without the
         // shared cache, the WS reader would never see fresh REST snapshots.
-        let position_cache: PerpPositionCache = Arc::new(Mutex::new(HashMap::new()));
+        let position_cache: PerpPositionCache = Default::default();
+
+        let order_cache: OrderCache = Default::default();
 
         let streamer = HyperLiquidPrivateStreamer::new(
             account.clone(),
             mappings.clone(),
             changes_tx.clone(),
             position_cache.clone(),
+            order_cache.clone(),
         );
 
         let handle_connection_handle =
@@ -65,6 +64,7 @@ impl HyperLiquidPrivate {
             mappings.clone(),
             hip3_dexes.clone(),
             position_cache.clone(),
+            order_cache.clone(),
         );
         let run_on_reconnect_handle = tokio::spawn(reader.run_on_reconnect(ws_handle.reconnect_rx));
 
@@ -75,6 +75,7 @@ impl HyperLiquidPrivate {
             mappings.clone(),
             hip3_dexes,
             position_cache,
+            order_cache,
         );
 
         let exchange = HyperLiquidPerp::new(

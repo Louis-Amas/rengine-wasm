@@ -128,6 +128,14 @@ impl MockExchange {
             };
 
         let exchange = Arc::new(RwLock::new(exchange));
+        if let Some(config) = &config {
+            anyhow::ensure!(
+                config.fees.maker >= rust_decimal::Decimal::ZERO
+                    && config.fees.taker >= rust_decimal::Decimal::ZERO,
+                "fees must be non-negative"
+            );
+            exchange.write().await.state.fees = config.fees.clone();
+        }
 
         let risk_overrides = config
             .as_ref()

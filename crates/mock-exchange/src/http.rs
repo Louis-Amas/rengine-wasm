@@ -185,6 +185,9 @@ async fn post_order(
         }
     };
 
+    // Response latency must not hold the matching lock: another request can
+    // legitimately fill/cancel an order while this response is in flight.
+    drop(exchange);
     latency_config.read().await.wait_http_latency().await;
 
     result

@@ -2,8 +2,8 @@ use crate::{
     engine::MatchingEngine,
     types::{
         Account, BookLevel, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
-        LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType, PlaceOrder,
-        Position, Side, TimeInForce, Trade,
+        FeeSchedule, LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType,
+        PlaceOrder, Position, Side, TimeInForce, Trade,
     },
     DEFAULT_ACCOUNT, PUBLIC_TRADE_ACCOUNT,
 };
@@ -26,6 +26,8 @@ pub(crate) const DEFAULT_PERP_COLLATERAL: &str = "usdc";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExchangeState {
+    #[serde(default)]
+    pub fees: FeeSchedule,
     pub accounts: HashMap<String, Account>,
     pub orders_to_account: HashMap<u64, String>,
     pub engine: MatchingEngine,
@@ -177,6 +179,155 @@ impl Exchange {
         self.state.updated_account.clear();
     }
 
+    fn fee_rate(&self, is_taker: bool) -> Decimal {
+        if is_taker {
+            self.state.fees.taker
+        } else {
+            self.state.fees.maker
+        }
+    }
+
+    fn reserve_rate(&self) -> Decimal {
+        self.state.fees.maker.max(self.state.fees.taker)
+    }
+
+    /// Validate without touching the book, including before a cancel/replace.
+    fn validate_request(
+        &self,
+        market: &Market,
+        order: &PlaceOrder,
+        replacing: Option<u64>,
+    ) -> Result<()> {
+        anyhow::ensure!(order.quantity > Decimal::ZERO, "quantity must be positive");
+        if let OrderType::Limit { price, .. } = order.order_type {
+            anyhow::ensure!(price > Decimal::ZERO, "price must be positive");
+        }
+        let reduce_only = matches!(
+            order.order_type,
+            OrderType::ReduceOnlyMarket
+                | OrderType::Limit {
+                    tif: TimeInForce::ReduceOnly,
+                    ..
+                }
+        );
+        let account = self.state.accounts.get(&order.account);
+        if reduce_only {
+            anyhow::ensure!(
+                market.market_type == MarketType::Perp,
+                "reduce-only requires perps"
+            );
+            let size = account
+                .and_then(|a| a.positions.get(market))
+                .map(|p| p.size)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                (size > Decimal::ZERO && order.side == Side::Sell)
+                    || (size < Decimal::ZERO && order.side == Side::Buy),
+                "reduce-only would increase exposure"
+            );
+            anyhow::ensure!(
+                order.quantity <= size.abs(),
+                "reduce-only would reverse position"
+            );
+        }
+        let book = self
+            .state
+            .engine
+            .get_book_data(market, Utc::now(), usize::MAX);
+        let opposite = if order.side == Side::Buy { 1 } else { 0 };
+        let mut remaining = order.quantity;
+        let mut cost = Decimal::ZERO;
+        if let Some(book) = book {
+            for level in &book.levels[opposite] {
+                if let OrderType::Limit { price, .. } = order.order_type {
+                    if (order.side == Side::Buy && level.price > price)
+                        || (order.side == Side::Sell && level.price < price)
+                    {
+                        break;
+                    }
+                }
+                let size = remaining.min(level.size);
+                cost += size * level.price;
+                remaining -= size;
+                if remaining.is_zero() {
+                    break;
+                }
+            }
+        }
+        if let OrderType::Limit { price, tif } = order.order_type {
+            anyhow::ensure!(
+                tif != TimeInForce::PostOnly || remaining == order.quantity,
+                "PostOnly order would cross"
+            );
+            anyhow::ensure!(
+                tif != TimeInForce::ReduceOnly || remaining.is_zero(),
+                "resting reduce-only limits are unsupported; use a reduce-only market order"
+            );
+            // Reserve the limit notional, including the maximum configured fee.
+            cost = price * order.quantity;
+        } else {
+            anyhow::ensure!(remaining < order.quantity, "no executable liquidity");
+        }
+        if market.market_type == MarketType::Spot && order.account != DEFAULT_ACCOUNT {
+            let account = account.ok_or_else(|| anyhow!("unfunded account"))?;
+            let (token, required) = if order.side == Side::Buy {
+                (&market.quote, cost * (Decimal::ONE + self.reserve_rate()))
+            } else {
+                (&market.base, order.quantity)
+            };
+            let mut available = account.balances.get(token).copied().unwrap_or_default()
+                - account
+                    .used_balances
+                    .get(token)
+                    .copied()
+                    .unwrap_or_default();
+            if let Some(old) =
+                replacing.and_then(|id| self.state.engine.get_order_from_id_and_market(market, id))
+            {
+                if let OrderType::Limit { price, .. } = old.order_type {
+                    if old.side == order.side {
+                        available += if old.side == Side::Buy {
+                            old.size * price * (Decimal::ONE + self.reserve_rate())
+                        } else {
+                            old.size
+                        };
+                    }
+                }
+            }
+            anyhow::ensure!(available >= required, "insufficient available balance");
+        }
+        Ok(())
+    }
+
+    /// Recompute reservations from remaining orders; a taker fill must never
+    /// release collateral locked by another order from the same account.
+    fn refresh_spot_reservations(&mut self) {
+        let rate = self.reserve_rate();
+        for account in self.state.accounts.values_mut() {
+            account.used_balances.clear();
+            for id in &account.open_orders {
+                let Some(market) = self.state.engine.get_market_from_order_id(*id) else {
+                    continue;
+                };
+                if market.market_type != MarketType::Spot {
+                    continue;
+                }
+                let Some(order) = self.state.engine.get_order_from_id_and_market(&market, *id)
+                else {
+                    continue;
+                };
+                if let OrderType::Limit { price, .. } = order.order_type {
+                    let (token, amount) = if order.side == Side::Buy {
+                        (market.quote, price * order.size * (Decimal::ONE + rate))
+                    } else {
+                        (market.base, order.size)
+                    };
+                    *account.used_balances.entry(token).or_default() += amount;
+                }
+            }
+        }
+    }
+
     /// Combined balance + max-leverage gate, replacing the older
     /// `has_enough_balance`. Two gates:
     ///
@@ -187,6 +338,19 @@ impl Exchange {
     ///    projected `notional / equity` must stay under
     ///    `MarketRisk::max_leverage`.
     fn pre_trade_check(&mut self, market: &Market, order: &PlaceOrder) -> bool {
+        // validate_request has already proved this only reduces an existing
+        // position. Closing a leveraged position does not require depositing
+        // the full closing notional again.
+        if matches!(
+            order.order_type,
+            OrderType::ReduceOnlyMarket
+                | OrderType::Limit {
+                    tif: TimeInForce::ReduceOnly,
+                    ..
+                }
+        ) {
+            return true;
+        }
         // The balance gate writes through `or_default`, so the account row
         // exists when we read it again for the leverage check below.
         let balance_ok = {
@@ -207,8 +371,8 @@ impl Exchange {
                         .unwrap_or_default()
                         >= cost
                 }
-                (_, Side::Buy, OrderType::Market)
-                | (MarketType::Perp, Side::Sell, OrderType::Market) => {
+                (_, Side::Buy, OrderType::Market | OrderType::ReduceOnlyMarket)
+                | (MarketType::Perp, Side::Sell, OrderType::Market | OrderType::ReduceOnlyMarket) => {
                     account
                         .balances
                         .get(&market.quote)
@@ -285,10 +449,21 @@ impl Exchange {
         if order.account != crate::DEFAULT_ACCOUNT {
             info!("execute_order {market} {order:?}");
         }
-        let account_id = order.account.clone();
+        self.validate_request(market, &order, order_id)?;
         if !self.pre_trade_check(market, &order) {
             bail!("[{market}][{order:?}] order rejected by pre-trade check");
         }
+
+        self.execute_validated_order(market, order, order_id)
+    }
+
+    fn execute_validated_order(
+        &mut self,
+        market: &Market,
+        order: PlaceOrder,
+        order_id: Option<u64>,
+    ) -> Result<u64> {
+        let account_id = order.account.clone();
 
         let before_sequence_number = self.state.engine.sequence_number(market);
 
@@ -322,6 +497,7 @@ impl Exchange {
             }
         }
 
+        self.refresh_spot_reservations();
         self.emit_balance_events();
 
         // Post-fill liquidation sweep — every trade may have moved the mid
@@ -484,11 +660,23 @@ impl Exchange {
             .engine
             .get_market_from_order_id(modify.order_id)
             .ok_or_else(|| anyhow!("unknown order id"))?;
+        anyhow::ensure!(
+            self.state.orders_to_account.get(&modify.order_id) == Some(&modify.order.account),
+            "order belongs to another account"
+        );
+        self.validate_request(&market, &modify.order, Some(modify.order_id))?;
+        anyhow::ensure!(
+            self.pre_trade_check(&market, &modify.order),
+            "order rejected by pre-trade check"
+        );
         if !self.cancel_order(&modify.order.account, modify.order_id) {
             bail!("couldn't cancel order {modify:?}");
         }
 
-        self.internal_execute_order(&market, modify.order, Some(modify.order_id))?;
+        // The exchange write lock covers validation, cancellation and insertion.
+        // Do not re-run risk checks after removing the old order: that can move
+        // the mid and turn a rejected replacement into a destructive cancel.
+        self.execute_validated_order(&market, modify.order, Some(modify.order_id))?;
 
         Ok(())
     }
@@ -548,6 +736,7 @@ impl Exchange {
             .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
 
+        let fee = trade.price * trade.quantity * self.fee_rate(is_taker);
         let account = self.state.accounts.get_mut(account_id).unwrap();
 
         let quote_size = trade.price * trade.quantity;
@@ -560,6 +749,7 @@ impl Exchange {
 
         *account.balances.entry(add_token.clone()).or_default() += add_amount;
         *account.balances.entry(sub_token.clone()).or_default() -= sub_amount;
+        *account.balances.entry(market.quote.clone()).or_default() -= fee;
 
         if let Some(used) = account.used_balances.get_mut(sub_token) {
             *used = (*used - sub_amount).max(Decimal::ZERO);
@@ -596,9 +786,17 @@ impl Exchange {
             }
         }
 
-        let trade_msg = trade
+        let mut trade_msg = trade
             .clone()
             .into_trade(market.to_string(), Utc::now(), is_buy);
+        trade_msg.fee = fee;
+        trade_msg.fee_token = market.quote.clone();
+        self.state
+            .accounts
+            .get_mut(account_id)
+            .unwrap()
+            .fills
+            .push(trade_msg.clone());
         if self.is_initialized && account_id != DEFAULT_ACCOUNT {
             self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
         }
@@ -612,6 +810,8 @@ impl Exchange {
         is_buy: bool,
         is_taker: bool,
     ) {
+        self.state.updated_account.insert(account_id.to_string());
+        let fee = trade.price * trade.quantity * self.fee_rate(is_taker);
         let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
         let resting_order = self
             .state
@@ -636,6 +836,18 @@ impl Exchange {
         };
         let old_size = pos.size;
         let new_size = old_size + delta;
+        let realized =
+            if !old_size.is_zero() && old_size.is_sign_positive() != delta.is_sign_positive() {
+                old_size.abs().min(delta.abs())
+                    * (trade.price - pos.entry_price)
+                    * if old_size > Decimal::ZERO {
+                        Decimal::ONE
+                    } else {
+                        -Decimal::ONE
+                    }
+            } else {
+                Decimal::ZERO
+            };
 
         let same_sign = (old_size.is_sign_positive() && new_size.is_sign_positive())
             || (old_size.is_sign_negative() && new_size.is_sign_negative());
@@ -661,6 +873,14 @@ impl Exchange {
         }
 
         pos.size = new_size;
+        *account.balances.entry(market.quote.clone()).or_default() += realized - fee;
+        account.trades.push(trade.clone());
+        let mut trade_msg = trade
+            .clone()
+            .into_trade(market.to_string(), Utc::now(), is_buy);
+        trade_msg.fee = fee;
+        trade_msg.fee_token = market.quote.clone();
+        account.fills.push(trade_msg.clone());
 
         if is_finished {
             account.open_orders.remove(&order_id);
@@ -707,9 +927,6 @@ impl Exchange {
                 ));
             }
 
-            let trade_msg = trade
-                .clone()
-                .into_trade(market.to_string(), Utc::now(), is_buy);
             if self.is_initialized {
                 self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
             }
@@ -844,6 +1061,7 @@ impl Exchange {
 
             if balance_changed {
                 self.state.updated_account.insert(account_id.to_string());
+                self.refresh_spot_reservations();
                 self.emit_balance_events();
             }
 
