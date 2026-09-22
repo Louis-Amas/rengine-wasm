@@ -8,6 +8,8 @@
 //! * [`state`] — typed working state (`State.relay`), reader actions and
 //!   persisted events with explicit ownership and deduplication rules.
 
+pub mod compaction;
+pub use compaction::{CompactionCandidates, CompactionPlan, RecoverySnapshot, COMPACTION_ERROR};
 pub mod amount;
 pub mod asset;
 pub mod exposure;

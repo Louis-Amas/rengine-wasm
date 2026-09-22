@@ -25,10 +25,21 @@ fn validate_observer(config: &Config) -> Result<()> {
             && config.readers.is_empty(),
         "observer cannot configure exchanges, execution credentials or market readers"
     );
-    ensure!(
-        config.db.clickhouse.is_none(),
-        "observer uses local DuckDB only"
-    );
+    if let Some(clickhouse) = &config.db.clickhouse {
+        let url =
+            reqwest::Url::parse(&clickhouse.url).context("invalid observer ClickHouse URL")?;
+        let host = url.host_str().unwrap_or_default();
+        let loopback = host == "localhost"
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        ensure!(
+            matches!(url.scheme(), "http" | "https") && loopback,
+            "observer ClickHouse sink must use a loopback HTTP(S) address"
+        );
+    }
     ensure!(
         config.db.duck_db_path != ":memory:",
         "observer requires a dedicated recovery file"
@@ -65,6 +76,18 @@ async fn main() -> Result<()> {
         env::var("RENGINE_CONFIG").context("set RENGINE_CONFIG to a private observer config")?;
     let config = Config::load(&path).await?;
     validate_observer(&config)?;
+    if env::args().any(|arg| arg == "--check-targets") {
+        let resolved =
+            relay::ResolvedRelayConfig::resolve(config.relay.as_ref().expect("validated"))?;
+        let targets = resolved
+            .targets
+            .as_ref()
+            .context("configure [relay.targets] first")?;
+        let snapshot =
+            relay::targets::read_inventory_snapshot(targets, &resolved.chain_ids()).await?;
+        println!("{}", serde_json::to_string(&snapshot)?);
+        return Ok(());
+    }
     if env::args().any(|arg| arg == "--check-db") {
         let resolved =
             relay::ResolvedRelayConfig::resolve(config.relay.as_ref().expect("validated"))?;
@@ -175,9 +198,26 @@ mod tests {
         config.db.duck_db_path = ":memory:".into();
         assert!(validate_observer(&config).is_err());
         config.db.duck_db_path = "/tmp/observer-test.duckdb".into();
-        config.db.clickhouse = Some(serde_json::from_value(serde_json::json!({
-            "url":"http://localhost:8123","db_name":"test","user":"test","password":"test","metrics_interval":"1s"
-        })).unwrap());
-        assert!(validate_observer(&config).is_err());
+        for url in [
+            "http://localhost:8123",
+            "http://127.0.0.1:55059",
+            "http://[::1]:8123",
+        ] {
+            config.db.clickhouse = Some(serde_json::from_value(serde_json::json!({
+                "url":url,"db_name":"test","user":"test","password":"test","metrics_interval":"1s"
+            })).unwrap());
+            assert!(validate_observer(&config).is_ok(), "{url}");
+        }
+        for url in [
+            "http://clickhouse.production:8123",
+            "http://10.0.0.1:8123",
+            "http://localhost.example.com:8123",
+            "http://localhost@remote.example:8123",
+            "ftp://127.0.0.1:8123",
+            "not a URL",
+        ] {
+            config.db.clickhouse.as_mut().unwrap().url = url.into();
+            assert!(validate_observer(&config).is_err(), "{url}");
+        }
     }
 }

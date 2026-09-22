@@ -2,9 +2,16 @@
 
 `relay-observer` runs the real Relay readers and recovery store with a loopback,
 GET-only API. It rejects exchange configuration, execution credentials, market
-readers, ClickHouse sinks, and an in-memory recovery database. It does not start
+readers, remote ClickHouse sinks, and an in-memory recovery database. It does not start
 the fleet simulator, seed trading strategies, or expose MCP. Production
 PostgreSQL sessions and transactions are read-only; local DuckDB is writable.
+An optional `[db.clickhouse]` sink may write to a loopback HTTP(S) address
+(`localhost`, `127.0.0.1`, or `::1`) for local inspection of production observations.
+A background Tokio task applies migrations and exports committed DuckDB analytics
+into the `relay_*` history tables there. The crank only writes locally, and an
+unavailable ClickHouse does not prevent startup. Use a dedicated local ClickHouse
+database. Remote sink addresses are rejected. See [analytics persistence](analytics-persistence.md)
+for retry guarantees, pending-data limits and offline operation.
 
 Use a private configuration outside the checkout, with a dedicated DuckDB file,
 the existing solver wallet addresses, chain RPCs, and exactly one order source.
@@ -51,6 +58,7 @@ curl -s 'http://127.0.0.1:5190/relay/holdings?chain_id=8453'
 curl -s 'http://127.0.0.1:5190/relay/executions?chain_id=8453'
 curl -s http://127.0.0.1:5190/relay/coverage
 curl -s http://127.0.0.1:5190/relay/exposure
+curl -s http://127.0.0.1:5190/relay/targets
 ```
 
 Quote URLs containing `?` in shells with glob expansion. Only GET requests
@@ -58,6 +66,51 @@ under `/relay/`, `/observer/coverage`, and `/observer/checkpoints` are allowed; 
 endpoint returns 403. Stop with Ctrl-C or SIGTERM to drain local persistence.
 The fleet UI is a separate simulator; do not confuse its balances with this
 production process.
+
+Enable `[relay.targets]` with `poll_interval = "30s"` and `ttl = "90s"` to keep
+Solver inventory targets in memory and follow PostgreSQL changes. It reuses the
+metadata connection, runs bounded read-only queries, and never writes target
+snapshots or their health markers to DuckDB or ClickHouse. The targets API includes
+`fresh`, `last_poll_succeeded`, `last_poll_at`, and the last `snapshot` (including
+`observed_at`/`expires_at`). Amounts are integer strings at `scale_decimals = 18`.
+`--check-targets` performs one read and prints the snapshot without starting readers.
+See [target semantics](relay-liquidity.md); `/relay/exposure` remains observed trade
+flow rather than inventory-minus-target or expected pending ledger positions.
+
+The same calculated observed trade-exposure view is committed to the DuckDB
+outbox every five seconds. With ClickHouse configured, the background worker
+exports it to `relay_exposure` after the configured offload delay. The
+Rust rows use named `AssetExposureRow` / `HoldingExposureRow` structs with typed
+asset IDs, wallets and exact amounts. ClickHouse stores their monetary values as
+decimal strings. Each row is a complete snapshot: empty or partial snapshots
+replace the preceding view rather than leaving old holdings looking current.
+It contains no target amounts and is not an expected-inventory ledger.
+
+```sql
+SELECT recorded_at, complete, expires_at, stale_chains, error, assets
+FROM relay_exposure
+ORDER BY recorded_at DESC
+LIMIT 1;
+```
+
+Expand the latest snapshot to one row per chain-specific asset:
+
+```sql
+SELECT recorded_at, complete, expires_at,
+       tupleElement(asset, 1) AS chain_id,
+       tupleElement(asset, 2) AS asset_id, tupleElement(asset, 3) AS net
+FROM (
+    SELECT * FROM relay_exposure ORDER BY recorded_at DESC LIMIT 1
+)
+ARRAY JOIN assets AS asset;
+```
+
+An empty result from the expanded query is not proof of zero exposure: inspect
+the parent row's `error`, `complete`, `stale_chains`, `expires_at` and `recorded_at`.
+The snapshot uses the exact same success/order-link/role/reset/freshness filters
+and gas treatment as `/relay/exposure`. Summing raw historical movement rows is
+not equivalent. Snapshot timing follows the engine loop; a busy or stopped
+observer can produce delayed/stale rows, which must not be treated as current.
 
 ## Requested chains versus supported chains
 
@@ -123,3 +176,17 @@ Database connections identify themselves as `rengine-relay-readonly` for
 I/O and network capacity. Metadata is a full startup read; order polls rescan
 the growing session window, and only one poll is active at a time. Observe RDS
 CPU, read latency/IOPS and connections rather than assuming SELECT is free.
+
+Targets with missing or conflicting precision appear in `unresolved` with their
+original `raw_amount`, source and reason. They do not acquire a guessed normalized
+amount. The poll can be `fresh` while `complete` is false; valid targets remain
+available. An unresolved target that is removed or repaired disappears on the next
+successful poll. Neither resolved nor unresolved targets are persisted.
+
+## Local recovery retention
+
+[Relay recovery compaction](relay-recovery-compaction.md) runs every minute by
+default, retaining at least 24 hours and a 256-block overlap. Only history with
+a durable ClickHouse export receipt can be pruned. Open/unresolved work remains
+local, and exact exposure/reconciliation carries support restart without
+querying ClickHouse. No production observer is started by the compaction tests.

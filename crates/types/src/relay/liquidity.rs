@@ -589,6 +589,32 @@ pub struct TargetSnapshot {
     pub expires_at: Timestamp,
 }
 
+/// A configured target whose units cannot safely be resolved. Never treated as zero.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+pub struct UnresolvedTarget {
+    pub asset: String,
+    pub chain_id: Option<u64>,
+    pub raw_amount: String,
+    pub source: String,
+    pub reason: String,
+}
+
+/// Runtime-only poll result; the persisted legacy TargetSnapshot format is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+pub struct TargetPollSnapshot {
+    pub snapshot: TargetSnapshot,
+    pub unresolved: Vec<UnresolvedTarget>,
+}
+
+impl From<TargetSnapshot> for TargetPollSnapshot {
+    fn from(snapshot: TargetSnapshot) -> Self {
+        Self {
+            snapshot,
+            unresolved: Vec::new(),
+        }
+    }
+}
+
 impl TargetSnapshot {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.expires_at > self.observed_at, "invalid target expiry");

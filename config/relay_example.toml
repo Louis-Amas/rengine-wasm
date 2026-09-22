@@ -118,3 +118,11 @@ tokens = [
 ]
 scan_token_accounts = true
 finality_confirmations = 32
+
+# Local observed-ledger history retention, after confirmed ClickHouse export.
+# Active/unresolved history is retained independently of this window.
+[relay.compaction]
+enabled = true
+interval = "60s"
+retain_for = "24h"
+retain_blocks = 256

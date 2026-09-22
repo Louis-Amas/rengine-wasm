@@ -82,7 +82,20 @@ async fn ingest(
     retries.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut health = interval(Duration::from_secs(5));
     health.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut generation = ctx.state.read().relay.recovery.generation;
     loop {
+        // The preceding durable_emit has committed before we prune the source
+        // cache. Offsets remain intact; only archived parent/entry rows go away.
+        {
+            let state = ctx.state.read();
+            if generation != state.relay.recovery.generation {
+                source
+                    .projection
+                    .rows
+                    .retain(|key, _| state.relay.cursors.contains_key(key.as_str()));
+                generation = state.relay.recovery.generation;
+            }
+        }
         tokio::select! {
             record = source.recv() => {
                 let record = match record {
@@ -145,7 +158,7 @@ pub(super) fn map_change(
                     _ => unreachable!(),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            actions.extend(map_order_actions(ctx, &row, &entries, queue));
+            actions.extend(map_order_actions(ctx, &row, &entries, queue, false));
         }
         Row::Entry(entry) => {
             if let Some(parent) = projection.rows.values().find(|r| {
@@ -158,6 +171,20 @@ pub(super) fn map_change(
                     projection,
                     queue,
                 )?);
+            } else if entry.block > 0
+                && ctx
+                    .state
+                    .read()
+                    .relay
+                    .recovery
+                    .through_blocks
+                    .get(&(entry.chain_id as u64))
+                    .is_some_and(|floor| entry.block as u64 <= *floor)
+            {
+                actions.extend(compacted_change(format!(
+                    "late entry for {} crosses compacted history",
+                    entry.request_id
+                )));
             }
         }
     }
@@ -169,8 +196,32 @@ pub(super) fn map_order_actions(
     row: &crate::source::OrderRow,
     entries: &[crate::source::OrderEntryRow],
     queue: &mut FetchQueue,
+    historical_replay: bool,
 ) -> Vec<RelayAction> {
-    let mapped = orders::map_order(row, entries, &ctx.config.chain_vms(), Timestamp::now());
+    let mut mapped = orders::map_order(row, entries, &ctx.config.chain_vms(), Timestamp::now());
+    // An entry can change independently of the parent row. Retention must use
+    // the most recent source update in either table.
+    for entry in entries {
+        mapped.link.source_updated_at = mapped.link.source_updated_at.max(entry.updated_at.into());
+    }
+    // PostgreSQL bootstrap replays its historical creation window. Do not
+    // refetch finalized requests already outside the compacted source window.
+    if ctx.state.read().relay.compacted_order_replay(&mapped.link) {
+        let before = ctx.state.read().relay.recovery.closed_orders_before;
+        if historical_replay
+            && before.is_some_and(|before| {
+                entries
+                    .iter()
+                    .all(|entry| Timestamp::from(entry.updated_at) <= before)
+            })
+        {
+            return Vec::new();
+        }
+        return compacted_change(format!(
+            "late order {} crosses compacted history",
+            mapped.link.request_id
+        ));
+    }
     for leg in &mapped.link.legs {
         queue.push(
             leg.execution_id(),
@@ -186,6 +237,17 @@ pub(super) fn map_order_actions(
         .collect();
     actions.push(RelayAction::OrderUpserted(mapped.link));
     actions
+}
+
+fn compacted_change(detail: String) -> Vec<RelayAction> {
+    vec![
+        cursor_action(rengine_types::relay::COMPACTION_ERROR, detail.clone()),
+        gap_action(
+            CoverageScope::Source("relay:compaction".into()),
+            GapKind::AccountingError,
+            detail,
+        ),
+    ]
 }
 
 fn transient(error: &anyhow::Error) -> bool {

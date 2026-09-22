@@ -50,7 +50,40 @@ pub struct ExposureView {
     pub expires_at: Option<Timestamp>,
 }
 
+/// Target inspection includes the last snapshot for diagnosis even when it is stale.
+#[derive(Clone, Debug, Serialize)]
+pub struct TargetsView {
+    pub enabled: bool,
+    pub fresh: bool,
+    pub scale_decimals: u8,
+    pub last_poll_succeeded: bool,
+    pub last_poll_at: Option<Timestamp>,
+    pub snapshot: Option<super::liquidity::TargetSnapshot>,
+    pub unresolved: Vec<super::liquidity::UnresolvedTarget>,
+    pub complete: bool,
+}
+
 impl RelayState {
+    pub fn targets_view(&self, now: Timestamp) -> TargetsView {
+        let health = self.cursors.get("relay:targets:health");
+        let succeeded = health.is_some_and(|cursor| cursor.value == "healthy");
+        let fresh = succeeded
+            && self
+                .liquidity_targets
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.observed_at <= now && now < snapshot.expires_at);
+        TargetsView {
+            enabled: health.is_some(),
+            fresh,
+            scale_decimals: 18,
+            last_poll_succeeded: succeeded,
+            last_poll_at: health.map(|cursor| cursor.updated_at),
+            snapshot: self.liquidity_targets.clone(),
+            unresolved: self.unresolved_targets.clone(),
+            complete: fresh && self.unresolved_targets.is_empty(),
+        }
+    }
+
     pub fn liquidity_exposure(&self, now: Timestamp) -> Result<super::liquidity::Exposure> {
         ensure!(
             self.liquidity_error.is_none(),
@@ -69,6 +102,13 @@ impl RelayState {
                 .is_none_or(|c| c.value == "healthy")
         });
         let mut view = self.liquidity.exposure(targets, now, healthy)?;
+        if !self.unresolved_targets.is_empty() {
+            view.complete = false;
+            view.caveats.push(format!(
+                "{} configured targets have unresolved units",
+                self.unresolved_targets.len()
+            ));
+        }
         let missing = self
             .orders
             .values()
@@ -76,7 +116,8 @@ impl RelayState {
                 matches!(o.status.as_str(), "success" | "fallback")
                     && !self.liquidity.by_source.contains_key(o.request_id.as_str())
             })
-            .count();
+            .count() as u64
+            + self.recovery.missing_liquidity_orders;
         if missing > 0 {
             view.complete = false;
             view.caveats.push(format!(
@@ -204,6 +245,10 @@ impl RelayState {
     /// Sum canonical, successful Relay trade movements once per movement ID.
     /// Opening inventory, unlinked treasury transfers, gas and claims are excluded.
     pub fn trade_exposure(&self, now: Timestamp) -> Result<ExposureView> {
+        ensure!(
+            self.cursor(super::compaction::COMPACTION_ERROR).is_none(),
+            "compacted recovery boundary was crossed; archived replay required"
+        );
         let reset = self.exposure_reset()?;
         let fresh: BTreeSet<_> = self
             .balance_policies
@@ -212,6 +257,14 @@ impl RelayState {
             .filter(|chain| self.chain_is_fresh(*chain, now))
             .collect();
         let mut totals = BTreeMap::<HoldingKey, Amount>::new();
+        for carry in &self.recovery.holdings {
+            if fresh.contains(&carry.key.chain_id()) {
+                let amount = self.carried_trade_flow(carry, &reset)?;
+                if carry.has_trade_flow && reset == self.recovery.exposure_reset {
+                    add(&mut totals, carry.key.clone(), amount)?;
+                }
+            }
+        }
         let mut fees_removed = BTreeSet::new();
         for movement in self.movements.values() {
             let Some(execution) = self.executions.get(&movement.id.execution) else {
@@ -280,4 +333,109 @@ fn add<K: Ord>(totals: &mut BTreeMap<K, Amount>, key: K, delta: Amount) -> Resul
     let total = totals.entry(key).or_insert(Amount::zero(delta.decimals())?);
     *total = total.checked_add(&delta)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod target_poll_tests {
+    use super::*;
+    use crate::relay::{
+        liquidity::{Target, TargetSnapshot},
+        RelayAction,
+    };
+
+    fn ts(seconds: i64) -> Timestamp {
+        DateTime::from_timestamp(seconds, 0).unwrap().into()
+    }
+
+    fn snapshot(seconds: i64, amount: &str) -> super::super::liquidity::TargetPollSnapshot {
+        TargetSnapshot {
+            observed_at: ts(seconds),
+            expires_at: ts(seconds + 90),
+            targets: vec![Target {
+                asset: "usdc".into(),
+                chain_id: Some(1),
+                amount: amount.into(),
+                source: "chains.metadata.balanceConfiguration".into(),
+            }],
+        }
+        .into()
+    }
+
+    #[test]
+    fn target_polls_replace_and_remove_values_without_persistence_events() {
+        let mut state = RelayState::default();
+        assert!(!state.targets_view(ts(100)).enabled);
+        for (time, amount) in [(100, "100"), (130, "200")] {
+            let events = state.apply(
+                RelayAction::RefreshTargets(Some(snapshot(time, amount))),
+                ts(time),
+            );
+            assert!(
+                events.is_empty(),
+                "no target or cursor rows may reach either database"
+            );
+            let view = state.targets_view(ts(time));
+            assert!(view.enabled && view.fresh && view.last_poll_succeeded);
+            assert_eq!(view.snapshot.unwrap().targets[0].amount, amount);
+        }
+        let mut empty = snapshot(160, "0");
+        empty.snapshot.targets.clear();
+        assert!(state
+            .apply(RelayAction::RefreshTargets(Some(empty)), ts(160))
+            .is_empty());
+        let view = state.targets_view(ts(160));
+        assert!(view.fresh);
+        assert!(
+            view.snapshot.unwrap().targets.is_empty(),
+            "deleted targets must disappear"
+        );
+    }
+
+    #[test]
+    fn failed_expired_and_out_of_order_polls_do_not_present_fresh_targets() {
+        let mut state = RelayState::default();
+        state.apply(
+            RelayAction::RefreshTargets(Some(snapshot(100, "100"))),
+            ts(100),
+        );
+        assert!(
+            !state.targets_view(ts(190)).fresh,
+            "expiry is enforced without another poll"
+        );
+        assert!(state
+            .apply(RelayAction::RefreshTargets(None), ts(140))
+            .is_empty());
+        let failed = state.targets_view(ts(140));
+        assert!(!failed.fresh && !failed.last_poll_succeeded);
+        assert_eq!(
+            failed.snapshot.unwrap().targets[0].amount,
+            "100",
+            "retain last value for diagnosis"
+        );
+        state.apply(
+            RelayAction::RefreshTargets(Some(snapshot(150, "200"))),
+            ts(150),
+        );
+        assert!(state.targets_view(ts(151)).fresh);
+        state.apply(
+            RelayAction::RefreshTargets(Some(snapshot(110, "old"))),
+            ts(151),
+        );
+        assert!(
+            !state.targets_view(ts(151)).fresh,
+            "invalid amounts fail closed"
+        );
+        state.apply(
+            RelayAction::RefreshTargets(Some(snapshot(160, "300"))),
+            ts(160),
+        );
+        state.apply(
+            RelayAction::RefreshTargets(Some(snapshot(120, "100"))),
+            ts(161),
+        );
+        assert_eq!(
+            state.targets_view(ts(161)).snapshot.unwrap().targets[0].amount,
+            "300"
+        );
+    }
 }

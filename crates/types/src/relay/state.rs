@@ -1038,6 +1038,8 @@ pub enum RelayAction {
     SetCursor(Cursor),
     LiquidityCommand(super::liquidity::Command),
     LiquidityTargets(super::liquidity::TargetSnapshot),
+    /// Poll result held only in memory. `None` marks the last snapshot unhealthy.
+    RefreshTargets(Option<super::liquidity::TargetPollSnapshot>),
 }
 
 /// Borsh-friendly projection of [`AssetMeta`] for the action channel.
@@ -1162,9 +1164,13 @@ impl Caveats {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayState {
     #[serde(default)]
+    pub recovery: super::RecoverySnapshot,
+    #[serde(default)]
     pub liquidity: super::liquidity::Book,
     #[serde(default)]
     pub liquidity_targets: Option<super::liquidity::TargetSnapshot>,
+    #[serde(default)]
+    pub unresolved_targets: Vec<super::liquidity::UnresolvedTarget>,
     #[serde(default)]
     pub liquidity_error: Option<String>,
     /// Runtime TTL configuration; reinstalled from config after recovery.
@@ -1192,6 +1198,37 @@ impl RelayState {
     /// entries and the reconciliation is marked unverifiable.
     pub fn apply(&mut self, action: RelayAction, now: Timestamp) -> Vec<RelayEvent> {
         match action {
+            RelayAction::RefreshTargets(snapshot) => {
+                let healthy = snapshot.as_ref().is_some_and(|poll| {
+                    let snapshot = &poll.snapshot;
+                    snapshot.validate().is_ok()
+                        && snapshot.observed_at <= now
+                        && now < snapshot.expires_at
+                });
+                if healthy {
+                    let poll = snapshot.expect("validated snapshot");
+                    let snapshot = poll.snapshot;
+                    if self
+                        .liquidity_targets
+                        .as_ref()
+                        .is_some_and(|old| old.observed_at > snapshot.observed_at)
+                    {
+                        return Vec::new();
+                    }
+                    self.liquidity_targets = Some(snapshot);
+                    self.unresolved_targets = poll.unresolved;
+                }
+                self.cursors.insert(
+                    "relay:targets:health".into(),
+                    Cursor {
+                        name: "relay:targets:health".into(),
+                        value: if healthy { "healthy" } else { "failed" }.into(),
+                        updated_at: now,
+                    },
+                );
+                // No RelayEvent: neither target values nor poll health enter DuckDB/ClickHouse.
+                Vec::new()
+            }
             RelayAction::LiquidityCommand(command) => match self.liquidity.apply(command) {
                 Ok(record) => record.into_iter().map(RelayEvent::Liquidity).collect(),
                 Err(error) => {
@@ -1254,7 +1291,7 @@ impl RelayState {
                 execution,
                 movements,
             } => self.apply_execution(execution, movements, now),
-            RelayAction::OrderUpserted(order) => self.apply_order(order),
+            RelayAction::OrderUpserted(order) => self.apply_order(order, now),
             RelayAction::InternalEvents(events) => self.apply_internal_events(events),
             RelayAction::InternalBaselines(baselines) => baselines
                 .into_iter()
@@ -1315,7 +1352,8 @@ impl RelayState {
                         || (cursor.name.ends_with(":health") && cursor.updated_at > c.updated_at)
                 });
                 if changed {
-                    let health_changed = cursor.name == "relay:persistence";
+                    let health_changed = cursor.name == "relay:persistence"
+                        || cursor.name == super::COMPACTION_ERROR;
                     self.cursors.insert(cursor.name.clone(), cursor.clone());
                     let mut events = vec![RelayEvent::Cursor(cursor)];
                     if health_changed {
@@ -1547,6 +1585,12 @@ impl RelayState {
             // Durability, not arithmetic: the in-memory sum is still exact.
             caveats.push("recovery store has uncommitted evidence", false);
         }
+        if self.cursor(super::COMPACTION_ERROR).is_some() {
+            caveats.push(
+                "compacted recovery boundary crossed; archived replay required",
+                true,
+            );
+        }
         caveats
     }
 
@@ -1566,14 +1610,14 @@ impl RelayState {
         Some(RelayEvent::Reconciliation(reconciliation))
     }
 
-    fn reconcile_all(&mut self, now: Timestamp) -> Vec<RelayEvent> {
+    pub(super) fn reconcile_all(&mut self, now: Timestamp) -> Vec<RelayEvent> {
         let keys: Vec<_> = self.latest.keys().cloned().collect();
         keys.iter()
             .flat_map(|key| self.reconcile(key, now))
             .collect()
     }
 
-    fn record_gap(&mut self, gap: CoverageGap) -> Option<RelayEvent> {
+    pub(super) fn record_gap(&mut self, gap: CoverageGap) -> Option<RelayEvent> {
         let key = gap.key();
         let merged = match self.coverage.get(&key) {
             Some(existing) => CoverageGap {
@@ -1637,9 +1681,12 @@ impl RelayState {
         let mut events = Vec::new();
         let decimals = observed.balance.decimals();
         let movements = self.covered_movements(key, opening.at.number, observed.at.number);
-        let counted = movements.len() as u32;
+        let carry = self.recovery_carry(key);
+        let counted =
+            (movements.len() as u32).saturating_add(carry.map_or(0, |c| c.movements_counted));
         let summed: Result<Amount, AmountError> =
-            Amount::sum(decimals, movements.iter().map(|m| &m.delta));
+            Amount::sum(decimals, movements.iter().map(|m| &m.delta))
+                .and_then(|sum| carry.map_or(Ok(sum), |c| sum.checked_add(&c.covered)));
         let mut caveats = self.caveats_for(key);
 
         let reconciliation = match summed.and_then(|covered| {
@@ -1705,6 +1752,23 @@ impl RelayState {
         now: Timestamp,
     ) -> Vec<RelayEvent> {
         let key = checkpoint.key.clone();
+        if self
+            .recovery
+            .through_blocks
+            .get(&key.chain_id())
+            .is_some_and(|floor| checkpoint.at.number <= *floor)
+            && self.openings.get(&key).is_none_or(|cp| cp != &checkpoint)
+            && self.latest.get(&key).is_none_or(|cp| cp != &checkpoint)
+        {
+            return self.compacted_history_error(
+                format!(
+                    "balance checkpoint crosses compacted history on chain {} at {}",
+                    key.chain_id(),
+                    checkpoint.at.number
+                ),
+                now,
+            );
+        }
         let mut events = Vec::new();
 
         if !checkpoint.at.pinned {
@@ -1759,8 +1823,20 @@ impl RelayState {
         movements: Vec<Movement>,
         now: Timestamp,
     ) -> Vec<RelayEvent> {
-        let mut events = Vec::new();
         let id = incoming.id.clone();
+        if !self.executions.contains_key(&id)
+            && incoming.block
+                <= self
+                    .recovery
+                    .through_blocks
+                    .get(&id.chain_id)
+                    .copied()
+                    .unwrap_or(0)
+            && self.recovery.through_blocks.contains_key(&id.chain_id)
+        {
+            return self.compacted_history_error(format!("execution {id} crosses compacted history at block {}; archived replay required", incoming.block), now);
+        }
+        let mut events = Vec::new();
         let mut touched: BTreeSet<HoldingKey> = BTreeSet::new();
 
         let replacing = self.executions.get(&id).is_some_and(|existing| {
@@ -1967,7 +2043,16 @@ impl RelayState {
         events
     }
 
-    fn apply_order(&mut self, incoming: OrderLink) -> Vec<RelayEvent> {
+    fn apply_order(&mut self, incoming: OrderLink, now: Timestamp) -> Vec<RelayEvent> {
+        if self.compacted_order_replay(&incoming) {
+            return self.compacted_history_error(
+                format!(
+                    "late order {} crosses compacted history",
+                    incoming.request_id
+                ),
+                now,
+            );
+        }
         if self
             .orders
             .get(&incoming.request_id)
@@ -2160,6 +2245,14 @@ impl RelayState {
         from_block: u64,
         now: Timestamp,
     ) -> Vec<RelayEvent> {
+        if self
+            .recovery
+            .through_blocks
+            .get(&chain_id)
+            .is_some_and(|floor| from_block <= *floor)
+        {
+            return self.compacted_history_error(format!("reorg on chain {chain_id} at {from_block} crosses compacted history; archived replay required"), now);
+        }
         let mut events = vec![RelayEvent::CheckpointsInvalidated {
             chain_id,
             from_block,

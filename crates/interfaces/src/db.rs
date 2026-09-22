@@ -134,14 +134,22 @@ pub trait MarketSelectionRepository: Send + Sync {
 /// (execution: chain+tx; movement: chain+tx+position; checkpoint:
 /// holding+block; order: request id; internal event: `balance_events.id`;
 /// claim: claim id; coverage: scope+kind; reconciliation/baseline: holding;
-/// cursor: name). Replaying the same event is a no-op.
+/// cursor: name). Replaying the same event leaves the recovery projection unchanged.
+/// Each accepted emission is also appended to analytic history; live RelayState
+/// owns source deduplication before handing events to this repository.
 #[async_trait::async_trait]
 #[mockall::automock]
 pub trait RelayRepository: Send + Sync {
     async fn upsert_relay_events(&self, events: Vec<RelayEvent>) -> Result<()>;
+    /// Commit recovery projections and their original analytic history together.
+    async fn commit_relay_batches(
+        &self,
+        batches: Vec<rengine_types::db::RelayWriteBatch>,
+    ) -> Result<()>;
     /// Every persisted event, ordered so `RelayState::restore_event` can
     /// rebuild the working state (assets, wallets, checkpoints, executions,
     /// movements, orders, internal ledger, claims, coverage,
     /// reconciliations, cursors).
+    async fn load_relay_snapshot(&self) -> Result<rengine_types::relay::RecoverySnapshot>;
     async fn load_relay_events(&self) -> Result<Vec<RelayEvent>>;
 }

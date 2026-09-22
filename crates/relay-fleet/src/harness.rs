@@ -1048,6 +1048,7 @@ impl FleetEngine {
             db: DbConfig {
                 duck_db_path: duckdb_path.to_string_lossy().into_owned(),
                 clickhouse,
+                ..DbConfig::default()
             },
             ..Config::default()
         };
@@ -1059,6 +1060,8 @@ impl FleetEngine {
             relay_chains.insert(chain.venue.clone(), chain_config(chain, trace));
         }
         config.relay = Some(RelayConfig {
+            compaction: Default::default(),
+            targets: None,
             metadata: rengine_config::RelayMetadataConfig {
                 database_url: source.metadata_url.clone(),
                 aws_profile: None,

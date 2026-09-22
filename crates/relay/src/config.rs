@@ -42,6 +42,7 @@ pub struct ResolvedRelayConfig {
     pub kafka: Option<rengine_config::RelayKafkaConfig>,
     pub postgres: Option<rengine_config::RelayPostgresConfig>,
     pub metadata: rengine_config::RelayMetadataConfig,
+    pub targets: Option<rengine_config::RelayTargetsConfig>,
     pub load_swap_currencies: bool,
     pub balance_poll_interval: Duration,
     pub activity_poll_interval: Duration,
@@ -51,6 +52,18 @@ pub struct ResolvedRelayConfig {
 
 impl ResolvedRelayConfig {
     pub fn resolve(config: &RelayConfig) -> Result<Self> {
+        anyhow::ensure!(
+            config.compaction.interval >= Duration::from_secs(1),
+            "compaction interval must be at least one second"
+        );
+        anyhow::ensure!(
+            config.compaction.retain_for >= Duration::from_secs(3600),
+            "compaction must retain at least one hour"
+        );
+        anyhow::ensure!(
+            config.compaction.retain_blocks >= 256,
+            "compaction must retain at least 256 blocks"
+        );
         anyhow::ensure!(
             !config.metadata.database_url.trim().is_empty(),
             "metadata database URL is required"
@@ -91,6 +104,20 @@ impl ResolvedRelayConfig {
         if config.activity_page_size == 0 {
             bail!("Relay activity_page_size must be positive");
         }
+        if let Some(targets) = &config.targets {
+            anyhow::ensure!(
+                targets.poll_interval >= Duration::from_secs(5)
+                    && targets.ttl > targets.poll_interval,
+                "targets require poll_interval >= 5s and ttl > poll_interval"
+            );
+            anyhow::ensure!(
+                targets
+                    .canonical_decimals
+                    .values()
+                    .all(|decimals| *decimals <= 28),
+                "target canonical decimals must be at most 28"
+            );
+        }
         let mut chains = BTreeMap::new();
         for (venue, chain) in &config.chains {
             let resolved =
@@ -112,6 +139,19 @@ impl ResolvedRelayConfig {
             kafka: config.kafka.clone(),
             postgres: config.postgres.clone(),
             metadata: config.metadata.clone(),
+            targets: config
+                .targets
+                .as_ref()
+                .map(|targets| rengine_config::RelayTargetsConfig {
+                    database_url: config.metadata.database_url.clone(),
+                    aws_profile: config.metadata.aws_profile.clone(),
+                    aws_region: config.metadata.aws_region.clone(),
+                    root_certificate: config.metadata.root_certificate.clone(),
+                    poll_interval: targets.poll_interval,
+                    ttl: targets.ttl,
+                    canonical_decimals: targets.canonical_decimals.clone(),
+                    liquidity_database: false,
+                }),
             load_swap_currencies: config.load_swap_currencies,
             balance_poll_interval: config.balance_poll_interval,
             activity_poll_interval: config.activity_poll_interval,

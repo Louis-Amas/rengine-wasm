@@ -5,6 +5,7 @@
 //! host imports (`strategy_api::relay`).
 //!
 //! * `GET /relay/exposure`                        — trade ledger totals, excluding stale chains
+//! * `GET /relay/targets`                         — in-memory inventory targets and poll freshness
 //! * `POST /relay/exposure/reset`                 — persist a new ledger boundary
 //! * `GET /relay/summary`                         — `RelayState::summary()`
 //! * `GET /relay/holdings?chain_id=&wallet=`       — per-holding opening / latest / reconciliation
@@ -32,6 +33,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/relay/summary", get(summary))
         .route("/relay/exposure", get(exposure))
+        .route("/relay/targets", get(targets))
         .route("/relay/exposure/reset", post(reset_exposure))
         .route("/relay/holdings", get(holdings))
         .route("/relay/executions", get(executions))
@@ -153,6 +155,11 @@ async fn reconciliation(
         .relay
         .reconciliations_view(Timestamp::now(), status);
     ok(&rows)
+}
+
+/// Last target snapshot plus polling health; values are never written to analytics.
+async fn targets(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    ok(&state.state.read().relay.targets_view(Timestamp::now()))
 }
 
 /// Trade-only totals; stale chains are explicitly excluded, never replaced with zero.

@@ -4,39 +4,70 @@
 use rengine_interfaces::db::RelayRepository;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
+    db::RelayWriteBatch,
     relay::{Cursor, RelayAction, RelayEvent},
     Action, Timestamp,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc::UnboundedReceiver, time::sleep};
+use tokio::{
+    sync::{mpsc::Receiver, oneshot},
+    time::sleep,
+};
+
+pub enum PersistenceRequest {
+    Events(RelayWriteBatch),
+    Barrier(oneshot::Sender<()>),
+}
+impl From<RelayWriteBatch> for PersistenceRequest {
+    fn from(batch: RelayWriteBatch) -> Self {
+        Self::Events(batch)
+    }
+}
 
 pub async fn persist_batches(
     repository: Arc<dyn RelayRepository>,
-    mut batches: UnboundedReceiver<Vec<RelayEvent>>,
+    mut batches: Receiver<PersistenceRequest>,
     changes: ChangesTx,
     receipts: Option<tokio::sync::watch::Sender<u64>>,
 ) {
     let mut reported_healthy = false;
-    while let Some(mut batch) = batches.recv().await {
+    while let Some(request) = batches.recv().await {
+        let first = match request {
+            PersistenceRequest::Events(batch) => batch,
+            PersistenceRequest::Barrier(reply) => {
+                let _ = reply.send(());
+                continue;
+            }
+        };
+        let mut barrier = None;
+        let mut count = first.events.len();
+        let mut batch = vec![first];
         // At production block rates hundreds of tiny crank batches can arrive
         // during one commit. Amortize transaction/staging overhead without
         // waiting for more work or changing event order. The repository keeps
         // invalidation barriers; receipts still follow the entire commit.
         for _ in 0..63 {
-            if batch.len() >= 20_000 {
+            if count >= 20_000 {
                 break;
             }
             match batches.try_recv() {
-                Ok(next) => batch.extend(next),
+                Ok(PersistenceRequest::Barrier(reply)) => {
+                    barrier = Some(reply);
+                    break;
+                }
+                Ok(PersistenceRequest::Events(next)) => {
+                    count += next.events.len();
+                    batch.push(next);
+                }
                 Err(_) => break,
             }
         }
         let mut delay = Duration::from_secs(1);
         let mut failed = false;
         loop {
-            match repository.upsert_relay_events(batch.clone()).await {
+            match repository.commit_relay_batches(batch.clone()).await {
                 Ok(()) => {
-                    for event in &batch {
+                    for event in batch.iter().flat_map(|b| &b.events) {
                         if let RelayEvent::Cursor(c) = event {
                             if c.name == crate::kafka::ACK {
                                 if let (Some(receipts), Ok(ticket)) =
@@ -50,6 +81,9 @@ pub async fn persist_batches(
                     if !reported_healthy {
                         report_health(&changes, "healthy");
                         reported_healthy = true;
+                    }
+                    if let Some(reply) = barrier.take() {
+                        let _ = reply.send(());
                     }
                     break;
                 }
@@ -84,22 +118,27 @@ mod tests {
     use super::*;
     use rengine_interfaces::db::MockRelayRepository;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::{sync::mpsc::unbounded_channel, time::timeout};
+    use tokio::{
+        sync::mpsc::{channel, unbounded_channel},
+        time::timeout,
+    };
 
     #[tokio::test]
     async fn failed_batch_is_retried_before_a_later_cursor() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let mut repo = MockRelayRepository::new();
-        repo.expect_upsert_relay_events()
+        repo.expect_commit_relay_batches()
             .times(2)
             .returning(move |events| {
                 let call = count.fetch_add(1, Ordering::SeqCst);
-                let RelayEvent::Cursor(cursor) = &events[0] else {
+                let RelayEvent::Cursor(cursor) = &events[0].events[0] else {
                     panic!("expected cursor")
                 };
                 assert_eq!(cursor.value.as_str(), "first");
-                assert!(matches!(&events[1], RelayEvent::Cursor(c) if c.value == "second"));
+                assert!(
+                    matches!(&events[1].events[0], RelayEvent::Cursor(c) if c.value == "second")
+                );
                 Box::pin(async move {
                     if call == 0 {
                         anyhow::bail!("injected write failure");
@@ -107,14 +146,18 @@ mod tests {
                     Ok(())
                 })
             });
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(64);
         let (changes, mut health) = unbounded_channel();
         for value in ["first", "second"] {
-            tx.send(vec![RelayEvent::Cursor(Cursor {
-                name: "scan".into(),
-                value: value.into(),
-                updated_at: Timestamp::now(),
-            })])
+            tx.send(PersistenceRequest::Events(RelayWriteBatch {
+                recorded_at: chrono::Utc::now(),
+                events: vec![RelayEvent::Cursor(Cursor {
+                    name: "scan".into(),
+                    value: value.into(),
+                    updated_at: Timestamp::now(),
+                })],
+            }))
+            .await
             .unwrap();
         }
         drop(tx);
@@ -138,7 +181,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let (allow, observed) = (gate.clone(), entered.clone());
         let mut repo = MockRelayRepository::new();
-        repo.expect_upsert_relay_events()
+        repo.expect_commit_relay_batches()
             .times(1)
             .return_once(move |_| {
                 Box::pin(async move {
@@ -147,15 +190,21 @@ mod tests {
                     Ok(())
                 })
             });
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = channel(64);
         let (changes, _health) = unbounded_channel();
         let (receipts, mut received) = tokio::sync::watch::channel(0_u64);
-        tx.send(vec![RelayEvent::Cursor(Cursor {
-            name: crate::kafka::ACK.into(),
-            value: "7".into(),
-            updated_at: Timestamp::now(),
-        })])
+        tx.send(PersistenceRequest::Events(RelayWriteBatch {
+            recorded_at: chrono::Utc::now(),
+            events: vec![RelayEvent::Cursor(Cursor {
+                name: crate::kafka::ACK.into(),
+                value: "7".into(),
+                updated_at: Timestamp::now(),
+            })],
+        }))
+        .await
         .unwrap();
+        let (reply, mut barrier) = oneshot::channel();
+        tx.send(PersistenceRequest::Barrier(reply)).await.unwrap();
         drop(tx);
         let worker = tokio::spawn(persist_batches(Arc::new(repo), rx, changes, Some(receipts)));
         timeout(Duration::from_secs(2), entered.notified())
@@ -166,12 +215,20 @@ mod tests {
             0,
             "must not acknowledge an in-flight write"
         );
+        assert!(matches!(
+            barrier.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         gate.notify_one();
         timeout(Duration::from_secs(2), received.changed())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(*received.borrow(), 7);
+        timeout(Duration::from_secs(2), barrier)
+            .await
+            .unwrap()
+            .unwrap();
         worker.await.unwrap();
     }
 }

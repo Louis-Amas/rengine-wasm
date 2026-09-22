@@ -6,14 +6,16 @@ use rengine_config::RelayTargetsConfig;
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     relay::{
-        liquidity::{scale_to_18, Target, TargetSnapshot},
-        Cursor, RelayAction,
+        liquidity::{
+            integer, scale_to_18, Target, TargetPollSnapshot, TargetSnapshot, UnresolvedTarget,
+        },
+        RelayAction,
     },
     Action, Timestamp,
 };
-use std::{collections::BTreeMap, str::FromStr, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{interval, timeout, MissedTickBehavior};
-use tokio_postgres::{config::Host, Config, IsolationLevel};
+use tokio_postgres::IsolationLevel;
 
 // NULL preserves missing targets. ->> returns exact numeric JSON text, avoiding f64.
 const LEGACY_TARGETS: &str = r#"
@@ -42,22 +44,23 @@ FROM chains WHERE id=1
 ORDER BY chain_id,asset
 "#;
 
-// Pinned to Solver's canonical-decimals.ts, not on-chain token precision.
+// Solver balance-check uses canonical precision for accumulable currencies,
+// and the currency deployment precision for all other per-chain targets.
 fn known_decimals(asset: &str) -> Option<u8> {
     match asset {
         "usdc.e" | "usdc" | "usdt" | "usdg" | "pathusd" | "ausd" | "musd" | "usdc.e-cronos" => {
             Some(6)
         }
-        "usde" | "usdm" | "dai" | "eusd" | "eth" | "usdc-arc" => Some(18),
-        "btc" => Some(8),
+        "usde" | "usdm" | "dai" | "eusd" => Some(18),
         _ => None,
     }
 }
 
 fn canonical_decimals(
     asset: &str,
+    chain_id: Option<i64>,
     config: &RelayTargetsConfig,
-    rows: &BTreeMap<String, (i16, i16, Option<i16>)>,
+    rows: &BTreeMap<(String, i64), (i16, i16)>,
 ) -> Result<u8> {
     if let Some(decimals) = config
         .canonical_decimals
@@ -67,18 +70,13 @@ fn canonical_decimals(
     {
         return Ok(decimals);
     }
-    let (min, max, global) = rows
-        .get(asset)
-        .with_context(|| format!("missing canonical decimals for {asset}"))?;
-    let decimals = if let Some(global) = global {
-        *global
-    } else {
-        ensure!(
-            min == max,
-            "ambiguous canonical decimals for {asset}; configure canonical_decimals explicitly"
-        );
-        *min
-    };
+    let chain_id = chain_id.context("global targets need known canonical decimals")?;
+    let (min, max) = rows
+        .get(&(asset.to_string(), chain_id))
+        .with_context(|| format!("missing target decimals for {asset} on chain {chain_id}"))?;
+    ensure!(min == max,
+        "ambiguous target decimals for {asset} on chain {chain_id}; configure canonical_decimals explicitly");
+    let decimals = *min;
     Ok(decimals.try_into()?)
 }
 
@@ -86,6 +84,19 @@ pub async fn read_snapshot(
     config: &RelayTargetsConfig,
     chain_ids: &[i64],
 ) -> Result<TargetSnapshot> {
+    let poll = read_inventory_snapshot(config, chain_ids).await?;
+    ensure!(
+        poll.unresolved.is_empty(),
+        "{} target currencies have unresolved units",
+        poll.unresolved.len()
+    );
+    Ok(poll.snapshot)
+}
+
+pub async fn read_inventory_snapshot(
+    config: &RelayTargetsConfig,
+    chain_ids: &[i64],
+) -> Result<TargetPollSnapshot> {
     // Bound the entire read, including IAM auth, connection and SQL.
     timeout(
         Duration::from_secs(25),
@@ -98,70 +109,14 @@ pub async fn read_snapshot(
 async fn read_snapshot_inner(
     config: &RelayTargetsConfig,
     chain_ids: &[i64],
-) -> Result<TargetSnapshot> {
-    let mut pg =
-        Config::from_str(&config.database_url).context("invalid target database configuration")?;
-    pg.connect_timeout(Duration::from_secs(10));
-    pg.options("-c default_transaction_read_only=on -c statement_timeout=10000");
-    if let Some(profile) = &config.aws_profile {
-        let host = match pg.get_hosts() {
-            [Host::Tcp(host)] => host.clone(),
-            _ => anyhow::bail!("RDS requires one TCP host"),
-        };
-        let user = pg
-            .get_user()
-            .context("RDS database user required")?
-            .to_string();
-        let port = pg.get_ports().first().copied().unwrap_or(5432).to_string();
-        let region = config
-            .aws_region
-            .as_deref()
-            .context("RDS region required")?;
-        let output = tokio::process::Command::new("aws")
-            .kill_on_drop(true)
-            .args([
-                "--profile",
-                profile,
-                "--region",
-                region,
-                "rds",
-                "generate-db-auth-token",
-                "--hostname",
-                &host,
-                "--port",
-                &port,
-                "--username",
-                &user,
-            ])
-            .output()
-            .await
-            .context("could not run RDS token provider")?;
-        ensure!(
-            output.status.success(),
-            "RDS token provider failed; check AWS session"
-        );
-        pg.password(String::from_utf8(output.stdout)?.trim());
-    }
-    let mut tls = native_tls::TlsConnector::builder();
-    if let Some(path) = &config.root_certificate {
-        tls.add_root_certificate(native_tls::Certificate::from_pem(
-            &tokio::fs::read(path).await?,
-        )?);
-    }
-    let (mut client, connection) = pg
-        .connect(postgres_native_tls::MakeTlsConnector::new(tls.build()?))
-        .await
-        .context("target database connection failed")?;
-    // Abort the connection driver on success, failure or cancellation.
-    struct Driver(tokio::task::JoinHandle<()>);
-    impl Drop for Driver {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _driver = Driver(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
+) -> Result<TargetPollSnapshot> {
+    let connection = rengine_config::RelayMetadataConfig {
+        database_url: config.database_url.clone(),
+        aws_profile: config.aws_profile.clone(),
+        aws_region: config.aws_region.clone(),
+        root_certificate: config.root_certificate.clone(),
+    };
+    let (mut client, _driver) = crate::postgres_connection::connect(&connection).await?;
     let transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -169,6 +124,7 @@ async fn read_snapshot_inner(
         .start()
         .await?;
     let observed_at = Timestamp::now();
+    let mut unresolved = Vec::new();
     let targets = if config.liquidity_database {
         let mut targets = Vec::new();
         for row in transaction.query("SELECT asset, target_amount::text AS amount FROM liquidity_positions ORDER BY asset",&[]).await? {
@@ -179,16 +135,40 @@ async fn read_snapshot_inner(
         }
         targets
     } else {
-        let rows = transaction.query("SELECT id, min(decimals)::smallint AS min, max(decimals)::smallint AS max, min(decimals) FILTER (WHERE chain_id=0)::smallint AS global FROM currencies WHERE id IS NOT NULL GROUP BY id",&[]).await?;
+        let target_rows = transaction.query(LEGACY_TARGETS, &[&chain_ids]).await?;
+        let assets: Vec<String> = target_rows.iter().map(|row| row.get("asset")).collect();
+        let rows = transaction.query("SELECT id, chain_id::bigint AS chain_id, min(decimals)::smallint AS min, max(decimals)::smallint AS max FROM currencies WHERE id=ANY($1::text[]) GROUP BY id,chain_id",&[&assets]).await?;
         let decimals = rows
             .into_iter()
-            .map(|r| (r.get("id"), (r.get("min"), r.get("max"), r.get("global"))))
+            .map(|r| {
+                (
+                    (r.get("id"), r.get("chain_id")),
+                    (r.get("min"), r.get("max")),
+                )
+            })
             .collect();
         let mut targets = Vec::new();
-        for row in transaction.query(LEGACY_TARGETS, &[&chain_ids]).await? {
+        for row in target_rows {
             let asset: String = row.get("asset");
             let raw: String = row.get("amount");
-            let decimals = canonical_decimals(&asset, config, &decimals)?;
+            integer(&raw).with_context(|| format!("invalid target for {asset}"))?;
+            let decimals = match canonical_decimals(&asset, row.get("chain_id"), config, &decimals)
+            {
+                Ok(decimals) => decimals,
+                Err(error) => {
+                    unresolved.push(UnresolvedTarget {
+                        asset,
+                        chain_id: row
+                            .get::<_, Option<i64>>("chain_id")
+                            .map(u64::try_from)
+                            .transpose()?,
+                        raw_amount: raw,
+                        source: row.get("source"),
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             let amount = scale_to_18(&raw, decimals)
                 .with_context(|| format!("invalid target for {asset}"))?;
             targets.push(Target {
@@ -216,7 +196,10 @@ async fn read_snapshot_inner(
         expires_at,
     };
     snapshot.validate()?;
-    Ok(snapshot)
+    Ok(TargetPollSnapshot {
+        snapshot,
+        unresolved,
+    })
 }
 
 pub async fn run(config: RelayTargetsConfig, chain_ids: Vec<i64>, changes: ChangesTx) {
@@ -224,23 +207,17 @@ pub async fn run(config: RelayTargetsConfig, chain_ids: Vec<i64>, changes: Chang
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         timer.tick().await;
-        let mut actions = Vec::new();
-        let health = match read_snapshot(&config, &chain_ids).await {
-            Ok(snapshot) => {
-                actions.push(Action::Relay(RelayAction::LiquidityTargets(snapshot)));
-                "healthy"
-            }
+        let snapshot = match read_inventory_snapshot(&config, &chain_ids).await {
+            Ok(snapshot) => Some(snapshot),
             Err(error) => {
-                tracing::warn!(%error,"target snapshot unavailable");
-                "failed"
+                tracing::warn!(%error, "target snapshot unavailable");
+                None
             }
         };
-        actions.push(Action::Relay(RelayAction::SetCursor(Cursor {
-            name: "relay:targets:health".into(),
-            value: health.into(),
-            updated_at: Timestamp::now(),
-        })));
-        send_changes(&changes, actions);
+        send_changes(
+            &changes,
+            vec![Action::Relay(RelayAction::RefreshTargets(snapshot))],
+        );
     }
 }
 
@@ -252,21 +229,33 @@ mod tests {
         let config: RelayTargetsConfig =
             toml::from_str("database_url='postgresql://localhost/test'").unwrap();
         let rows = BTreeMap::from([
-            ("usdc".into(), (6, 18, None)),
-            ("wbtc".into(), (8, 18, None)),
-            ("sol".into(), (9, 9, None)),
+            (("usdc".into(), 56), (18, 18)),
+            (("wbtc".into(), 1), (8, 18)),
+            (("sol".into(), 792703809), (9, 9)),
+            (("pengu".into(), 2741), (18, 18)),
+            (("pengu".into(), 792703809), (6, 6)),
         ]);
-        assert_eq!(canonical_decimals("usdc", &config, &rows).unwrap(), 6);
         assert_eq!(
-            scale_to_18(
-                "2500000000",
-                canonical_decimals("usdc", &config, &rows).unwrap()
-            )
-            .unwrap(),
+            canonical_decimals("usdc", Some(56), &config, &rows).unwrap(),
+            6
+        );
+        assert_eq!(
+            scale_to_18("2500000000", 6).unwrap(),
             "2500000000000000000000"
         );
-        assert_eq!(canonical_decimals("sol", &config, &rows).unwrap(), 9);
-        assert!(canonical_decimals("wbtc", &config, &rows).is_err());
-        assert!(canonical_decimals("unknown", &config, &rows).is_err());
+        assert_eq!(
+            canonical_decimals("sol", Some(792703809), &config, &rows).unwrap(),
+            9
+        );
+        assert_eq!(
+            canonical_decimals("pengu", Some(2741), &config, &rows).unwrap(),
+            18
+        );
+        assert_eq!(
+            canonical_decimals("pengu", Some(792703809), &config, &rows).unwrap(),
+            6
+        );
+        assert!(canonical_decimals("wbtc", Some(1), &config, &rows).is_err());
+        assert!(canonical_decimals("unknown", Some(1), &config, &rows).is_err());
     }
 }

@@ -1541,3 +1541,25 @@ fn kafka_restart_requeues_unfetched_order_legs() {
     assert_eq!(queue.seed_from_orders(&relay, |chain| chain == BASE), 1);
     assert_eq!(queue.len(), 1);
 }
+
+#[test]
+fn compaction_bootstrap_skips_archived_orders_but_keeps_new_entry_changes() {
+    let state = Arc::new(RwLock::new(State::default()));
+    {
+        let mut guard = state.write();
+        guard.relay.recovery.closed_orders_before = Some(ts(1_700_100_000).into());
+        guard.relay.recovery.through_blocks.insert(ARBITRUM, 1000);
+        guard.relay.recovery.through_blocks.insert(BASE, 1000);
+    }
+    let h = harness(FakeSource, vec![], state);
+    let row = order_row("archived", "success", ts(1_700_000_000));
+    let mut queue = FetchQueue::default();
+    assert!(super::cdc::map_order_actions(&h.ctx, &row, &[], &mut queue, true).is_empty());
+    assert!(queue.items.is_empty());
+    let live = super::cdc::map_order_actions(&h.ctx, &row, &[], &mut queue, false);
+    assert!(live.iter().any(|a| matches!(a, RelayAction::SetCursor(c) if c.name == rengine_types::relay::COMPACTION_ERROR)));
+    let mut changed = entry("archived", "fill", BASE, TX_FILL, 100);
+    changed.updated_at = ts(1_700_200_000);
+    let actions = super::cdc::map_order_actions(&h.ctx, &row, &[changed], &mut queue, true);
+    assert!(actions.iter().any(|a| matches!(a, RelayAction::OrderUpserted(order) if order.source_updated_at == ts(1_700_200_000).into())), "new entry is not silently discarded at bootstrap");
+}

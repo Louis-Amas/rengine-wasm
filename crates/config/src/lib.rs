@@ -24,8 +24,8 @@ use tracing::{info, warn};
 
 pub mod relay;
 pub use relay::{
-    RelayChainConfig, RelayConfig, RelayKafkaConfig, RelayMetadataConfig, RelayPostgresConfig,
-    RelayTargetsConfig, TraceMode,
+    RelayChainConfig, RelayCompactionConfig, RelayConfig, RelayKafkaConfig, RelayMetadataConfig,
+    RelayPostgresConfig, RelayTargetsConfig, TraceMode,
 };
 
 /// Reader config for an in-process `mock-exchange`.
@@ -56,7 +56,7 @@ pub struct MockExchangePublicConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct MockExchangePrivateConfig {}
 
-#[derive(Deserialize, Debug, Serialize)]
+#[derive(Clone, Deserialize, Debug, Serialize)]
 pub struct ClickHouseConfig {
     #[serde(deserialize_with = "rengine_utils::env_string::deserialize")]
     pub url: String,
@@ -68,13 +68,8 @@ pub struct ClickHouseConfig {
     pub password: String,
     #[serde(with = "duration_serde")]
     pub metrics_interval: Duration,
-    /// How often buffered analytic records (top books, trades, indicators,
-    /// l2 books, …) are flushed to `ClickHouse` as one batch. Each flush is a
-    /// single `MergeTree` part per table, so this is what keeps part counts
-    /// bounded. Writing per-crank — the behaviour before this knob was wired
-    /// up — created tens-to-hundreds of parts per second and, under any merge
-    /// backlog, piled them up until the filesystem ran out of inodes and
-    /// `ClickHouse` crashed. Defaults to 5s.
+    /// How often the background worker exports pending DuckDB analytics.
+    /// Rows are batched per table to limit MergeTree part creation. Defaults to 5s.
     #[serde(default = "default_offload_interval", with = "duration_serde")]
     pub offload_interval: Duration,
     #[serde(default)]
@@ -92,6 +87,33 @@ const fn default_offload_interval() -> Duration {
 pub struct DbConfig {
     pub duck_db_path: String,
     pub clickhouse: Option<ClickHouseConfig>,
+    /// Maximum serialized analytics awaiting export (default 1 GiB). Full queues
+    /// backpressure producers; delivered records are removed, recovery state stays.
+    #[serde(default = "default_analytics_max_pending_bytes")]
+    pub analytics_max_pending_bytes: u64,
+    /// Local capture options. None preserves the legacy ClickHouse flags.
+    #[serde(default)]
+    pub save_public_trade: Option<bool>,
+    #[serde(default)]
+    pub save_l2_book: Option<bool>,
+}
+
+const fn default_analytics_max_pending_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+
+impl DbConfig {
+    pub fn record_public_trades(&self) -> bool {
+        self.save_public_trade.unwrap_or_else(|| {
+            self.clickhouse
+                .as_ref()
+                .is_some_and(|c| c.save_public_trade)
+        })
+    }
+    pub fn record_l2_books(&self) -> bool {
+        self.save_l2_book
+            .unwrap_or_else(|| self.clickhouse.as_ref().is_some_and(|c| c.save_l2_book))
+    }
 }
 
 impl Default for DbConfig {
@@ -99,6 +121,9 @@ impl Default for DbConfig {
         Self {
             duck_db_path: ":memory:".to_string(),
             clickhouse: Default::default(),
+            analytics_max_pending_bytes: default_analytics_max_pending_bytes(),
+            save_public_trade: None,
+            save_l2_book: None,
         }
     }
 }

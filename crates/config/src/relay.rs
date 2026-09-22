@@ -10,6 +10,9 @@ use std::{collections::HashMap, time::Duration};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
+    /// Local recovery compaction. Default keeps 24 hours and at least 256 blocks.
+    #[serde(default)]
+    pub compaction: RelayCompactionConfig,
     #[serde(default)]
     pub kafka: Option<RelayKafkaConfig>,
     /// Alternative order source, using the connection in `[relay.metadata]`.
@@ -17,6 +20,9 @@ pub struct RelayConfig {
     pub postgres: Option<RelayPostgresConfig>,
     /// Read token metadata from PostgreSQL once per engine startup.
     pub metadata: RelayMetadataConfig,
+    /// Optional in-memory inventory targets, polled using the metadata connection.
+    #[serde(default)]
+    pub targets: Option<RelayTargetPollingConfig>,
     /// Also load `swap_currencies` (in addition to `currencies`) into the
     /// asset registry. Conflicting decimals across the two make the asset
     /// unsupported rather than picking one.
@@ -79,6 +85,18 @@ fn default_order_lookback() -> Duration {
 }
 fn default_max_orders() -> usize {
     10_000
+}
+
+/// Runtime target polling uses the existing Solver database and never persists snapshots.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayTargetPollingConfig {
+    #[serde(default = "default_targets_poll", with = "duration_serde")]
+    pub poll_interval: Duration,
+    #[serde(default = "default_targets_ttl", with = "duration_serde")]
+    pub ttl: Duration,
+    #[serde(default)]
+    pub canonical_decimals: std::collections::BTreeMap<String, u8>,
 }
 
 /// Read-only target lookup. This does not read orders or write to production.
@@ -260,6 +278,10 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
 "#;
         let cfg: RelayConfig = toml::from_str(toml_str).unwrap();
         assert!(cfg.load_swap_currencies);
+        assert!(cfg.compaction.enabled);
+        assert_eq!(cfg.compaction.interval, Duration::from_secs(60));
+        assert_eq!(cfg.compaction.retain_for, Duration::from_secs(86400));
+        assert_eq!(cfg.compaction.retain_blocks, 256);
         assert_eq!(cfg.kafka.as_ref().unwrap().topic_prefix, "solver.public");
         let arb = &cfg.chains["arbitrum"];
         assert_eq!(arb.vm, VmKind::Evm);
@@ -271,6 +293,21 @@ wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
         assert_eq!(sol.native_decimals, Some(9));
         assert_eq!(sol.commitment, "finalized");
     }
+    #[test]
+    fn compaction_settings_round_trip() {
+        let cfg: RelayCompactionConfig = toml::from_str(
+            "enabled = false\ninterval = '2m'\nretain_for = '48h'\nretain_blocks = 1024",
+        )
+        .unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.interval, Duration::from_secs(120));
+        assert_eq!(cfg.retain_for, Duration::from_secs(172800));
+        assert_eq!(cfg.retain_blocks, 1024);
+        let parsed: RelayCompactionConfig =
+            toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed.retain_for, cfg.retain_for);
+    }
+
     #[test]
     fn rejects_removed_sources_and_requires_metadata() {
         let base = r#"
@@ -290,5 +327,26 @@ kafka = { brokers = "localhost:9092", topic_prefix = "solver-mainnets.public", g
         );
         assert!(toml::from_str::<RelayConfig>(&old_kafka).is_err());
         assert!(toml::from_str::<RelayConfig>("kafka = { brokers = 'localhost:9092', topic_prefix = 'solver.public', group_id = 'observer' }").is_err());
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayCompactionConfig {
+    pub enabled: bool,
+    #[serde(with = "duration_serde")]
+    pub interval: Duration,
+    #[serde(with = "duration_serde")]
+    pub retain_for: Duration,
+    pub retain_blocks: u64,
+}
+impl Default for RelayCompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval: Duration::from_secs(60),
+            retain_for: Duration::from_secs(86400),
+            retain_blocks: 256,
+        }
     }
 }
