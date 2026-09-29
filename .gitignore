@@ -7,3 +7,6 @@ transformers-wasm/
 evm_multicalls_wasm/
 evm_logs_wasm/
 .claude/
+.DS_Store
+__pycache__/
+*.py[cod]

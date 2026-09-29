@@ -6,6 +6,7 @@ use crate::{
     keys::{ExecutionLabel, IndicatorKey, StorageKey},
     order::{OpenOrder, OrderInfo},
     position::PerpPosition,
+    relay::{RelayAction, RelayState},
     trade::Trade,
     PublicTrades,
 };
@@ -13,6 +14,48 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
+
+/// Immutable published snapshots. The engine alone owns the mutable State;
+/// readers never acquire a lock that can delay the crank.
+#[derive(Default)]
+pub struct SharedState(arc_swap::ArcSwap<State>);
+
+impl SharedState {
+    pub fn read(&self) -> std::sync::Arc<State> {
+        self.0.load_full()
+    }
+    pub fn publish(&self, state: State) {
+        self.0.store(std::sync::Arc::new(state));
+    }
+    /// Startup/fixture editing only. Runtime updates go through the crank MPSC.
+    /// There must be no concurrent editors; this is not a shared writer API.
+    pub fn edit(&self) -> InitialStateEdit<'_> {
+        InitialStateEdit {
+            target: self,
+            state: Some((*self.read()).clone()),
+        }
+    }
+}
+pub struct InitialStateEdit<'a> {
+    target: &'a SharedState,
+    state: Option<State>,
+}
+impl std::ops::Deref for InitialStateEdit<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.state.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for InitialStateEdit<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.state.as_mut().unwrap()
+    }
+}
+impl Drop for InitialStateEdit<'_> {
+    fn drop(&mut self) {
+        self.target.publish(self.state.take().unwrap());
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
@@ -37,6 +80,11 @@ pub struct State {
     /// `pending_transactions.contains_key(&label)` as a guard against
     /// double-firing.
     pub pending_transactions: HashMap<ExecutionLabel, u32>,
+    /// Relay tracking working state: checkpointed balances, executions and
+    /// movements, order links, internal fee ledger, coverage and
+    /// reconciliation. Fed by `Action::Relay`; see
+    /// [`crate::relay::state`] for the ownership and dedup rules.
+    pub relay: RelayState,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]
@@ -62,6 +110,9 @@ pub enum Action {
     /// matching entry in `State.pending_transactions`. Carries the chain id
     /// and last observed block number for telemetry.
     EndExecution(ExecutionLabel, u64, u64),
+    /// Relay tracking update from the Relay SQL / EVM / Solana readers.
+    /// Applied by `State.relay` which returns the events to persist.
+    Relay(RelayAction),
 }
 
 #[derive(
@@ -122,7 +173,8 @@ impl From<&Action> for StateUpdateKey {
             Action::SetStorage(key, _) => Self::SetStorage(key.clone()),
             Action::RecordTrades(_)
             | Action::HandleExecutionResult(_)
-            | Action::EndExecution(..) => Self::None,
+            | Action::EndExecution(..)
+            | Action::Relay(_) => Self::None,
         }
     }
 }

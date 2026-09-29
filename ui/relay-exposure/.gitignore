@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# synced from crates/integration-tests/fixtures via `bun run sync`
+public/trades.jsonl

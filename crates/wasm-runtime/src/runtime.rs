@@ -4,8 +4,7 @@ use crate::{
     types::WasmStateWrapper,
 };
 use anyhow::Result;
-use parking_lot::RwLock;
-use rengine_types::{PublicTrade, State, VenueBookKey};
+use rengine_types::{PublicTrade, VenueBookKey};
 use std::{collections::HashMap, sync::Arc};
 use wasmtime::{
     component::{HasSelf, Linker},
@@ -98,11 +97,14 @@ pub struct Runtime {
 
 impl Runtime {
     // FIXME: Known limitation is shared between runtime. The use of it should be extra careful.
-    pub fn new(state: Arc<RwLock<State>>) -> Result<Self> {
+    pub fn new(state: Arc<rengine_types::SharedState>) -> Result<Self> {
         Self::new_with_fuel(state, FuelConfig::default())
     }
 
-    pub fn new_with_fuel(state: Arc<RwLock<State>>, fuel_config: FuelConfig) -> Result<Self> {
+    pub fn new_with_fuel(
+        state: Arc<rengine_types::SharedState>,
+        fuel_config: FuelConfig,
+    ) -> Result<Self> {
         let mut config = Config::new();
         config.async_support(false);
         config.wasm_component_model(true);
@@ -129,7 +131,7 @@ impl Runtime {
     /// matching pair.
     pub fn new_with_engine(
         engine: Engine,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         fuel_config: FuelConfig,
     ) -> Result<Self> {
         let mut builder = WasiCtxBuilder::new();
@@ -193,7 +195,7 @@ impl Runtime {
 
     /// The shared engine-state handle this runtime was built with, so a sibling
     /// runtime can be created over the same `State`.
-    pub fn state(&self) -> Arc<RwLock<State>> {
+    pub fn state(&self) -> Arc<rengine_types::SharedState> {
         self.store.data().inner.state.clone()
     }
 

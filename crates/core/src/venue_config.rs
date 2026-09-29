@@ -13,6 +13,14 @@ use tokio::sync::{mpsc, oneshot};
 /// from `ExecutionRequest` so venue-config plumbing doesn't pollute the hot
 /// trading path.
 pub enum VenueCommand {
+    ChainSettlement {
+        command: rengine_types::relay::settlement::Command,
+        resp: oneshot::Sender<Result<u64>>,
+    },
+    /// Persist a new trade-ledger boundary without deleting historical evidence.
+    ResetRelayExposure {
+        resp: oneshot::Sender<Result<rengine_types::relay::ExposureReset>>,
+    },
     SetEnabledMarkets {
         venue: Venue,
         markets: Vec<MarketSelectionDb>,
@@ -73,6 +81,29 @@ pub struct VenueConfigurator {
 }
 
 impl VenueConfigurator {
+    /// The returned journal sequence is acknowledged only after durable commit.
+    pub async fn chain_settlement(
+        &self,
+        command: rengine_types::relay::settlement::Command,
+    ) -> Result<u64> {
+        let (resp, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::ChainSettlement { command, resp })
+            .map_err(|_| anyhow!("engine command channel is closed"))?;
+        rx.await.map_err(|_| {
+            anyhow!("engine stopped before acknowledging settlement; retry the same command")
+        })?
+    }
+
+    pub async fn reset_relay_exposure(&self) -> Result<rengine_types::relay::ExposureReset> {
+        let (resp, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VenueCommand::ResetRelayExposure { resp })
+            .map_err(|_| anyhow!("engine command channel is closed"))?;
+        rx.await
+            .map_err(|_| anyhow!("engine stopped before acknowledging exposure reset"))?
+    }
+
     pub fn new(
         reader_kinds: HashMap<Venue, ReaderKind>,
         mappings: Mapping,

@@ -26,6 +26,7 @@ polymarket.workspace = true
 prediction-markets.workspace = true
 evm.workspace = true
 evm-types.workspace = true
+relay.workspace = true
 
 anyhow.workspace = true
 alloy.workspace = true

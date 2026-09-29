@@ -69,6 +69,10 @@ impl_guest_from_plugin!(MyStrategy);
 
 The `UnsafePlugin` variant uses zero-copy `Pod` types for latency-sensitive strategies.
 
+Strategies also read the Relay tracking ledger (balances pinned to a block,
+executions, orders, reconciliations, exposure) through `strategy_api::relay`;
+see "Strategy access" in `docs/relay-tracking.md`.
+
 ### Execution Flow
 
 1. Exchange readers and EVM readers stream market data

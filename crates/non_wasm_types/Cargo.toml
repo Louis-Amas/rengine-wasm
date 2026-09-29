@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 rengine-types.workspace = true
+rengine-metrics.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 rust_decimal.workspace = true

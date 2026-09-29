@@ -34,7 +34,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::error;
 
-type ChangesTx = mpsc::UnboundedSender<Vec<Action>>;
+type ChangesTx = rengine_non_wasm_types::ChangesTx;
 
 pub struct BinanceSpotExecutor {
     api_key: String,
@@ -97,7 +97,7 @@ impl BinanceSpotExecutor {
 
                 if let Some(extra_data) = extra_data {
                     let actions = execution_actions(extra_data, msg);
-                    if let Err(e) = changes_tx.send(actions) {
+                    if let Err(e) = changes_tx.send(actions.into()) {
                         error!("Failed to send execution result: {}", e);
                     }
                 } else {

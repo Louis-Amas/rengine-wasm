@@ -1,0 +1,128 @@
+# Example: Relay tracking on Arbitrum + Base + Solana with DuckDB recovery
+# and ClickHouse analytics. Copy the `[relay]` section into your config.
+# Full description of sources, conversions, recovery, coverage limits and
+# the API/MCP surface: docs/relay-tracking.md.
+#
+# RELAY_METADATA_DATABASE_URL supplies startup token metadata and, in the
+# optional PostgreSQL order mode, the order polling connection.
+# Strings starting with `$` resolve from the environment at load time:
+#   RELAY_KAFKA_BROKERS  Kafka bootstrap addresses (comma separated)
+#   ARBITRUM_HTTP_URL / ARBITRUM_WS_URL / BASE_HTTP_URL / BASE_WS_URL
+#   SOLANA_RPC_URL       an RPC with getSignaturesForAddress history
+
+http_api_port = 8080
+mcp_port = 9521
+
+[db]
+duckDbPath = "/db/rengine.duckdb"
+
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+offload_interval = "5s"
+metrics_interval = "5s"
+
+# EVM readers the Relay tracker attaches to. Keys must match
+# `[relay.chains.<venue>]` below. `pin_multicall_to_trigger_block` makes the
+# per-block `aggregate3` read execute against the trigger block so balance
+# checkpoints carry an exact block reference.
+[evm_readers.arbitrum]
+ws_url   = "$ARBITRUM_WS_URL"
+http_url = "$ARBITRUM_HTTP_URL"
+chain_id = 42161
+pin_multicall_to_trigger_block = true
+monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+
+[evm_readers.base]
+ws_url   = "$BASE_WS_URL"
+http_url = "$BASE_HTTP_URL"
+chain_id = 8453
+pin_multicall_to_trigger_block = true
+monitored_accounts = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+
+[relay]
+load_swap_currencies = true
+balance_poll_interval  = "1s"   # Solana checkpoints (EVM ones ride every_x_block)
+activity_poll_interval = "60s"   # wallet history / log scans + finality refresh
+activity_page_size     = 500
+
+[relay.metadata]
+database_url = "$RELAY_METADATA_DATABASE_URL"
+# Optional RDS IAM authentication; database_url still identifies host/db/user.
+# aws_profile = "861784505873_ViewOnlyAccess"
+# aws_region = "us-east-1"
+# root_certificate = "/path/to/rds-global-bundle.pem"
+
+[relay.kafka]
+brokers = "$RELAY_KAFKA_BROKERS"
+topic_prefix = "solver-mainnets.public"
+group_id = "rengine-relay"
+startup_timeout = "120s"
+# See docs/relay-kafka.md for CDC history requirements and SASL/TLS properties.
+
+# To run without Kafka access, REMOVE the entire [relay.kafka] block above
+# and enable this block. Configure exactly one order source.
+# [relay.postgres]
+# poll_interval = "5s"
+# initial_lookback = "10m"
+# page_size = 500
+# max_orders = 10000
+# Uses [relay.metadata] credentials. Use a separate DuckDB file per mode.
+
+[relay.chains.arbitrum]
+chain_id = 42161
+vm = "evm"
+# Example only: set this to the expected interval of your chain.
+block_time = "1s"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+# USDC, USDT, WETH on Arbitrum. Must exist in Relay `currencies`.
+tokens = [
+  "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+  "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+  "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+]
+every_x_block = 1
+trace_internal_transfers = "auto"
+finality_confirmations = 64
+
+[relay.chains.base]
+chain_id = 8453
+vm = "evm"
+# Example only: set this to the expected interval of your chain.
+block_time = "1s"
+wallets = ["0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2"]
+tokens = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
+every_x_block = 1
+# `auto` tries debug_traceTransaction (callTracer) for internal native
+# transfers and records a TraceUnavailable coverage gap when the RPC refuses;
+# `off` skips tracing and always records the gap.
+trace_internal_transfers = "auto"
+finality_confirmations = 64
+
+[relay.chains.solana]
+chain_id = 792703809
+vm = "svm"
+# Example only: set this to the expected slot interval.
+block_time = "1s"
+rpc_url = "$SOLANA_RPC_URL"
+native_symbol = "SOL"
+native_decimals = 9
+commitment = "finalized"
+wallets = ["DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"]
+# USDC and wrapped SOL mints.
+tokens = [
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "So11111111111111111111111111111111111111112",
+]
+scan_token_accounts = true
+finality_confirmations = 32
+
+# Local observed-ledger history retention, after confirmed ClickHouse export.
+# Active/unresolved history is retained independently of this window.
+[relay.compaction]
+enabled = true
+interval = "60s"
+retain_for = "24h"
+retain_blocks = 256

@@ -20,13 +20,51 @@ use tracing::error;
 /// drop those and leave exposures/gates permanently diverged until restart.
 /// FIFO ordering is preserved; the crank drains in batches, so steady-state
 /// depth stays shallow.
-pub type ChangesTx = UnboundedSender<Vec<Action>>;
-pub type ChangesRx = UnboundedReceiver<Vec<Action>>;
+/// Runtime-only envelope: never serialized or written to recovery.
+#[derive(Debug)]
+pub struct ChangeBatch {
+    pub enqueued_at: std::time::Instant,
+    pub actions: Vec<Action>,
+    pub ticket: Arc<rengine_metrics::queue::Ticket>,
+}
+impl From<Vec<Action>> for ChangeBatch {
+    fn from(actions: Vec<Action>) -> Self {
+        let ticket = rengine_metrics::queue::Ticket::new(
+            "crank",
+            actions.capacity() * std::mem::size_of::<Action>(),
+        );
+        Self {
+            enqueued_at: ticket.at,
+            actions,
+            ticket,
+        }
+    }
+}
+impl FromIterator<Action> for ChangeBatch {
+    fn from_iter<T: IntoIterator<Item = Action>>(iter: T) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+impl std::ops::Deref for ChangeBatch {
+    type Target = Vec<Action>;
+    fn deref(&self) -> &Self::Target {
+        &self.actions
+    }
+}
+impl IntoIterator for ChangeBatch {
+    type Item = Action;
+    type IntoIter = std::vec::IntoIter<Action>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.actions.into_iter()
+    }
+}
+pub type ChangesTx = UnboundedSender<ChangeBatch>;
+pub type ChangesRx = UnboundedReceiver<ChangeBatch>;
 
 pub fn send_changes(tx: &ChangesTx, actions: Vec<Action>) {
     // `send` on an unbounded channel only fails if the receiver (the crank) is
     // gone, i.e. during shutdown — nothing actionable, so just record it.
-    if tx.send(actions).is_err() {
+    if tx.send(actions.into()).is_err() {
         error!("couldn't send actions: crank receiver dropped");
     }
 }

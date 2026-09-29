@@ -11,12 +11,29 @@ pub struct CounterKey {
 pub static COUNTERS: Lazy<HashMap<CounterKey, AtomicU64>> = Lazy::new(HashMap::new);
 
 pub fn increment_counter(name: impl Into<SmolStr>) {
-    let key = CounterKey { name: name.into() };
+    add_counter(name, 1);
+}
 
+pub fn add_counter(name: impl Into<SmolStr>, count: u64) {
+    let key = CounterKey { name: name.into() };
+    // Entry API also preserves concurrent first increments.
+    COUNTERS
+        .entry(key)
+        .or_insert_with(|| AtomicU64::new(0))
+        .get()
+        .fetch_add(count, Ordering::Relaxed);
+}
+
+/// Last-value samples share the metric table under the explicit `gauge|`
+/// prefix. Query these with argMax(count, recorded_at), never sum/delta.
+pub fn set_gauge(name: impl AsRef<str>, value: u64) {
+    let key = CounterKey {
+        name: format!("gauge|{}", name.as_ref()).into(),
+    };
     if let Some(val) = COUNTERS.get(&key) {
-        val.fetch_add(1, Ordering::Relaxed);
+        val.store(value, Ordering::Relaxed);
     } else {
-        let _ = COUNTERS.insert(key, AtomicU64::new(1));
+        let _ = COUNTERS.insert(key, AtomicU64::new(value));
     }
 }
 
@@ -30,7 +47,7 @@ pub fn get_all_counters() -> Vec<CounterSnapshot> {
     let mut snapshots = Vec::new();
     COUNTERS.scan(|k, v| {
         let count = v.load(Ordering::Relaxed);
-        if count > 0 {
+        if count > 0 || k.name.starts_with("gauge|") {
             snapshots.push(CounterSnapshot {
                 name: k.name.clone(),
                 count,

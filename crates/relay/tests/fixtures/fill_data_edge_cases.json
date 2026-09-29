@@ -1,0 +1,35 @@
+{
+  "inTxs": [
+    {
+      "type": "onchain",
+      "chainId": "8453",
+      "hash": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "status": "success",
+      "fee": 21000
+    },
+    { "type": "onchain", "chainId": 8453, "status": "success" },
+    {
+      "type": "onchain",
+      "hash": "0x0000000000000000000000000000000000000000000000000000000000000002",
+      "status": "success"
+    },
+    "not-an-object",
+    { "type": "onchain", "chainId": 8453, "hash": "   ", "status": "success" },
+    {
+      "type": "onchain",
+      "chainId": 792703809,
+      "hash": "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW",
+      "fee": 0.0011,
+      "metadata": { "refundLeg": "depositor-to-solver" }
+    },
+    {
+      "type": "onchain",
+      "chainId": 8453,
+      "hash": "deadbeef00000000000000000000000000000000000000000000000000000003",
+      "status": "failure",
+      "metadata": { "originDeposit": { "txHash": "0x01" } }
+    }
+  ],
+  "outTxs": null,
+  "failedTxBlockNumber": "0x2227c19"
+}

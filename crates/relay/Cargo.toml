@@ -1,0 +1,60 @@
+[package]
+name = "relay"
+description = "Relay tracking: Kafka CDC, EVM/Solana execution evidence, accounting tracker"
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rengine-types.workspace = true
+rengine-metrics.workspace = true
+rengine-config.workspace = true
+rengine-interfaces.workspace = true
+rengine-non-wasm-types.workspace = true
+evm.workspace = true
+evm-types = { workspace = true, features = ["providers"] }
+solana.workspace = true
+
+alloy = { workspace = true, features = [
+  "rpc",
+  "rpc-types",
+  "rpc-types-trace",
+  "rpc-client",
+  "providers",
+  "provider-debug-api",
+  "provider-trace-api",
+  "reqwest",
+  "sol-types",
+  "contract",
+] }
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+tokio = { workspace = true, features = ["fs", "process"] }
+tokio-postgres.workspace = true
+postgres-native-tls.workspace = true
+native-tls.workspace = true
+tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-native-certs.workspace = true
+rdkafka.workspace = true
+base64 = "0.22"
+tracing.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+testcontainers.workspace = true
+tokio.workspace = true
+toml.workspace = true

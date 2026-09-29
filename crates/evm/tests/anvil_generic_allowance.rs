@@ -24,10 +24,9 @@ use rengine_config::{EvmReaderConfig, TokenConfig};
 use rengine_interfaces::db::{
     MockAnalyticRepository, MockEvmLogsRepository, MockMultiCallRepository,
 };
-use rengine_types::{Action, Decimal, State};
+use rengine_types::{Action, Decimal};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::unbounded_channel;
-use wasm_runtime::RwLock;
 
 #[tokio::test]
 async fn generic_allowance_multicall_emits_indicator() {
@@ -60,6 +59,7 @@ async fn generic_allowance_multicall_emits_indicator() {
     let cfg = EvmReaderConfig {
         ws_url: anvil.ws_endpoint(),
         http_url: anvil.endpoint(),
+        block_poll_interval: std::time::Duration::from_secs(1),
         idle_timeout: Duration::from_secs(10),
         multicall_address,
         chain_id: 31337,
@@ -71,9 +71,10 @@ async fn generic_allowance_multicall_emits_indicator() {
         monitored_spenders: vec![],
         generic_balance_every_x_block: 1,
         generic_allowance_every_x_block: 1,
+        pin_multicall_to_trigger_block: false,
     };
 
-    let state = Arc::new(RwLock::new(State::default()));
+    let state = Arc::new(rengine_types::SharedState::default());
     let (changes_tx, mut changes_rx) = unbounded_channel();
 
     let mut mock_repo = MockMultiCallRepository::default();

@@ -7,7 +7,6 @@ use mock_exchange::{
     types::ExchangeConfig as MockExchangeConfig, utils::get_available_port, MockExchange,
 };
 use mock_exchange_adapter::{MockExchangeAdapter, MockExchangeBoundExecutor, SubscriptionSpec};
-use parking_lot::RwLock;
 use rengine_config::{Config, ExchangeConfig, MockExchangePrivateConfig};
 use rengine_core::{
     Engine, EvmReaders, LiveEvent, StrategiesHandler, TransformersHandler, VenueConfigurator,
@@ -190,7 +189,7 @@ impl PreEngineHarness {
         // any WS-delivered book snapshots. FIFO guarantees ordering.
         if !initial_actions.is_empty() {
             changes_tx
-                .send(initial_actions)
+                .send(initial_actions.into())
                 .map_err(|err| anyhow!("failed to seed initial actions: {err:?}"))?;
         }
 
@@ -268,7 +267,7 @@ pub struct EngineHarness {
     pub http_base_url: String,
     pub ws_url: String,
     pub mapping: Mapping,
-    pub state: Arc<RwLock<State>>,
+    pub state: Arc<rengine_types::SharedState>,
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
     pub duckdb: Arc<DuckDb>,

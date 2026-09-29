@@ -1,12 +1,15 @@
 use crate::{
-    Account, AccountId, IndicatorKey, Instrument, MarketType, OrderId, SharedStr, StorageKey,
-    StrategyExecutionResult, StrategyId, Symbol, Timestamp, Trade, TradeId,
+    relay::RelayEvent, Account, AccountId, IndicatorKey, Instrument, MarketType, OrderId,
+    SharedStr, StorageKey, StrategyExecutionResult, StrategyId, Symbol, Timestamp, Trade, TradeId,
     TransformerExecutionResult, TransformerId, Venue,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+pub mod relay;
+pub use relay::*;
 
 pub mod decimal_as_i128 {
     use anyhow::Result;
@@ -377,7 +380,6 @@ pub struct EvmReaderDb {
     pub config_json: String,
 }
 
-
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CounterRow {
     #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
@@ -392,6 +394,171 @@ pub struct StorageDb {
     pub set_at: DateTime<Utc>,
     pub key: StorageKey,
     pub value: Vec<u8>,
+}
+
+/// Analytic copy of one Relay tracking event (`relay_event` table).
+///
+/// The generic history; [`relay::relay_records`] also emits the typed
+/// per-struct rows defined in [`relay`].
+///
+/// Monetary values are stored as exact decimal **text** (`amount`), never as
+/// the `decimal_as_i128` fixed-scale integer: Relay amounts span 0–28
+/// decimals and may exceed what an 18-scaled `i128` can hold. The typed
+/// columns are the common query keys; the full event is in `payload_json`.
+#[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayEventDb {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
+    pub recorded_at: DateTime<Utc>,
+    /// `RelayEvent::kind()`.
+    pub kind: String,
+    pub chain_id: u64,
+    /// Canonical wallet text or empty.
+    pub wallet: String,
+    /// `AssetId` text or empty.
+    pub asset: String,
+    /// Chain-native tx id or empty.
+    pub tx_id: String,
+    /// `MovementSource` text or empty.
+    pub position: String,
+    pub request_id: String,
+    pub block: u64,
+    /// Exact fixed-scale decimal text; empty when the event carries none.
+    pub amount: String,
+    pub payload_json: String,
+}
+
+impl RelayEventDb {
+    pub fn from_event(event: &RelayEvent, recorded_at: DateTime<Utc>) -> Self {
+        let mut row = Self {
+            recorded_at,
+            kind: event.kind().to_string(),
+            chain_id: 0,
+            wallet: String::new(),
+            asset: String::new(),
+            tx_id: String::new(),
+            position: String::new(),
+            request_id: String::new(),
+            block: 0,
+            amount: String::new(),
+            payload_json: serde_json::to_string(event).unwrap_or_default(),
+        };
+        match event {
+            RelayEvent::Liquidity(record) => {
+                row.position = record.sequence.to_string();
+            }
+            RelayEvent::LiquidityTargets(_) => {}
+            RelayEvent::Asset(meta) => {
+                row.chain_id = meta.id.chain_id;
+                row.asset = meta.id.to_string();
+            }
+            RelayEvent::Wallet(wallet) => {
+                row.chain_id = wallet.chain_id;
+                row.wallet = wallet.wallet.to_string();
+            }
+            RelayEvent::Checkpoint(checkpoint) => {
+                row.chain_id = checkpoint.key.chain_id();
+                row.wallet = checkpoint.key.wallet.to_string();
+                row.asset = checkpoint.key.asset.to_string();
+                row.block = checkpoint.at.number;
+                row.amount = checkpoint.balance.to_string();
+            }
+            RelayEvent::Execution(execution) => {
+                row.chain_id = execution.id.chain_id;
+                row.tx_id = execution.id.tx.to_string();
+                row.block = execution.block;
+                if let Some(fee) = &execution.fee {
+                    row.wallet = fee.payer.to_string();
+                    row.asset = fee.asset.to_string();
+                    row.amount = fee.amount.to_string();
+                }
+                row.request_id = execution
+                    .order_refs
+                    .iter()
+                    .map(SharedStr::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            RelayEvent::Movement(movement) => {
+                row.chain_id = movement.id.execution.chain_id;
+                row.tx_id = movement.id.execution.tx.to_string();
+                row.position = movement.id.source.to_string();
+                row.wallet = movement.wallet.to_string();
+                row.asset = movement.asset.to_string();
+                row.block = movement.block;
+                row.amount = movement.delta.to_string();
+            }
+            RelayEvent::Order(order) => {
+                row.chain_id = order.origin_chain_id.unwrap_or_default();
+                row.request_id = order.request_id.to_string();
+                if let Some(user) = &order.user {
+                    row.wallet = user.to_string();
+                }
+            }
+            RelayEvent::InternalEvent(event) => {
+                row.chain_id = event.key.chain_id();
+                row.wallet = event.key.wallet.to_string();
+                row.asset = event.key.asset.to_string();
+                row.amount = event.delta.to_string();
+                row.request_id = event
+                    .request_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+            }
+            RelayEvent::InternalBaseline(baseline) => {
+                row.chain_id = baseline.key.chain_id();
+                row.wallet = baseline.key.wallet.to_string();
+                row.asset = baseline.key.asset.to_string();
+                row.amount = baseline.amount.to_string();
+            }
+            RelayEvent::Claim(claim) => {
+                row.chain_id = claim.asset.chain_id;
+                row.wallet = claim.wallet.to_string();
+                row.asset = claim.asset.to_string();
+                row.amount = claim.amount.to_string();
+                row.request_id = claim.claim_id.to_string();
+                if let Some(tx) = &claim.tx {
+                    row.tx_id = tx.to_string();
+                }
+            }
+            RelayEvent::Coverage(gap) => {
+                row.request_id = gap.detail.to_string();
+            }
+            RelayEvent::Reconciliation(reconciliation) => {
+                row.chain_id = reconciliation.key.chain_id();
+                row.wallet = reconciliation.key.wallet.to_string();
+                row.asset = reconciliation.key.asset.to_string();
+                row.block = reconciliation.observed.at.number;
+                row.amount = reconciliation.difference.to_string();
+            }
+            RelayEvent::Cursor(cursor) => {
+                row.request_id = format!("{}={}", cursor.name, cursor.value);
+            }
+            RelayEvent::MovementsInvalidated(id) => {
+                row.chain_id = id.chain_id;
+                row.tx_id = id.tx.to_string();
+            }
+            RelayEvent::CheckpointsInvalidated {
+                chain_id,
+                from_block,
+            } => {
+                row.chain_id = *chain_id;
+                row.block = *from_block;
+            }
+            RelayEvent::CoverageResolved(key) => {
+                row.request_id = key.to_string();
+            }
+        }
+        row
+    }
+}
+
+/// One engine update's Relay transitions. Preserve its timestamp while recovery
+/// batches are coalesced, so historical parent/leg versions remain distinguishable.
+#[derive(Clone, Debug)]
+pub struct RelayWriteBatch {
+    pub recorded_at: DateTime<Utc>,
+    pub events: Vec<RelayEvent>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -412,6 +579,25 @@ pub enum Record {
     PublicTrade(PublicTradeDb),
     EvmTx(EvmTxDb),
     L2Book(L2BookDb),
+    RelayEvent(RelayEventDb),
+    RelayLiquidity(RelayLiquidityDb),
+    RelayLiquidityLeg(RelayLiquidityLegDb),
+    RelayLiquidityTarget(RelayLiquidityTargetDb),
+    RelayAsset(RelayAssetDb),
+    RelayWallet(RelayWalletDb),
+    RelayCheckpoint(RelayCheckpointDb),
+    RelayExecution(RelayExecutionDb),
+    RelayMovement(RelayMovementDb),
+    RelayOrder(RelayOrderDb),
+    RelayOrderLeg(RelayOrderLegDb),
+    RelayInternalEvent(RelayInternalEventDb),
+    RelayInternalBaseline(RelayInternalBaselineDb),
+    RelayClaim(RelayClaimDb),
+    RelayCoverage(RelayCoverageDb),
+    RelayReconciliation(RelayReconciliationDb),
+    RelayCursor(RelayCursorDb),
+    RelayInvalidation(RelayInvalidationDb),
+    RelayExposure(RelayExposureDb),
 }
 
 impl Record {
@@ -432,6 +618,25 @@ impl Record {
             Self::Storage(_) => "storage",
             Self::PublicTrade(_) => "public_trade",
             Self::EvmTx(_) => "evm_tx",
+            Self::RelayEvent(_) => "relay_event",
+            Self::RelayLiquidity(_) => "relay_liquidity",
+            Self::RelayLiquidityLeg(_) => "relay_liquidity_leg",
+            Self::RelayLiquidityTarget(_) => "relay_liquidity_target",
+            Self::RelayAsset(_) => "relay_asset",
+            Self::RelayWallet(_) => "relay_wallet",
+            Self::RelayCheckpoint(_) => "relay_checkpoint",
+            Self::RelayExecution(_) => "relay_execution",
+            Self::RelayMovement(_) => "relay_movement",
+            Self::RelayOrder(_) => "relay_order",
+            Self::RelayOrderLeg(_) => "relay_order_leg",
+            Self::RelayInternalEvent(_) => "relay_internal_event",
+            Self::RelayInternalBaseline(_) => "relay_internal_baseline",
+            Self::RelayClaim(_) => "relay_claim",
+            Self::RelayCoverage(_) => "relay_coverage",
+            Self::RelayReconciliation(_) => "relay_reconciliation",
+            Self::RelayCursor(_) => "relay_cursor",
+            Self::RelayInvalidation(_) => "relay_invalidation",
+            Self::RelayExposure(_) => "relay_exposure",
         }
     }
 }

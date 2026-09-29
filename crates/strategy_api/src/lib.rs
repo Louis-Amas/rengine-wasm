@@ -1,4 +1,5 @@
 pub mod orderbook;
+pub mod relay;
 
 use anyhow::Result;
 use rengine_types::{

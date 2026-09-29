@@ -47,10 +47,12 @@ tokio = { workspace = true, features = ["test-util", "process"] }
 tokio-util = { workspace = true }
 tokio-tungstenite.workspace = true
 
-# Aave-fork integration test (gated behind `#[ignore]`)
+# Aave-fork integration test (gated behind `#[ignore]`) and the Relay fleet
+# e2e test (tests/relay_fleet_e2e).
 alloy = { workspace = true, features = [
   "node-bindings",
   "rpc",
+  "rpc-types",
   "rpc-types-json",
   "rpc-client",
   "signers",
@@ -58,7 +60,14 @@ alloy = { workspace = true, features = [
   "providers",
   "network",
   "sol-types",
+  "contract",
   "reqwest",
 ] }
 evm-types = { workspace = true, features = ["providers"] }
+evm.workspace = true
+relay.workspace = true
 wasm-runtime.workspace = true
+testcontainers.workspace = true
+tokio-postgres.workspace = true
+futures.workspace = true
+relay-fleet.workspace = true

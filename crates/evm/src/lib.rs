@@ -28,12 +28,13 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     db::{EvmLogsDb, EvmTxDb, MultiCallDb, Record},
     evm::MulticallPluginConfig,
-    Action, Decimal, ExecutionLabel, MultiCallId, State, Venue,
+    Action, Decimal, ExecutionLabel, MultiCallId, Venue,
 };
 use safe_executor::SafeExecutor;
 use serde_json::json;
 use std::{
     collections::HashMap,
+    future::IntoFuture,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ use tokio::{
 };
 use tracing::info;
 use wasm_runtime::{
-    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, FuelConfig, Multicall, Runtime, RwLock,
+    evm_logs::EvmLogsRuntime, multicall::MulticallRuntime, FuelConfig, Multicall, Runtime,
 };
 
 pub mod logs;
@@ -144,6 +145,9 @@ pub struct EvmReader {
     pub monitored_spenders: Vec<Address>,
     pub generic_balance_every_x_block: u64,
     pub generic_allowance_every_x_block: u64,
+    /// Pin the per-block `aggregate3` call to the trigger block so native
+    /// readers get results with an exact block reference.
+    pub pin_multicall_to_trigger_block: bool,
 }
 
 pub struct EvmReaderHandler {
@@ -192,7 +196,7 @@ impl EvmReaderHandler {
     pub async fn try_new(
         venue: Venue,
         config: EvmReaderConfig,
-        state: Arc<RwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         multicall_repo: Arc<dyn MultiCallRepository>,
         evm_logs_repo: Arc<dyn EvmLogsRepository>,
         analytic_repo: Option<Arc<dyn AnalyticRepository>>,
@@ -203,21 +207,103 @@ impl EvmReaderHandler {
         let (reconnect_tx, reconnect_rx) = broadcast::channel(MAX_CAPACITY_BROADCAST);
 
         let http_url = config.http_url.clone();
-        let provider = RootProvider::new_http(http_url.parse()?);
+        let provider: RootProvider = RootProvider::new_http(http_url.parse()?);
 
-        let latest_block: alloy::rpc::types::Block =
-            provider
-                .get_block(BlockId::latest())
-                .await?
-                .with_context(|| anyhow!("missing latest block {config:?}"))?;
+        // Public providers can briefly advertise a head their backend has not
+        // indexed yet. Retry startup reads, retaining a bounded failure path.
+        let mut latest_block = None;
+        for attempt in 0..3 {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                provider.get_block(BlockId::latest()).into_future(),
+            )
+            .await
+            {
+                Ok(Ok(Some(block))) => {
+                    latest_block = Some(block);
+                    break;
+                }
+                result => {
+                    tracing::warn!(
+                        chain_id = config.chain_id,
+                        attempt,
+                        ?result,
+                        "initial HTTP head read failed"
+                    );
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        let latest_block = latest_block.with_context(|| {
+            format!(
+                "could not read initial head for chain {} after three attempts",
+                config.chain_id
+            )
+        })?;
 
-        let (latest_block_tx, latest_block_rx) = watch::channel(latest_block.header.into());
+        let (latest_block_tx, latest_block_rx) =
+            watch::channel::<NewHead>(latest_block.header.into());
 
-        let ws_client = EvmWebsocketClient::new(reconnect_tx, latest_block_tx, config.idle_timeout);
-        let ws_url = config.ws_url.clone();
-        let ws_handle = tokio::spawn(async move {
-            ws_client.run(ws_url).await;
-        });
+        let ws_handle = if config.ws_url.is_empty() {
+            anyhow::ensure!(
+                !config.block_poll_interval.is_zero(),
+                "block_poll_interval must be positive"
+            );
+            let poll_provider = provider.clone();
+            let cadence = config.block_poll_interval;
+            tokio::spawn(async move {
+                // Keep the broadcast sender alive: closing it stops the reader.
+                let _reconnect_tx = reconnect_tx;
+                let mut ticks = interval(cadence);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        rengine_metrics::observe(
+                            format!("relay|{}|head_poll", config.chain_id),
+                            poll_provider.get_block(BlockId::latest()).into_future(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(block))) => {
+                            let head: NewHead = block.header.into();
+                            rengine_metrics::operational::progress(
+                                &format!("relay|{}|head_poll", config.chain_id),
+                                "progress",
+                            );
+                            latest_block_tx.send_if_modified(|previous| {
+                                if previous.hash == head.hash {
+                                    false
+                                } else {
+                                    *previous = head;
+                                    true
+                                }
+                            });
+                        }
+                        // Do not advance checkpoints on failure. Their freshness
+                        // expires naturally until a real new head arrives.
+                        _ => tracing::warn!(
+                            chain_id = config.chain_id,
+                            "HTTP block poll failed; retrying"
+                        ),
+                    }
+                    if latest_block_tx.is_closed() {
+                        break;
+                    }
+                }
+            })
+        } else {
+            let ws_client =
+                EvmWebsocketClient::new(reconnect_tx, latest_block_tx, config.idle_timeout);
+            let ws_url = config.ws_url.clone();
+            tokio::spawn(async move {
+                ws_client.run(ws_url).await;
+            })
+        };
 
         let (pending_tx_tx, pending_tx_rx) = channel(100);
 
@@ -241,6 +327,7 @@ impl EvmReaderHandler {
             monitored_spenders: config.monitored_spenders,
             generic_balance_every_x_block: config.generic_balance_every_x_block,
             generic_allowance_every_x_block: config.generic_allowance_every_x_block,
+            pin_multicall_to_trigger_block: config.pin_multicall_to_trigger_block,
         };
 
         let reader_clone = reader.clone();
@@ -679,14 +766,62 @@ impl EvmReader {
         (aggregate3Call { calls }, plan)
     }
 
-    async fn do_call(&self, call: aggregate3Call) -> Result<Vec<MultiCallResult>> {
+    /// Issue the aggregate call. When `pin_multicall_to_trigger_block` is
+    /// set the `eth_call` is executed against `trigger_block`; if the node
+    /// rejects that (e.g. a load-balanced RPC that has not seen the head
+    /// yet) we fall back to `latest` and report `pinned = false` so readers
+    /// that need an exact observation boundary can flag the result.
+    ///
+    /// Returns the results and whether they are pinned to `trigger_block`.
+    async fn do_call(
+        &self,
+        call: aggregate3Call,
+        trigger_block: u64,
+    ) -> Result<(Vec<MultiCallResult>, bool)> {
         let bytes = Bytes::from(call.abi_encode());
         let tx_request = TransactionRequest::default()
             .to(self.multicall_address)
             .input(bytes.into());
 
-        let res = self.provider.call(tx_request).await?;
-        <Array<MultiCallResult> as SolType>::abi_decode(&res).map_err(Into::into)
+        if self.pin_multicall_to_trigger_block {
+            match rengine_metrics::observe(
+                format!("relay|{}|rpc_multicall_pinned", self.chain_id),
+                async {
+                    self.provider
+                        .call(tx_request.clone())
+                        .block(BlockId::number(trigger_block))
+                        .await
+                },
+            )
+            .await
+            {
+                Ok(res) => {
+                    increment_counter(format!("relay|{}|multicall|pinned_ok", self.chain_id));
+                    let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
+                    return Ok((decoded, true));
+                }
+                Err(err) => {
+                    increment_counter(format!("relay|{}|multicall|pinned_failed", self.chain_id));
+                    increment_counter(format!("relay|{}|multicall|retry", self.chain_id));
+                    tracing::warn!(
+                        venue = %self.venue,
+                        chain_id = self.chain_id,
+                        trigger_block,
+                        ?err,
+                        "pinned multicall failed; retrying unpinned"
+                    );
+                }
+            }
+        }
+
+        let res = rengine_metrics::observe(
+            format!("relay|{}|rpc_multicall_unpinned", self.chain_id),
+            async { self.provider.call(tx_request).await },
+        )
+        .await?;
+        increment_counter(format!("relay|{}|multicall|unpinned_ok", self.chain_id));
+        let decoded = <Array<MultiCallResult> as SolType>::abi_decode(&res)?;
+        Ok((decoded, false))
     }
 
     // Map results back to each reader using the plan, routing to either the
@@ -695,7 +830,13 @@ impl EvmReader {
         &self,
         results: Vec<MultiCallResult>,
         plan: &DispatchPlan,
+        trigger_block: u64,
+        pinned: bool,
     ) -> Result<()> {
+        let _timer = rengine_metrics::operational::Timer::new(format!(
+            "relay|{}|multicall_decode_dispatch",
+            self.chain_id
+        ));
         let expected: usize = plan.iter().map(|e| e.len).sum();
         if expected != results.len() {
             bail!(
@@ -728,7 +869,7 @@ impl EvmReader {
                 }
                 PlanTarget::Native(id) => {
                     if let Some(wrapper) = native_readers.get(id) {
-                        match wrapper.reader.handle(slice) {
+                        match wrapper.reader.handle_at_block(trigger_block, pinned, slice) {
                             Ok(actions) => changes.extend(actions),
                             Err(err) => {
                                 tracing::error!(venue = %self.venue, chain_id = self.chain_id, reader_id = ?id, ?err, "native multicall reader failed");
@@ -753,6 +894,10 @@ impl EvmReader {
     ) -> bool {
         match changed {
             Ok(()) => {
+                rengine_metrics::operational::progress(
+                    &format!("relay|{}|block_reader", self.chain_id),
+                    "progress",
+                );
                 increment_counter(format!("{}|evm", self.venue));
 
                 // Publish the new head as an indicator before dispatching
@@ -775,10 +920,18 @@ impl EvmReader {
                     return true;
                 }
 
-                match self.do_call(call).await {
-                    Ok(results) => {
+                match rengine_metrics::observe(
+                    format!("relay|{}|multicall", self.chain_id),
+                    self.do_call(call, latest_block_number),
+                )
+                .await
+                {
+                    Ok((results, pinned)) => {
                         increment_counter(format!("{}|evm", self.venue));
-                        if let Err(err) = self.dispatch_results(results, &plan).await {
+                        if let Err(err) = self
+                            .dispatch_results(results, &plan, latest_block_number, pinned)
+                            .await
+                        {
                             tracing::error!(venue = %self.venue, chain_id = self.chain_id, ?err, "error dispatching multicall results");
                         }
                     }
@@ -803,6 +956,9 @@ impl EvmReader {
         mut reconnect_rx: broadcast::Receiver<()>,
         mut pending_tx_rx: Receiver<PendingTx>,
     ) {
+        let task =
+            rengine_metrics::operational::Task::new(format!("block_reader|{}", self.chain_id));
+        let mut previous_processed = None;
         loop {
             tokio::select! {
                 // Reconnect signal received
@@ -816,6 +972,21 @@ impl EvmReader {
                 changed = latest_block_rx.changed() => {
                     let latest_block_number = {
                         let latest_block = latest_block_rx.borrow_and_update();
+                        if changed.is_ok() {
+                            let received: chrono::DateTime<Utc> = latest_block.received_at.into();
+                            let produced: chrono::DateTime<Utc> = latest_block.timestamp.into();
+                            if let Some(ns) = (received - produced).num_nanoseconds().filter(|n| *n >= 0) {
+                                rengine_metrics::latencies::record_latency_nanos(format!("relay|{}|block_detection", self.chain_id), ns as u64);
+                            }
+                            rengine_metrics::operational::age_since(format!("relay|{}|head_delivery_to_processing", self.chain_id), received);
+                            if let Some(previous) = previous_processed {
+                                let skipped = latest_block.number.saturating_sub(previous).saturating_sub(1);
+                                rengine_metrics::counters::add_counter(format!("relay|{}|blocks_coalesced_or_missed", self.chain_id), skipped);
+                            }
+                            previous_processed = Some(latest_block.number);
+                            rengine_metrics::counters::set_gauge(format!("relay|{}|processed_block", self.chain_id), latest_block.number);
+                            task.progress();
+                        }
                         latest_block.number
                     };
 
@@ -947,6 +1118,7 @@ mod tests {
         let (reconnect_tx, _reconnect_rx) = broadcast::channel::<()>(8);
 
         let init_head = NewHead {
+            received_at: rengine_types::Timestamp::now(),
             number: 0,
             timestamp: Timestamp::now(),
             hash: B256::ZERO,
@@ -1015,6 +1187,7 @@ mod tests {
         let cfg = EvmReaderConfig {
             ws_url,
             http_url,
+            block_poll_interval: std::time::Duration::from_secs(1),
             idle_timeout: Duration::from_secs(10),
             multicall_address,
             chain_id: 31337,
@@ -1026,10 +1199,11 @@ mod tests {
             monitored_spenders: vec![],
             generic_balance_every_x_block: 1,
             generic_allowance_every_x_block: 1,
+            pin_multicall_to_trigger_block: false,
         };
 
         // State for WASM runtime (assumes Default)
-        let state = Arc::new(RwLock::new(State::default()));
+        let state = Arc::new(rengine_types::SharedState::default());
 
         let (tx, mut rx) = unbounded_channel();
 

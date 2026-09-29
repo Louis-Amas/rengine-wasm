@@ -10,6 +10,7 @@ pub mod identifiers;
 pub mod order;
 pub mod position;
 pub mod primitive;
+pub mod relay;
 pub mod serialization;
 pub mod state;
 pub mod trade;

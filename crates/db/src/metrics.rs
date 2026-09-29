@@ -1,5 +1,5 @@
-use crate::clickhouse::ClickHouseSink;
 use chrono::Utc;
+use rengine_interfaces::db::AnalyticRepository;
 use rengine_metrics::{
     counters::get_all_counters,
     latencies::{get_all_nonempty_stats, reset_all_latencies},
@@ -12,12 +12,13 @@ use tokio::{
 };
 use tracing::error;
 
-/// Periodically read local metrics counters and ship them straight to
-/// `ClickHouse`. No local queue — if the sink is unreachable, the tick is
-/// dropped and we move on.
-pub(crate) fn spawn_metrics_drainer(sink: Arc<ClickHouseSink>, period: Duration) -> JoinHandle<()> {
+/// Snapshot metrics into the same durable outbox as all other analytics.
+pub(crate) fn spawn_metrics_drainer(
+    sink: Arc<dyn AnalyticRepository>,
+    period: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = interval(period);
+        let mut ticker = interval(period.max(Duration::from_millis(100)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
@@ -41,8 +42,8 @@ pub(crate) fn spawn_metrics_drainer(sink: Arc<ClickHouseSink>, period: Duration)
                 continue;
             }
 
-            if let Err(err) = sink.flush(batch).await {
-                error!(?err, "failed to flush metrics records to ClickHouse");
+            if let Err(err) = sink.batch_insert(batch).await {
+                error!(?err, "failed to commit metrics records locally");
             }
         }
     })

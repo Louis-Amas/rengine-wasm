@@ -1,0 +1,61 @@
+[package]
+name = "relay-fleet"
+description = "Relay fleet: one anvil per real chain, the real engine, real production trades replayed one at a time."
+
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "relay-fleet"
+path = "src/main.rs"
+
+[[bin]]
+name = "relay-observer"
+path = "src/observer.rs"
+
+[dependencies]
+alloy = { workspace = true, features = [
+  "node-bindings",
+  "rpc",
+  "rpc-types",
+  "rpc-types-json",
+  "rpc-client",
+  "signers",
+  "signer-local",
+  "providers",
+  "network",
+  "sol-types",
+  "contract",
+  "reqwest",
+] }
+anyhow.workspace = true
+axum.workspace = true
+evm-types = { workspace = true, features = ["providers"] }
+evm.workspace = true
+futures.workspace = true
+mock-exchange.workspace = true
+parking_lot.workspace = true
+relay.workspace = true
+rengine-api.workspace = true
+rengine-config.workspace = true
+rengine-core.workspace = true
+rengine-types.workspace = true
+rengine-metrics.workspace = true
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3"
+testcontainers.workspace = true
+tokio = { workspace = true, features = ["process", "signal"] }
+rdkafka.workspace = true
+tokio-postgres.workspace = true
+chrono.workspace = true
+tower-http = { version = "0.6", features = ["cors"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

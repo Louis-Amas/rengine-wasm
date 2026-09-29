@@ -1,0 +1,78 @@
+{
+  "context": { "apiVersion": "2.1.13", "slot": 290199990 },
+  "value": [
+    {
+      "account": {
+        "data": {
+          "parsed": {
+            "info": {
+              "isNative": false,
+              "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+              "owner": "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy",
+              "state": "initialized",
+              "tokenAmount": { "amount": "1500000", "decimals": 6, "uiAmount": 1.5, "uiAmountString": "1.5" }
+            },
+            "type": "account"
+          },
+          "program": "spl-token",
+          "space": 165
+        },
+        "executable": false,
+        "lamports": 2039280,
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "rentEpoch": 18446744073709551615,
+        "space": 165
+      },
+      "pubkey": "DvhxsPspzLgWyEzqZcdstEduhuMAsSC5SHwHDCZu8xby"
+    },
+    {
+      "account": {
+        "data": {
+          "parsed": {
+            "info": {
+              "isNative": false,
+              "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+              "owner": "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy",
+              "state": "initialized",
+              "tokenAmount": { "amount": "3500000", "decimals": 6, "uiAmount": 3.5, "uiAmountString": "3.5" }
+            },
+            "type": "account"
+          },
+          "program": "spl-token",
+          "space": 165
+        },
+        "executable": false,
+        "lamports": 2039280,
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "rentEpoch": 18446744073709551615,
+        "space": 165
+      },
+      "pubkey": "B6BU63dfYcVtpjnsL9EHtTHzDuF9QgFyBGCKXXcMDT5S"
+    },
+    {
+      "account": {
+        "data": {
+          "parsed": {
+            "info": {
+              "isNative": true,
+              "mint": "So11111111111111111111111111111111111111112",
+              "owner": "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy",
+              "rentExemptReserve": { "amount": "2039280", "decimals": 9, "uiAmount": 0.00203928, "uiAmountString": "0.00203928" },
+              "state": "initialized",
+              "tokenAmount": { "amount": "350000000", "decimals": 9, "uiAmount": 0.35, "uiAmountString": "0.35" }
+            },
+            "type": "account"
+          },
+          "program": "spl-token",
+          "space": 165
+        },
+        "executable": false,
+        "lamports": 352039280,
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "rentEpoch": 18446744073709551615,
+        "space": 165
+      },
+      "pubkey": "BqNDK5DQYvKShAZYMrueCuwdxm2b5zxP4yADJU3xp8xX"
+    }
+  ]
+}

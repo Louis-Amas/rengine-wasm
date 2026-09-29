@@ -64,7 +64,7 @@ fn key(venue: &str, instrument: &str) -> VenueBookKey {
 
 /// Poll `state.orderbooks` until `key` has a populated book or we time out.
 async fn wait_for_book(
-    state: &parking_lot::RwLock<rengine_types::State>,
+    state: &rengine_types::SharedState,
     key: &VenueBookKey,
     timeout: Duration,
 ) -> Option<rengine_types::OrderBook> {

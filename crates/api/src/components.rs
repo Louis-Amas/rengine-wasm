@@ -16,9 +16,8 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use evm::{EvmLogInfo, MultiCallInfo};
-use parking_lot::RwLock;
 use rengine_core::{StrategyInfo, TransformerInfo};
-use rengine_types::{State, StrategyId, TransformerId, Venue};
+use rengine_types::{StrategyId, TransformerId, Venue};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tracing::info;
@@ -265,7 +264,7 @@ pub(crate) async fn proxy_check(
 /// goal is just to let the operator iterate on `requests()` + `config()`
 /// in the editor before deploying.
 fn multicall_test_run(wasm: &[u8], config_toml: &str) -> Result<serde_json::Value> {
-    let state: Arc<RwLock<State>> = Default::default();
+    let state: Arc<rengine_types::SharedState> = Default::default();
     let mut runtime = Runtime::new(state)?;
     let reader = runtime.instantiate_multicall_reader(wasm)?;
     let _state_bytes = runtime.execute_multicall_reader_init(&reader, config_toml)?;

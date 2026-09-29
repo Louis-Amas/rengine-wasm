@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use parking_lot::RwLock as ParkingLotRwLock;
 use rengine_interfaces::db::TransformerRepository;
 use rengine_metrics::latencies::record_latency;
 use rengine_types::{
-    db::TransformerDb, ExecutionRequestsWithLogs, PublicTrade, State, StateUpdateKey,
+    db::TransformerDb, ExecutionRequestsWithLogs, PublicTrade, StateUpdateKey,
     StrategyConfiguration, TransformerExecutionResult, TransformerId, VenueBookKey,
 };
 use serde::{Deserialize, Serialize};
@@ -175,7 +174,7 @@ pub struct TransformersHandler {
 
 impl TransformersHandler {
     pub(crate) async fn new(
-        state: Arc<ParkingLotRwLock<State>>,
+        state: Arc<rengine_types::SharedState>,
         db: Arc<dyn TransformerRepository>,
     ) -> Result<Self> {
         let handler = Self {
@@ -217,8 +216,11 @@ impl TransformersHandler {
 
         // Sibling runtime (own Store, shared Engine) so the instance's memory is
         // freed when this wrapper is dropped on the next redeploy.
-        let mut runtime =
-            Runtime::new_with_engine(lock.runtime.engine(), lock.runtime.state(), FuelConfig::default())?;
+        let mut runtime = Runtime::new_with_engine(
+            lock.runtime.engine(),
+            lock.runtime.state(),
+            FuelConfig::default(),
+        )?;
         let strategy = runtime.instantiate_strategy(wasm)?;
 
         let config = runtime.subscriptions(&strategy, &config_toml)?;

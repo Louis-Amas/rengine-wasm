@@ -1,0 +1,1761 @@
+{
+  "uid": "relay-ledger",
+  "title": "Relay \u00b7 Ledger & orders",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": [
+    "relay",
+    "production-observer",
+    "ledger",
+    "orders"
+  ],
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Follow an order \u2192 its transactions \u2192 wallet movements",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 4
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Click an order ID to investigate**, or paste one in **Request**. Choose chains; Wallet and Asset narrow movement tables only. Clear Request to return to the overview.\n\nOrders/transactions show their latest exported state at the range end, limited to identities updated in the range. Movement totals include identities first observed in the range, counted once, with later invalidations applied. Selecting a request shows its available history up to the range end. Times are observer/export times unless labelled otherwise.\n\n**Tracking only:** this view shows observed evidence, not a reconciled balance or P&L. Internal EVM traces and balance reconciliation are disabled. Token amounts remain separate by chain and asset; positive = into a tracked wallet, negative = out."
+      }
+    },
+    {
+      "id": 2,
+      "type": "row",
+      "title": "At a glance",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 3,
+      "title": "Orders updated",
+      "type": "stat",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT count() AS orders FROM o"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 4,
+      "title": "Successful orders",
+      "type": "stat",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT countIf(status='success') AS successful FROM o"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 5,
+      "title": "Pending / received",
+      "type": "stat",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT countIf(status IN ('pending','received')) AS pending FROM o"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 6,
+      "title": "Refunded / failed",
+      "type": "stat",
+      "description": "Fallback is the source status for the refund outcome; it is separate from failure.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT countIf(status='fallback') AS refunded,countIf(status IN ('failure','failed')) AS failed FROM o"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 7,
+      "title": "Order status",
+      "type": "table",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT status,count() AS orders FROM o GROUP BY status ORDER BY orders DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": {
+                        "text": "success",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "pending": {
+                        "text": "pending",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "received": {
+                        "text": "received",
+                        "color": "blue",
+                        "index": 2
+                      },
+                      "failure": {
+                        "text": "failure",
+                        "color": "red",
+                        "index": 3
+                      },
+                      "failed": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 4
+                      },
+                      "fallback": {
+                        "text": "refunded (fallback)",
+                        "color": "orange",
+                        "index": 5
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Transaction evidence",
+      "type": "table",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 9,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT status,finality,count() AS transactions,countIf(notEmpty(gaps)) AS with_evidence_gaps FROM e GROUP BY status,finality ORDER BY transactions DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "Data arriving in ClickHouse",
+      "type": "table",
+      "description": "Global export age, independent of filters. A quiet table can be older without an exporter failure; compare Performance & health.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 9,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT source,max(at) AS latest_export,dateDiff('second',max(at),now64(3)) AS export_age_s FROM (\nSELECT 'orders' AS source,max(recorded_at) AS at FROM relay_order UNION ALL\nSELECT 'executions',max(recorded_at) FROM relay_execution UNION ALL\nSELECT 'movements',max(recorded_at) FROM relay_movement UNION ALL\nSELECT 'checkpoints',max(recorded_at) FROM relay_checkpoint) GROUP BY source"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Order flow",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 11,
+      "title": "First observed orders \u2014 latest status",
+      "type": "timeseries",
+      "description": "Each request counted once at its first local export; status is the latest at the selected range end. This is not a historical status-transition chart.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT $__timeInterval(first_export) AS time,status,count() AS orders FROM o WHERE $__timeFilter(first_export) GROUP BY time,status ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "title": "Routes",
+      "type": "table",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT if(empty(a.chain_name),toString(o.origin_chain_id),a.chain_name) AS origin,\nif(empty(b.chain_name),toString(o.destination_chain_id),b.chain_name) AS destination,\ncount() AS orders,countIf(status='success') AS successful,countIf(status IN ('pending','received')) AS pending,\ncountIf(status IN ('failure','failed','fallback')) AS attention\nFROM o LEFT JOIN names a ON o.origin_chain_id=a.chain_id LEFT JOIN names b ON o.destination_chain_id=b.chain_id\nGROUP BY origin,destination ORDER BY orders DESC LIMIT 50"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 13,
+      "title": "Recent orders \u2014 click request ID",
+      "type": "table",
+      "description": "Latest version per request. Click a request ID to filter transaction and ledger panels below.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT last_export,request_id,status,origin_chain_id,destination_chain_id,legs,source_updated_at,fail_reason FROM o ORDER BY last_export DESC LIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "request_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Inspect this order",
+                    "url": "/d/relay-ledger?${__url_time_range}&var-chain=-1&var-request=${__value.raw}&var-wallet=&var-asset=",
+                    "targetBlank": false
+                  },
+                  {
+                    "title": "Observer order JSON",
+                    "url": "http://localhost:5190/relay/orders/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": {
+                        "text": "success",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "pending": {
+                        "text": "pending",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "received": {
+                        "text": "received",
+                        "color": "blue",
+                        "index": 2
+                      },
+                      "failure": {
+                        "text": "failure",
+                        "color": "red",
+                        "index": 3
+                      },
+                      "failed": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 4
+                      },
+                      "fallback": {
+                        "text": "refunded (fallback)",
+                        "color": "orange",
+                        "index": 5
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 14,
+      "title": "Pending, failed and refunded orders",
+      "type": "table",
+      "description": "Source update age is not end-to-end order latency. Fallback means a refund outcome; pending/received are in-progress source states.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 34,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT request_id,status,dateDiff('second',source_updated_at,now64(3)) AS source_update_age_s,origin_chain_id,destination_chain_id,legs,fail_reason FROM o WHERE status!='success' ORDER BY source_update_age_s DESC LIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "request_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Inspect this order",
+                    "url": "/d/relay-ledger?${__url_time_range}&var-chain=-1&var-request=${__value.raw}&var-wallet=&var-asset=",
+                    "targetBlank": false
+                  },
+                  {
+                    "title": "Observer order JSON",
+                    "url": "http://localhost:5190/relay/orders/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": {
+                        "text": "success",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "pending": {
+                        "text": "pending",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "received": {
+                        "text": "received",
+                        "color": "blue",
+                        "index": 2
+                      },
+                      "failure": {
+                        "text": "failure",
+                        "color": "red",
+                        "index": 3
+                      },
+                      "failed": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 4
+                      },
+                      "fallback": {
+                        "text": "refunded (fallback)",
+                        "color": "orange",
+                        "index": 5
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "row",
+      "title": "Order investigation",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 42,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 16,
+      "title": "Order status history",
+      "type": "table",
+      "description": "Select a request to see its exported changes. Blank until a request is selected.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT DISTINCT recorded_at,request_id,status,legs,source_updated_at,fail_reason FROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND ${request:sqlstring}!='' AND request_id=${request:sqlstring} ORDER BY recorded_at DESC LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": {
+                        "text": "success",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "pending": {
+                        "text": "pending",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "received": {
+                        "text": "received",
+                        "color": "blue",
+                        "index": 2
+                      },
+                      "failure": {
+                        "text": "failure",
+                        "color": "red",
+                        "index": 3
+                      },
+                      "failed": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 4
+                      },
+                      "fallback": {
+                        "text": "refunded (fallback)",
+                        "color": "orange",
+                        "index": 5
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Latest order legs \u2192 transaction evidence",
+      "type": "table",
+      "description": "Legs come from the exact latest order emission, preventing removed legs from surviving. Missing transaction evidence may be pending fetch/export.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 51,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT l.request_id,l.leg_index,l.role,l.chain_id,l.tx_id,l.status AS leg_status,\nif(ex.tx_id='','not fetched',ex.status) AS execution_status,ex.finality,ex.gaps\nFROM relay_order_leg l INNER JOIN o ON l.request_id=o.request_id AND l.recorded_at=o.last_export\nLEFT JOIN executions ex ON l.chain_id=ex.chain_id AND l.tx_id=ex.tx_id\nWHERE ('-1' IN (${chain:sqlstring}) OR toString(l.chain_id) IN (${chain:sqlstring}))\nGROUP BY l.request_id,l.leg_index,l.role,l.chain_id,l.tx_id,l.status,ex.tx_id,ex.status,ex.finality,ex.gaps\nORDER BY l.request_id,l.leg_index LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "request_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Inspect this order",
+                    "url": "/d/relay-ledger?${__url_time_range}&var-chain=-1&var-request=${__value.raw}&var-wallet=&var-asset=",
+                    "targetBlank": false
+                  },
+                  {
+                    "title": "Observer order JSON",
+                    "url": "http://localhost:5190/relay/orders/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 18,
+      "title": "Transaction receipts and evidence gaps",
+      "type": "table",
+      "description": "One latest execution per chain/transaction. Fee amounts are exact token units; fees may already appear in the movement ledger.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 59,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT last_export,chain_id,tx_id,status,finality,block,order_refs,roles,gaps,fee_asset,fee_amount FROM e ORDER BY last_export DESC LIMIT 150"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "row",
+      "title": "Observed wallet ledger",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 67,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 20,
+      "title": "New movement identities by kind",
+      "type": "timeseries",
+      "description": "Counted once per chain/transaction/source-position/wallet, with invalidated movements removed. Observation time, not chain block time.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 68,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT $__timeInterval(first_export) AS time,kind,count() AS movements FROM m WHERE $__timeFilter(first_export) GROUP BY time,kind ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "title": "Token inflows / outflows / net \u2014 exact units",
+      "type": "table",
+      "description": "Never sums different assets or chains. Includes fee/wrap movements. Transfers between tracked wallets contribute both an inflow and an outflow; net can cancel. This is observed flow, not profit.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 76,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT m.chain_id,if(empty(n.chain_name),toString(m.chain_id),n.chain_name) AS chain,m.asset,\ncount() AS movements,uniqExact(wallet) AS wallets,\ntoString(sumIf(toDecimal256(delta,28),toDecimal256(delta,28)>0)) AS inflow,\ntoString(-sumIf(toDecimal256(delta,28),toDecimal256(delta,28)<0)) AS outflow,\ntoString(sum(toDecimal256(delta,28))) AS net\nFROM m LEFT JOIN names n ON m.chain_id=n.chain_id GROUP BY m.chain_id,chain,m.asset ORDER BY movements DESC LIMIT 150"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 22,
+      "title": "Wallet ledger \u2014 token amounts",
+      "type": "table",
+      "description": "Signed whole-token decimal amounts: positive enters the wallet, negative leaves it. Trailing fractional zeros are removed; small amounts retain their digits. These are movements, not wallet balances. Wallet/Asset filters apply here and to movement aggregates.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 84,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT first_export,last_export,chain_id,wallet,asset,if(position(delta,'.')>0,trimRight(trimRight(delta,'0'),'.'),delta) AS amount,kind,counterparty,block,tx_id,position,pre_baseline FROM m ORDER BY first_export DESC LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "amount"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 23,
+      "type": "row",
+      "title": "Evidence and source health",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 92,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 24,
+      "title": "Completed PostgreSQL snapshot duration",
+      "type": "timeseries",
+      "description": "Duration of each completed incremental read, histogram upper bound. Receipt discovery follows the durable handoff. Gaps mean no poll completed in that interval.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 93,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT $__timeInterval(sampled_at) AS time,'snapshot' AS stage,max(arrayMax(upper_us))/1000000 AS seconds FROM observer_latency_histogram FINAL WHERE $__timeFilter(sampled_at) AND latency_id='relay|postgres|snapshot' GROUP BY time ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "title": "Orders read per incremental poll",
+      "type": "timeseries",
+      "description": "Bounded recent changes plus one rotating historical page. This count no longer represents the accumulated order history.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 93,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT $__timeInterval(sampled_at) AS time,'orders rescanned' AS stage,argMax(value,sampled_at) AS orders FROM observer_monitor FINAL WHERE $__timeFilter(sampled_at) AND metric='engine_metric' AND label='gauge|relay|postgres|snapshot_orders' GROUP BY time ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 26,
+      "title": "Unresolved evidence gaps",
+      "type": "table",
+      "description": "Global unresolved coverage gaps, independent of filters. Resolved gaps are excluded. No balance reconciliation is performed in tracking-only mode.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 101,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT gap_key,t.1 AS scope_kind,t.2 AS scope,t.3 AS kind,t.4 AS detail,t.5 AS first_seen,t.6 AS last_seen,t.7 AS occurrences\nFROM (SELECT gap_key,max(recorded_at) AS last_export,argMax(tuple(scope_kind,scope,kind,detail,first_seen,last_seen,occurrences),recorded_at) AS t\nFROM relay_coverage WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY gap_key) g\nLEFT JOIN (SELECT gap_key,max(recorded_at) AS resolved_at FROM relay_invalidation WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='coverage_resolved' GROUP BY gap_key) r USING gap_key\nWHERE g.last_export>r.resolved_at ORDER BY last_seen DESC LIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 27,
+      "title": "Order source & persistence milestones",
+      "type": "table",
+      "description": "Global durable cursor state. Empty source rows mean that cursor name is not emitted; use the live health table below.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 109,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT name,argMax(updated_at,recorded_at) AS last_update,dateDiff('second',last_update,now64(3)) AS age_s,\nargMax(value,recorded_at) AS value FROM relay_cursor\nWHERE name IN ('relay:persistence','relay:source:health')\nGROUP BY name ORDER BY name"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 28,
+      "title": "Live observer health",
+      "type": "table",
+      "description": "Global live monitor samples, independent of filters. Sample age distinguishes stale monitoring from an actual zero.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "relay-observer"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 117,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "relay-observer"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH names AS (SELECT chain_id,anyLast(chain_name) AS chain_name FROM observer_balance_snapshot GROUP BY chain_id),orders AS (\nSELECT request_id,first_export,last_export,t.1 AS status,t.2 AS origin_chain_id,\nt.3 AS destination_chain_id,t.4 AS legs,t.5 AS fail_reason,t.6 AS source_updated_at\nFROM (SELECT request_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,origin_chain_id,destination_chain_id,legs,fail_reason,source_updated_at),recorded_at) AS t\nFROM relay_order WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY request_id)),\no AS (SELECT * FROM orders WHERE (${request:sqlstring}='' OR request_id=${request:sqlstring}) AND ('-1' IN (${chain:sqlstring}) OR toString(origin_chain_id) IN (${chain:sqlstring}) OR toString(destination_chain_id) IN (${chain:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),executions AS (\nSELECT chain_id,tx_id,first_export,last_export,t.1 AS status,t.2 AS finality,t.3 AS block,\nt.4 AS order_refs,t.5 AS gaps,t.6 AS fee_asset,t.7 AS fee_amount,t.8 AS roles\nFROM (SELECT chain_id,tx_id,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(status,finality,block,order_refs,gaps,fee_asset,fee_amount,roles),recorded_at) AS t\nFROM relay_execution WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id)),\ne AS (SELECT * FROM executions WHERE ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring})) AND (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))\nAND (${request:sqlstring}!='' OR $__timeFilter(last_export))),movement_versions AS (\nSELECT chain_id,tx_id,position,wallet,first_export,last_export,t.1 AS asset,t.2 AS delta,\nt.3 AS kind,t.4 AS counterparty,t.5 AS block,t.6 AS pre_baseline\nFROM (SELECT chain_id,tx_id,position,wallet,min(recorded_at) AS first_export,max(recorded_at) AS last_export,\nargMax(tuple(asset,delta,kind,counterparty,block,pre_baseline),recorded_at) AS t\nFROM relay_movement WHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) GROUP BY chain_id,tx_id,position,wallet)),\ninvalidations AS (SELECT chain_id,tx_id,max(recorded_at) AS invalidated_at FROM relay_invalidation\nWHERE recorded_at <= fromUnixTimestamp64Milli(${__to}) AND kind='movements_invalidated' GROUP BY chain_id,tx_id),\nm AS (SELECT mv.* FROM movement_versions mv LEFT JOIN invalidations i USING (chain_id,tx_id)\nWHERE mv.last_export>i.invalidated_at AND ('-1' IN (${chain:sqlstring}) OR toString(chain_id) IN (${chain:sqlstring}))\nAND (${wallet:sqlstring}='' OR wallet=${wallet:sqlstring})\nAND (${asset:sqlstring}='' OR asset=${asset:sqlstring})\nAND (${request:sqlstring}='' OR (chain_id,tx_id) IN (SELECT chain_id,tx_id FROM executions WHERE (${request:sqlstring}='' OR has(order_refs,${request:sqlstring}))))\nAND (${request:sqlstring}!='' OR $__timeFilter(first_export)))\nSELECT metric,label,value,sample_age_seconds FROM observer_current WHERE metric IN ('orders','executions','movements','checkpoints','coverage_gaps','order_source_healthy','tracking_only','api_up') ORDER BY metric,label"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "(^|\\.)(chain_id|origin_chain_id|destination_chain_id|[Cc]hain)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Performance & health",
+      "type": "link",
+      "url": "/d/relay-performance",
+      "keepTime": true
+    },
+    {
+      "title": "Balances",
+      "type": "link",
+      "url": "/d/relay-balances",
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "chain",
+        "label": "Chain",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "relay-observer"
+        },
+        "query": {
+          "rawSql": "SELECT anyLast(chain_name) AS __text,toString(chain_id) AS __value FROM observer_balance_snapshot GROUP BY chain_id ORDER BY __text",
+          "refId": "chains"
+        },
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": "-1",
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": []
+      },
+      {
+        "name": "request",
+        "label": "Request",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": []
+      },
+      {
+        "name": "wallet",
+        "label": "Wallet",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": []
+      },
+      {
+        "name": "asset",
+        "label": "Asset",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": []
+      }
+    ]
+  }
+}
