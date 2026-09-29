@@ -14,6 +14,7 @@ pub mod amount;
 pub mod asset;
 pub mod exposure;
 pub mod liquidity;
+pub mod settlement;
 pub use exposure::{ChainBalancePolicy, ExposureReset, ExposureView, EXPOSURE_RESET_CURSOR};
 pub mod registry;
 pub mod state;

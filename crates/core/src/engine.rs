@@ -1803,6 +1803,55 @@ impl Engine {
         Ok(())
     }
 
+    /// Reserve/publish on the state owner, commit on the ordered background
+    /// writer, and acknowledge from a separate task so the crank never awaits IO.
+    fn chain_settlement(
+        &mut self,
+        command: rengine_types::relay::settlement::Command,
+        resp: oneshot::Sender<Result<u64>>,
+    ) {
+        let prepare = || -> Result<_> {
+            anyhow::ensure!(
+                !matches!(
+                    command,
+                    rengine_types::relay::settlement::Command::Invalidate { .. }
+                ),
+                "invalidation is owned by the chain reader"
+            );
+            let tx = self
+                .relay_persist_tx
+                .clone()
+                .context("Relay writer is not configured")?;
+            let (next, record) = self
+                .owned_state
+                .relay
+                .prepare_settlement_command(command, Timestamp::now())?;
+            self.persist_relay_events(record.into_iter().map(RelayEvent::Liquidity).collect())?;
+            Ok((next, tx))
+        };
+        match prepare() {
+            Err(error) => {
+                let _ = resp.send(Err(error));
+            }
+            Ok((next, tx)) => {
+                let sequence = next.sequence;
+                self.owned_state.relay.liquidity = next;
+                self.publish_state();
+                tokio::spawn(async move {
+                    let result = time::timeout(Duration::from_secs(30), async {
+                        let (reply, done) = oneshot::channel();
+                        tx.send(relay::persistence::PersistenceRequest::Barrier(reply)).await
+                            .context("Relay writer closed; retry identical command")?;
+                        done.await.context("Relay writer stopped before commit acknowledgment")?;
+                        Ok(sequence)
+                    }).await.context("commit acknowledgment timed out; reservation retained, retry identical command")
+                        .and_then(|result| result);
+                    let _ = resp.send(result);
+                });
+            }
+        }
+    }
+
     async fn reset_relay_exposure(&mut self) -> Result<rengine_types::relay::ExposureReset> {
         anyhow::ensure!(
             self.relay_tracker.is_some(),
@@ -2849,6 +2898,7 @@ impl Engine {
                 }
                 Some(cmd) = self.venue_cmd_rx.recv() => {
                     match cmd {
+                        VenueCommand::ChainSettlement { command, resp } => self.chain_settlement(command, resp),
                         VenueCommand::ResetRelayExposure { resp } => {
                             let result = self.reset_relay_exposure().await;
                             let _ = resp.send(result);
@@ -2952,6 +3002,118 @@ mod helper_tests {
     use super::*;
     use rengine_types::{Level, Side, TimeInForce};
     use rust_decimal_macros::dec;
+
+    fn settlement_fixture(engine: &mut Engine) -> rengine_types::relay::settlement::Command {
+        use rengine_types::relay::*;
+        let wallet = Address::evm("0x1111111111111111111111111111111111111111").unwrap();
+        let holding = |chain_id| HoldingKey {
+            wallet: wallet.clone(),
+            asset: AssetId {
+                chain_id,
+                asset: AssetRef::Native,
+            },
+        };
+        engine.owned_state.relay.enable_tracking();
+        for chain_id in [1, 10] {
+            let key = holding(chain_id);
+            engine.owned_state.relay.balance_policies.insert(
+                chain_id,
+                ChainBalancePolicy {
+                    ttl_ms: 60_000,
+                    holdings: [key.clone()].into_iter().collect(),
+                },
+            );
+            engine.owned_state.relay.latest.insert(
+                key.clone(),
+                BalanceCheckpoint {
+                    key,
+                    balance: Amount::parse_exact("100", 18).unwrap(),
+                    at: ChainPoint {
+                        number: 99,
+                        pinned: true,
+                        hash: Some("hash".into()),
+                    },
+                    observed_at: Timestamp::now(),
+                    source: ObservationSource::EvmRpc,
+                },
+            );
+        }
+        settlement::Command::Register {
+            transfer: settlement::Transfer {
+                id: "crank-transfer".into(),
+                provider: "test".into(),
+                source: holding(1),
+                destination: holding(10),
+                source_amount: Amount::parse_exact("40", 18).unwrap(),
+                expected_output: Amount::parse_exact("39", 18).unwrap(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_reserves_without_waiting_and_acknowledges_only_after_writer_barrier() {
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        let command = settlement_fixture(&mut engine);
+        let (writer, mut receiver) = tokio::sync::mpsc::channel(2);
+        engine.relay_persist_tx = Some(writer);
+        let (reply, mut done) = oneshot::channel();
+        engine.chain_settlement(command.clone(), reply);
+        assert_eq!(engine.state.read().relay.liquidity.sequence, 1);
+        assert!(matches!(
+            done.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let relay::persistence::PersistenceRequest::Events(batch) = receiver.recv().await.unwrap()
+        else {
+            panic!("journal must precede acknowledgment");
+        };
+        assert!(matches!(batch.events[0], RelayEvent::Liquidity(_)));
+        let relay::persistence::PersistenceRequest::Barrier(commit) =
+            receiver.recv().await.unwrap()
+        else {
+            panic!("expected durability fence");
+        };
+        assert!(matches!(
+            done.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        commit.send(()).unwrap();
+        assert_eq!(done.await.unwrap().unwrap(), 1);
+        // Retrying an acknowledged command does not create another journal record.
+        let (reply, done) = oneshot::channel();
+        engine.chain_settlement(command, reply);
+        let relay::persistence::PersistenceRequest::Barrier(commit) =
+            receiver.recv().await.unwrap()
+        else {
+            panic!("duplicate must only fence");
+        };
+        commit.send(()).unwrap();
+        assert_eq!(done.await.unwrap().unwrap(), 1);
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn settlement_rejects_full_writer_without_publishing_a_reservation() {
+        let (mut engine, _) = Engine::new_test().await.unwrap();
+        let command = settlement_fixture(&mut engine);
+        let (writer, _receiver) = tokio::sync::mpsc::channel(1);
+        let (fence, _) = oneshot::channel();
+        writer
+            .try_send(relay::persistence::PersistenceRequest::Barrier(fence))
+            .unwrap();
+        engine.relay_persist_tx = Some(writer);
+        let before = engine.owned_state.relay.liquidity.clone();
+        let (reply, done) = oneshot::channel();
+        engine.chain_settlement(command, reply);
+        assert!(done
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("queue full or closed"));
+        assert_eq!(engine.owned_state.relay.liquidity, before);
+        engine.stop().await;
+    }
 
     #[tokio::test]
     async fn observer_waits_for_both_writers_before_consuming_more_actions() {

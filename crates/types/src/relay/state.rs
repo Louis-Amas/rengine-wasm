@@ -1246,10 +1246,11 @@ impl RelayState {
     }
 
     fn tracking_reorg(&mut self, chain_id: ChainId, from_block: u64) -> Vec<RelayEvent> {
-        let mut events = vec![RelayEvent::CheckpointsInvalidated {
+        let mut events = self.invalidate_settlements(chain_id, from_block);
+        events.push(RelayEvent::CheckpointsInvalidated {
             chain_id,
             from_block,
-        }];
+        });
         let ids: Vec<_> = self
             .tracking_executions
             .get(&chain_id)
@@ -1500,7 +1501,15 @@ impl RelayState {
                 // No RelayEvent: neither target values nor poll health enter DuckDB/ClickHouse.
                 Vec::new()
             }
-            RelayAction::LiquidityCommand(command) => match self.liquidity.apply(command) {
+            RelayAction::LiquidityCommand(command) => match (|| {
+                if let super::liquidity::Command::ChainSettlement { command } = command {
+                    let (next, record) = self.prepare_settlement_command(command, now)?;
+                    self.liquidity = next;
+                    Ok(record)
+                } else {
+                    self.liquidity.apply(command)
+                }
+            })() {
                 Ok(record) => record.into_iter().map(RelayEvent::Liquidity).collect(),
                 Err(error) => {
                     self.liquidity_error = Some(error.to_string());
@@ -2550,10 +2559,11 @@ impl RelayState {
         {
             return self.compacted_history_error(format!("reorg on chain {chain_id} at {from_block} crosses compacted history; archived replay required"), now);
         }
-        let mut events = vec![RelayEvent::CheckpointsInvalidated {
+        let mut events = self.invalidate_settlements(chain_id, from_block);
+        events.push(RelayEvent::CheckpointsInvalidated {
             chain_id,
             from_block,
-        }];
+        });
         let mut touched: BTreeSet<HoldingKey> = BTreeSet::new();
         for id in self.executions.keys().cloned().collect::<Vec<_>>() {
             let execution = self.executions.get_mut(&id).unwrap();

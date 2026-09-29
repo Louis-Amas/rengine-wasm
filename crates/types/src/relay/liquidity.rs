@@ -154,6 +154,9 @@ pub enum Command {
         status: String,
         updated_at: Timestamp,
     },
+    ChainSettlement {
+        command: super::settlement::Command,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +169,8 @@ pub struct RecordedOperation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
+    #[serde(default)]
+    pub settlement: super::settlement::Book,
     pub operations: OrdMap<String, RecordedOperation>,
     pub rolled_back_requests: OrdSet<String>,
     pub voided_ids: OrdSet<String>,
@@ -194,6 +199,10 @@ impl Book {
             && next.rolled_back_requests.ptr_eq(&self.rolled_back_requests)
             && next.voided_ids.ptr_eq(&self.voided_ids)
             && next.request_statuses.ptr_eq(&self.request_statuses)
+            && next
+                .settlement
+                .operations
+                .ptr_eq(&self.settlement.operations)
         {
             return Ok(None);
         }
@@ -326,6 +335,7 @@ impl Book {
 
     fn apply_inner(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::ChainSettlement { command } => self.settlement.apply(command),
             Command::RequestStatus {
                 request_id,
                 status,

@@ -902,6 +902,65 @@ mod tests {
         assert_eq!(restored.liquidity.sequence, 2);
     }
 
+    #[tokio::test]
+    async fn chain_settlement_survives_durable_restart_and_duplicate_delivery() {
+        use rengine_types::relay::{liquidity, settlement, RelayEvent};
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let mut book = liquidity::Book::default();
+        let holding = |chain_id| rengine_types::relay::HoldingKey {
+            wallet: rengine_types::relay::Address::evm(WALLET).unwrap(),
+            asset: rengine_types::relay::AssetId {
+                chain_id,
+                asset: rengine_types::relay::AssetRef::Native,
+            },
+        };
+        let transfer = settlement::Transfer {
+            id: "persisted-transfer".into(),
+            provider: "test".into(),
+            source: holding(1),
+            destination: holding(10),
+            source_amount: Amount::parse_exact("40", 18).unwrap(),
+            expected_output: Amount::parse_exact("39", 18).unwrap(),
+        };
+        let mut events = Vec::new();
+        for command in [
+            settlement::Command::Register { transfer },
+            settlement::Command::Submit {
+                id: "persisted-transfer".into(),
+                tx: TxId::evm(TX_A).unwrap(),
+            },
+            settlement::Command::MarkUncertain {
+                id: "persisted-transfer".into(),
+            },
+        ] {
+            let record = book
+                .apply(liquidity::Command::ChainSettlement { command })
+                .unwrap()
+                .unwrap();
+            events.push(RelayEvent::Liquidity(record));
+        }
+        // Use the production commit/outbox path, then repeat its delivery.
+        let batch = rengine_types::db::RelayWriteBatch {
+            events,
+            recorded_at: Utc::now(),
+        };
+        db.commit_relay_batches(vec![batch.clone()]).await.unwrap();
+        db.commit_relay_batches(vec![batch]).await.unwrap();
+        let mut restored = RelayState::default();
+        for event in db.load_relay_events().await.unwrap() {
+            restored.restore_event(event);
+        }
+        assert_eq!(restored.liquidity, book);
+        assert!(restored.liquidity_error.is_none());
+        let transfer = &restored.liquidity.settlement.operations["persisted-transfer"];
+        assert_eq!(transfer.phase(), settlement::Phase::Submitted);
+        assert!(transfer.uncertain);
+        assert_eq!(
+            transfer.view(None, None).unwrap().reserved,
+            Amount::parse_exact("40", 18).unwrap()
+        );
+    }
+
     const BASE: u64 = 8453;
     const WALLET: &str = "0x95Dd8DB1c0C066eBA8C37Cd1c6b4c895500b20F2";
     const USER: &str = "0x1111111111111111111111111111111111111111";

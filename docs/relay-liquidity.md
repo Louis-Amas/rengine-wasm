@@ -1,4 +1,8 @@
-# Expected inventory: deferred
+# Solver expected inventory: deferred
+
+Chain-only transfer settlement is now available separately inside the engine;
+see [chain settlement](chain-settlement.md) for its producer interface, durability
+and reservation accounting. It does not enable a canonical Solver intent feed.
 
 The current observer tracks actual wallet holdings, transaction movements and
 request-linked trade exposure (`GET /relay/exposure`). It does not ingest canonical

@@ -4,6 +4,7 @@
 //! lives in `rengine_types::relay::views` and is shared with the strategy
 //! host imports (`strategy_api::relay`).
 //!
+//! * `GET/POST /relay/settlement`                 — registered chain transfer state/commands
 //! * `GET /relay/exposure`                        — trade ledger totals, excluding stale chains
 //! * `GET /relay/targets`                         — in-memory inventory targets and poll freshness
 //! * `POST /relay/exposure/reset`                 — persist a new ledger boundary
@@ -31,6 +32,10 @@ use serde_json::{json, Value};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/relay/settlement",
+            get(settlement).post(settlement_command),
+        )
         .route("/relay/summary", get(summary))
         .route("/relay/exposure", get(exposure))
         .route("/relay/targets", get(targets))
@@ -177,6 +182,32 @@ async fn exposure(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
 async fn reset_exposure(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     match state.venue_configurator.reset_relay_exposure().await {
         Ok(reset) => ok(&reset),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error.to_string()})),
+        ),
+    }
+}
+
+/// Registered chain transfers and reservation-aware observed inventory.
+async fn settlement(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    match state.state.read().relay.settlement_view(Timestamp::now()) {
+        Ok(view) => ok(&view),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error.to_string()})),
+        ),
+    }
+}
+
+/// Success means the command is in the durable recovery journal, not that a
+/// transaction was broadcast. The caller owns broadcast and provider correlation.
+async fn settlement_command(
+    AxumState(state): AxumState<AppState>,
+    Json(command): Json<rengine_types::relay::settlement::Command>,
+) -> impl IntoResponse {
+    match state.venue_configurator.chain_settlement(command).await {
+        Ok(sequence) => ok(&json!({"sequence": sequence, "durable": true})),
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": error.to_string()})),

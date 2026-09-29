@@ -556,6 +556,9 @@ pub fn relay_records(event: &RelayEvent, recorded_at: DateTime<Utc>) -> Vec<Reco
                 payload_json,
             };
             match &record.command {
+                Command::ChainSettlement { .. } => {
+                    row.action = "chain-settlement".into();
+                }
                 Command::Record { params } => {
                     row.action = "record".into();
                     row.operation_id = params.operation_id.clone();
