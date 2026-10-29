@@ -1,0 +1,33 @@
+[package]
+name = "rengine-agent"
+description = "Embedded NanoCode agent using rengine state and execution directly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+nanocode = ["dep:nanocode-backend-claude", "dep:nanocode-agent-core"]
+
+[dependencies]
+nanocode-backend-claude = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
+nanocode-agent-core = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
+rengine-types.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+http = "1"
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true

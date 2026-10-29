@@ -13,7 +13,12 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# The pinned NanoCode SDK needs Rust 1.97+; the default trader stays on 1.95.
+nanocode = ["dep:rengine-agent", "rengine-agent/nanocode"]
+
 [dependencies]
+rengine-agent = { path = "../../crates/agent", optional = true }
 rengine-api.workspace = true
 rengine-config.workspace = true
 rengine-core.workspace = true

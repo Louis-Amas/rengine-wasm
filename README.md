@@ -243,6 +243,69 @@ Brings up `trader` (`:8080`), `mock-exchange` (`:9000` / `:9001`),
 `ui` (`:3101`), `mock-exchange-ui` (`:3100`). ClickHouse's native TCP port
 moves to `:9002` inside this compose to free `:9000` for the mock.
 
+### Embedded NanoCode agent (optional)
+
+The `nanocode` trader feature embeds the Rust SDK from
+[gakonst/nanocode](https://github.com/gakonst/nanocode). It reads the same shared
+`State` as strategies and sends `ExecutionRequest`s to the existing engine queue.
+There is no MCP client/server in this path and no second Hyperliquid connector.
+The existing MCP service remains available independently.
+
+The pinned SDK requires **Rust 1.97+**. The default trader still uses the repository's
+1.95 toolchain without compiling NanoCode. For example, with Rust 1.99.0 installed:
+
+```bash
+cargo +1.99.0 build --locked -p trader --features nanocode
+# Configure ANTHROPIC_API_KEY securely in the process environment first.
+RENGINE_CONFIG=config/config.toml \
+RENGINE_AGENT_CONFIG=config/agent.example.toml \
+  cargo +1.99.0 run --locked -p trader --features nanocode
+```
+
+No agent starts unless `RENGINE_AGENT_CONFIG` is set. Start from
+[`config/agent.example.toml`](config/agent.example.toml), which has
+`allow_trading = false` (read-only analysis, not simulated fills). This first
+integration uses NanoCode's Claude backend with an Anthropic API key; it does not
+discover or reuse local subscription logins. The configured prompt runs in a fresh
+session, followed by `interval_secs` of sleep. Decisions never overlap. Responses
+and action receipts are logged through tracing; model requests and decision time
+are bounded. `max_model_requests` includes retries and compaction requests.
+
+For trade.xyz/HIP-3, use rengine's existing Hyperliquid reader with
+`hip3_dexes = ["xyz"]` and subscribe to the desired native symbols (for example
+`xyz:XYZ100`, `market_type = "perp"`). The agent uses **canonical rengine instrument
+keys** from `/state`, typically `xyz100/usdc-perp`, not native exchange symbols.
+Its account must already exist in the engine's `exchanges` configuration. Exchange
+signing stays in the existing executor; no signing key is exposed to the model.
+
+Only three native tools are registered: `snapshot`, `place_limit_order`, and
+`cancel_order`. No shell, filesystem, browser or default coding tools are installed.
+The snapshot includes allowed markets, that account's balances/positions/orders,
+and engine indicators. This sends that data to the configured LLM provider.
+With trading explicitly enabled, the host enforces the account/instrument scope,
+positive and precision-valid amounts, fresh L2 data, limit-price distance,
+per-order notional and a gross submitted-notional budget. Exact retries with the
+same `request_id` return the original receipt without sending again.
+
+**Execution semantics and limits:** `queued` is not exchange acceptance or a fill.
+Normal orders are limit IOC; reduce-only orders use the existing connector's
+reduce-only behavior (GTC on Hyperliquid), so they may rest. Cancellation is limited
+to this process's submitted client IDs. Timeouts/shutdown do not cancel already
+queued orders, close positions, or remove resting orders. The gross budget counts
+even rejected/cancelled orders and resets on process restart, as does deduplication;
+it is not a persistent daily-loss, portfolio-exposure or leverage limit. Once it is
+exhausted even exit submissions are blocked; manage outstanding risk through the
+existing trader controls. There are no automatic stop-losses or profit guarantees.
+Use a dedicated account, validate on a mock venue first, and keep real trading
+disabled until the strategy and operational controls have been reviewed.
+
+Offline tests run the real NanoCode loop against a scripted provider, without an
+API key, network requests, or real exchange execution:
+
+```bash
+cargo +1.99.0 test --locked -p rengine-agent --features nanocode
+```
+
 ## Multi-Tenant Platform
 
 Rengine includes components for running as a multi-user platform:
