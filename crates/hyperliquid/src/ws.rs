@@ -391,7 +391,18 @@ impl WsClient {
                         warn!("[hyperliquid] no message received for {:?}, reconnecting...", self.idle_timeout);
                         break;
                     }
-                    Some(Ok(msg)) = stream.next() => {
+                    received = stream.next() => {
+                        let msg = match received {
+                            Some(Ok(msg)) => msg,
+                            Some(Err(err)) => {
+                                warn!("[hyperliquid] websocket read failed: {err:?}, reconnecting...");
+                                break;
+                            }
+                            None => {
+                                info!("[hyperliquid] websocket stream ended, reconnecting...");
+                                break;
+                            }
+                        };
                         match msg {
                             WsMessage::Text(msg) => {
                                 let parsed = match serde_json::from_str::<Message>(&msg) {
@@ -424,11 +435,24 @@ impl WsClient {
                                     error!("[hyperliquid] catastrophic error sending message {err:?}");
                                 }
                             }
-                            WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                                // Ignore for now, could log or handle
+                            WsMessage::Close(frame) => {
+                                info!("[hyperliquid] websocket closed: {frame:?}, reconnecting...");
+                                // Tungstenite queues the close reply when reading the frame.
+                                if let Err(err) = stream.flush().await {
+                                    warn!("[hyperliquid] couldn't flush close reply: {err:?}");
+                                }
+                                break;
                             }
-                            _ => {
-                                warn!("[hyperliquid] received something weird, reconnecting...");
+                            WsMessage::Ping(_) => {
+                                // Flush tungstenite's automatic Pong without sending a duplicate.
+                                if let Err(err) = stream.flush().await {
+                                    warn!("[hyperliquid] couldn't flush pong: {err:?}, reconnecting...");
+                                    break;
+                                }
+                            }
+                            WsMessage::Pong(_) => {}
+                            WsMessage::Binary(_) | WsMessage::Frame(_) => {
+                                warn!("[hyperliquid] ignoring unexpected non-text websocket data");
                             }
                         }
                     },
@@ -461,6 +485,84 @@ mod test {
         ActionResponse, CancelDataStatus, OrderDataStatus, PostResponse, WsHyperliquidMessage,
     };
     use alloy::primitives::address;
+
+    async fn assert_prompt_reconnect(clean_close: bool) {
+        use super::WsClient;
+        use futures::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::{
+            net::TcpListener,
+            sync::{broadcast, mpsc},
+            time::timeout,
+        };
+        use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (reconnect_tx, mut reconnect_rx) = broadcast::channel(8);
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let (_outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
+        let client = WsClient::new_with_url(
+            vec![Subscription::L2Book { coin: "ETH".into() }],
+            reconnect_tx,
+            incoming_tx,
+            outgoing_rx,
+            Duration::from_secs(60),
+            format!("ws://{}", listener.local_addr().unwrap()),
+        );
+        let task = tokio::spawn(client.run());
+        let result = timeout(Duration::from_secs(3), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = accept_async(socket).await.unwrap();
+            reconnect_rx.recv().await.unwrap();
+            let subscription = peer.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(subscription.to_text().unwrap()).unwrap(),
+                serde_json::json!({"method": "subscribe", "subscription": {"type": "l2Book", "coin": "ETH"}}),
+            );
+            // Consume the immediate first tick: the next heartbeat is ten seconds away.
+            let ping = peer.next().await.unwrap().unwrap();
+            assert_eq!(ping.to_text().unwrap(), r#"{"method":"ping"}"#);
+
+            // Control frames must not trigger reconnects, and Ping must be answered.
+            peer.send(WsMessage::Pong(vec![1])).await.unwrap();
+            peer.send(WsMessage::Ping(vec![2, 3])).await.unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap(), WsMessage::Pong(vec![2, 3]));
+            assert!(reconnect_rx.try_recv().is_err());
+
+            let closing_peer = if clean_close {
+                peer.close(None).await.unwrap();
+                // Keep TCP open so reconnect cannot be attributed to a later read error.
+                Some(peer)
+            } else {
+                drop(peer);
+                None
+            };
+
+            // Reconnect and replay subscriptions well before the heartbeat/idle deadline.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = accept_async(socket).await.unwrap();
+            reconnect_rx.recv().await.unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap(), subscription);
+            peer.send(WsMessage::Text(r#"{"channel":"pong"}"#.into())).await.unwrap();
+            assert!(matches!(incoming_rx.recv().await, Some((Message::Pong, None))));
+            if let Some(mut closing_peer) = closing_peer {
+                assert!(matches!(closing_peer.next().await, Some(Ok(WsMessage::Close(_)))));
+            }
+        }).await;
+        task.abort();
+        let _ = task.await;
+        result.expect("client must reconnect and resume messages before its next heartbeat");
+    }
+
+    #[tokio::test]
+    async fn reconnects_promptly_after_close_and_resubscribes() {
+        assert_prompt_reconnect(true).await;
+    }
+
+    #[tokio::test]
+    async fn reconnects_promptly_after_transport_loss_and_resubscribes() {
+        assert_prompt_reconnect(false).await;
+    }
 
     #[test]
     fn test_serialize_subscription() {
