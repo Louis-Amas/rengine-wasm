@@ -1,0 +1,135 @@
+# Isolated fake-money NVDA/TSLA experiment; live public books, mock execution only.
+# Export ANTHROPIC_API_KEY in the host environment (never put it in this file).
+# docker compose --env-file /dev/null -f deploy/compose.nanocode.yml up -d --build
+# NANOCODE_BIND_ADDRESS defaults to loopback; expose to a trusted interface only.
+# No UI, MCP host port, host gateway, shared network, or production config mounts.
+name: rengine-nanocode
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+x-rengine-build: &rengine-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    RUST_VERSION: "1.99"
+    TRADER_FEATURES: "trader/nanocode"
+    CARGO_BUILD_JOBS: "4"
+
+services:
+  mock-exchange:
+    image: rengine-nanocode:local
+    build: *rengine-build
+    command: ["/usr/local/bin/mock-exchange"]
+    logging: *logging
+    cpus: 1.0
+    mem_limit: 1g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9110:9000"
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9111:9001"
+    environment:
+      RUST_LOG: info
+      MOCK_HTTP_PORT: "9000"
+      MOCK_WS_PORT: "9001"
+      MOCK_SEED: "true"
+      MOCK_REPLICATE_LIVE_EXCHANGE: hyperliquid
+      MOCK_REPLICATE_MARKETS: nvda/usdc-perp,tsla/usdc-perp
+      MOCK_REPLICATE_HIP3_DEXES: xyz
+      MOCK_PERSIST_PATH: /data/mock-exchange.json
+    volumes:
+      - mock_exchange_data:/data
+    restart: unless-stopped
+
+  trader:
+    image: rengine-nanocode:local
+    build: *rengine-build
+    command: ["/usr/local/bin/trader"]
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9113:8080"
+    environment:
+      - RUST_LOG=info
+      - RENGINE_CONFIG=/config/nanocode-mock.toml
+      - RENGINE_AGENT_CONFIG=/config/agent.mock.toml
+      # Pass through from the host, never from a credential file or build arg.
+      - ANTHROPIC_API_KEY
+    volumes:
+      - ../config/nanocode-mock.toml:/config/nanocode-mock.toml:ro
+      - ../config/agent.mock.toml:/config/agent.mock.toml:ro
+      - trader_db:/db
+      - agent_artifacts:/agent-artifacts
+    depends_on:
+      mock-exchange:
+        condition: service_started
+      wasm-builder:
+        condition: service_started
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  wasm-builder:
+    image: rengine-nanocode-wasm-builder:local
+    build:
+      context: ..
+      dockerfile: services/wasm-builder/Dockerfile
+      args:
+        RUST_VERSION: "1.99"
+        CARGO_BUILD_JOBS: "4"
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9116:3001"
+    environment:
+      WASM_BUILDER_DEPS_DIR: /deps
+      WASM_BUILDER_TARGET_DIR: /cache/target
+      WASM_BUILDER_ADDR: 0.0.0.0:3001
+      CARGO_BUILD_JOBS: "4"
+      RUST_LOG: wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9117:8123"
+    environment:
+      CLICKHOUSE_DB: rengine
+      CLICKHOUSE_USER: user
+      # Disposable sandbox database credentials, not production secrets.
+      CLICKHOUSE_PASSWORD: password
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./docker/clickhouse/config.d/system-logs.xml:/etc/clickhouse-server/config.d/system-logs.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+# Project-scoped bridge permits outbound public market/model requests, but is
+# not attached to any production network. Named volumes are also project-scoped.
+networks:
+  default: {}
+
+volumes:
+  mock_exchange_data:
+  trader_db:
+  agent_artifacts:
+  wasm-cache:
+  clickhouse_data:

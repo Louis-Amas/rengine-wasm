@@ -1,0 +1,34 @@
+# Enabled only in the isolated nanocode mock compose project.
+# The model API key comes from the host environment; no exchange key is needed.
+model = "claude-sonnet-4-6"
+account = "mock-exchange|perp|demo_perp"
+instruments = ["nvda/usdc-perp", "tsla/usdc-perp"]
+allow_trading = true
+max_order_notional = "10"
+# Gross submitted notional includes rejected/cancelled orders and resets on
+# trader restart. This is not a durable lifetime or net-position risk budget.
+max_total_notional = "50"
+max_price_deviation_bps = "50"
+max_book_age_secs = 30
+interval_secs = 600
+min_wake_secs = 30
+wake_poll_ms = 250
+turn_timeout_secs = 120
+max_model_requests = 8
+prompt = """
+This is a fake-money mock execution experiment, not a profitable strategy or an
+investment recommendation. The mock mirrors public trade.xyz (Hyperliquid xyz)
+NVDA and TSLA perpetual order books; all orders and funds stay in demo_perp on
+the mock exchange. Never attempt live execution, credentials, or other markets.
+
+Inspect the allowed markets, book freshness, balances, existing positions and
+open orders. When fresh data and the small host-enforced budgets permit, exercise
+the mock order lifecycle with a small order. Explain what behavior is being
+tested and record the result. Prefer no trade when data is stale, markets are
+unavailable, or the budget is exhausted. Do not repeatedly resubmit rejected
+orders. Report simulated fills as test observations, never evidence of profit.
+"""
+
+[component_builder]
+url = "http://wasm-builder:3001"
+artifact_dir = "/agent-artifacts"

@@ -46,6 +46,24 @@ async fn main() -> Result<()> {
     let config = Config::load(&config_path).await?;
     let http_addr = format!("0.0.0.0:{}", config.http_api_port);
 
+    #[cfg(not(feature = "nanocode"))]
+    anyhow::ensure!(
+        env::var_os("RENGINE_AGENT_CONFIG").is_none(),
+        "RENGINE_AGENT_CONFIG requires building trader with --features nanocode"
+    );
+    #[cfg(feature = "nanocode")]
+    let agent_config = env::var_os("RENGINE_AGENT_CONFIG")
+        .map(rengine_agent::Config::load)
+        .transpose()?;
+    #[cfg(feature = "nanocode")]
+    if let Some(agent) = &agent_config {
+        anyhow::ensure!(
+            config.exchanges.contains_key(&agent.account),
+            "embedded agent account {} is not configured in exchanges",
+            agent.account
+        );
+    }
+
     let mcp_port = config.mcp_port;
     let wasm_builder_url = config.wasm_builder_url.clone();
     let events_tx = api_events::channel();
@@ -53,6 +71,19 @@ async fn main() -> Result<()> {
 
     seed_builtin_transformers(&engine.transformers_handler).await;
     seed_builtin_strategies(&engine.strategies_handler).await;
+
+    let agent_ct = CancellationToken::new();
+    #[cfg(feature = "nanocode")]
+    let agent_handle = agent_config
+        .map(|config| {
+            rengine_agent::spawn(
+                config,
+                engine.state(),
+                external_requests_tx.clone(),
+                agent_ct.clone(),
+            )
+        })
+        .transpose()?;
 
     let mcp_requests_tx = external_requests_tx.clone();
     let venue_configurator = engine.venue_configurator();
@@ -94,6 +125,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
     // Spawn signal handling task
+    let signal_agent_ct = agent_ct.clone();
     tokio::spawn(async move {
         let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
             .expect("Failed to register SIGINT handler");
@@ -118,6 +150,7 @@ async fn main() -> Result<()> {
                 shutdown_tx.send(()).unwrap();
             }
         }
+        signal_agent_ct.cancel();
     });
 
     // Run the engine with shutdown flag
@@ -125,6 +158,16 @@ async fn main() -> Result<()> {
         error!(?err);
     }
 
+    agent_ct.cancel();
+    #[cfg(feature = "nanocode")]
+    if let Some(mut handle) = agent_handle {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
     http_handle.abort();
     mcp_ct.cancel();
     if let Some(h) = mcp_handle {

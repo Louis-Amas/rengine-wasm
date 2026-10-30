@@ -12,7 +12,7 @@ use rengine_core::{EvmReaders, StrategiesHandler, TransformersHandler, VenueConf
 use rengine_interfaces::db::TradesRepository;
 use rengine_types::{
     db::MarketSelectionDb, Account, Decimal, ExecutionRequest, Instrument, MarketType,
-    OrderActions, State, StrategyId, Symbol, TransformerId, Venue,
+    OrderActions, ServiceHealth, State, StrategyId, Symbol, TransformerId, Venue,
 };
 use rengine_utils::as_base64;
 use serde::{Deserialize, Serialize};
@@ -404,6 +404,103 @@ async fn remove_evm_reader(
 async fn get_state(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let state = state.state.read().clone();
     Json(state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthPayload {
+    status: String,
+    message: String,
+    account: Option<Account>,
+    trading_enabled: bool,
+    ttl_secs: u64,
+}
+
+impl HealthPayload {
+    fn into_health(self, service: &str, now_ms: u64) -> Result<ServiceHealth, &'static str> {
+        if service.is_empty()
+            || service.len() > 64
+            || !service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("service must be 1..64 ASCII letters, digits, '.', '_' or '-'");
+        }
+        if !matches!(self.status.as_str(), "healthy" | "degraded" | "paused") {
+            return Err("status must be healthy, degraded or paused");
+        }
+        if self.message.len() > 2048 {
+            return Err("message must be at most 2048 bytes");
+        }
+        if !(1..=30).contains(&self.ttl_secs) {
+            return Err("ttl_secs must be 1..30");
+        }
+        Ok(ServiceHealth {
+            status: self.status,
+            message: self.message,
+            observed_at_ms: now_ms,
+            valid_until_ms: now_ms.saturating_add(self.ttl_secs * 1000),
+            account: self.account,
+            trading_enabled: self.trading_enabled,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct HealthView {
+    #[serde(flatten)]
+    report: ServiceHealth,
+    effective_status: String,
+    effective_trading_enabled: bool,
+}
+
+impl HealthView {
+    fn new(report: ServiceHealth, now_ms: u64) -> Self {
+        Self {
+            effective_status: report.effective_status(now_ms).to_owned(),
+            effective_trading_enabled: report.permits_trading(now_ms),
+            report,
+        }
+    }
+}
+
+/// GET /state/health. Counts cover executor calls, NOT WS venue settlement.
+async fn get_state_health(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
+    let state = state.state.read();
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let services: HashMap<_, _> = state
+        .service_health
+        .iter()
+        .map(|(name, report)| (name.clone(), HealthView::new(report.clone(), now_ms)))
+        .collect();
+    Json(serde_json::json!({
+        "services": services,
+        "inflight_order_requests": state.inflight_order_requests,
+    }))
+}
+
+/// PUT /state/health/{service}. Replaces the lease atomically with dispatch
+/// admission; a blocked lease plus zero active calls is a MOCK cleanup barrier.
+async fn put_state_health(
+    AxumState(state): AxumState<AppState>,
+    Path(service): Path<String>,
+    Json(payload): Json<HealthPayload>,
+) -> impl IntoResponse {
+    let mut state = state.state.write();
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    match payload.into_health(&service, now_ms) {
+        Ok(report) => {
+            state.set_service_health(service, report.clone(), now_ms);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!(HealthView::new(report, now_ms))),
+            )
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +1372,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/evm/{venue}/logs/{id}", post(add_evm_logs))
         .route("/evm/{venue}/logs/{id}", delete(remove_evm_logs))
         .route("/state", get(get_state))
+        .route("/state/health", get(get_state_health))
+        .route("/state/health/{service}", put(put_state_health))
         .route("/state/balances", get(get_state_balances))
         .route("/state/positions", get(get_state_positions))
         .route("/state/book", get(get_state_book))
@@ -1394,6 +1493,63 @@ mod tests {
     };
     use rust_decimal::Decimal;
     use std::str::FromStr;
+
+    fn health_payload() -> super::HealthPayload {
+        serde_json::from_value(serde_json::json!({
+            "status": "healthy", "message": "ready", "account": "MOCK|perp|paper",
+            "trading_enabled": true, "ttl_secs": 10,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn health_payload_validation_and_server_timestamps() {
+        let report = health_payload()
+            .into_health("paper.supervisor-1", 1234)
+            .unwrap();
+        assert_eq!(report.observed_at_ms, 1234);
+        assert_eq!(report.valid_until_ms, 11234);
+        assert_eq!(report.account.unwrap().to_string(), "MOCK|perp|paper");
+        for name in ["", "bad name", "bad/name", "é", &"a".repeat(65)] {
+            assert!(health_payload().into_health(name, 0).is_err());
+        }
+        for ttl in [0, 31, u64::MAX] {
+            let mut payload = health_payload();
+            payload.ttl_secs = ttl;
+            assert!(payload.into_health("supervisor", 0).is_err());
+        }
+        for ttl in [1, 30] {
+            let mut payload = health_payload();
+            payload.ttl_secs = ttl;
+            assert!(payload.into_health("supervisor", 0).is_ok());
+        }
+        let mut payload = health_payload();
+        payload.status = "stale".into();
+        assert!(payload.into_health("supervisor", 0).is_err());
+        let mut payload = health_payload();
+        payload.message = "x".repeat(2049);
+        assert!(payload.into_health("supervisor", 0).is_err());
+        let mut json = serde_json::to_value(super::HealthView::new(
+            health_payload().into_health("supervisor", 1000).unwrap(),
+            1000,
+        ))
+        .unwrap();
+        json["ttl_secs"] = 30.into();
+        assert!(serde_json::from_value::<super::HealthPayload>(json).is_err());
+    }
+
+    #[test]
+    fn health_view_keeps_raw_expiry_and_shows_effective_staleness() {
+        let report = health_payload().into_health("supervisor", 1000).unwrap();
+        let live = serde_json::to_value(super::HealthView::new(report.clone(), 10999)).unwrap();
+        assert_eq!(live["effective_status"], "healthy");
+        assert_eq!(live["effective_trading_enabled"], true);
+        let stale = serde_json::to_value(super::HealthView::new(report, 11000)).unwrap();
+        assert_eq!(stale["status"], "healthy");
+        assert_eq!(stale["valid_until_ms"], 11000);
+        assert_eq!(stale["effective_status"], "stale");
+        assert_eq!(stale["effective_trading_enabled"], false);
+    }
 
     #[test]
     fn test_order_actions_serialization() {

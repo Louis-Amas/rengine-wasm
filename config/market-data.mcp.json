@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "massive": {
+      "type": "http",
+      "url": "https://mcp.massive.com/"
+    },
+    "alphavantage": {
+      "type": "http",
+      "url": "https://mcp.alphavantage.co/mcp"
+    }
+  }
+}

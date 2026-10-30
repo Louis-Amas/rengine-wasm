@@ -1,0 +1,7 @@
+# Layer after base + codex overlays. This does not activate WASM automatically.
+services:
+  trader:
+    environment:
+      RENGINE_AGENT_CONFIG: /config/agent.directional-sim.toml
+    volumes:
+      - ../config/agent.directional-sim.toml:/config/agent.directional-sim.toml:ro

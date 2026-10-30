@@ -22,16 +22,22 @@
 # (wasmtime must match the `wasmtime` crate in `wasm-runtime/Cargo.toml`):
 #   docker build --build-arg DUCKDB_VERSION=1.3.2 --build-arg WASMTIME_VERSION=v39.0.1 .
 #
-# Base image tag must match the channel pinned in `rust-toolchain.toml` so
-# `rustup target add` only downloads the wasm std component instead of
-# swapping the whole toolchain. Keep them in sync when bumping Rust.
+# Default Rust matches rust-toolchain.toml. Optional trader features may
+# require a newer toolchain; RUSTUP_TOOLCHAIN keeps the file from overriding it.
 
-FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS builder
+ARG RUST_VERSION=1.95
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-bookworm AS builder
+
+ARG RUST_VERSION
+ARG TRADER_FEATURES=""
+ARG CARGO_BUILD_JOBS=4
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
+    CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
        build-essential pkg-config libssl-dev ca-certificates \
-       wget unzip xz-utils \
+       wget unzip xz-utils git \
   && rm -rf /var/lib/apt/lists/*
 
 # Prebuilt libduckdb (glibc) fetched once per build. Version pinned to
@@ -69,9 +75,8 @@ RUN set -eux; \
 
 WORKDIR /app
 
-# Pin the toolchain + wasm target in a dedicated layer so it only
-# reruns when rust-toolchain.toml changes. Channel matches the base
-# image tag, so `rustup target add` pulls just the wasm std component.
+# Install the wasm target in a dedicated layer. RUSTUP_TOOLCHAIN selects
+# the build-arg version even when rust-toolchain.toml pins an older channel.
 COPY rust-toolchain.toml .
 RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
     rustup target add wasm32-wasip2
@@ -115,7 +120,7 @@ RUN --mount=type=cache,target=/usr/local/rustup,id=rustup-home,sharing=locked \
         --output "strategies-wasm/${name}.cwasm" \
         "target/wasm32-wasip2/release/${name}.wasm"; \
     done; \
-    cargo build --release -p trader -p mock-exchange-bin; \
+    cargo build --release -p trader -p mock-exchange-bin --features "${TRADER_FEATURES}"; \
     mkdir -p /out; \
     cp target/release/trader target/release/mock-exchange /out/
 

@@ -41,7 +41,7 @@ pub struct Config {
     /// Timer interval in seconds between EMA updates.
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
-    /// EMA smoothing factor. Higher = reacts faster.
+    /// EMA smoothing factor in [0, 1]. Higher = reacts faster.
     #[serde(default = "default_alpha")]
     pub alpha: Decimal,
 }
@@ -243,6 +243,9 @@ impl Plugin for EmaVolume {
         config: &Self::Config,
         state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
+        if config.alpha < Decimal::ZERO || config.alpha > Decimal::ONE {
+            return Err("market_features_ema alpha must be between 0 and 1".into());
+        }
         if state.markets.len() != config.markets.len() {
             state
                 .markets
@@ -265,32 +268,9 @@ impl Plugin for EmaVolume {
 /// Updates all EMA fields for a single instrument. See the producer transformer
 /// for the physical meaning of each `*_delta` / `*_ema` field.
 fn process_ema(state: &mut MarketEmaState, mf: &MarketState, alpha: Decimal) {
-    // Avoid divide-by-zero in the derived ratios on the first few ticks.
-    if state.variance_ema == dec!(0) {
-        state.variance_ema = dec!(0.0000000001);
-    }
-    if state.variance_felt_ema == dec!(0) {
-        state.variance_felt_ema = dec!(0.0000000001);
-    }
-    if state.variance2_ema == dec!(0) {
-        state.variance2_ema = dec!(0.0000000001);
-    }
-    if state.variation_ema == dec!(0) {
-        state.variation_ema = dec!(0.00001);
-    }
-    if state.slippage_ema == dec!(0) {
-        state.slippage_ema = dec!(0.00001);
-    }
-    if state.slippage_sq_ema == dec!(0) {
-        state.slippage_sq_ema = dec!(0.0000000001);
-    }
-    if state.var_up_ema == dec!(0) {
-        state.var_up_ema = dec!(0.00000001);
-    }
-    if state.var_dw_ema == dec!(0) {
-        state.var_dw_ema = dec!(0.00000001);
-    }
-
+    // Keep zero observations zero. Artificial variance seeds decay toward zero
+    // during flat-price trading, creating enormous liquidity ratios from volume
+    // even though no price variance has ever been observed.
     state.micro_cluster_count_delta = mf.micro_cluster_count - state.micro_cluster_count_last;
     state.log_return_delta = mf.log_return - state.log_return_last;
     state.variation_delta = mf.variation - state.variation_last;
@@ -372,44 +352,17 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState, alpha: Decimal) {
     state.var_up_ema += alpha * (var_up_delta - state.var_up_ema);
     state.var_dw_ema += alpha * (var_dw_delta - state.var_dw_ema);
 
-    state.liquidity_real_ema = if state.variance_ema > dec!(0) {
-        state.volume_ema / state.variance_ema
-    } else {
-        dec!(0)
-    };
+    state.liquidity_real_ema = ratio_or_zero(state.volume_ema, state.variance_ema);
+    state.liq_up_ema = ratio_or_zero(state.flow_up_ema, state.var_up_ema);
+    state.liq_dw_ema = ratio_or_zero(state.flow_dw_ema, state.var_dw_ema);
+    state.momentum_ema = ratio_or_zero(state.variance2_ema, state.variance_ema);
 
-    state.liq_up_ema = if state.var_up_ema > dec!(0) {
-        state.flow_up_ema / state.var_up_ema
-    } else {
-        dec!(0)
-    };
-
-    state.liq_dw_ema = if state.var_dw_ema > dec!(0) {
-        state.flow_dw_ema / state.var_dw_ema
-    } else {
-        dec!(0)
-    };
-
-    state.momentum_ema = if state.variance_ema > dec!(0) {
-        state.variance2_ema / state.variance_ema
-    } else {
-        dec!(0)
-    };
-
-    let slip = if state.variation_ema > dec!(0) {
-        state.slippage_ema / state.variation_ema
-    } else {
-        dec!(0)
-    };
+    let slip = ratio_or_zero(state.slippage_ema, state.variation_ema);
     if slip < dec!(1) {
         state.power_ema = slip / (dec!(1) - slip);
     }
 
-    let slip_sq = if state.variance_ema > dec!(0) {
-        state.slippage_sq_ema / state.variance_ema
-    } else {
-        dec!(0)
-    };
+    let slip_sq = ratio_or_zero(state.slippage_sq_ema, state.variance_ema);
     if slip_sq < dec!(1) {
         state.power2_ema = dec!(2) * slip_sq / (dec!(1) - slip_sq);
     }
@@ -430,27 +383,35 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState, alpha: Decimal) {
 
     state.smile_ema = state.var_up_ema - state.var_dw_ema;
 
-    let liquidity_real_sq = state.liquidity_real_ema * state.liquidity_real_ema;
-    state.liquidity_real_sq_ema += alpha * (liquidity_real_sq - state.liquidity_real_sq_ema);
+    // Even a representable ratio can have an unrepresentable square. Zero is
+    // the existing unavailable-ratio sentinel; do not publish a stale or capped
+    // square as if it were a valid observation, or trap the whole component.
+    state.liquidity_real_sq_ema = state
+        .liquidity_real_ema
+        .checked_mul(state.liquidity_real_ema)
+        .map(|square| state.liquidity_real_sq_ema + alpha * (square - state.liquidity_real_sq_ema))
+        .unwrap_or_default();
 
     state.liq_spread_ema = state.liq_up_ema - state.liq_dw_ema;
 
     state.liq_ratio_ema = if state.liq_dw_ema > dec!(0) {
-        state.liq_up_ema / state.liq_dw_ema
+        ratio_or_zero(state.liq_up_ema, state.liq_dw_ema)
     } else if state.liq_up_ema > dec!(0) {
         dec!(100)
     } else {
         dec!(1)
     };
 
-    state.liq_total_ema = state.liq_up_ema + state.liq_dw_ema;
+    state.liq_total_ema = state
+        .liq_up_ema
+        .checked_add(state.liq_dw_ema)
+        .unwrap_or_default();
 
-    state.volume_variance_ratio_ema = if state.variance_ema > dec!(0) {
-        let vol_sq = state.volume_ema * state.volume_ema;
-        vol_sq / state.variance_ema
-    } else {
-        dec!(0)
-    };
+    state.volume_variance_ratio_ema = state
+        .volume_ema
+        .checked_mul(state.volume_ema)
+        .map(|square| ratio_or_zero(square, state.variance_ema))
+        .unwrap_or_default();
 
     state.micro_cluster_count_last = mf.micro_cluster_count;
     state.log_return_last = mf.log_return;
@@ -483,6 +444,183 @@ fn process_ema(state: &mut MarketEmaState, mf: &MarketState, alpha: Decimal) {
     state.var_dw_last = mf.var_dw;
 }
 
+/// Derived ratios use zero when unavailable (nonpositive denominator or a
+/// quotient outside Decimal's range), rather than aborting all market updates.
+fn ratio_or_zero(numerator: Decimal, denominator: Decimal) -> Decimal {
+    if denominator > Decimal::ZERO {
+        numerator.checked_div(denominator).unwrap_or_default()
+    } else {
+        Decimal::ZERO
+    }
+}
+
 impl_guest_from_plugin!(EmaVolume, "market_features_ema");
 
 export!(EmaVolume with_types_in strategy_api::bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_price_volume_does_not_overflow_liquidity_square() {
+        // TSLA's persisted indicators immediately before the 2026-10-29
+        // 16:29:24 UTC trap. Variance was zero in the producer; the EMA's
+        // artificial 1e-10 seed had decayed for 17 ticks at alpha = 0.2.
+        let mut state = MarketEmaState {
+            volume_last: dec!(8188.86894),
+            volume_ema: dec!(383.4425241894912),
+            variance_ema: dec!(0.000000000002251799813685248),
+            ..Default::default()
+        };
+        let mf = MarketState {
+            volume: dec!(9239.26934),
+            ..Default::default()
+        };
+        process_ema(&mut state, &mf, dec!(0.2));
+        assert_eq!(state.volume_ema, dec!(516.83409935159296));
+        assert!(state.liquidity_real_ema > dec!(280000000000000));
+        assert_eq!(state.liquidity_real_sq_ema, Decimal::ZERO);
+        assert_eq!(state.volume_last, mf.volume);
+
+        let outputs = state.indicators_with_market("mock_exchange_tsla_usdc_perp");
+        assert!(outputs.contains(&ExecutionRequest::SetIndicator(
+            "mf_mock_exchange_tsla_usdc_perp_volume_ema".into(),
+            dec!(516.83409935159296),
+        )));
+        assert!(outputs.contains(&ExecutionRequest::SetIndicator(
+            "mf_mock_exchange_tsla_usdc_perp_liquidity_real_sq_ema".into(),
+            Decimal::ZERO,
+        )));
+
+        // A later non-flat observation must resume normal calculations.
+        let mf = MarketState {
+            volume: mf.volume + dec!(100),
+            variance: dec!(0.01),
+            ..Default::default()
+        };
+        process_ema(&mut state, &mf, dec!(0.2));
+        assert!(state.liquidity_real_sq_ema > Decimal::ZERO);
+        assert_eq!(state.variance_last, mf.variance);
+    }
+
+    #[test]
+    fn flat_price_trading_and_idle_ticks_do_not_invent_variance() {
+        for alpha in [Decimal::ZERO, dec!(0.2), Decimal::ONE] {
+            let mut state = MarketEmaState::default();
+            let mut mf = MarketState::default();
+            for tick in 0..1000 {
+                if tick % 2 == 0 {
+                    mf.volume += dec!(1000);
+                    mf.flow_up += dec!(400);
+                    mf.flow_dw += dec!(600);
+                }
+                process_ema(&mut state, &mf, alpha);
+                assert_eq!(state.variance_ema, Decimal::ZERO);
+                assert_eq!(state.variation_ema, Decimal::ZERO);
+                assert_eq!(state.slippage_ema, Decimal::ZERO);
+                assert_eq!(state.liquidity_real_ema, Decimal::ZERO);
+                assert_eq!(state.liquidity_real_sq_ema, Decimal::ZERO);
+                assert_eq!(state.liq_up_ema, Decimal::ZERO);
+                assert_eq!(state.liq_dw_ema, Decimal::ZERO);
+                assert_eq!(state.volume_last, mf.volume);
+            }
+        }
+    }
+
+    #[test]
+    fn real_variance_can_decay_without_trapping() {
+        let mut state = MarketEmaState::default();
+        let mut mf = MarketState {
+            volume: dec!(1000),
+            variance: dec!(0.00000001),
+            var_up: dec!(0.000000005),
+            var_dw: dec!(0.000000005),
+            ..Default::default()
+        };
+        for _ in 0..1000 {
+            process_ema(&mut state, &mf, dec!(0.2));
+            mf.volume += dec!(1000);
+            mf.flow_up += dec!(500);
+            mf.flow_dw += dec!(500);
+        }
+        assert!(state.volume_ema > dec!(999));
+    }
+
+    #[test]
+    fn ordinary_observations_preserve_ema_and_ratio_formulas() {
+        let mut state = MarketEmaState::default();
+        let mf = MarketState {
+            volume: dec!(100),
+            variance: dec!(0.01),
+            variation: dec!(0.1),
+            log_return: dec!(0.1),
+            flow_up: dec!(60),
+            flow_dw: dec!(40),
+            var_up: dec!(0.006),
+            var_dw: dec!(0.004),
+            ..Default::default()
+        };
+        process_ema(&mut state, &mf, dec!(0.2));
+        assert_eq!(state.volume_delta, dec!(100));
+        assert_eq!(state.volume_ema, dec!(20));
+        assert_eq!(state.variance_ema, dec!(0.002));
+        assert_eq!(state.liquidity_real_ema, dec!(10000));
+        assert_eq!(state.liquidity_real_sq_ema, dec!(20000000));
+        assert_eq!(state.liq_ratio_ema, Decimal::ONE);
+        assert_eq!(state.volume_variance_ratio_ema, dec!(200000));
+
+        process_ema(&mut state, &mf, dec!(0.2));
+        assert_eq!(state.volume_delta, Decimal::ZERO);
+        assert_eq!(state.volume_ema, dec!(16));
+        assert_eq!(state.liquidity_real_ema, dec!(10000));
+        assert_eq!(state.liquidity_real_sq_ema, dec!(36000000));
+    }
+
+    #[test]
+    fn producer_counter_reset_keeps_ratios_guarded_and_can_recover() {
+        let mut state = MarketEmaState::default();
+        let mf = MarketState {
+            volume: dec!(100),
+            variance: dec!(0.01),
+            variation: dec!(0.1),
+            slippage: dec!(0.05),
+            ..Default::default()
+        };
+        process_ema(&mut state, &mf, dec!(0.2));
+        process_ema(&mut state, &MarketState::default(), dec!(0.2));
+        assert!(state.variance_ema < Decimal::ZERO);
+        assert_eq!(state.liquidity_real_ema, Decimal::ZERO);
+        assert_eq!(state.volume_variance_ratio_ema, Decimal::ZERO);
+        assert_eq!(state.volume_last, Decimal::ZERO);
+        process_ema(&mut state, &mf, dec!(0.2));
+        assert!(state.liquidity_real_ema > Decimal::ZERO);
+        assert_eq!(state.volume_last, mf.volume);
+    }
+
+    #[test]
+    fn ratios_use_zero_for_unavailable_values() {
+        assert_eq!(ratio_or_zero(dec!(10), Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(ratio_or_zero(dec!(10), dec!(-1)), Decimal::ZERO);
+        assert_eq!(ratio_or_zero(dec!(10), dec!(1e-28)), Decimal::ZERO);
+        assert_eq!(ratio_or_zero(dec!(-10), dec!(2)), dec!(-5));
+        assert_eq!(ratio_or_zero(dec!(10), dec!(2)), dec!(5));
+    }
+
+    #[test]
+    fn invalid_alpha_is_an_error_before_state_or_host_access() {
+        for alpha in [dec!(-0.1), dec!(1.1)] {
+            let config = Config {
+                markets: vec!["mock-exchange|tsla/usdc-perp".into()],
+                alpha,
+                ..Default::default()
+            };
+            let mut state = State::default();
+            assert_eq!(
+                EmaVolume::execute(&config, &mut state).unwrap_err(),
+                "market_features_ema alpha must be between 0 and 1"
+            );
+            assert!(state.markets.is_empty());
+        }
+    }
+}
