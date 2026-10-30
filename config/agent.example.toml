@@ -10,7 +10,10 @@ max_order_notional = "25"
 max_total_notional = "100"
 max_price_deviation_bps = "50"
 max_book_age_secs = 30
-interval_secs = 300
+# Fallback after completion; model-set conditions/timers may wake sooner.
+interval_secs = 600
+min_wake_secs = 30
+wake_poll_ms = 250
 turn_timeout_secs = 120
 max_model_requests = 8
 prompt = """
@@ -18,4 +21,7 @@ Read the current snapshot. Assess the allowed market for directional trading usi
 the available indicators, liquidity, existing position and open orders. Explain
 your thesis, invalidation and intended holding period. Prefer no trade when data
 or evidence is insufficient. In read-only mode, describe the proposed action only.
+Before finishing, call schedule_next with multiple price/indicator wake points
+and a concise handoff note. Choose meaningful levels for entry, invalidation or
+reassessment; use an earlier timer when waiting for fills or indicator warmup.
 """

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use rengine_interfaces::ExchangeExecution;
 use rengine_metrics::counters::increment_counter;
 use rengine_types::{
@@ -137,11 +137,13 @@ impl ExecutionExchanges {
             instrument: native_instrument,
             info: open_order.info.clone(),
         };
-        if map.remove(&key).is_none() {
-            bail!("couldn't remove pending order from cache {key:?} {map:?}");
+        if map.remove(&key).is_some() {
+            debug!(?key, ?open_order, "remove open order from cache");
+        } else {
+            // Unmanaged/external orders never enter this gate; duplicate or
+            // late acknowledgments may also arrive after its entry is gone.
+            debug!(?key, "open order has no pending managed submission");
         }
-
-        debug!(?key, ?open_order, "remove open order from cache");
 
         Ok(())
     }
@@ -348,6 +350,22 @@ mod tests {
         let instrument_mappings = Mapping::default();
         let mock = Arc::new(MockExchange::new(instrument_mappings, max_dur));
         execs.register(account.clone(), mock.clone());
+
+        // Private streams also report unmanaged/external orders. Their absence
+        // from the managed submission cache is normal, not a reconciliation error.
+        execs
+            .remove_open_order(
+                &BookKey {
+                    account: account.clone(),
+                    instrument: instrument.clone(),
+                },
+                &OpenOrder {
+                    info: info.clone(),
+                    original_size: info.size,
+                    is_snapshot: false,
+                },
+            )
+            .unwrap();
 
         // First post: should go through.
         let req = ExecutionRequest::Orderbook(OrderActions::BulkPost((

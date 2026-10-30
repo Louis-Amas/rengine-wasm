@@ -1,0 +1,25 @@
+# Fake-money sandbox: public trade.xyz books enter through the mock replica.
+# No live venue reader, private executor, or exchange key is configured here.
+http_api_port = 8080
+mcp_port = 9521
+wasm_builder_url = "http://wasm-builder:3001"
+
+[db]
+duckDbPath = "/db/rengine.duckdb"
+
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+metrics_interval = "5s"
+
+# MOCK_SEED=true funds demo_perp with fake USDC in this project's mock only.
+[exchanges."mock-exchange|perp|demo_perp"]
+type = "mock"
+
+[readers."mock-exchange"]
+type = "mock"
+http_url = "http://mock-exchange:9000"
+ws_url = "ws://mock-exchange:9001"
+markets = ["nvda/usdc-perp", "tsla/usdc-perp"]

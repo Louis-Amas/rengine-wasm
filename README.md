@@ -264,10 +264,19 @@ RENGINE_AGENT_CONFIG=config/agent.example.toml \
 
 No agent starts unless `RENGINE_AGENT_CONFIG` is set. Start from
 [`config/agent.example.toml`](config/agent.example.toml), which has
-`allow_trading = false` (read-only analysis, not simulated fills). This first
-integration uses NanoCode's Claude backend with an Anthropic API key; it does not
-discover or reuse local subscription logins. The configured prompt runs in a fresh
-session, followed by `interval_secs` of sleep. Decisions never overlap. Responses
+`allow_trading = false` (read-only analysis, not simulated fills). The default
+`provider = "claude"` uses an Anthropic API key. `provider = "codex"` uses a
+dedicated ChatGPT device-login file specified by `codex_auth_file`; it never
+discovers credentials from another session. The configured prompt runs in a fresh
+session immediately at startup. After each decision, `interval_secs` is the fallback
+deadline (default 600 seconds); model-set price/indicator conditions or an earlier
+timer can wake the next decision sooner. It is **not invoked on every market tick**.
+Decisions never overlap. Model I/O runs in a separate Tokio task, not inside `Engine::crank`.
+Snapshot data is copied under a short state read lock and serialized after releasing
+it; busy state returns a retryable tool error instead of waiting on the crank's
+write lock. This is not a hard-real-time guarantee: copying state still briefly
+shares a lock, ordinary WASM execution remains inline in the crank, and the existing
+mock executor awaits its HTTP order requests during execution handling. Responses
 and action receipts are logged through tracing; model requests and decision time
 are bounded. `max_model_requests` includes retries and compaction requests.
 
@@ -278,14 +287,33 @@ keys** from `/state`, typically `xyz100/usdc-perp`, not native exchange symbols.
 Its account must already exist in the engine's `exchanges` configuration. Exchange
 signing stays in the existing executor; no signing key is exposed to the model.
 
-Only three native tools are registered: `snapshot`, `place_limit_order`, and
-`cancel_order`. No shell, filesystem, browser or default coding tools are installed.
+Four application tools are registered: `snapshot`, `place_limit_order`,
+`cancel_order`, and `schedule_next`. No general shell, filesystem or browser tools are installed.
+The Codex SDK additionally retains sandboxed JavaScript `exec`/`wait`, with no
+filesystem or network access. Application tools are direct-only, not nested JS tools.
 The snapshot includes allowed markets, that account's balances/positions/orders,
-and engine indicators. This sends that data to the configured LLM provider.
+engine indicators, `snapshot_at_ms`, scheduling bounds, and the last wake reason/note.
+This sends that data to the configured LLM provider.
 With trading explicitly enabled, the host enforces the account/instrument scope,
 positive and precision-valid amounts, fresh L2 data, limit-price distance,
 per-order notional and a gross submitted-notional budget. Exact retries with the
 same `request_id` return the original receipt without sending again.
+
+Optionally configure `[component_builder]` with `url` and an operator-owned
+`artifact_dir` to add `component_templates` and `build_component`. The agent can
+author one Rust source file for a transformer (indicator producer) or strategy.
+Compilation runs in the separate builder service, without a crank/manager lock.
+Only `src/lib.rs` and fixed dependencies are submitted; model-supplied manifests,
+paths and build scripts are not accepted. Source and compiled artifacts are saved
+under unique directories for review. **Building does not execute, register or
+activate code.** Activating arbitrary generated code is deliberately not exposed:
+existing WASM execution is inline, and strategy/transformer outputs do not pass
+through the agent's trading limits. A timed-out build may finish in the remote
+builder, but cannot activate anything.
+
+`api_base_url` can select an operator-trusted Anthropic Messages-compatible
+endpoint for a local scripted-provider test. It receives the configured API key
+and snapshot data; never take this URL from model output or untrusted input.
 
 **Execution semantics and limits:** `queued` is not exchange acceptance or a fill.
 Normal orders are limit IOC; reduce-only orders use the existing connector's
@@ -300,11 +328,150 @@ Use a dedicated account, validate on a mock venue first, and keep real trading
 disabled until the strategy and operational controls have been reviewed.
 
 Offline tests run the real NanoCode loop against a scripted provider, without an
-API key, network requests, or real exchange execution:
+API key, external network requests, or real exchange execution (the builder test
+uses a loopback HTTP fixture):
 
 ```bash
 cargo +1.99.0 test --locked -p rengine-agent --features nanocode
 ```
+
+### Isolated NanoCode mock stack
+
+`deploy/compose.nanocode.yml` runs a separate trader, mock exchange, ClickHouse
+and WASM builder. Its mock replicates the public `xyz:NVDA` and `xyz:TSLA` books;
+the trader has **only a mock executor** and uses fake `demo_perp` funds. It shares
+no production volumes or networks. Configure `ANTHROPIC_API_KEY` securely in the
+host environment before starting it:
+
+```bash
+docker compose --env-file /dev/null -f deploy/compose.nanocode.yml up -d --build
+```
+
+Ports default to loopback: mock HTTP/WS `9110/9111`, trader `9113`, builder `9116`,
+ClickHouse `9117`. `NANOCODE_BIND_ADDRESS` may select a trusted private interface;
+these APIs have no application authentication and must not be exposed publicly.
+The example agent has a 600-second fallback and a 30-second minimum idle cooldown,
+with model-selected conditional wakes, a 10 USDC order
+cap and 50 USDC process-lifetime submitted budget. Its build artifacts live in
+the project-scoped `agent_artifacts` volume. The mock does not model IOC remainder
+cancellation (it maps IOC to GTC), so this is not full Hyperliquid execution parity.
+
+For Codex subscription authentication, run device login on the deployment host
+from the repository root (requires the Codex CLI). Approve the displayed code in
+your own browser; never paste tokens or `auth.json` into a chat:
+
+```bash
+umask 077
+mkdir -p codex-auth
+chmod 700 codex-auth
+CODEX_HOME="$PWD/codex-auth" codex login --device-auth -c 'cli_auth_credentials_store="file"'
+docker compose --env-file /dev/null -f deploy/compose.nanocode.yml \
+  -f deploy/compose.nanocode-codex.yml up -d --build
+```
+
+The Codex overlay uses `config/agent.codex-mock.toml`, not the scripted provider.
+Its prompt leaves direction and code generation to the model; holding is valid.
+The private `codex-auth/` directory is excluded from Git and Docker build contexts,
+mounted only into trader, and must be writable for automatic credential refresh.
+Do not run another Codex process against the same file while trader uses it.
+Stop trader before redoing login. No Anthropic key or exchange credentials are needed.
+
+### Conditional self-scheduling
+
+The system prompt teaches the agent to call `schedule_next` before finishing. One
+call installs **up to 16 wake points**, evaluated as OR, plus an optional earlier
+timer. For example (illustrative thresholds, not a trading recommendation):
+
+```json
+{
+  "conditions": [
+    {"kind":"price","instrument":"nvda/usdc-perp","side":"ask","op":"lte","value":"210"},
+    {"kind":"price","instrument":"nvda/usdc-perp","side":"bid","op":"gte","value":"220"},
+    {"kind":"indicator","name":"nvda_momentum","op":"gt","value":"2"}
+  ],
+  "after_secs": 120,
+  "note": "Recheck entry, invalidation and current fills; a wake is not an instruction to trade."
+}
+```
+
+- `gt`, `gte`, `lt`, `lte` compare decimal values. Price side means the observed
+  best bid/ask on the configured venue, not the side of an order. Price instruments
+  must belong to the host allowlist. Indicator names refer to current state keys.
+- Each call **replaces the whole pending plan**. Any one condition or timer consumes
+  the entire plan; re-arm in the next decision. Empty conditions and `after_secs:
+  null` clear the conditional plan and retain the fallback. A note of up to 2048
+  bytes carries the thesis into the next fresh session alongside the wake reason,
+  matched condition and observed value. Plans/notes are in-memory, not restart-durable.
+- All delays start **after decision completion**, including on errors. Host config
+  `min_wake_secs` (default 30) prevents rapid repeated calls; `after_secs` must lie
+  between this and `interval_secs` (default 600, maximum 86400). The model cannot
+  disable/extend the fallback or change host risk limits. `initial_delay_secs`
+  (default zero) can warm up indicators without AI calls after each startup.
+- The agent's idle loop samples at `wake_poll_ms` (default 250, allowed 50–60000),
+  reading only watched keys with a nonblocking state lock. No provider call is made
+  while waiting. Busy state skips a sample; the timer still works. Missing keys,
+  invalid books and stale/future-dated price books do not satisfy conditions.
+  Indicators have **no native age metadata**: the agent must check producer freshness.
+- These are sampled **level conditions**, not exact crossing/touch notifications.
+  Already-true conditions fire after cooldown; a brief touch during inference,
+  cooldown or between samples can be missed. For a conjunction, produce a combined
+  signal in a reviewed WASM indicator. Wakes are not exchange stop-loss orders.
+
+Example: a decision finishes at 12:00:20 and arms the above plan. Checks become
+eligible at 12:00:50; an observed matching condition then wakes immediately, otherwise
+the requested timer wakes at 12:02:20. With `after_secs: null`, the fallback is
+12:10:20. Logs record the armed plan and actual wake reason. Stopping the agent does
+not flatten exposure or cancel orders.
+
+### Bounded one-day intraday paper trial
+
+`config/agent.directional-sim.toml` and `deploy/compose.nanocode-directional.yml`
+select the version-2 NVDA/TSLA experiment. Its reviewed indicator source is
+`config/strategies/directional_momentum.rs`: 49 five-minute observations, 30-minute
+momentum, 1h/4h trend means, efficiency and volatility. Missing buckets/restarts
+require a fresh four-hour warmup. Both long and short are allowed; neutral momentum
+is not an exit. Intended holds are several hours, with fixed risk/target and a
+12-hour age limit. These thresholds are a hypothesis, not an established edge.
+
+The trial starts with exactly 1,000 fake USDC and targets about 50 USDC notional
+per position. The host caps each submission at 60 USDC and gross submissions at
+1,000 USDC; these are not a portfolio-risk or loss limit. Its AI budget is at most
+48 decisions, eight provider requests each (384 maximum including retries), an
+hourly fallback, and a 15-minute minimum cooldown. `max_decisions` must be paired
+with `decision_budget_file` in writable persistent storage. Reservations happen
+before provider calls, including failed decisions, and survive process restart.
+Corrupt/unavailable storage stops AI; exhausting the budget does not stop the
+market engine or close positions. Do not remove the budget file during a trial.
+
+The separate mock-only `scripts/paper_trial.py` guard makes no model calls. It
+persists the 24-hour deadline and position risk, uses executable bid/ask rather
+than the mock's unreliable position mark, and **never stops the engine**.
+Stale books, reconnects and indicator warmup pause entries and AI spending until
+fresh data returns. A normal stop/target, opposite trend or age exit closes the
+position and resumes the remaining trial. Unknown exposure/unsafe state ends
+trading early; the 24-hour deadline also disables trading and flattens, but market
+ingestion and the API remain available. Outages/ambiguous execution can delay cleanup;
+this is not a guaranteed fill or host-failure kill switch. Run its offline tests
+and verify the mock supports its snapshot/reduce-only contracts before deploying.
+Its `--verify` mode reads private mock positions/orders and stored trial state.
+The guard does not start trader or fund the account; deployment is operator-owned.
+
+The trial requires `trading_permit_file` in the shared artifacts volume: an
+expiring 30-second permit blocks AI decisions and new agent entries if the guard
+dies or pauses. Global `State.service_health` and `GET /state/health` expose health,
+expiry and in-flight order requests. `PUT /state/health/{service}` accepts
+`status` (healthy/degraded/paused), `message`, optional `account`,
+`trading_enabled`, and `ttl_secs` (1..30); timestamps are server-generated.
+An account-scoped unhealthy/expired lease blocks post/modify dispatch; cancellation
+remains available. Cleanup blocks dispatch and waits for in-flight mock HTTP
+executions to finish before direct cancellation/reduce-only closes. This is a
+mock-specific barrier, not a settlement guarantee for asynchronous WS venues.
+Keep this control API private, as with the existing trading/configuration API.
+
+No web/news tools or model-generated component activation are enabled in this
+trial. `scripts/directional_replay.py --self-test` and its candle replay provide
+an independent fixed-policy approximation, not an AI backtest or profitability
+claim. Replay costs are explicit assumptions and funding is not included.
 
 ## Multi-Tenant Platform
 

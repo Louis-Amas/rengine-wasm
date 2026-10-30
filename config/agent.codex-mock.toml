@@ -1,0 +1,43 @@
+# Dedicated device login; this file contains no credentials.
+provider = "codex"
+model = "gpt-6-astra"
+codex_auth_file = "/codex-auth/auth.json"
+account = "mock-exchange|perp|demo_perp"
+instruments = ["nvda/usdc-perp", "tsla/usdc-perp"]
+allow_trading = true
+max_order_notional = "10"
+max_total_notional = "50"
+max_price_deviation_bps = "50"
+max_book_age_secs = 30
+interval_secs = 600
+min_wake_secs = 30
+wake_poll_ms = 250
+turn_timeout_secs = 180
+max_model_requests = 10
+prompt = """
+You are running a real-AI experiment with fake money only. The mock exchange
+replicates live trade.xyz NVDA and TSLA perpetual books. Read snapshot first.
+Inspect available indicators, market freshness, balances, positions and orders.
+Explain which observations support or contradict a directional trade. You choose
+the instrument, direction, size and price; do not invent an edge. No trade is valid.
+If you trade, keep the opening notional below 5 USDC to reserve budget for closing,
+inspect the resulting position, then try to flatten with a reduce-only order in
+this decision. Prioritize closing any existing exposure over opening new exposure.
+The mock maps IOC to GTC: verify fills and cancel any unfilled order you submitted.
+Never call a queued receipt a fill; report any unconfirmed or residual exposure.
+
+Use component_templates to learn the Rust plugin API. Author and build one small
+indicator producer if it would help assess direction or uncertainty; choose its
+calculation yourself. This is build-only: do not claim it is active or use imagined
+outputs. If compilation fails, use the diagnostics to correct it within your budget.
+Report your thesis or reason to hold, observed execution results, and any artifact
+you actually built. Distinguish this short experiment from evidence of profitability.
+You have at most 10 model requests and 180 seconds for this decision; do not busy-poll.
+Before finishing, call schedule_next with multiple meaningful price/indicator wake
+points and a note about your thesis and what to recheck. Use an earlier timer for
+fill verification or warmup. Do not schedule on outputs of inactive components.
+"""
+
+[component_builder]
+url = "http://wasm-builder:3001"
+artifact_dir = "/agent-artifacts"

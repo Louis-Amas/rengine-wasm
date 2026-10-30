@@ -1,0 +1,12 @@
+# Overlay on compose.nanocode.yml after dedicated Codex device login.
+# Mount the directory writable: token refresh uses atomic rename and a lock file.
+services:
+  trader:
+    image: rengine-nanocode:codex
+    environment:
+      RENGINE_AGENT_CONFIG: /config/agent.codex-mock.toml
+      ANTHROPIC_API_KEY: null
+      HOME: /tmp/nanocode-home
+    volumes:
+      - ../config/agent.codex-mock.toml:/config/agent.codex-mock.toml:ro
+      - ../codex-auth:/codex-auth

@@ -46,9 +46,9 @@ use rengine_types::{
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
     ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
-    MappingInner, MarketType, OpenOrder, OrderBook, OrderInfo, OrderReference, OrderbookResults,
-    PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey, TopBookUpdate, Venue,
-    VenueBookKey,
+    MappingInner, MarketType, OpenOrder, OrderActions, OrderBook, OrderInfo, OrderReference,
+    OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey,
+    TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -188,6 +188,71 @@ fn remove_open_order_by_reference(
     }
 }
 
+fn order_admission_account(request: &ExecutionRequest) -> Option<&Account> {
+    match request {
+        ExecutionRequest::Orderbook(OrderActions::BulkPost((account, ..)))
+        | ExecutionRequest::Orderbook(OrderActions::BulkModify((account, ..))) => Some(account),
+        _ => None, // Cancellations must remain available.
+    }
+}
+
+/// Tracks active executor calls, not asynchronous venue settlement. Admission
+/// and increment share the health writer's lock, so a supervisor cannot observe
+/// zero between a successful health check and an admitted dispatch.
+struct PendingOrderGuard {
+    state: Arc<RwLock<State>>,
+    account: Account,
+}
+
+impl PendingOrderGuard {
+    fn begin(
+        state: &Arc<RwLock<State>>,
+        request: &ExecutionRequest,
+        revision: u64,
+    ) -> Result<Option<Self>> {
+        let Some(account) = order_admission_account(request) else {
+            return Ok(None);
+        };
+        let mut locked = state.write();
+        if locked
+            .order_health_revisions
+            .get(account)
+            .copied()
+            .unwrap_or(0)
+            != revision
+        {
+            bail!("order dispatch invalidated by health transition for {account}");
+        }
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        if let Some(service) = locked.blocking_order_service(account, now_ms) {
+            bail!("order dispatch blocked by service health: {service} (account {account})");
+        }
+        let count = locked
+            .inflight_order_requests
+            .entry(account.clone())
+            .or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("order dispatch count overflow"))?;
+        Ok(Some(Self {
+            state: state.clone(),
+            account: account.clone(),
+        }))
+    }
+}
+
+impl Drop for PendingOrderGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        if let Some(count) = state.inflight_order_requests.get_mut(&self.account) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.inflight_order_requests.remove(&self.account);
+            }
+        }
+    }
+}
+
 /// RAII guard that guarantees an `EndExecution` is emitted for a pending EVM
 /// dispatch even if the dispatch task panics (or is dropped at shutdown) before
 /// it can settle. `pending_transactions[label]` is incremented before the task
@@ -294,6 +359,7 @@ pub struct Engine {
     changes_tx: ChangesTx,
     changes_rx: ChangesRx,
     external_requests_rx: UnboundedReceiver<ExecutionRequest>,
+    order_health_revisions_seen: HashMap<Account, u64>,
     reader_exchanges: Exchanges,
     execution_exchanges: ExecutionExchanges,
     mappings: Mapping,
@@ -1449,6 +1515,7 @@ impl Engine {
             changes_tx: tx.clone(),
             changes_rx: rx,
             external_requests_rx,
+            order_health_revisions_seen: HashMap::new(),
             reader_exchanges: Exchanges::new(tx.clone()),
             execution_exchanges: ExecutionExchanges::new(mappings.clone()),
             mappings,
@@ -1977,19 +2044,55 @@ impl Engine {
         Ok((records, updated_keys, aggregated_trades))
     }
 
-    /// Dispatch each request and return immediately. EVM submissions get
+    /// Dispatch requests, rejecting queued orders across health transitions.
+    /// EVM submissions get
     /// their own tokio task and feed `EndExecution` back through `changes_tx`
-    /// on failure / through the receipt poller on success. CEX dispatches
-    /// stay inline because their `handle_execution_request` impls already
-    /// return after queueing onto a WS channel.
+    /// on failure / through the receipt poller on success. Orderbook dispatches
+    /// stay inline: WS-backed venues return after queueing, but MOCK awaits
+    /// the complete HTTP result. Active-call counts are NOT WS settlement.
     ///
     /// Returns an empty `Vec<Record>` to preserve the call shape — per-tx
     /// records are now persisted from inside the spawned tasks.
-    pub async fn handle_requests<I>(&self, requests: I) -> Vec<Record>
+    pub async fn handle_requests<I>(&mut self, requests: I) -> Vec<Record>
     where
         I: Iterator<Item = ExecutionRequest>,
     {
         let records = Vec::new();
+        let mut requests: Vec<_> = requests.collect();
+        // Producers use an untagged channel. Conservatively discard ALL queued
+        // posts/modifies for accounts whose pause/recovery epoch changed,
+        // including orders submitted immediately after recovery. Cancels and
+        // other accounts survive. This also handles pause+resume while an
+        // executor call was awaiting: old channel entries cannot revive.
+        let revisions = {
+            let state = self.state.read();
+            let changed: HashSet<_> = state
+                .order_health_revisions
+                .iter()
+                .filter(|(account, revision)| {
+                    self.order_health_revisions_seen.get(*account) != Some(*revision)
+                })
+                .map(|(account, _)| account.clone())
+                .collect();
+            if !changed.is_empty() {
+                // Snapshot length keeps a busy producer from starving the crank.
+                for _ in 0..self.external_requests_rx.len() {
+                    if let Ok(request) = self.external_requests_rx.try_recv() {
+                        requests.push(request);
+                    }
+                }
+                requests.retain(|request| {
+                    let discard = order_admission_account(request)
+                        .is_some_and(|account| changed.contains(account));
+                    if discard {
+                        warn!(?request, "discarding queued order across health transition");
+                    }
+                    !discard
+                });
+            }
+            self.order_health_revisions_seen = state.order_health_revisions.clone();
+            state.order_health_revisions.clone()
+        };
 
         for request in requests {
             match request {
@@ -2082,11 +2185,20 @@ impl Engine {
                     });
                 }
                 other => {
-                    // Non-EVM execution dispatches return quickly — the
-                    // exchange impls (hyperliquid, binance, polymarket,
-                    // mock) queue onto a WS channel / spawn their own reply
-                    // handler — so awaiting here doesn't block on any RPC
-                    // roundtrip and keeps the existing semantics intact.
+                    let revision = order_admission_account(&other)
+                        .and_then(|account| revisions.get(account))
+                        .copied()
+                        .unwrap_or(0);
+                    let pending_guard =
+                        match PendingOrderGuard::begin(&self.state, &other, revision) {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                warn!(request = ?other, ?err, "rejecting order dispatch");
+                                continue;
+                            }
+                        };
+                    // MOCK awaits the HTTP result; WS venues may only enqueue.
+                    // The guard also clears counts on errors, panic or cancellation.
                     info!(request = ?other, "handling execution request");
                     if let Err(err) = self
                         .execution_exchanges
@@ -2095,6 +2207,7 @@ impl Engine {
                     {
                         error!(request = ?other, ?err, "error handling request");
                     }
+                    drop(pending_guard);
                 }
             }
         }
@@ -2379,6 +2492,174 @@ mod helper_tests {
             market_type: MarketType::Perp,
             account_id: "a".into(),
         }
+    }
+
+    fn paused_health() -> rengine_types::ServiceHealth {
+        rengine_types::ServiceHealth {
+            status: "paused".into(),
+            message: "cleanup".into(),
+            observed_at_ms: 0,
+            valid_until_ms: u64::MAX,
+            account: Some(acc()),
+            trading_enabled: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn health_gate_quiescence_and_cancel_bypass() {
+        use rengine_types::ExecutionType;
+        let state = Arc::new(RwLock::new(State::default()));
+        let post = ExecutionRequest::Orderbook(OrderActions::BulkPost((
+            acc(),
+            vec![],
+            ExecutionType::Unmanaged,
+        )));
+        let modify = ExecutionRequest::Orderbook(OrderActions::BulkModify((
+            acc(),
+            vec![],
+            ExecutionType::Unmanaged,
+        )));
+        let cancel = ExecutionRequest::Orderbook(OrderActions::BulkCancel((
+            acc(),
+            vec![],
+            ExecutionType::Unmanaged,
+        )));
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        let mut active = Box::pin(async {
+            let _guard = PendingOrderGuard::begin(&state, &post, 0).unwrap();
+            finish_rx.await.unwrap();
+        });
+        assert!(futures::poll!(&mut active).is_pending());
+        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
+        state
+            .write()
+            .service_health
+            .insert("supervisor".into(), paused_health());
+        assert!(PendingOrderGuard::begin(&state, &post, 0).is_err());
+        assert!(PendingOrderGuard::begin(&state, &modify, 0).is_err());
+        assert!(PendingOrderGuard::begin(&state, &cancel, 0)
+            .unwrap()
+            .is_none());
+        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
+        finish_tx.send(()).unwrap();
+        active.await;
+        assert!(state.read().inflight_order_requests.is_empty());
+        assert!(PendingOrderGuard::begin(&state, &post, 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn health_inflight_guard_clears_on_future_drop() {
+        let state = Arc::new(RwLock::new(State::default()));
+        let request = ExecutionRequest::Orderbook(OrderActions::BulkPost((
+            acc(),
+            vec![],
+            rengine_types::ExecutionType::Managed,
+        )));
+        let mut active = Box::pin(async {
+            let _guard = PendingOrderGuard::begin(&state, &request, 0).unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(futures::poll!(&mut active).is_pending());
+        let second = PendingOrderGuard::begin(&state, &request, 0).unwrap();
+        assert_eq!(state.read().inflight_order_requests[&acc()], 2);
+        drop(active);
+        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
+        drop(second);
+        assert!(state.read().inflight_order_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_engine_blocks_posts_and_modifies_but_dispatches_cancels() {
+        use rengine_interfaces::test_utils::MockExchange;
+        use rengine_types::ExecutionType;
+        let (mut engine, tx) = Engine::new_test().await.unwrap();
+        let instrument: Instrument = "eth/usdc-perp".into();
+        let details = InstrumentDetails {
+            base: "eth".into(),
+            quote: "usdc".into(),
+            market_type: MarketType::Perp,
+        };
+        engine.execution_exchanges =
+            ExecutionExchanges::new(Mapping::new(MappingInner::from_venue_parts(
+                acc().venue,
+                HashMap::from([(instrument.clone(), details)]),
+                HashMap::new(),
+            )));
+        let mock = Arc::new(MockExchange::new(
+            Mapping::default(),
+            Duration::from_secs(1),
+        ));
+        engine.execution_exchanges.register(acc(), mock.clone());
+        let info = OrderInfo {
+            side: Side::Bid,
+            price: dec!(100),
+            size: dec!(1),
+            tif: TimeInForce::GoodUntilCancelled,
+            client_order_id: None,
+            order_type: Default::default(),
+        };
+        let reference = OrderReference::ExternalOrderId("1".into());
+        let post = ExecutionRequest::Orderbook(OrderActions::BulkPost((
+            acc(),
+            vec![(instrument.clone(), info.clone())],
+            ExecutionType::Unmanaged,
+        )));
+        // Control: the same post reaches the executor with no health lease.
+        engine.handle_requests(iter::once(post.clone())).await;
+        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
+        engine
+            .state
+            .write()
+            .set_service_health("supervisor".into(), paused_health(), 0);
+        let requests = vec![
+            post.clone(),
+            ExecutionRequest::Orderbook(OrderActions::BulkModify((
+                acc(),
+                vec![(instrument.clone(), reference.clone(), info)],
+                ExecutionType::Unmanaged,
+            ))),
+            ExecutionRequest::Orderbook(OrderActions::BulkCancel((
+                acc(),
+                vec![(instrument.clone(), reference.clone())],
+                ExecutionType::Unmanaged,
+            ))),
+        ];
+        engine.handle_requests(requests.into_iter()).await;
+        assert!(engine.state.read().inflight_order_requests.is_empty());
+        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
+        assert!(mock.modified_orders.lock().unwrap().is_empty());
+        assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 1);
+        // Old queued orders MUST NOT revive if pause and resume both happen
+        // before the crank next receives from the channel.
+        tx.send(post.clone()).unwrap();
+        tx.send(ExecutionRequest::Orderbook(OrderActions::BulkCancel((
+            acc(),
+            vec![(instrument, reference)],
+            ExecutionType::Unmanaged,
+        ))))
+        .unwrap();
+        let mut healthy = paused_health();
+        healthy.status = "healthy".into();
+        healthy.trading_enabled = true;
+        engine
+            .state
+            .write()
+            .set_service_health("supervisor".into(), healthy, 0);
+        // An already-extracted batch also carries a stale admission revision.
+        assert!(PendingOrderGuard::begin(&engine.state, &post, 0).is_err());
+        engine.handle_requests(iter::empty()).await;
+        assert!(engine.external_requests_rx.is_empty());
+        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
+        assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 2);
+        engine.handle_requests(iter::once(post)).await;
+        assert_eq!(mock.posted_orders.lock().unwrap().len(), 2);
+        let other: Account = "MOCK|perp|unregistered".parse().unwrap();
+        engine
+            .handle_requests(iter::once(ExecutionRequest::Orderbook(
+                OrderActions::BulkPost((other, vec![], ExecutionType::Unmanaged)),
+            )))
+            .await;
+        assert!(engine.state.read().inflight_order_requests.is_empty());
     }
 
     fn pos(size: Decimal) -> PerpPosition {

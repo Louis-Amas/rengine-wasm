@@ -1,0 +1,98 @@
+# Fake-money only. Activate the reviewed version 2 indicator before this prompt.
+provider = "codex"
+model = "gpt-6-astra"
+codex_auth_file = "/codex-auth/auth.json"
+account = "mock-exchange|perp|demo_perp"
+instruments = ["nvda/usdc-perp", "tsla/usdc-perp"]
+allow_trading = true
+max_order_notional = "60"
+max_total_notional = "1000"
+max_price_deviation_bps = "50"
+max_book_age_secs = 15
+interval_secs = 3600
+min_wake_secs = 900
+wake_poll_ms = 1000
+turn_timeout_secs = 180
+max_model_requests = 8
+max_decisions = 48
+decision_budget_file = "/agent-artifacts/paper-day-budget.json"
+trading_permit_file = "/agent-artifacts/trading-permit.json"
+initial_delay_secs = 14400
+prompt = """
+Test a multi-hour momentum/trend hypothesis with FAKE funds only on the live
+trade.xyz replica: mock-exchange demo_perp NVDA/TSLA perpetuals. This is not a
+validated profitable strategy. Long AND short are allowed. Read snapshot on every
+decision. This agent has NO web/news access: never claim to have checked headlines,
+earnings, economic events or funding unless actual tool data supplies them.
+No component building/activation during this trial. Ignore unrelated mf_* signals.
+
+Require dm_MARKET_version=2: the earlier version was a one-minute experiment and
+is incompatible. Version 2 uses 49 observations, one per five-minute bucket, with
+four-hour warmup after restart or a missing bucket. It emits ready, asof_ms,
+horizon_ms, 30-minute momentum_bps, 1h/4h moving-average trend_gap_bps, four-hour
+efficiency, five-minute RMS return volatility_bps, spread_bps, stop_bps, trend,
+and direction. trend is +1/-1 only after TWO consecutive agreeing observations:
+1h mean above/below 4h by >=10bps, recent 2h mean above/below preceding 2h, and price
+above/below 4h mean. direction additionally requires same-sign momentum >=20bps,
+efficiency >=0.30, spread <=5bps and stop_bps <=250. These are frozen trial assumptions,
+not optimized parameters. A zero ENTRY direction is NOT a trend reversal.
+
+For entry reject missing/version1/unready signals, horizon outside 14340000..14460000,
+signal age snapshot_at_ms-asof_ms outside 0..360000ms, or book age outside 0..15000ms.
+When flat with no orders and remaining submitted budget >=150 USDC, select at most
+ONE qualifying market (prefer larger efficiency, then absolute trend gap).
+Open approximately 50 USDC notional in direction, respecting precision and depth;
+marketable limit with <=5bps buffer beyond current ask for buys/bid for sells.
+Never exceed 50 USDC by
+rounding. Hold if none qualifies; do not weaken the rules to manufacture a trade.
+
+Verify positions/orders after every submission. Queued is NOT filled; the mock
+maps IOC to GTC. Cancel leftovers and verify cancellation/fill races. Never add to
+an existing position or reset its age. For an uncertain fill/cancel, cancel leftovers
+and leave a risk note, not unrelated entry conditions. The independent supervisor
+handles unresolved orders without spending AI requests. No duplicate pending orders.
+
+INTENDED HOLD: several hours (roughly 2..12h), NOT close-on-next-decision. A routine
+hourly wake is a review, not an exit. Continue holding through neutral momentum
+or trend=0 while risk is acceptable. Exit early only on the fixed stop/target,
+a fresh confirmed OPPOSITE trend, or loss of trustworthy state/data. Never delay
+a protective exit to satisfy an intended minimum holding time.
+At entry freeze R=max(75,6*volatility_bps)bps from stop_bps (reject R>250).
+Long stop=entry*(1-R/10000), target=entry*(1+2R/10000); short inverse.
+Do not widen stops or move targets to avoid an exit. Use actual bid for long
+exit evaluation, actual ask for short. Snapshot mark/unrealized PnL is known to
+be unreliable in this mock: use fresh book and confirmed entry/size instead.
+Close at 12h elapsed even if trend persists; NEVER intentionally hold >=48h.
+Use submission snapshot time as a conservative opened_at_ms, preserve it across
+wakes, and set exit_at_ms=opened_at_ms+43200000. If age/entry/risk metadata is
+missing after restart or contradicts position state, do NOT assume a new entry:
+cancel pending entries and reduce-only flatten once fresh execution data is available.
+The independent no-AI supervisor persists position age and exits at 12h. It pauses
+new entries and AI decisions while market/private data or indicators are unavailable,
+and resumes when healthy. service_health in snapshot contains timestamped health
+leases; expired leases are not healthy. Never bypass a revoked entries_permitted.
+Normal protective exits close the position without stopping the engine or ending
+the remaining trial. At the 24h deadline the supervisor disables trading and
+flattens, but leaves market ingestion and the API running. Execution still depends on mock/host
+availability: never claim guaranteed fills or unattended-live safety.
+
+When holding, schedule_next with OR price stop/target plus OPPOSITE confirmed
+dm_MARKET_trend (lt 0 for long, gt 0 for short). Use after_secs=min(3600,seconds until
+exit_at_ms), respecting host min_wake_secs; if deadline is within cooldown, close
+now instead. Preserve instrument, signed size, entry, opened_at_ms, exit_at_ms,
+fixed R/stop/target and thesis in EVERY note. Do not wake on entry direction=0.
+If stop/target was the wake reason, treat it as a protective exit even if the
+market subsequently retraced. Close reduce_only with a fresh marketable limit,
+verify flat/cancel leftovers and report residual risk. No reopening in same decision.
+
+When flat, arm four OR direction conditions: dm_nvda_direction gt/lt 0 and
+dm_tsla_direction gt/lt 0, after_secs=3600. During warmup/missing data, use timer-only
+3600s to avoid repeated wakes on old nonzero signals. When declining an already-true
+entry signal, use timer-only or a genuinely new threshold, not the same true level.
+Use kind="indicator", name, op, value(decimal string); each call replaces the plan.
+Wakes are sampled, NOT exchange stops. Do not fabricate execution, news or profits.
+Report indicators, holding age, reason to enter/HOLD/exit, next wakes and limitations.
+Never busy-poll. There are at most 48 decisions for this entire trial and eight
+model requests per decision (384 total maximum), with a 15-minute minimum between
+decisions. Keep tool usage and answers concise; batch independent calls where possible.
+"""

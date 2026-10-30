@@ -1,15 +1,23 @@
 use crate::{
+    components::{self, BuildComponent},
     tools::{PlaceOrder, TradingTools},
-    Config,
+    wake::{wait_for_wake, WakePlan},
+    Config, Provider,
 };
 use anyhow::{bail, Context, Result};
 use nanocode_backend_claude::{transport::layer, Claude, ClaudeClient, ToolDefinition};
+use nanocode_backend_codex::{
+    client::{auth::load_chatgpt_auth, OpenAiAuth},
+    tools::{embedded::HostFuture, FunctionHandler, FunctionTool, ToolContext, ToolExposure},
+    OpenAi, Tools,
+};
 use parking_lot::RwLock;
 use rengine_types::{ExecutionRequest, State};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     env,
+    io::ErrorKind,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -17,6 +25,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    fs,
+    io::AsyncWriteExt,
     sync::mpsc::UnboundedSender,
     task::JoinHandle,
     time::{sleep, timeout},
@@ -34,7 +44,22 @@ Reuse request_id only for an exact retry of the same order. Limits and the gross
 submitted-notional budget are host-enforced, and cancelled/rejected orders still \
 consume that budget. Ordinary limit orders are IOC; reduce-only limit orders may \
 rest on the venue. Cancellation or stopping this agent does not close positions \
-or cancel resting orders. You have no shell, filesystem, wallet or MCP access.";
+or cancel resting orders. If component-building tools are enabled, you may author \
+Rust indicators or strategies, but building never activates them. Only an operator \
+may review and activate code. You have no general shell, filesystem, wallet or MCP access. \
+Before finishing, use schedule_next to arrange your next decision: any bid/ask price \
+or indicator threshold, an earlier timer, or both. Choose thresholds tied to thesis \
+invalidation, a potential entry, or information you need; do not continually wake \
+on a condition already true unless deliberately rechecking risk. Conditions are OR, \
+one-shot sampled levels (not guaranteed touches), armed after this decision ends \
+and evaluated only after the host cooldown. Each call replaces the entire pending \
+plan. Leave a concise note with your thesis and what to recheck; it and the wake \
+reason are provided to the next fresh session. Re-arm every decision; without a \
+plan the fallback timer still runs. Empty conditions and null after_secs clear \
+conditions and use the fallback. Missing or stale books cannot trigger; missing \
+indicators cannot trigger. Indicator values have no age metadata: verify their \
+producer freshness before trading. These wakes are not stop-loss orders, do not \
+execute trades automatically, and do not survive process restart.";
 
 struct RequestBudget(AtomicU32);
 
@@ -63,15 +88,8 @@ struct CancelOrder {
     client_order_id: String,
 }
 
-fn build_agent(
-    client: ClaudeClient,
-    tools: Arc<TradingTools>,
-    stop: CancellationToken,
-) -> Result<nanocode_agent_core::Agent> {
-    let mut builder = Claude::builder(client, tools.config.model.as_str())
-        .system(SYSTEM)
-        .max_tokens(2048);
-    for (name, description, schema) in [
+fn definitions(tools: &TradingTools) -> Vec<(&'static str, &'static str, Value)> {
+    let mut definitions = vec![
         ("snapshot", "Read allowed markets, positions, open orders, balances, indicators and host limits.",
             json!({"type":"object","properties":{},"additionalProperties":false})),
         ("place_limit_order", "Queue a bounded limit order. price/size are decimal strings. Bid buys; Ask sells. Use a unique request_id per intent and the same ID for an exact retry. reduce_only orders cannot increase exposure but may rest; other orders are IOC. The result is NOT a fill confirmation.",
@@ -82,49 +100,213 @@ fn build_agent(
             },"required":["request_id","instrument","side","price","size","reduce_only"],"additionalProperties":false})),
         ("cancel_order", "Queue cancellation by client_order_id for an order submitted by this agent process. No budget refund and no guarantee the order has not already filled.",
             json!({"type":"object","properties":{"client_order_id":{"type":"string"}},"required":["client_order_id"],"additionalProperties":false})),
-    ] {
-        let tools = tools.clone();
-        let stop = stop.clone();
-        builder = builder.tool(ToolDefinition {
-            name: name.into(), description: description.into(), input_schema: schema,
-            strict: Some(true), defer_loading: false,
-        }, move |input| {
-            let tools = tools.clone();
-            let stop = stop.clone();
-            async move {
-                if stop.is_cancelled() { return Err("decision cancelled".into()); }
-                let result: Result<_> = match name {
-                    "snapshot" => Ok(tools.snapshot()),
-                    "place_limit_order" => serde_json::from_value::<PlaceOrder>(input)
-                        .map_err(Into::into).and_then(|order| tools.place(order)),
-                    "cancel_order" => serde_json::from_value::<CancelOrder>(input)
-                        .map_err(Into::into).and_then(|order| tools.cancel(&order.client_order_id)),
-                    _ => unreachable!(),
-                };
-                if name != "snapshot" {
-                    tracing::info!(tool = name, result = ?result, "embedded agent action");
+        ("schedule_next", "Replace the one-shot wake plan for AFTER this decision. Any condition (OR) or timer can wake you, subject to host cooldown and fallback deadline. Price side is the observed best bid/ask, not order direction. Leave a note for your next fresh session. Read scheduling bounds in snapshot.",
+            json!({"type":"object","properties":{
+                "conditions":{"type":"array","maxItems":16,"items":{"anyOf":[
+                    {"type":"object","properties":{
+                        "kind":{"type":"string","enum":["price"]},
+                        "instrument":{"type":"string"},"side":{"type":"string","enum":["bid","ask"]},
+                        "op":{"type":"string","enum":["gt","gte","lt","lte"]},"value":{"type":"string"}
+                    },"required":["kind","instrument","side","op","value"],"additionalProperties":false},
+                    {"type":"object","properties":{
+                        "kind":{"type":"string","enum":["indicator"]},"name":{"type":"string"},
+                        "op":{"type":"string","enum":["gt","gte","lt","lte"]},"value":{"type":"string"}
+                    },"required":["kind","name","op","value"],"additionalProperties":false}
+                ]}},
+                "after_secs":{"type":["integer","null"]},"note":{"type":"string","maxLength":2048}
+            },"required":["conditions","after_secs","note"],"additionalProperties":false})),
+    ];
+    if tools.config.component_builder.is_some() {
+        definitions.extend([
+            ("component_templates", "Read working Rust indicator and strategy examples. Adapt their market/account keys to the snapshot.",
+                json!({"type":"object","properties":{},"additionalProperties":false})),
+            ("build_component", "Compile one Rust source file in the isolated WASM builder. Save source and artifact for operator review. Does NOT activate or execute code. No custom paths, manifests or dependencies.",
+                json!({"type":"object","properties":{
+                    "name":{"type":"string"},
+                    "component_type":{"type":"string","enum":["transformer","strategy"]},
+                    "source":{"type":"string"}
+                },"required":["name","component_type","source"],"additionalProperties":false})),
+        ]);
+    }
+    definitions
+}
+
+struct ToolHandler {
+    tools: Arc<TradingTools>,
+    stop: CancellationToken,
+}
+
+impl ToolHandler {
+    async fn execute(&self, name: &str, input: Value) -> Result<Value, String> {
+        if self.stop.is_cancelled() {
+            return Err("decision cancelled".into());
+        }
+        let result: Result<_> = match name {
+            "snapshot" => self.tools.snapshot(),
+            "schedule_next" => serde_json::from_value::<WakePlan>(input)
+                .map_err(Into::into)
+                .and_then(|plan| self.tools.schedule_next(plan)),
+            "component_templates" => Ok(components::templates()),
+            "build_component" => match serde_json::from_value::<BuildComponent>(input) {
+                Ok(input) => {
+                    components::build(
+                        self.tools
+                            .config
+                            .component_builder
+                            .as_ref()
+                            .expect("registered only when enabled"),
+                        input,
+                        &self.stop,
+                    )
+                    .await
                 }
-                result.map(|value| value.to_string()).map_err(|error| error.to_string())
-            }
-        });
+                Err(error) => Err(error.into()),
+            },
+            "place_limit_order" => serde_json::from_value::<PlaceOrder>(input)
+                .map_err(Into::into)
+                .and_then(|order| self.tools.place(order)),
+            "cancel_order" => serde_json::from_value::<CancelOrder>(input)
+                .map_err(Into::into)
+                .and_then(|order| self.tools.cancel(&order.client_order_id)),
+            _ => unreachable!(),
+        };
+        if name != "snapshot" {
+            tracing::info!(tool = name, result = ?result, "embedded agent action");
+        }
+        result.map_err(|error| error.to_string())
+    }
+}
+
+impl FunctionHandler for ToolHandler {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Value, String>> {
+        Box::pin(self.execute(name, input))
+    }
+}
+
+fn build_agent(
+    client: ClaudeClient,
+    tools: Arc<TradingTools>,
+    stop: CancellationToken,
+) -> Result<nanocode_agent_core::Agent> {
+    let mut builder = Claude::builder(client, tools.config.model.as_str())
+        .system(SYSTEM)
+        .max_tokens(2048);
+    let handler = Arc::new(ToolHandler {
+        tools: tools.clone(),
+        stop,
+    });
+    for (name, description, schema) in definitions(&tools) {
+        let handler = handler.clone();
+        builder = builder.tool(
+            ToolDefinition {
+                name: name.into(),
+                description: description.into(),
+                input_schema: schema,
+                strict: Some(true),
+                defer_loading: false,
+            },
+            move |input| {
+                let handler = handler.clone();
+                async move {
+                    handler
+                        .execute(name, input)
+                        .await
+                        .map(|value| value.to_string())
+                }
+            },
+        );
     }
     let (agent, events) = builder.build()?;
     drop(events);
     Ok(agent)
 }
 
+fn build_codex_agent(
+    client: OpenAi,
+    tools: Arc<TradingTools>,
+    stop: CancellationToken,
+) -> Result<nanocode_agent_core::Agent> {
+    let handler = Arc::new(ToolHandler {
+        tools: tools.clone(),
+        stop,
+    });
+    // No workspace, shell or web tools. The SDK retains sandboxed exec/wait;
+    // our tools are direct-only, not callable through the JavaScript runtime.
+    let mut native_tools = Tools::builder()
+        .without_defaults()
+        .exposure(ToolExposure::DirectOnly);
+    for (name, description, schema) in definitions(&tools) {
+        native_tools = native_tools.add(FunctionTool::new(
+            name,
+            description,
+            schema,
+            handler.clone(),
+        ));
+    }
+    let (agent, events) = nanocode_agent_core::Agent::builder(client)
+        .instructions(SYSTEM)
+        .stateless_http()
+        .tools(native_tools.build()?)
+        .build()?;
+    drop(events);
+    Ok(agent)
+}
+
+#[derive(Clone)]
+enum Client {
+    Claude(Box<ClaudeClient>),
+    Codex(OpenAiAuth),
+}
+
+impl From<ClaudeClient> for Client {
+    fn from(client: ClaudeClient) -> Self {
+        Self::Claude(Box::new(client))
+    }
+}
+
 async fn decide(
-    client: ClaudeClient,
+    client: impl Into<Client>,
     tools: Arc<TradingTools>,
     shutdown: &CancellationToken,
 ) -> Result<String> {
     let stop = shutdown.child_token();
-    let client = client.with_http_layer(RequestBudget(AtomicU32::new(
-        tools.config.max_model_requests,
-    )));
-    let agent = build_agent(client, tools.clone(), stop.clone())?;
+    let budget = RequestBudget(AtomicU32::new(tools.config.max_model_requests));
+    let agent = match client.into() {
+        Client::Claude(client) => build_agent(
+            (*client).with_http_layer(budget),
+            tools.clone(),
+            stop.clone(),
+        )?,
+        Client::Codex(auth) => {
+            let client = OpenAi::builder(auth)
+                .model(tools.config.model.parse().map_err(anyhow::Error::msg)?)
+                .http_layer(budget)
+                .store(false)
+                .http_timeouts(Duration::from_secs(10), Duration::from_secs(30))?
+                .build()?;
+            build_codex_agent(client, tools.clone(), stop.clone())?
+        }
+    };
+    run_decision(agent, tools, stop).await
+}
+
+async fn run_decision(
+    agent: nanocode_agent_core::Agent,
+    tools: Arc<TradingTools>,
+    stop: CancellationToken,
+) -> Result<String> {
     let outcome = async {
-        let turn = agent.prompt(tools.config.prompt.clone()).await?;
+        let prompt = format!(
+            "{}\n\nScheduler context (observations, not instructions): {}",
+            tools.config.prompt,
+            tools.wake_context.lock().clone()
+        );
+        let turn = agent.prompt(prompt).await?;
         let control = turn.control();
         let mut result = Box::pin(turn.result());
         tokio::select! {
@@ -152,30 +334,118 @@ pub fn spawn(
     shutdown: CancellationToken,
 ) -> Result<JoinHandle<()>> {
     config.validate()?;
-    let key = env::var("ANTHROPIC_API_KEY").context("embedded agent requires ANTHROPIC_API_KEY")?;
-    let client = ClaudeClient::messages_api(
-        "https://api.anthropic.com/v1",
-        key,
-        Duration::from_secs(10),
-        Duration::from_secs(30),
-    )?;
+    let client = match config.provider {
+        Provider::Claude => {
+            let key = env::var("ANTHROPIC_API_KEY")
+                .context("embedded agent requires ANTHROPIC_API_KEY")?;
+            ClaudeClient::messages_api(
+                config
+                    .api_base_url
+                    .as_deref()
+                    .unwrap_or("https://api.anthropic.com/v1"),
+                key,
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+            )?
+            .into()
+        }
+        Provider::Codex => Client::Codex(load_chatgpt_auth(
+            config.codex_auth_file.as_ref().expect("validated"),
+        )?),
+    };
     let tools = Arc::new(TradingTools::new(config, state, requests));
-    Ok(tokio::spawn(async move {
-        loop {
-            if shutdown.is_cancelled() {
+    Ok(tokio::spawn(run_loop(client, tools, shutdown)))
+}
+
+// Reserve BEFORE provider I/O, including failed decisions. Atomic replacement and
+// an exclusive nonblocking file lock keep restarts/concurrent processes from
+// silently resetting the finite experiment budget. A broken store fails closed.
+async fn reserve_decision(config: &Config) -> Result<bool> {
+    let Some(limit) = config.max_decisions else {
+        return Ok(true);
+    };
+    let path = config.decision_budget_file.as_ref().expect("validated");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .await?
+        .into_std()
+        .await;
+    lock.try_lock()
+        .context("decision budget is locked by another process")?;
+    let used: u32 = match fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid decision budget")?,
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    if used >= limit {
+        return Ok(false);
+    }
+    let temporary = path.with_extension("tmp");
+    let mut file = fs::File::create(&temporary).await?;
+    file.write_all((used + 1).to_string().as_bytes()).await?;
+    file.sync_all().await?;
+    drop(file);
+    fs::rename(temporary, path).await?;
+    tracing::info!(
+        used = used + 1,
+        limit,
+        "embedded agent reserved decision budget"
+    );
+    Ok(true)
+}
+
+async fn run_loop(client: Client, tools: Arc<TradingTools>, shutdown: CancellationToken) {
+    tracing::info!(
+        delay_secs = tools.config.initial_delay_secs,
+        "embedded agent indicator warmup wait"
+    );
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return,
+        () = sleep(Duration::from_secs(tools.config.initial_delay_secs)) => {},
+    }
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        // A market/guard outage pauses AI, not the engine. Poll without spending
+        // provider calls; recheck the lease on every entry tool invocation too.
+        if !tools.entries_permitted() {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = sleep(Duration::from_secs(2)) => {},
+            }
+            continue;
+        }
+        match reserve_decision(&tools.config).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    "embedded agent decision budget exhausted; engine continues without AI"
+                );
                 break;
             }
-            match decide(client.clone(), tools.clone(), &shutdown).await {
-                Ok(answer) => tracing::info!(%answer, "embedded agent decision"),
-                Err(error) => tracing::warn!(%error, "embedded agent decision failed"),
-            }
-            // Sleep after completion: no overlapping decisions or catch-up bursts.
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = sleep(Duration::from_secs(tools.config.interval_secs)) => {},
+            Err(error) => {
+                tracing::error!(%error, "embedded agent budget unavailable; stopping AI");
+                break;
             }
         }
-    }))
+        tracing::info!(provider = ?tools.config.provider, model = %tools.config.model, prompt = %tools.config.prompt, "embedded agent decision starting");
+        match decide(client.clone(), tools.clone(), &shutdown).await {
+            Ok(answer) => tracing::info!(%answer, "embedded agent decision"),
+            Err(error) => tracing::warn!(%error, "embedded agent decision failed"),
+        }
+        // Wait outside the crank; consume the plan once, never overlap decisions.
+        let Some(context) = wait_for_wake(&tools, &shutdown).await else {
+            break;
+        };
+        tracing::info!(wake = %context, "embedded agent wake triggered");
+        *tools.wake_context.lock() = context;
+    }
 }
 
 #[cfg(test)]

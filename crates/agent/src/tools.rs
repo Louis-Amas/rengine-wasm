@@ -1,4 +1,4 @@
-use crate::Config;
+use crate::{wake::WakePlan, Config};
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::{Mutex, RwLock};
 use rengine_types::{
@@ -33,10 +33,37 @@ pub(crate) struct TradingTools {
     pub config: Config,
     pub state: Arc<RwLock<State>>,
     pub requests: UnboundedSender<ExecutionRequest>,
+    pub wake_plan: Mutex<Option<WakePlan>>,
+    pub wake_context: Mutex<Value>,
     submitted: Mutex<Submitted>,
 }
 
 impl TradingTools {
+    pub(crate) fn entries_permitted(&self) -> bool {
+        let Some(path) = &self.config.trading_permit_file else {
+            return true;
+        };
+        #[derive(Deserialize)]
+        struct Permit {
+            allow_entries: bool,
+            valid_until_ms: u128,
+        }
+        let permit = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Permit>(&bytes).ok());
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|time| time.as_millis())
+            .unwrap_or(u128::MAX);
+        permit.is_some_and(|permit| {
+            permit.allow_entries
+                && permit
+                    .valid_until_ms
+                    .checked_sub(now)
+                    .is_some_and(|remaining| remaining > 0 && remaining <= 30_000)
+        })
+    }
+
     pub(crate) fn new(
         config: Config,
         state: Arc<RwLock<State>>,
@@ -46,45 +73,103 @@ impl TradingTools {
             config,
             state,
             requests,
+            wake_plan: Mutex::new(None),
+            wake_context: Mutex::new(json!({"reason":"startup"})),
             submitted: Mutex::new(Submitted::default()),
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Value {
-        let state = self.state.read();
+    pub(crate) fn schedule_next(&self, plan: WakePlan) -> Result<Value> {
+        plan.validate(&self.config)?;
+        let result = json!({"status":"scheduled", "plan":plan,
+            "fallback_secs":self.config.interval_secs, "min_wake_secs":self.config.min_wake_secs});
+        *self.wake_plan.lock() = Some(plan);
+        Ok(result)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<Value> {
+        let snapshot_at_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_millis();
+        let state = self
+            .state
+            .try_read()
+            .context("engine state is busy; retry snapshot")?;
         let account = &self.config.account;
-        let markets: Vec<_> = self.config.instruments.iter().map(|instrument| {
-            let public_key = VenueBookKey { venue: account.venue.clone(), instrument: instrument.clone() };
-            let private_key = BookKey { account: account.clone(), instrument: instrument.clone() };
-            json!({
-                "instrument": instrument,
-                "top_book": state.book.get(&public_key),
-                "book_received_at_ms": state.orderbooks.get(&public_key).map(|book| book.received_at_ms),
-                "market_spec": state.market_specs.get(&public_key),
-                "position": state.positions.get(&private_key),
-                "open_orders": state.open_orders.get(&private_key),
+        let markets: Vec<_> = self
+            .config
+            .instruments
+            .iter()
+            .map(|instrument| {
+                let public_key = VenueBookKey {
+                    venue: account.venue.clone(),
+                    instrument: instrument.clone(),
+                };
+                let private_key = BookKey {
+                    account: account.clone(),
+                    instrument: instrument.clone(),
+                };
+                (
+                    instrument.clone(),
+                    state.book.get(&public_key).cloned(),
+                    state
+                        .orderbooks
+                        .get(&public_key)
+                        .map(|book| book.received_at_ms),
+                    state.market_specs.get(&public_key).cloned(),
+                    state.positions.get(&private_key).cloned(),
+                    state.open_orders.get(&private_key).cloned(),
+                )
             })
-        }).collect();
+            .collect();
         let balances: HashMap<_, _> = state
             .balances
             .iter()
             .filter(|(key, _)| &key.account == account)
-            .map(|(key, value)| (key.to_string(), *value))
+            .map(|(key, value)| (key.clone(), *value))
             .collect();
-        json!({
+        let indicators = state.indicators.clone();
+        let service_health = state.service_health.clone();
+        // Copy under a short read lock; JSON encoding must not hold up crank writes.
+        drop(state);
+        let markets: Vec<_> = markets
+            .into_iter()
+            .map(|(instrument, book, time, spec, position, orders)| {
+                json!({
+                    "instrument": instrument,
+                    "top_book": book,
+                    "book_received_at_ms": time,
+                    "market_spec": spec,
+                    "position": position,
+                    "open_orders": orders,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "snapshot_at_ms": snapshot_at_ms,
+            "wake_context": self.wake_context.lock().clone(),
+            "scheduling": {"fallback_secs":self.config.interval_secs,
+                "min_wake_secs":self.config.min_wake_secs, "poll_ms":self.config.wake_poll_ms,
+                "pending_plan": self.wake_plan.lock().clone()},
             "account": account,
             "markets": markets,
             "balances": balances,
-            "indicators": state.indicators,
+            "indicators": indicators,
+            "service_health": service_health,
             "allow_trading": self.config.allow_trading,
+            "entries_permitted": self.entries_permitted(),
             "submitted_notional": self.submitted.lock().notional,
             "max_order_notional": self.config.max_order_notional,
             "max_total_notional": self.config.max_total_notional,
-        })
+        }))
     }
 
     pub(crate) fn place(&self, order: PlaceOrder) -> Result<Value> {
         ensure!(self.config.allow_trading, "trading is disabled by the host");
+        ensure!(
+            order.reduce_only || self.entries_permitted(),
+            "new entries paused: supervisor permit is missing, expired or revoked"
+        );
         ensure!(
             self.config.instruments.contains(&order.instrument),
             "instrument is not allowed"
@@ -106,9 +191,12 @@ impl TradingTools {
             "per-order notional limit exceeded"
         );
 
-        // Match the snapshot's lock order. Reservations include queued/in-flight orders,
-        // not just exchange snapshots, so repeated calls cannot race the budget.
-        let state = self.state.read();
+        // Never wait for the crank's write lock on an async runtime worker.
+        // Reservations include queued/in-flight orders, not just exchange snapshots.
+        let state = self
+            .state
+            .try_read()
+            .context("engine state is busy; retry order")?;
         let mut submitted = self.submitted.lock();
         if let Some((previous, client_order_id)) = submitted.orders.get(&order.request_id) {
             ensure!(

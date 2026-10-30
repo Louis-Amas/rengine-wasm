@@ -3,6 +3,10 @@ target/
 .git/
 .github/
 .claude/
+.amp/in/
+proof/
+codex-auth/
+source.tar.gz
 *.md
 node_modules/
 **/node_modules/

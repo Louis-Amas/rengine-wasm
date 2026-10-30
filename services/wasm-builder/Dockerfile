@@ -4,7 +4,10 @@
 # Used by the builder stage and the runtime stage so this work is
 # done once, not twice.
 # ============================================================
-FROM rust:1.91-slim AS base
+ARG RUST_VERSION=1.91
+FROM rust:${RUST_VERSION}-slim AS base
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config libssl-dev curl ca-certificates \

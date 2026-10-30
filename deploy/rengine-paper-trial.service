@@ -1,0 +1,33 @@
+# Install only on xp15; this unit never starts the trader or resets fake funds.
+# Preserve /var/lib/rengine-paper-trial across restarts, redeployments and reboots.
+[Unit]
+Description=Fixed NVDA/TSLA fake-money 24h protective supervisor
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rengine-nanocode-sandbox
+StateDirectory=rengine-paper-trial
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/rengine-paper-trial-venv/bin/python -B -u /opt/rengine-nanocode-sandbox/scripts/paper_trial.py --run
+# A crashed guard expires its health/entry leases; it must NEVER stop the engine.
+# Restart reconciles risk while market ingestion and the API remain available.
+Restart=on-failure
+RestartSec=5
+# SIGTERM requests cleanup. Do not kill the cleanup loop during a mock outage.
+TimeoutStopSec=infinity
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/docker/volumes/rengine-nanocode_agent_artifacts/_data
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

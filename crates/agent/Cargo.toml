@@ -10,10 +10,11 @@ authors.workspace = true
 workspace = true
 
 [features]
-nanocode = ["dep:nanocode-backend-claude", "dep:nanocode-agent-core"]
+nanocode = ["dep:nanocode-backend-claude", "dep:nanocode-backend-codex", "dep:nanocode-agent-core"]
 
 [dependencies]
 nanocode-backend-claude = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
+nanocode-backend-codex = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
 nanocode-agent-core = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
 rengine-types.workspace = true
 anyhow.workspace = true
@@ -25,8 +26,12 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+base64 = "0.22"
 
 [dev-dependencies]
+axum.workspace = true
+tempfile = "3"
 futures-util.workspace = true
 http = "1"
 rust_decimal.workspace = true
