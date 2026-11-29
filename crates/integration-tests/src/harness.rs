@@ -14,7 +14,7 @@ use rengine_core::{
 };
 use rengine_db::DuckDb;
 use rengine_interfaces::db::TradesRepository;
-use rengine_non_wasm_types::ChangesTx;
+use rengine_non_wasm_types::{snapshots::SnapshotClient, ChangesTx};
 use rengine_types::{
     Account, Action, BookKey, ExecutionRequest, Mapping, MappingInner, OrderInfo, State,
     StrategyId, TopBookUpdate, VenueBookKey,
@@ -181,6 +181,7 @@ impl PreEngineHarness {
         let events_tx_handle = events_tx.clone();
         let (mut engine, external_requests_tx) = Engine::new(config, events_tx).await?;
         let state = engine.state();
+        let snapshot_client = engine.snapshot_client();
         let changes_tx = engine.changes_tx_clone();
         let duckdb = engine.duckdb();
         let trades_repo = engine.trades_repo();
@@ -244,6 +245,7 @@ impl PreEngineHarness {
             ws_url: self.ws_url,
             mapping: self.mapping,
             state,
+            snapshot_client,
             adapter,
             changes_tx,
             duckdb,
@@ -269,6 +271,7 @@ pub struct EngineHarness {
     pub ws_url: String,
     pub mapping: Mapping,
     pub state: Arc<RwLock<State>>,
+    pub snapshot_client: SnapshotClient,
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
     pub duckdb: Arc<DuckDb>,

@@ -34,8 +34,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 base64 = "0.22"
 futures-util.workspace = true
+rengine-agent = { path = "../agent", features = ["nanocode"] }
 rengine-api.workspace = true
 rengine-mcp.workspace = true
 reqwest = { workspace = true, features = ["json"] }
