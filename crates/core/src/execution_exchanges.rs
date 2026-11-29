@@ -1,17 +1,19 @@
 use anyhow::Result;
-use rengine_interfaces::ExchangeExecution;
+use rengine_interfaces::{ExchangeExecution, LiveExecution, PaperExecution};
 use rengine_metrics::counters::increment_counter;
 use rengine_types::{
-    Account, BookKey, BulkPostResult, BulkPostStatus, ExecutionRequest, ExecutionType, Instrument,
-    Mapping, OpenOrder, OrderActions, OrderInfo, OrderReference,
+    Account, BookKey, BulkPostResult, BulkPostStatus, CanonicalInstrument, Clock, EntryPermit,
+    ExecutionType, Instrument, Mapping, OpenOrder, OrderActions, OrderInfo, OrderPermit,
+    OrderReference, ReduceOnlyPermit, SystemClock, ValidatedOrderInfo, ValidationError,
 };
 use std::{
     any::Any,
     collections::HashMap,
     fmt,
     hash::Hash,
+    marker::PhantomData,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -20,12 +22,35 @@ use tracing::{debug, error};
 const ACCOUNT_MAILBOX_CAPACITY: usize = 1024;
 const MAX_CACHE_ENTRIES_PER_ACCOUNT: usize = 4096;
 
+pub trait ExecutionMode: Send + Sync + 'static {}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaperMode;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveMode;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MixedMode;
+
+impl ExecutionMode for PaperMode {}
+impl ExecutionMode for LiveMode {}
+impl ExecutionMode for MixedMode {}
+
 #[derive(Debug, Error)]
-pub(crate) enum ExecutionError {
+pub enum ExecutionError {
     #[error("no exchange registered for venue {0:?}")]
     UnknownAccount(Account),
     #[error("execution mailbox full for account {0:?}")]
     MailboxFull(Account),
+    #[error("permit account {permit} does not match order account {target}")]
+    PermitAccountMismatch { permit: Account, target: Account },
+    #[error("reduce-only permit cannot authorize non-reduce-only action on {0}")]
+    InsufficientPermit(Account),
+    #[error("reduce-only submission contains non-reduce-only order")]
+    NotReduceOnly,
+    #[error("invalid order payload: {0}")]
+    InvalidOrder(#[from] ValidationError),
     #[error(transparent)]
     Exchange(#[from] anyhow::Error),
 }
@@ -42,7 +67,7 @@ struct CancelCacheKey {
     order_id: OrderReference,
 }
 
-type InflightGuard = Box<dyn Any + Send>;
+pub(crate) type InflightGuard = Box<dyn Any + Send>;
 
 enum AccountCmd {
     Post {
@@ -65,29 +90,40 @@ struct AccountActor {
     tx: mpsc::Sender<AccountCmd>,
 }
 
-pub(crate) struct ExecutionExchanges {
+pub struct ExecutionExchanges<M: ExecutionMode = MixedMode> {
     mappings: Mapping,
+    clock: Arc<dyn Clock>,
     actors: HashMap<Account, AccountActor>,
-    post_cache: HashMap<Account, HashMap<OrderCacheKey, Instant>>,
-    cancel_cache: HashMap<Account, HashMap<CancelCacheKey, Instant>>,
+    post_cache: HashMap<Account, HashMap<OrderCacheKey, u64>>,
+    cancel_cache: HashMap<Account, HashMap<CancelCacheKey, u64>>,
+    _mode: PhantomData<M>,
 }
 
-impl ExecutionExchanges {
-    pub(crate) fn new(mapping: Mapping) -> Self {
+impl<M: ExecutionMode> ExecutionExchanges<M> {
+    pub fn new(mapping: Mapping) -> Self {
+        Self::new_with_clock(mapping, SystemClock::shared())
+    }
+
+    pub fn new_with_clock(mapping: Mapping, clock: Arc<dyn Clock>) -> Self {
         Self {
             mappings: mapping,
+            clock,
             actors: HashMap::new(),
             post_cache: HashMap::new(),
             cancel_cache: HashMap::new(),
+            _mode: PhantomData,
         }
     }
 
-    pub(crate) fn register<E>(&mut self, account: Account, exec: Arc<E>)
+    pub fn register_paper<E>(&mut self, account: Account, exec: Arc<E>)
     where
-        E: ExchangeExecution + Send + Sync + 'static,
+        E: PaperExecution + Send + Sync + 'static,
     {
+        self.register_actor(account, exec);
+    }
+
+    fn register_actor(&mut self, account: Account, exec: Arc<dyn ExchangeExecution + Send + Sync>) {
         let max_response_duration = exec.max_response_duration();
-        let exec: Arc<dyn ExchangeExecution + Send + Sync> = exec;
         let counter_key: rengine_types::SharedStr =
             format!("{}|execution", account.venue.as_str()).into();
         let (tx, mut rx) = mpsc::channel::<AccountCmd>(ACCOUNT_MAILBOX_CAPACITY);
@@ -133,7 +169,7 @@ impl ExecutionExchanges {
         );
     }
 
-    pub(crate) async fn flush(&self) {
+    pub async fn flush(&self) {
         let mut waiters = Vec::with_capacity(self.actors.len());
         for actor in self.actors.values() {
             let (tx, rx) = oneshot::channel();
@@ -147,7 +183,8 @@ impl ExecutionExchanges {
     }
 
     fn filter_new<K, T, F>(
-        cache: &mut HashMap<K, Instant>,
+        now_ms: u64,
+        cache: &mut HashMap<K, u64>,
         max_dur: Duration,
         items: Vec<T>,
         make_key: F,
@@ -156,18 +193,21 @@ impl ExecutionExchanges {
         K: Eq + Hash + Clone + fmt::Debug,
         F: Fn(&T) -> K,
     {
-        let now = Instant::now();
-        cache.retain(|_, &mut ts| now.duration_since(ts) < max_dur);
+        let max_dur_ms = max_dur.as_millis().min(u64::MAX as u128) as u64;
+        cache.retain(|_, &mut ts| now_ms.saturating_sub(ts) < max_dur_ms);
 
         if !cache.is_empty() {
-            debug!(pending = cache.len(), "throttled managed order batch while prior submission pending");
+            debug!(
+                pending = cache.len(),
+                "throttled managed order batch while prior submission pending"
+            );
             return Vec::new();
         }
 
         let mut to_send = Vec::with_capacity(items.len().min(MAX_CACHE_ENTRIES_PER_ACCOUNT));
         for item in items.into_iter().take(MAX_CACHE_ENTRIES_PER_ACCOUNT) {
             let key = make_key(&item);
-            cache.insert(key, now);
+            cache.insert(key, now_ms);
             to_send.push(item);
         }
         debug_assert!(cache.len() <= MAX_CACHE_ENTRIES_PER_ACCOUNT);
@@ -222,150 +262,268 @@ impl ExecutionExchanges {
         }
     }
 
-    pub(crate) fn dispatch_order_action(
+    fn dispatch_posts(
         &mut self,
-        mut action: OrderActions,
+        account: &Account,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+        execution_type: ExecutionType,
         guard: Option<InflightGuard>,
     ) -> Result<(), ExecutionError> {
-        match &mut action {
+        let mut mapped = Vec::with_capacity(orders.len());
+        for (instrument, order) in orders {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&account.venue, &canonical_inst)?;
+            mapped.push((native, order.into_order_info()));
+        }
+
+        let actor = self
+            .actors
+            .get(account)
+            .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
+        let max_dur = actor.max_response_duration;
+        let tx = actor.tx.clone();
+        let now_ms = self.clock.monotonic_ms();
+
+        let to_send = if execution_type == ExecutionType::Unmanaged {
+            mapped
+        } else {
+            let cache = self.post_cache.entry(account.clone()).or_default();
+            Self::filter_new(now_ms, cache, max_dur, mapped, |(inst, info)| {
+                OrderCacheKey {
+                    instrument: inst.clone(),
+                    info: info.clone(),
+                }
+            })
+        };
+
+        if to_send.is_empty() {
+            return Ok(());
+        }
+
+        tx.try_send(AccountCmd::Post {
+            orders: to_send,
+            _guard: guard,
+        })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => ExecutionError::MailboxFull(account.clone()),
+            mpsc::error::TrySendError::Closed(_) => ExecutionError::UnknownAccount(account.clone()),
+        })
+    }
+
+    pub fn submit_entry(
+        &mut self,
+        permit: EntryPermit,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+        execution_type: ExecutionType,
+        guard: Option<InflightGuard>,
+    ) -> Result<(), ExecutionError> {
+        let account = permit.account().clone();
+        drop(permit);
+        self.dispatch_posts(&account, orders, execution_type, guard)
+    }
+
+    pub fn submit_reduce_only(
+        &mut self,
+        permit: ReduceOnlyPermit,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+        execution_type: ExecutionType,
+        guard: Option<InflightGuard>,
+    ) -> Result<(), ExecutionError> {
+        if orders.iter().any(|(_, info)| !info.is_reduce_only()) {
+            return Err(ExecutionError::NotReduceOnly);
+        }
+        let account = permit.account().clone();
+        drop(permit);
+        self.dispatch_posts(&account, orders, execution_type, guard)
+    }
+
+    pub fn submit_cancels(
+        &mut self,
+        permit: ReduceOnlyPermit,
+        cancels: Vec<(CanonicalInstrument, OrderReference)>,
+        execution_type: ExecutionType,
+        guard: Option<InflightGuard>,
+    ) -> Result<(), ExecutionError> {
+        let account = permit.account().clone();
+        drop(permit);
+
+        let mut mapped = Vec::with_capacity(cancels.len());
+        for (instrument, order_id) in cancels {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&account.venue, &canonical_inst)?;
+            mapped.push((native, order_id));
+        }
+
+        let actor = self
+            .actors
+            .get(&account)
+            .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
+        let max_dur = actor.max_response_duration;
+        let tx = actor.tx.clone();
+        let now_ms = self.clock.monotonic_ms();
+
+        let to_send = if execution_type == ExecutionType::Unmanaged {
+            mapped
+        } else {
+            let cache = self.cancel_cache.entry(account.clone()).or_default();
+            Self::filter_new(now_ms, cache, max_dur, mapped, |(inst, order_id)| {
+                CancelCacheKey {
+                    instrument: inst.clone(),
+                    order_id: order_id.clone(),
+                }
+            })
+        };
+
+        if to_send.is_empty() {
+            return Ok(());
+        }
+
+        tx.try_send(AccountCmd::Cancel {
+            cancels: to_send,
+            _guard: guard,
+        })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => ExecutionError::MailboxFull(account),
+            mpsc::error::TrySendError::Closed(_) => ExecutionError::UnknownAccount(account),
+        })
+    }
+
+    pub fn submit_modifies(
+        &mut self,
+        permit: EntryPermit,
+        modifies: Vec<(CanonicalInstrument, OrderReference, ValidatedOrderInfo)>,
+        guard: Option<InflightGuard>,
+    ) -> Result<(), ExecutionError> {
+        let account = permit.account().clone();
+        drop(permit);
+
+        let mut mapped = Vec::with_capacity(modifies.len());
+        for (instrument, order_ref, order) in modifies {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&account.venue, &canonical_inst)?;
+            mapped.push((native, order_ref, order.into_order_info()));
+        }
+
+        let actor = self
+            .actors
+            .get(&account)
+            .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
+        let tx = actor.tx.clone();
+
+        if mapped.is_empty() {
+            return Ok(());
+        }
+
+        tx.try_send(AccountCmd::Modify {
+            modifies: mapped,
+            _guard: guard,
+        })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => ExecutionError::MailboxFull(account),
+            mpsc::error::TrySendError::Closed(_) => ExecutionError::UnknownAccount(account),
+        })
+    }
+
+    pub fn dispatch_authorized(
+        &mut self,
+        permit: OrderPermit,
+        action: OrderActions,
+        guard: Option<InflightGuard>,
+    ) -> Result<(), ExecutionError> {
+        match action {
             OrderActions::BulkPost((account, orders, execution_type)) => {
-                for (instrument, _order) in &mut *orders {
-                    let mapping = self
-                        .mappings
-                        .reverse_map_instrument(&account.venue, instrument)?;
-                    *instrument = mapping;
+                if permit.account() != &account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
                 }
-
-                let actor = self
-                    .actors
-                    .get(account)
-                    .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
-                let max_dur = actor.max_response_duration;
-                let tx = actor.tx.clone();
-
-                let to_send = if *execution_type == ExecutionType::Unmanaged {
-                    std::mem::take(orders)
-                } else {
-                    let cache = self.post_cache.entry(account.clone()).or_default();
-                    Self::filter_new(cache, max_dur, std::mem::take(orders), |(inst, info)| {
-                        OrderCacheKey {
-                            instrument: inst.clone(),
-                            info: info.clone(),
-                        }
+                let validated: Vec<(CanonicalInstrument, ValidatedOrderInfo)> = orders
+                    .into_iter()
+                    .map(|(inst, info)| {
+                        Ok((CanonicalInstrument::try_from(inst)?, info.validate()?))
                     })
-                };
-
-                if to_send.is_empty() {
-                    return Ok(());
+                    .collect::<Result<_, ValidationError>>()?;
+                match permit {
+                    OrderPermit::Entry(entry_permit) => {
+                        self.submit_entry(entry_permit, validated, execution_type, guard)
+                    }
+                    OrderPermit::ReduceOnly(ro_permit) => {
+                        self.submit_reduce_only(ro_permit, validated, execution_type, guard)
+                    }
                 }
-
-                tx.try_send(AccountCmd::Post {
-                    orders: to_send,
-                    _guard: guard,
-                })
-                .map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(_) => {
-                        ExecutionError::MailboxFull(account.clone())
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        ExecutionError::UnknownAccount(account.clone())
-                    }
-                })
             }
-
             OrderActions::BulkCancel((account, cancels, execution_type)) => {
-                for (instrument, _order) in &mut *cancels {
-                    let mapping = self
-                        .mappings
-                        .reverse_map_instrument(&account.venue, instrument)?;
-                    *instrument = mapping;
+                if permit.account() != &account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
                 }
-
-                let actor = self
-                    .actors
-                    .get(account)
-                    .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
-                let max_dur = actor.max_response_duration;
-                let tx = actor.tx.clone();
-
-                let to_send = if *execution_type == ExecutionType::Unmanaged {
-                    std::mem::take(cancels)
-                } else {
-                    let cache = self.cancel_cache.entry(account.clone()).or_default();
-                    Self::filter_new(
-                        cache,
-                        max_dur,
-                        std::mem::take(cancels),
-                        |(inst, order_id)| CancelCacheKey {
-                            instrument: inst.clone(),
-                            order_id: order_id.clone(),
-                        },
-                    )
+                let validated: Vec<(CanonicalInstrument, OrderReference)> = cancels
+                    .into_iter()
+                    .map(|(inst, order_ref)| Ok((CanonicalInstrument::try_from(inst)?, order_ref)))
+                    .collect::<Result<_, ValidationError>>()?;
+                let ro_permit = match permit {
+                    OrderPermit::ReduceOnly(p) => p,
+                    OrderPermit::Entry(p) => {
+                        let acc = p.account().clone();
+                        drop(p);
+                        rengine_types::State::mint_reduce_only_permit(&acc)
+                    }
                 };
-
-                if to_send.is_empty() {
-                    return Ok(());
-                }
-
-                tx.try_send(AccountCmd::Cancel {
-                    cancels: to_send,
-                    _guard: guard,
-                })
-                .map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(_) => {
-                        ExecutionError::MailboxFull(account.clone())
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        ExecutionError::UnknownAccount(account.clone())
-                    }
-                })
+                self.submit_cancels(ro_permit, validated, execution_type, guard)
             }
-
             OrderActions::BulkModify((account, modifies, _execution_type)) => {
-                for (instrument, _, _) in &mut *modifies {
-                    let mapping = self
-                        .mappings
-                        .reverse_map_instrument(&account.venue, instrument)?;
-                    *instrument = mapping;
+                if permit.account() != &account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
                 }
-
-                let actor = self
-                    .actors
-                    .get(account)
-                    .ok_or_else(|| ExecutionError::UnknownAccount(account.clone()))?;
-                let tx = actor.tx.clone();
-
-                let to_send = std::mem::take(modifies);
-                if to_send.is_empty() {
-                    return Ok(());
-                }
-
-                tx.try_send(AccountCmd::Modify {
-                    modifies: to_send,
-                    _guard: guard,
-                })
-                .map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(_) => {
-                        ExecutionError::MailboxFull(account.clone())
+                let entry_permit = match permit {
+                    OrderPermit::Entry(p) => p,
+                    OrderPermit::ReduceOnly(_) => {
+                        return Err(ExecutionError::InsufficientPermit(account));
                     }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        ExecutionError::UnknownAccount(account.clone())
-                    }
-                })
+                };
+                let validated: Vec<(CanonicalInstrument, OrderReference, ValidatedOrderInfo)> =
+                    modifies
+                        .into_iter()
+                        .map(|(inst, order_ref, info)| {
+                            Ok((
+                                CanonicalInstrument::try_from(inst)?,
+                                order_ref,
+                                info.validate()?,
+                            ))
+                        })
+                        .collect::<Result<_, ValidationError>>()?;
+                self.submit_modifies(entry_permit, validated, guard)
             }
         }
     }
+}
 
-    #[allow(dead_code)]
-    pub(crate) async fn handle_execution_request(
-        &mut self,
-        req: ExecutionRequest,
-    ) -> Result<(), ExecutionError> {
-        if let ExecutionRequest::Orderbook(action) = req {
-            self.dispatch_order_action(action, None)?;
-            self.flush().await;
-        }
+impl ExecutionExchanges<LiveMode> {
+    pub fn register_live<E>(&mut self, account: Account, exec: Arc<E>)
+    where
+        E: LiveExecution + Send + Sync + 'static,
+    {
+        self.register_actor(account, exec);
+    }
+}
 
-        Ok(())
+impl ExecutionExchanges<MixedMode> {
+    pub fn register_live<E>(&mut self, account: Account, exec: Arc<E>)
+    where
+        E: LiveExecution + Send + Sync + 'static,
+    {
+        self.register_actor(account, exec);
     }
 }

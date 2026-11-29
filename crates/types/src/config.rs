@@ -124,7 +124,10 @@ impl MappingInner {
         for (venue, instruments) in instrument_mapping {
             let mut inner = HashMap::new();
             for (instrument, details) in instruments {
-                inner.insert(details.key(), instrument.clone());
+                let exact = details.key();
+                let lower = Instrument::new(exact.as_str().to_ascii_lowercase());
+                inner.insert(exact, instrument.clone());
+                inner.entry(lower).or_insert_with(|| instrument.clone());
             }
             rev.insert(venue.clone(), inner);
         }

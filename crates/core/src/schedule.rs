@@ -2,7 +2,8 @@ use anyhow::{anyhow, ensure, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use rengine_types::{StateUpdateKey, StrategyConfiguration};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    hash::Hash,
     time::{Duration, Instant},
 };
 
@@ -161,5 +162,87 @@ impl Schedule {
 
     pub(crate) fn trigger_count(&self) -> usize {
         self.keys.len()
+    }
+
+    pub(crate) fn has_timer(&self) -> bool {
+        !matches!(self.timer, MonotonicTimer::Off) || !matches!(self.utc, UtcTimer::Off)
+    }
+
+    pub(crate) fn event_keys(&self) -> impl Iterator<Item = &StateUpdateKey> {
+        self.keys.iter().filter(|k| {
+            !matches!(
+                k,
+                StateUpdateKey::Timer { .. } | StateUpdateKey::UtcTimer { .. }
+            )
+        })
+    }
+}
+
+pub(crate) struct SubscriptionIndex<Id> {
+    by_key: HashMap<StateUpdateKey, Vec<Id>>,
+    timed: Vec<Id>,
+}
+
+impl<Id> Default for SubscriptionIndex<Id> {
+    fn default() -> Self {
+        Self {
+            by_key: HashMap::new(),
+            timed: Vec::new(),
+        }
+    }
+}
+
+impl<Id: Clone + Eq + Hash> SubscriptionIndex<Id> {
+    pub(crate) fn rebuild<'a>(
+        &mut self,
+        entries: impl Iterator<Item = (&'a Id, &'a Schedule, bool)>,
+    ) where
+        Id: 'a,
+    {
+        self.by_key.clear();
+        self.timed.clear();
+        for (id, schedule, enabled) in entries {
+            if !enabled {
+                continue;
+            }
+            if schedule.has_timer() {
+                self.timed.push(id.clone());
+            }
+            for key in schedule.event_keys() {
+                let bucket = self.by_key.entry(key.clone()).or_default();
+                if !bucket.contains(id) {
+                    bucket.push(id.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_candidates(
+        &self,
+        updated_keys: &HashSet<StateUpdateKey>,
+        out: &mut Vec<Id>,
+    ) {
+        out.clear();
+        for id in &self.timed {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        for key in updated_keys {
+            if let Some(subscribers) = self.by_key.get(key) {
+                for id in subscribers {
+                    if !out.contains(id) {
+                        out.push(id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn has_any_for(&self, updated_keys: &HashSet<StateUpdateKey>) -> bool {
+        if !self.timed.is_empty() {
+            return true;
+        }
+        updated_keys.iter().any(|k| self.by_key.contains_key(k))
     }
 }

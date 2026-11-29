@@ -170,13 +170,15 @@ impl PublicExchangeReader for BinanceSpotPublicReader {
             Ok(specs) => {
                 let mut actions = Vec::new();
                 for (symbol, mut spec) in specs {
-                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
+                    let venue_instrument = rengine_types::Instrument::new(symbol.as_str());
+                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &venue_instrument)
+                    {
                         let mapped_symbol = details.key();
                         let key = VenueBookKey {
                             venue: self.venue.clone(),
                             instrument: mapped_symbol.clone(),
                         };
-                        spec.symbol = mapped_symbol.clone();
+                        spec.symbol = rengine_types::Symbol::new(mapped_symbol.as_str());
                         actions.push(Action::SetMarketSpec(key, spec));
                     }
                 }

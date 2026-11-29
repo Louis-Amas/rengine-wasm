@@ -75,7 +75,7 @@ async fn assert_resting(
     let order = &orders[0];
     ensure!(order.side == mock_side(expected.side), "wrong HTTP side");
     ensure!(
-        order.size == expected.size,
+        order.remaining_size() == expected.size,
         "wrong HTTP remaining size: {order:?}"
     );
     ensure!(

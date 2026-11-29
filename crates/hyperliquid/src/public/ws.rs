@@ -84,7 +84,7 @@ impl HyperLiquidPublicStreamer {
         let upd = TopBookUpdate { top_bid, top_ask };
         let key = VenueBookKey {
             venue: self.venue.clone(),
-            instrument: l2.data.coin,
+            instrument: rengine_types::Instrument::new(l2.data.coin.as_str()),
         };
 
         let top_sender = self
@@ -152,7 +152,7 @@ impl HyperLiquidPublicStreamer {
         if let Some(first) = trades.data.first() {
             let key = VenueBookKey {
                 venue: self.venue.clone(),
-                instrument: first.coin.clone(),
+                instrument: rengine_types::Instrument::new(first.coin.as_str()),
             };
 
             let data: Vec<PublicTrade> = trades

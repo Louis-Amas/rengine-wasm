@@ -5328,6 +5328,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "rengine-serde-utils",
+ "rengine-types",
  "reqwest 0.12.28",
  "rust_decimal",
  "rust_decimal_macros",

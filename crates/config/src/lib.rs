@@ -423,7 +423,7 @@ impl Config {
                 .iter()
                 .map(|m| MarketSelectionDb {
                     venue: venue.clone(),
-                    instrument: m.symbol.clone(),
+                    instrument: rengine_types::Instrument::new(m.symbol.as_str()),
                     market_type: m.market_type,
                 })
                 .collect(),
@@ -493,7 +493,7 @@ impl Config {
                     cfg.markets = rows
                         .iter()
                         .map(|r| MarketConfig {
-                            symbol: r.instrument.clone(),
+                            symbol: rengine_types::Symbol::new(r.instrument.as_str()),
                             market_type: r.market_type,
                         })
                         .collect();

@@ -1,4 +1,4 @@
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, SubscriptionIndex};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock as ParkingLotRwLock;
@@ -80,8 +80,20 @@ impl TransformerWrapper {
 
 struct TransformersHandlerInner {
     transformers: HashMap<TransformerId, TransformerWrapper>,
+    index: SubscriptionIndex<TransformerId>,
+    candidate_scratch: Vec<TransformerId>,
     runtime: Runtime,
     db: Arc<dyn TransformerRepository>,
+}
+
+impl TransformersHandlerInner {
+    fn rebuild_index(&mut self) {
+        self.index.rebuild(
+            self.transformers
+                .iter()
+                .map(|(id, w)| (id, &w.schedule, w.enabled)),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +109,8 @@ impl TransformersHandler {
         let handler = Self {
             inner: Arc::new(RwLock::new(TransformersHandlerInner {
                 transformers: Default::default(),
+                index: SubscriptionIndex::default(),
+                candidate_scratch: Vec::new(),
                 runtime: Runtime::new(state)?,
                 db: db.clone(),
             })),
@@ -160,11 +174,9 @@ impl TransformersHandler {
         })
         .await?;
 
-        self.inner
-            .write()
-            .await
-            .transformers
-            .insert(id, transformer);
+        let mut lock = self.inner.write().await;
+        lock.transformers.insert(id, transformer);
+        lock.rebuild_index();
 
         Ok(())
     }
@@ -193,6 +205,7 @@ impl TransformersHandler {
             .ok_or_else(|| anyhow!("missing transformer with id {id}"))?;
 
         transformer.enabled = enabled;
+        lock.rebuild_index();
 
         Ok(())
     }
@@ -211,6 +224,7 @@ impl TransformersHandler {
             .subscriptions(&transformer.strategy, &config_toml)?;
         transformer.schedule = Schedule::from_config(config)?;
         transformer.config_toml = config_toml.clone();
+        lock.rebuild_index();
         drop(lock);
 
         db.set_transformer_config(&id, &config_toml).await?;
@@ -222,19 +236,29 @@ impl TransformersHandler {
         &self,
         keys: &HashSet<StateUpdateKey>,
         now: Instant,
+        time: DateTime<Utc>,
         aggregated_trades: HashMap<VenueBookKey, Vec<PublicTrade>>,
     ) -> Vec<TransformerExecutionResult> {
-        let mut results = vec![];
-        let time = Utc::now();
         let TransformersHandlerInner {
             transformers,
+            index,
+            candidate_scratch,
             runtime: _,
             db: _,
         } = &mut *self.inner.write().await;
 
+        if !index.has_any_for(keys) {
+            return Vec::new();
+        }
+
+        index.collect_candidates(keys, candidate_scratch);
+        let mut results = Vec::with_capacity(candidate_scratch.len());
         let aggregated_trades = Arc::new(aggregated_trades);
 
-        for (transformer_id, transformer) in transformers {
+        for transformer_id in candidate_scratch.iter() {
+            let Some(transformer) = transformers.get_mut(transformer_id) else {
+                continue;
+            };
             if !transformer.enabled {
                 continue;
             }

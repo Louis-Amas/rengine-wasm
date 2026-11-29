@@ -2,13 +2,14 @@ use crate::{
     engine::MatchingEngine,
     types::{
         Account, BookLevel, EngineOrder, EngineTrade, EventReceiver, EventSender, ExchangeEvent,
-        FeeSchedule, LatencyConfig, Market, MarketType, ModifyOrder, Order, OrderStatus, OrderType,
-        PlaceOrder, Position, Side, TimeInForce, Trade,
+        FeeSchedule, LatencyConfig, MarginHealth, Market, MarketType, ModifyOrder, Order,
+        OrderStatus, OrderType, PlaceOrder, Position, Side, TimeInForce, Trade,
     },
     DEFAULT_ACCOUNT, PUBLIC_TRADE_ACCOUNT,
 };
 use anyhow::{anyhow, bail, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use rengine_types::{Clock, PositiveDecimal, SystemClock};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +55,7 @@ pub struct ExchangeState {
 #[derive(Debug)]
 pub struct Exchange {
     pub state: ExchangeState,
+    pub clock: Arc<dyn Clock>,
     pub events_tx: EventSender,
     pub latency_events_tx: EventSender,
     pub is_initialized: bool,
@@ -63,19 +65,39 @@ pub struct Exchange {
 
 impl Exchange {
     pub fn new(latency_config: Arc<RwLock<LatencyConfig>>) -> (Self, EventReceiver) {
-        Self::from_engine(MatchingEngine::new_seeded(), latency_config)
+        Self::new_with_clock(latency_config, SystemClock::shared())
+    }
+
+    pub fn new_with_clock(
+        latency_config: Arc<RwLock<LatencyConfig>>,
+        clock: Arc<dyn Clock>,
+    ) -> (Self, EventReceiver) {
+        Self::from_engine(MatchingEngine::new_seeded(), latency_config, clock)
     }
 
     pub fn new_deterministic(
         latency_config: Arc<RwLock<LatencyConfig>>,
         initial_id: u64,
     ) -> (Self, EventReceiver) {
-        Self::from_engine(MatchingEngine::new_deterministic(initial_id), latency_config)
+        Self::new_deterministic_with_clock(latency_config, initial_id, SystemClock::shared())
+    }
+
+    pub fn new_deterministic_with_clock(
+        latency_config: Arc<RwLock<LatencyConfig>>,
+        initial_id: u64,
+        clock: Arc<dyn Clock>,
+    ) -> (Self, EventReceiver) {
+        Self::from_engine(MatchingEngine::new_deterministic(initial_id), latency_config, clock)
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
     }
 
     fn from_engine(
         engine: MatchingEngine,
         latency_config: Arc<RwLock<LatencyConfig>>,
+        clock: Arc<dyn Clock>,
     ) -> (Self, EventReceiver) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
@@ -91,6 +113,7 @@ impl Exchange {
                 engine,
                 ..Default::default()
             },
+            clock,
             events_tx,
             latency_events_tx,
             is_initialized: false,
@@ -142,6 +165,7 @@ impl Exchange {
         Ok((
             Self {
                 state,
+                clock: SystemClock::shared(),
                 events_tx,
                 latency_events_tx,
                 is_initialized: false,
@@ -261,6 +285,19 @@ impl Exchange {
                 assert!(mid > Decimal::ZERO, "non-positive mid {mid} on {market}");
             }
         }
+        for order in self.state.engine.all_resting_orders() {
+            assert!(
+                !order.state.is_terminal(),
+                "terminal order {} left resting in book",
+                order.id
+            );
+            assert!(
+                order.remaining_size() > Decimal::ZERO,
+                "non-positive resting order {} remaining size {}",
+                order.id,
+                order.remaining_size()
+            );
+        }
     }
 
     fn emit_balance_events(&mut self) {
@@ -331,7 +368,7 @@ impl Exchange {
         let book = self
             .state
             .engine
-            .get_book_data(market, Utc::now(), usize::MAX);
+            .get_book_data(market, self.clock.now_utc(), usize::MAX);
         let opposite = if order.side == Side::Buy { 1 } else { 0 };
         let mut remaining = order.quantity;
         let mut cost = Decimal::ZERO;
@@ -386,9 +423,9 @@ impl Exchange {
                 if let OrderType::Limit { price, .. } = old.order_type {
                     if old.side == order.side {
                         available += if old.side == Side::Buy {
-                            old.size * price * (Decimal::ONE + self.reserve_rate())
+                            old.remaining_size() * price * (Decimal::ONE + self.reserve_rate())
                         } else {
-                            old.size
+                            old.remaining_size()
                         };
                     }
                 }
@@ -416,9 +453,12 @@ impl Exchange {
                 };
                 if let OrderType::Limit { price, .. } = order.order_type {
                     let (token, amount) = if order.side == Side::Buy {
-                        (market.quote, price * order.size * (Decimal::ONE + rate))
+                        (
+                            market.quote,
+                            price * order.remaining_size() * (Decimal::ONE + rate),
+                        )
                     } else {
-                        (market.base, order.size)
+                        (market.base, order.remaining_size())
                     };
                     *account.used_balances.entry(token).or_default() += amount;
                 }
@@ -517,22 +557,13 @@ impl Exchange {
                 return true;
             }
 
-            let wallet_balance = account
-                .and_then(|a| {
-                    a.balances
-                        .get(&market.quote)
-                        .copied()
-                        .or_else(|| a.balances.get(DEFAULT_PERP_COLLATERAL).copied())
-                })
-                .unwrap_or_default();
-
-            let mut total_upnl = Decimal::ZERO;
             let mut total_prospective_notional = new_size.abs() * mid;
-            if let Some(acc) = account {
+            let health = if let Some(acc) = account {
                 for (pos_market, pos) in &acc.positions {
                     if pos.size.is_zero()
                         || pos_market.market_type != MarketType::Perp
                         || pos_market.quote != market.quote
+                        || pos_market == market
                     {
                         continue;
                     }
@@ -541,15 +572,31 @@ impl Exchange {
                         .engine
                         .get_mid_price(pos_market)
                         .unwrap_or(pos.entry_price);
-                    total_upnl += pos.size * (pos_mid - pos.entry_price);
-                    if pos_market != market {
-                        total_prospective_notional += pos.size.abs() * pos_mid;
-                    }
+                    total_prospective_notional += pos.size.abs() * pos_mid;
                 }
-            }
+                acc.margin_health_for_quote(&market.quote, DEFAULT_PERP_COLLATERAL, |pos_market| {
+                    self.state
+                        .engine
+                        .get_mid_price(pos_market)
+                        .or_else(|| acc.positions.get(pos_market).map(|p| p.entry_price))
+                })
+            } else {
+                MarginHealth::Flat {
+                    cash: Decimal::ZERO,
+                }
+            };
 
-            let equity = wallet_balance + total_upnl;
-            if equity <= Decimal::ZERO || total_prospective_notional / equity > risk.max_leverage {
+            let equity = match health {
+                MarginHealth::Liquidating { .. } => return false,
+                MarginHealth::Solvent { equity, .. } => equity.get(),
+                MarginHealth::Flat { cash } => {
+                    if cash <= Decimal::ZERO {
+                        return false;
+                    }
+                    cash
+                }
+            };
+            if total_prospective_notional / equity > risk.max_leverage {
                 return false;
             }
         }
@@ -626,7 +673,7 @@ impl Exchange {
         let after_sequence_number = self.state.engine.sequence_number(market);
 
         if before_sequence_number != after_sequence_number {
-            let time = Utc::now();
+            let time = self.clock.now_utc();
             let book = self
                 .state
                 .engine
@@ -680,7 +727,7 @@ impl Exchange {
         let after_sequence_number = self.state.engine.sequence_number(market);
 
         if before_sequence_number != after_sequence_number {
-            let time = Utc::now();
+            let time = self.clock.now_utc();
             if let Some(book) = self
                 .state
                 .engine
@@ -711,8 +758,7 @@ impl Exchange {
             let Some(account) = self.state.accounts.get(&account_id) else {
                 continue;
             };
-            let mut per_quote: HashMap<String, Vec<(Market, Decimal, Decimal, Decimal, Decimal)>> =
-                HashMap::new();
+            let mut per_quote: HashMap<String, Vec<(Market, Decimal, Decimal)>> = HashMap::new();
             for (market, position) in &account.positions {
                 if position.size.is_zero() || market.market_type != MarketType::Perp {
                     continue;
@@ -720,14 +766,10 @@ impl Exchange {
                 let Some(mid) = self.state.engine.get_mid_price(market) else {
                     continue;
                 };
-                let upnl = position.size * (mid - position.entry_price);
-                let mm = position.mm_rate * position.size.abs() * mid;
                 per_quote.entry(market.quote.clone()).or_default().push((
                     market.clone(),
                     position.size,
                     mid,
-                    upnl,
-                    mm,
                 ));
             }
             let mut quotes: Vec<String> = per_quote.keys().cloned().collect();
@@ -736,20 +778,18 @@ impl Exchange {
                 let Some(mut positions) = per_quote.remove(&quote) else {
                     continue;
                 };
-                let wallet_balance = account
-                    .balances
-                    .get(&quote)
-                    .copied()
-                    .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
-                    .unwrap_or_default();
-                let total_upnl: Decimal = positions.iter().map(|(_, _, _, upnl, _)| *upnl).sum();
-                let total_mm: Decimal = positions.iter().map(|(_, _, _, _, mm)| *mm).sum();
-                let equity = wallet_balance + total_upnl;
-                if equity <= total_mm {
-                    positions.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
-                    for (market, size, mid, _, _) in positions {
-                        candidates.push((account_id.clone(), market, size, mid));
+                match account.margin_health_for_quote(
+                    &quote,
+                    DEFAULT_PERP_COLLATERAL,
+                    |market| self.state.engine.get_mid_price(market),
+                ) {
+                    MarginHealth::Liquidating { .. } => {
+                        positions.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+                        for (market, size, mid) in positions {
+                            candidates.push((account_id.clone(), market, size, mid));
+                        }
                     }
+                    MarginHealth::Flat { .. } | MarginHealth::Solvent { .. } => {}
                 }
             }
         }
@@ -962,6 +1002,7 @@ impl Exchange {
             account.open_orders.remove(&order_id);
         }
 
+        let now = self.clock.now_utc();
         let open_order_event = build_open_order_event(
             order_id,
             cloid,
@@ -970,6 +1011,7 @@ impl Exchange {
             trade,
             market,
             resting_order.as_ref(),
+            now,
         );
 
         if let Some(open_order) = open_order_event {
@@ -981,17 +1023,14 @@ impl Exchange {
             }
         }
 
-        let mut trade_msg = trade
-            .clone()
-            .into_trade(market.to_string(), Utc::now(), is_buy);
+        let mut trade_msg = trade.clone().into_trade(market.to_string(), now, is_buy);
         trade_msg.fee = fee;
         trade_msg.fee_token = market.quote.clone();
-        self.state
-            .accounts
-            .get_mut(account_id)
-            .unwrap()
-            .fills
-            .push(trade_msg.clone());
+        push_bounded(
+            &mut self.state.accounts.get_mut(account_id).unwrap().fills,
+            trade_msg.clone(),
+            MAX_ACCOUNT_HISTORY,
+        );
         if self.is_initialized && account_id != DEFAULT_ACCOUNT {
             self.send_with_latency(ExchangeEvent::Trades(account_id.to_string(), trade_msg));
         }
@@ -1066,9 +1105,8 @@ impl Exchange {
         pos.size = new_size;
         *account.balances.entry(market.quote.clone()).or_default() += realized - fee;
         push_bounded(&mut account.trades, trade.clone(), MAX_ACCOUNT_HISTORY);
-        let mut trade_msg = trade
-            .clone()
-            .into_trade(market.to_string(), Utc::now(), is_buy);
+        let now = self.clock.now_utc();
+        let mut trade_msg = trade.clone().into_trade(market.to_string(), now, is_buy);
         trade_msg.fee = fee;
         trade_msg.fee_token = market.quote.clone();
         push_bounded(&mut account.fills, trade_msg.clone(), MAX_ACCOUNT_HISTORY);
@@ -1090,6 +1128,7 @@ impl Exchange {
             trade,
             market,
             resting_order.as_ref(),
+            now,
         );
 
         if account_id != DEFAULT_ACCOUNT {
@@ -1130,7 +1169,12 @@ impl Exchange {
         trades: &[EngineTrade],
     ) {
         let filled_quantity: Decimal = trades.iter().map(|t| t.quantity).sum();
-        let remaining_quantity = order.size - filled_quantity;
+        if let Ok(filled_pos) = PositiveDecimal::new(filled_quantity) {
+            if order.apply_fill(filled_pos).is_err() {
+                return;
+            }
+        }
+        let remaining_quantity = order.remaining_size();
 
         if remaining_quantity <= Decimal::ZERO {
             return;
@@ -1144,9 +1188,8 @@ impl Exchange {
             return;
         }
 
-
-        order.size = remaining_quantity;
-
+        let now = self.clock.now_utc();
+        let status = order.state.status();
         let user = self.state.accounts.get_mut(account_id).unwrap();
         match (order.side, &order.order_type) {
             (Side::Buy, OrderType::Limit { price, .. }) => {
@@ -1157,9 +1200,7 @@ impl Exchange {
                 }
                 user.open_orders.insert(order.id);
 
-                if let Ok(open_order) =
-                    order.into_order(market.to_string(), Utc::now(), OrderStatus::New)
-                {
+                if let Ok(open_order) = order.into_order(market.to_string(), now, status) {
                     if market.market_type == MarketType::Spot {
                         self.state.updated_account.insert(account_id.to_string());
                     }
@@ -1178,9 +1219,7 @@ impl Exchange {
                         remaining_quantity;
                 }
                 user.open_orders.insert(order.id);
-                if let Ok(open_order) =
-                    order.into_order(market.to_string(), Utc::now(), OrderStatus::New)
-                {
+                if let Ok(open_order) = order.into_order(market.to_string(), now, status) {
                     if self.is_initialized && account_id != DEFAULT_ACCOUNT {
                         self.send_with_latency(ExchangeEvent::OpenOrders(
                             account_id.to_string(),
@@ -1206,7 +1245,7 @@ impl Exchange {
             return false;
         }
 
-        let Some(order) = self
+        let Some(mut order) = self
             .state
             .engine
             .get_order_from_id_and_market(&market, order_id)
@@ -1215,6 +1254,7 @@ impl Exchange {
         };
 
         if self.state.engine.cancel_order(&market, order_id) {
+            let remaining = order.remaining_size();
             let mut balance_changed = false;
             match order.side {
                 Side::Sell => {
@@ -1223,7 +1263,7 @@ impl Exchange {
                             .used_balances
                             .entry(market.base.clone())
                             .or_default();
-                        *entry -= order.size;
+                        *entry -= remaining;
                         balance_changed = true;
                     }
                 }
@@ -1234,7 +1274,7 @@ impl Exchange {
                                 .used_balances
                                 .entry(market.quote.clone())
                                 .or_default();
-                            *entry -= price * order.size;
+                            *entry -= price * remaining;
                             balance_changed = true;
                         }
                     }
@@ -1244,9 +1284,12 @@ impl Exchange {
             self.state.orders_to_account.remove(&order_id);
             account.open_orders.remove(&order_id);
 
-            let Ok(open_order) =
-                order.into_order(market.to_string(), Utc::now(), OrderStatus::Cancelled)
-            else {
+            if order.cancel().is_err() {
+                return false;
+            }
+            let now = self.clock.now_utc();
+            let status = order.state.status();
+            let Ok(open_order) = order.into_order(market.to_string(), now, status) else {
                 return false;
             };
 
@@ -1262,11 +1305,10 @@ impl Exchange {
             }
 
             if !self.suppress_book_events {
-                let time = Utc::now();
                 if let Some(book) = self
                     .state
                     .engine
-                    .get_book_data(&market, time, BOOK_LEVEL_DEPTH)
+                    .get_book_data(&market, now, BOOK_LEVEL_DEPTH)
                 {
                     self.send_with_latency(ExchangeEvent::Book(book));
                 }
@@ -1589,7 +1631,7 @@ impl Exchange {
             && self.is_initialized
             && !self.suppress_book_events
         {
-            let time = Utc::now();
+            let time = self.clock.now_utc();
             if let Some(book) = self
                 .state
                 .engine
@@ -1618,6 +1660,7 @@ fn build_open_order_event(
     trade: &EngineTrade,
     market: &Market,
     resting_order: Option<&EngineOrder>,
+    now: DateTime<Utc>,
 ) -> Option<Order> {
     let side = if is_buy { Side::Buy } else { Side::Sell };
     match resting_order {
@@ -1630,7 +1673,7 @@ fn build_open_order_event(
             coin: market.to_string(),
             side,
             price: trade.price,
-            timestamp: Utc::now(),
+            timestamp: now,
             status: OrderStatus::Filled,
         }),
         Some(eo) if !is_taker => {
@@ -1640,13 +1683,13 @@ fn build_open_order_event(
             Some(Order {
                 cloid,
                 oid: order_id,
-                size: eo.size,
-                original_size: eo.original_size,
+                size: eo.remaining_size(),
+                original_size: eo.original_size(),
                 tif,
                 coin: market.to_string(),
                 side,
                 price,
-                timestamp: Utc::now(),
+                timestamp: now,
                 status: OrderStatus::Updated,
             })
         }

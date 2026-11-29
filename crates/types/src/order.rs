@@ -2,6 +2,7 @@ use crate::{
     identifiers::Account,
     keys::{ClientOrderId, ExternalOrderId, Instrument},
     primitive::{Side, TimeInForce},
+    validated::{PositiveDecimal, ValidationError},
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
@@ -53,7 +54,6 @@ impl Hash for OrderInfo {
         self.side.hash(state);
         self.price.hash(state);
         self.size.hash(state);
-        self.size.hash(state);
         self.order_type.hash(state);
         self.client_order_id.hash(state);
     }
@@ -98,6 +98,85 @@ impl OrderInfo {
     pub fn with_order_type(mut self, order_type: OrderType) -> Self {
         self.order_type = order_type;
         self
+    }
+
+    pub fn validate(&self) -> Result<ValidatedOrderInfo, ValidationError> {
+        let size = PositiveDecimal::new(self.size)?;
+        let price = match self.order_type {
+            OrderType::Market => {
+                if self.price.is_zero() {
+                    None
+                } else {
+                    Some(PositiveDecimal::new(self.price)?)
+                }
+            }
+            OrderType::Limit | OrderType::Pegged => Some(PositiveDecimal::new(self.price)?),
+        };
+        Ok(ValidatedOrderInfo {
+            side: self.side,
+            price,
+            size,
+            tif: self.tif.clone(),
+            order_type: self.order_type,
+            client_order_id: self.client_order_id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ValidatedOrderInfo {
+    pub side: Side,
+    pub price: Option<PositiveDecimal>,
+    pub size: PositiveDecimal,
+    pub tif: TimeInForce,
+    pub order_type: OrderType,
+    pub client_order_id: Option<ClientOrderId>,
+}
+
+impl ValidatedOrderInfo {
+    pub const fn limit(
+        side: Side,
+        price: PositiveDecimal,
+        size: PositiveDecimal,
+        tif: TimeInForce,
+    ) -> Self {
+        Self {
+            side,
+            price: Some(price),
+            size,
+            tif,
+            order_type: OrderType::Limit,
+            client_order_id: None,
+        }
+    }
+
+    pub fn is_reduce_only(&self) -> bool {
+        self.tif == TimeInForce::ReduceOnly
+    }
+
+    pub fn into_order_info(self) -> OrderInfo {
+        OrderInfo {
+            side: self.side,
+            price: self.price.map(PositiveDecimal::get).unwrap_or(Decimal::ZERO),
+            size: self.size.get(),
+            tif: self.tif,
+            order_type: self.order_type,
+            client_order_id: self.client_order_id,
+        }
+    }
+}
+
+impl From<ValidatedOrderInfo> for OrderInfo {
+    fn from(value: ValidatedOrderInfo) -> Self {
+        value.into_order_info()
+    }
+}
+
+impl TryFrom<OrderInfo> for ValidatedOrderInfo {
+    type Error = ValidationError;
+
+    fn try_from(value: OrderInfo) -> Result<Self, Self::Error> {
+        value.validate()
     }
 }
 

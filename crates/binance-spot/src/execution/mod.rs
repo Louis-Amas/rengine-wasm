@@ -17,7 +17,7 @@ use frunk_ws::{
     types::{ContextState, HandlerOutcome},
 };
 use futures::{FutureExt, SinkExt};
-use rengine_interfaces::ExchangeExecution;
+use rengine_interfaces::{ExchangeExecution, LiveExecution};
 use rengine_types::{
     state::Action, BulkCancelResult, BulkCancelStatus, BulkModifyResult, BulkPostResult,
     BulkPostStatus, ExecutionResult, Instrument, OrderInfo, OrderReference, OrderbookResults,
@@ -141,6 +141,8 @@ impl BinanceSpotExecutor {
         Ok(B64.encode(self.signer.sign(query.as_bytes()).to_bytes()))
     }
 }
+
+impl LiveExecution for BinanceSpotExecutor {}
 
 #[async_trait]
 impl ExchangeExecution for BinanceSpotExecutor {

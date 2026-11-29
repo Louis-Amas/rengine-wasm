@@ -3,6 +3,7 @@ use crate::{
     live_replay::{LiveBookEvent, LiveBookFeed},
     types::{BookLevel, Market, MarketType, Side},
 };
+use rengine_types::{SimRng, SplitMix64 as CoreSplitMix64};
 use rust_decimal::Decimal;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -11,26 +12,19 @@ use tokio::{
 };
 
 #[derive(Debug, Clone, Copy)]
-pub struct SplitMix64 {
-    state: u64,
-}
+pub struct SplitMix64(CoreSplitMix64);
 
 impl SplitMix64 {
     pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self(CoreSplitMix64::new(seed))
     }
 
-    pub const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+    pub fn next_u64(&mut self) -> u64 {
+        self.0.next_u64()
     }
 
     pub fn next_f64(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+        self.0.next_f64()
     }
 
     pub fn next_signed_unit(&mut self) -> f64 {
@@ -38,10 +32,13 @@ impl SplitMix64 {
     }
 
     pub fn next_range_u64(&mut self, bound: u64) -> u64 {
-        if bound <= 1 {
-            return 0;
-        }
-        self.next_u64() % bound
+        self.0.next_range(bound)
+    }
+}
+
+impl SimRng for SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0.next_u64()
     }
 }
 

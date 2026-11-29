@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{anyhow, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, str::FromStr};
+use std::{fmt, marker::PhantomData, str::FromStr};
 
 #[derive(
     Debug,
@@ -270,5 +270,106 @@ impl<'de> Deserialize<'de> for VenueBookKey {
     {
         let s = <String as Deserialize>::deserialize(deserializer)?;
         Self::from_str(&s).map_err(DeError::custom)
+    }
+}
+
+pub trait MarketKind: Copy + fmt::Debug + Eq + PartialEq + std::hash::Hash + Ord + PartialOrd + 'static {
+    const MARKET_TYPE: MarketType;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Spot;
+
+impl MarketKind for Spot {
+    const MARKET_TYPE: MarketType = MarketType::Spot;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Perp;
+
+impl MarketKind for Perp {
+    const MARKET_TYPE: MarketType = MarketType::Perp;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypedAccount<M: MarketKind> {
+    pub venue: Venue,
+    pub account_id: AccountId,
+    _market: PhantomData<M>,
+}
+
+pub type SpotAccount = TypedAccount<Spot>;
+pub type PerpAccount = TypedAccount<Perp>;
+
+impl<M: MarketKind> TypedAccount<M> {
+    pub fn new(venue: impl Into<Venue>, account_id: impl Into<AccountId>) -> Self {
+        Self {
+            venue: venue.into(),
+            account_id: account_id.into(),
+            _market: PhantomData,
+        }
+    }
+
+    pub fn into_account(self) -> Account {
+        Account {
+            venue: self.venue,
+            market_type: M::MARKET_TYPE,
+            account_id: self.account_id,
+        }
+    }
+
+    pub fn to_account(&self) -> Account {
+        Account {
+            venue: self.venue.clone(),
+            market_type: M::MARKET_TYPE,
+            account_id: self.account_id.clone(),
+        }
+    }
+}
+
+impl<M: MarketKind> TryFrom<Account> for TypedAccount<M> {
+    type Error = anyhow::Error;
+
+    fn try_from(account: Account) -> Result<Self, Self::Error> {
+        if account.market_type == M::MARKET_TYPE {
+            Ok(Self {
+                venue: account.venue,
+                account_id: account.account_id,
+                _market: PhantomData,
+            })
+        } else {
+            Err(anyhow!(
+                "expected {} account, got {} ({})",
+                M::MARKET_TYPE,
+                account.market_type,
+                account
+            ))
+        }
+    }
+}
+
+impl<M: MarketKind> From<TypedAccount<M>> for Account {
+    fn from(account: TypedAccount<M>) -> Self {
+        account.into_account()
+    }
+}
+
+impl<M: MarketKind> fmt::Display for TypedAccount<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}|{}", self.venue, M::MARKET_TYPE, self.account_id)
+    }
+}
+
+impl<M: MarketKind> Serialize for TypedAccount<M> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de, M: MarketKind> Deserialize<'de> for TypedAccount<M> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <String as Deserialize>::deserialize(deserializer)?;
+        let account = Account::from_str(&raw).map_err(DeError::custom)?;
+        Self::try_from(account).map_err(DeError::custom)
     }
 }

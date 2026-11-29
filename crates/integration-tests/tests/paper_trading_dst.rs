@@ -1088,3 +1088,505 @@ initial_delay_secs = 0
     harness.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn dst_strict_types_permits_and_full_order_lifecycle() -> Result<()> {
+    use mock_exchange::types::{EngineOrder, MarginHealth, ModifyOrder, OrderState};
+    use rengine_core::{ExecutionError, ExecutionExchanges, PaperMode};
+    use rengine_interfaces::test_utils::MockExchange as StubPaperExec;
+    use rengine_types::{
+        BasisPoints, CanonicalInstrument, Clock, ExecutionType, Instrument, Mapping, MappingInner,
+        NonNegativeDecimal, OrderActions, OrderInfo, OrderPermit, OrderReference, OrderType as CoreOrderType,
+        PerpAccount, PermitDenied, PositiveDecimal, ReportedStatus, ServiceHealth, Side as CoreSide,
+        SignedQty, SimRng, SimulatedClock, SplitMix64, SpotAccount, State, TimeInForce as CoreTif,
+        ValidatedOrderInfo,
+    };
+
+    assert!(PositiveDecimal::new(dec!(0)).is_err());
+    assert!(PositiveDecimal::new(dec!(-1)).is_err());
+    assert!(serde_json::from_str::<PositiveDecimal>("0").is_err());
+    assert!(serde_json::from_str::<PositiveDecimal>("\"-0.01\"").is_err());
+    let pos_px = serde_json::from_str::<PositiveDecimal>("\"100.5\"")?;
+    assert_eq!(pos_px.get(), dec!(100.5));
+
+    assert!(NonNegativeDecimal::new(dec!(-0.001)).is_err());
+    assert_eq!(NonNegativeDecimal::new(dec!(0))?.get(), dec!(0));
+
+    let long_qty = SignedQty::from_side_and_qty(CoreSide::Bid, PositiveDecimal::new(dec!(2))?);
+    let sell_delta = SignedQty::from_side_and_qty(CoreSide::Ask, PositiveDecimal::new(dec!(1))?);
+    let flip_delta = SignedQty::from_side_and_qty(CoreSide::Ask, PositiveDecimal::new(dec!(3))?);
+    assert!(long_qty.reduces(sell_delta));
+    assert!(!long_qty.reduces(flip_delta));
+    assert_eq!(long_qty.side(), Some(CoreSide::Bid));
+
+    assert!(BasisPoints::new(2_000_000).is_err());
+    assert_eq!(BasisPoints::new(50)?.to_ratio(), dec!(0.005));
+
+    assert!(CanonicalInstrument::parse("").is_err());
+    assert!(CanonicalInstrument::parse("   ").is_err());
+    assert!(CanonicalInstrument::parse("btc usdc").is_err());
+    let canon = CanonicalInstrument::parse("  BTC/USDC-PERP ")?;
+    assert_eq!(canon.as_str(), "btc/usdc-perp");
+
+    let spot_raw = Account {
+        venue: "mock-exchange".into(),
+        market_type: rengine_types::MarketType::Spot,
+        account_id: "trader".into(),
+    };
+    let perp_raw = Account {
+        venue: "mock-exchange".into(),
+        market_type: rengine_types::MarketType::Perp,
+        account_id: "trader".into(),
+    };
+    assert!(SpotAccount::try_from(spot_raw.clone()).is_ok());
+    assert!(PerpAccount::try_from(spot_raw.clone()).is_err());
+    assert!(PerpAccount::try_from(perp_raw.clone()).is_ok());
+    assert!(SpotAccount::try_from(perp_raw.clone()).is_err());
+
+    let bad_zero_size = OrderInfo::new(CoreSide::Bid, dec!(100), dec!(0), CoreTif::GoodUntilCancelled);
+    let bad_zero_px = OrderInfo::new(CoreSide::Bid, dec!(0), dec!(1), CoreTif::GoodUntilCancelled);
+    assert!(bad_zero_size.validate().is_err());
+    assert!(bad_zero_px.validate().is_err());
+    let ok_market = OrderInfo::new(CoreSide::Bid, dec!(0), dec!(1), CoreTif::ImmediateOrCancel)
+        .with_order_type(CoreOrderType::Market);
+    assert!(ok_market.validate()?.price.is_none());
+
+    let mut st = OrderState::new_resting(PositiveDecimal::new(dec!(10))?);
+    assert!(matches!(st, OrderState::Resting { .. }));
+    assert!(st.apply_fill(PositiveDecimal::new(dec!(11))?).is_err());
+    st = st.apply_fill(PositiveDecimal::new(dec!(4))?)?;
+    assert!(matches!(
+        st,
+        OrderState::PartiallyFilled { filled, remaining }
+            if filled.get() == dec!(4) && remaining.get() == dec!(6)
+    ));
+    let cancelled = st.cancel()?;
+    assert!(matches!(
+        cancelled,
+        OrderState::Cancelled { filled, cancelled_remaining }
+            if filled.get() == dec!(4) && cancelled_remaining.get() == dec!(6)
+    ));
+    assert!(cancelled.cancel().is_err());
+    assert!(cancelled.apply_fill(PositiveDecimal::new(dec!(1))?).is_err());
+    assert!(cancelled.modify_remaining(PositiveDecimal::new(dec!(1))?).is_err());
+
+    let filled = st.apply_fill(PositiveDecimal::new(dec!(6))?)?;
+    assert!(matches!(filled, OrderState::Filled { filled } if filled.get() == dec!(10)));
+    assert!(filled.cancel().is_err());
+    assert!(filled.apply_fill(PositiveDecimal::new(dec!(1))?).is_err());
+    assert!(filled.modify_remaining(PositiveDecimal::new(dec!(1))?).is_err());
+
+    let bad_wire = r#"{"id":1,"cloid":null,"side":"bid","order_type":"Market","original_size":"5","size":"6"}"#;
+    assert!(serde_json::from_str::<EngineOrder>(bad_wire).is_err());
+
+    let sim_clock = SimulatedClock::shared(1_700_000_000_000);
+    let mut rng = SplitMix64::new(0x1234_5678);
+    let r1 = rng.next_u64();
+    let r2 = SplitMix64::new(0x1234_5678).next_u64();
+    assert_eq!(r1, r2);
+
+    let (mut ex, mut events_rx) = Exchange::new_deterministic_with_clock(
+        Arc::new(TokioRwLock::new(LatencyConfig::default())),
+        500,
+        sim_clock.clone(),
+    );
+    ex.is_initialized = true;
+    let market = Market {
+        base: "eth".into(),
+        quote: "usdc".into(),
+        market_type: MarketType::Perp,
+    };
+    ex.state.engine.register_market(market.clone(), None);
+    ex.set_balance("maker".into(), "usdc".into(), dec!(100_000));
+    ex.set_balance("taker".into(), "usdc".into(), dec!(5_000));
+
+    let ask1 = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "maker".into(),
+            side: Side::Sell,
+            order_type: OrderType::Limit {
+                price: dec!(2000),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(5),
+            cloid: Some("maker-ask-1".into()),
+        },
+    )?;
+    let bid1 = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "maker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Limit {
+                price: dec!(1990),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(5),
+            cloid: Some("maker-bid-1".into()),
+        },
+    )?;
+    let resting_ask = ex
+        .state
+        .engine
+        .get_order_from_id_and_market(&market, ask1)
+        .expect("resting ask");
+    assert!(matches!(resting_ask.state, OrderState::Resting { .. }));
+
+    let post_only_cross = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Limit {
+                price: dec!(2005),
+                tif: TimeInForce::PostOnly,
+            },
+            quantity: dec!(1),
+            cloid: None,
+        },
+    );
+    assert!(post_only_cross.is_err());
+
+    let zero_qty_err = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Limit {
+                price: dec!(1995),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(0),
+            cloid: None,
+        },
+    );
+    assert!(zero_qty_err.is_err());
+
+    let zero_px_err = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Limit {
+                price: dec!(0),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(1),
+            cloid: None,
+        },
+    );
+    assert!(zero_px_err.is_err());
+
+    let leverage_breach = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(60),
+            cloid: None,
+        },
+    );
+    assert!(leverage_breach.is_err());
+
+    sim_clock.advance(Duration::from_secs(5));
+    let _market_buy = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(2),
+            cloid: Some("mkt-buy-1".into()),
+        },
+    )?;
+    let partial_ask = ex
+        .state
+        .engine
+        .get_order_from_id_and_market(&market, ask1)
+        .expect("partially filled ask remains on book");
+    assert!(matches!(
+        partial_ask.state,
+        OrderState::PartiallyFilled { filled, remaining }
+            if filled.get() == dec!(2) && remaining.get() == dec!(3)
+    ));
+
+    sim_clock.advance(Duration::from_secs(3));
+    ex.modify_order(ModifyOrder {
+        order_id: ask1,
+        order: PlaceOrder {
+            account: "maker".into(),
+            side: Side::Sell,
+            order_type: OrderType::Limit {
+                price: dec!(2002),
+                tif: TimeInForce::Gtc,
+            },
+            quantity: dec!(4),
+            cloid: Some("maker-ask-1-mod".into()),
+        },
+    })?;
+    let modified_ask = ex
+        .state
+        .engine
+        .get_order_from_id_and_market(&market, ask1)
+        .expect("modified ask");
+    assert_eq!(modified_ask.remaining_size(), dec!(4));
+    assert_eq!(
+        modified_ask.order_type,
+        OrderType::Limit {
+            price: dec!(2002),
+            tif: TimeInForce::Gtc
+        }
+    );
+
+    assert!(ex.cancel_order("maker", ask1));
+    assert!(!ex.cancel_order("maker", ask1));
+    assert!(ex
+        .state
+        .engine
+        .get_order_from_id_and_market(&market, ask1)
+        .is_none());
+    assert!(ex
+        .modify_order(ModifyOrder {
+            order_id: ask1,
+            order: PlaceOrder {
+                account: "maker".into(),
+                side: Side::Sell,
+                order_type: OrderType::Limit {
+                    price: dec!(2005),
+                    tif: TimeInForce::Gtc,
+                },
+                quantity: dec!(1),
+                cloid: None,
+            },
+        })
+        .is_err());
+
+    let taker_health = ex.state.accounts["taker"].margin_health_for_quote(
+        "usdc",
+        "usdc",
+        |m| ex.state.engine.get_mid_price(m),
+    );
+    assert!(matches!(taker_health, MarginHealth::Solvent { .. }));
+
+    let _ro_close = ex.execute_order(
+        &market,
+        PlaceOrder {
+            account: "taker".into(),
+            side: Side::Sell,
+            order_type: OrderType::ReduceOnlyMarket,
+            quantity: dec!(2),
+            cloid: Some("ro-close-1".into()),
+        },
+    )?;
+    let taker_flat = ex.state.accounts["taker"].margin_health_for_quote(
+        "usdc",
+        "usdc",
+        |m| ex.state.engine.get_mid_price(m),
+    );
+    assert!(matches!(taker_flat, MarginHealth::Flat { .. }));
+    assert!(ex.cancel_order("maker", bid1));
+
+    let taker_fills = &ex.state.accounts["taker"].fills;
+    assert_eq!(taker_fills.len(), 2);
+    for fill in taker_fills {
+        assert!(
+            fill.time.timestamp_millis() >= 1_700_000_005_000
+                && fill.time.timestamp_millis() <= 1_700_000_008_000,
+            "fill timestamp must come from SimulatedClock, got {}",
+            fill.time
+        );
+    }
+
+    let mut saw_sim_ts = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(20), events_rx.recv()).await
+    {
+        if let mock_exchange::types::ExchangeEvent::Trades(_, t) = ev {
+            assert!(
+                t.time.timestamp_millis() >= 1_700_000_005_000
+                    && t.time.timestamp_millis() <= 1_700_000_008_000,
+                "trade timestamp must come from SimulatedClock, got {}",
+                t.time
+            );
+            saw_sim_ts = true;
+            break;
+        }
+    }
+    assert!(saw_sim_ts);
+    ex.assert_invariants();
+
+    let mut state = State::default();
+    let now_ms = sim_clock.now_ms();
+    state.set_service_health(
+        "guard".into(),
+        ServiceHealth {
+            status: ReportedStatus::Paused,
+            message: "maintenance".into(),
+            observed_at_ms: now_ms,
+            valid_until_ms: now_ms + 60_000,
+            account: Some(perp_raw.clone()),
+            trading_enabled: false,
+        },
+        now_ms,
+    );
+    let rev = state.order_health_revisions[&perp_raw];
+    assert!(matches!(
+        state.mint_entry_permit(&perp_raw, rev, now_ms),
+        Err(PermitDenied::BlockedByService { .. })
+    ));
+    assert!(matches!(
+        state.mint_entry_permit(&perp_raw, rev.saturating_sub(1), now_ms),
+        Err(PermitDenied::StaleHealthRevision { .. })
+    ));
+
+    let ro_permit = State::mint_reduce_only_permit(&perp_raw);
+    let inner: MappingInner = toml::from_str(
+        r#"
+[instrument_mapping.mock-exchange]
+"eth/usdc-perp" = { base = "eth", quote = "usdc", marketType = "perp" }
+"#,
+    )?;
+    let mapping = Mapping::new(inner);
+    let stub = Arc::new(StubPaperExec::new(mapping.clone(), Duration::from_secs(5)));
+    let mut paper_execs: ExecutionExchanges<PaperMode> =
+        ExecutionExchanges::new_with_clock(mapping, sim_clock.clone());
+    paper_execs.register_paper(perp_raw.clone(), stub.clone());
+
+    let non_ro_validated = ValidatedOrderInfo::limit(
+        CoreSide::Bid,
+        PositiveDecimal::new(dec!(2000))?,
+        PositiveDecimal::new(dec!(1))?,
+        CoreTif::GoodUntilCancelled,
+    );
+    assert!(matches!(
+        paper_execs.submit_reduce_only(
+            ro_permit,
+            vec![(CanonicalInstrument::parse("eth/usdc-perp")?, non_ro_validated.clone())],
+            ExecutionType::Unmanaged,
+            None,
+        ),
+        Err(ExecutionError::NotReduceOnly)
+    ));
+
+    let ro_validated = ValidatedOrderInfo::limit(
+        CoreSide::Ask,
+        PositiveDecimal::new(dec!(1990))?,
+        PositiveDecimal::new(dec!(1))?,
+        CoreTif::ReduceOnly,
+    );
+    paper_execs.submit_reduce_only(
+        State::mint_reduce_only_permit(&perp_raw),
+        vec![(CanonicalInstrument::parse("eth/usdc-perp")?, ro_validated)],
+        ExecutionType::Unmanaged,
+        None,
+    )?;
+
+    sim_clock.advance(Duration::from_secs(61));
+    let after_ttl_ms = sim_clock.now_ms();
+    assert!(matches!(
+        state.mint_entry_permit(&perp_raw, rev, after_ttl_ms),
+        Err(PermitDenied::BlockedByService { .. })
+    ));
+
+    state.set_service_health(
+        "guard".into(),
+        ServiceHealth {
+            status: ReportedStatus::Healthy,
+            message: "ok".into(),
+            observed_at_ms: after_ttl_ms,
+            valid_until_ms: after_ttl_ms + 60_000,
+            account: Some(perp_raw.clone()),
+            trading_enabled: true,
+        },
+        after_ttl_ms,
+    );
+    let rev2 = state.order_health_revisions[&perp_raw];
+    let entry_permit = state.mint_entry_permit(&perp_raw, rev2, after_ttl_ms)?;
+    paper_execs.submit_entry(
+        entry_permit,
+        vec![(CanonicalInstrument::parse("eth/usdc-perp")?, non_ro_validated.clone())],
+        ExecutionType::Managed,
+        None,
+    )?;
+    let dup_permit = state.mint_entry_permit(&perp_raw, rev2, after_ttl_ms)?;
+    paper_execs.submit_entry(
+        dup_permit,
+        vec![(CanonicalInstrument::parse("eth/usdc-perp")?, non_ro_validated.clone())],
+        ExecutionType::Managed,
+        None,
+    )?;
+    paper_execs.flush().await;
+    assert_eq!(stub.posted_orders.lock().unwrap().len(), 2);
+
+    sim_clock.advance(Duration::from_secs(6));
+    let after_dedup_ms = sim_clock.now_ms();
+    let after_dedup_permit = state.mint_entry_permit(&perp_raw, rev2, after_dedup_ms)?;
+    paper_execs.submit_entry(
+        after_dedup_permit,
+        vec![(CanonicalInstrument::parse("eth/usdc-perp")?, non_ro_validated.clone())],
+        ExecutionType::Managed,
+        None,
+    )?;
+
+    let bad_modify = OrderActions::BulkModify((
+        perp_raw.clone(),
+        vec![(
+            Instrument::from("eth/usdc-perp"),
+            OrderReference::ExternalOrderId("42".into()),
+            non_ro_validated.clone().into(),
+        )],
+        ExecutionType::Unmanaged,
+    ));
+    assert!(matches!(
+        paper_execs.dispatch_authorized(
+            OrderPermit::ReduceOnly(State::mint_reduce_only_permit(&perp_raw)),
+            bad_modify,
+            None,
+        ),
+        Err(ExecutionError::InsufficientPermit(_))
+    ));
+
+    let wrong_acct_permit = State::mint_reduce_only_permit(&spot_raw);
+    let cancel_action = OrderActions::BulkCancel((
+        perp_raw.clone(),
+        vec![(
+            Instrument::from("eth/usdc-perp"),
+            OrderReference::ExternalOrderId("42".into()),
+        )],
+        ExecutionType::Unmanaged,
+    ));
+    assert!(matches!(
+        paper_execs.dispatch_authorized(
+            OrderPermit::ReduceOnly(wrong_acct_permit),
+            cancel_action,
+            None,
+        ),
+        Err(ExecutionError::PermitAccountMismatch { .. })
+    ));
+
+    let ok_modify = state.mint_entry_permit(&perp_raw, rev2, after_ttl_ms)?;
+    paper_execs.submit_modifies(
+        ok_modify,
+        vec![(
+            CanonicalInstrument::parse("eth/usdc-perp")?,
+            OrderReference::ExternalOrderId("42".into()),
+            non_ro_validated,
+        )],
+        None,
+    )?;
+    paper_execs.submit_cancels(
+        State::mint_reduce_only_permit(&perp_raw),
+        vec![(
+            CanonicalInstrument::parse("eth/usdc-perp")?,
+            OrderReference::ExternalOrderId("42".into()),
+        )],
+        ExecutionType::Unmanaged,
+        None,
+    )?;
+    paper_execs.flush().await;
+    assert_eq!(stub.posted_orders.lock().unwrap().len(), 3);
+    assert_eq!(stub.cancelled_orders.lock().unwrap().len(), 1);
+
+    Ok(())
+}

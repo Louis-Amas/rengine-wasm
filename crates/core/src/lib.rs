@@ -12,6 +12,9 @@ pub(crate) mod trades_exposures;
 pub use crate::{
     engine::{Engine, EvmReaders},
     events::{LiveEvent, LiveEventTx},
+    execution_exchanges::{
+        ExecutionError, ExecutionExchanges, ExecutionMode, LiveMode, MixedMode, PaperMode,
+    },
     strategies::{StrategiesHandler, StrategyInfo},
     transformers::{TransformerInfo, TransformersHandler},
     venue_config::{VenueCommand, VenueConfigurator},

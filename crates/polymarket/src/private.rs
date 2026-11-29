@@ -14,7 +14,7 @@ use alloy::{
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader};
+use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, LiveExecution};
 use rengine_non_wasm_types::ChangesTx;
 use rengine_types::{
     Account, BalanceKey, BookKey, Decimal, Instrument, Mapping, OrderInfo, OrderReference, Side,
@@ -164,6 +164,8 @@ pub struct PolymarketExecutor {
     session: Arc<PolymarketSession>,
 }
 
+impl LiveExecution for PolymarketExecutor {}
+
 #[async_trait]
 impl ExchangeExecution for PolymarketExecutor {
     async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
@@ -238,9 +240,8 @@ impl ExchangeExecution for PolymarketExecutor {
         for (instrument, reference) in cancels {
             let url = self.session.clob_url("order");
             let order_id = match &reference {
-                OrderReference::ExternalOrderId(id) | OrderReference::ClientOrderId(id) => {
-                    id.as_str().to_string()
-                }
+                OrderReference::ExternalOrderId(id) => id.as_str().to_string(),
+                OrderReference::ClientOrderId(id) => id.as_str().to_string(),
             };
             let body = serde_json::json!({
                 "orderID": order_id,

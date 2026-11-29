@@ -84,9 +84,13 @@ pub trait ExchangeExecution {
     fn max_response_duration(&self) -> Duration;
 }
 
+pub trait PaperExecution: ExchangeExecution {}
+
+pub trait LiveExecution: ExchangeExecution {}
+
 #[cfg(feature = "test_utils")]
 pub mod test_utils {
-    use super::{ExchangeExecution, ExchangePrivateReader};
+    use super::{ExchangeExecution, ExchangePrivateReader, PaperExecution};
     use crate::PublicExchangeReader;
     use anyhow::Result;
     use async_trait::async_trait;
@@ -170,6 +174,8 @@ pub mod test_utils {
             Ok(())
         }
     }
+
+    impl PaperExecution for MockExchange {}
 
     #[async_trait]
     impl ExchangeExecution for MockExchange {

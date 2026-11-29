@@ -30,7 +30,7 @@ fn order_update_to_action(account: Account, order: OrderUpdate) -> Option<Action
     let size = order.sz;
     let key = BookKey {
         account,
-        instrument: order.coin,
+        instrument: rengine_types::Instrument::new(order.coin.as_str()),
     };
 
     match status {
@@ -99,10 +99,10 @@ impl HyperLiquidPrivateStreamer {
             .filter(|order| {
 
 
-                match self
-                    .instrument_mapping
-                    .map_instrument(&self.account.venue, &order.order.coin)
-                {
+                match self.instrument_mapping.map_instrument(
+                    &self.account.venue,
+                    &rengine_types::Instrument::new(order.order.coin.as_str()),
+                ) {
                     Ok(details) => details.market_type == self.account.market_type,
                     Err(_) => false,
                 }
@@ -142,9 +142,10 @@ impl HyperLiquidPrivateStreamer {
                 let mut cache = self.position_cache.lock().unwrap();
 
                 for fill in &fills {
+                    let coin_instrument = rengine_types::Instrument::new(fill.coin.as_str());
                     let Ok(instrument) = self
                         .instrument_mapping
-                        .map_instrument(&self.account.venue, &fill.coin)
+                        .map_instrument(&self.account.venue, &coin_instrument)
                     else {
                         continue;
                     };
@@ -167,7 +168,7 @@ impl HyperLiquidPrivateStreamer {
 
                     let book_key = BookKey {
                         account: self.account.clone(),
-                        instrument: fill.coin.clone(),
+                        instrument: coin_instrument,
                     };
 
                     let trade = fill.to_engine_trade(&instrument, self.account.clone(), time);

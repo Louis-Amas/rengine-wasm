@@ -11,7 +11,6 @@ use axum::{
     routing::{get, post, put},
     serve, Router,
 };
-use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
@@ -96,13 +95,13 @@ async fn get_orderbook(
     Extension(latency_config): Extension<Arc<RwLock<LatencyConfig>>>,
 ) -> Result<Json<BookData>, (StatusCode, &'static str)> {
     let depth = params.depth.unwrap_or(10);
-    let time = Utc::now();
 
     let market: Market = format!("{base}/{quote}-{market_type}")
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, ""))?;
     let book = {
         let exchange = exchange.read().await;
+        let time = exchange.clock.now_utc();
         exchange
             .state
             .engine

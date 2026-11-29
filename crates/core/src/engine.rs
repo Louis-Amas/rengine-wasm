@@ -45,11 +45,11 @@ use rengine_types::{
         MarketSelectionDb, PositionDb, PublicTradeDb, Record, StorageDb, StrategyLogsDb, TopBookDb,
         TransformerLogsDb,
     },
-    Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
+    Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, Clock, EvmAccount,
     ExecutionLock, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
-    MappingInner, MarketType, OpenOrder, OrderActions, OrderBook, OrderInfo, OrderReference,
-    OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey,
-    TopBookUpdate, Venue, VenueBookKey,
+    MappingInner, MarketType, OpenOrder, OrderActions, OrderBook, OrderInfo, OrderPermit,
+    OrderReference, OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State,
+    StateUpdateKey, Symbol, SystemClock, TopBookUpdate, Venue, VenueBookKey,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -269,7 +269,7 @@ fn top_book_record(
 
 fn perp_position_record(
     account: &Account,
-    symbol: Instrument,
+    instrument: Instrument,
     position: &PerpPosition,
     received_at: DateTime<Utc>,
 ) -> Option<PositionDb> {
@@ -280,7 +280,7 @@ fn perp_position_record(
         received_at,
         venue: account.venue.clone(),
         account_id: account.account_id.clone(),
-        symbol,
+        symbol: Symbol::new(instrument.as_str()),
         position_type: "margin".to_string(),
         side: if position.size.is_sign_positive() {
             "long".to_string()
@@ -363,39 +363,32 @@ struct PendingOrderGuard {
 }
 
 impl PendingOrderGuard {
-    fn begin(
+    fn authorize(
         state: &Arc<RwLock<State>>,
-        request: &ExecutionRequest,
+        actions: &OrderActions,
         revision: u64,
-    ) -> Result<Option<Self>> {
-        let Some(account) = order_admission_account(request) else {
-            return Ok(None);
-        };
+        now_ms: u64,
+    ) -> Result<(OrderPermit, Option<Self>)> {
         let mut locked = state.write();
-        if locked
-            .order_health_revisions
-            .get(account)
-            .copied()
-            .unwrap_or(0)
-            != revision
-        {
-            bail!("order dispatch invalidated by health transition for {account}");
-        }
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        if let Some(service) = locked.blocking_order_service(account, now_ms) {
-            bail!("order dispatch blocked by service health: {service} (account {account})");
-        }
-        let count = locked
-            .inflight_order_requests
-            .entry(account.clone())
-            .or_default();
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("order dispatch count overflow"))?;
-        Ok(Some(Self {
-            state: state.clone(),
-            account: account.clone(),
-        }))
+        let permit = locked.mint_order_permit(actions, revision, now_ms)?;
+        let guard = match &permit {
+            OrderPermit::Entry(entry_permit) => {
+                let account = entry_permit.account().clone();
+                let count = locked
+                    .inflight_order_requests
+                    .entry(account.clone())
+                    .or_default();
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("order dispatch count overflow"))?;
+                Some(Self {
+                    state: state.clone(),
+                    account,
+                })
+            }
+            OrderPermit::ReduceOnly(_) => None,
+        };
+        Ok((permit, guard))
     }
 }
 
@@ -495,6 +488,7 @@ use crate::events::{LiveEvent, LiveEventTx};
 
 pub struct Engine {
     state: Arc<RwLock<State>>,
+    clock: Arc<dyn Clock>,
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     changes_tx: ChangesTx,
@@ -771,7 +765,7 @@ impl Engine {
                     );
 
                     self.execution_exchanges
-                        .register(account, Arc::new(exchange.exchange));
+                        .register_live(account, Arc::new(exchange.exchange));
 
                     self.handles.extend(exchange.handles);
                 }
@@ -794,7 +788,7 @@ impl Engine {
                     );
 
                     self.execution_exchanges
-                        .register(account, Arc::new(exchange.exchange));
+                        .register_live(account, Arc::new(exchange.exchange));
 
                     self.handles.extend(exchange.handles);
                 }
@@ -817,7 +811,7 @@ impl Engine {
                     );
 
                     self.execution_exchanges
-                        .register(account, Arc::new(exchange.exchange));
+                        .register_live(account, Arc::new(exchange.exchange));
 
                     self.handles.extend(exchange.handles);
                 }
@@ -844,7 +838,7 @@ impl Engine {
                         Default::default(),
                     );
                     self.execution_exchanges
-                        .register(account, exchange.exchange.clone());
+                        .register_live(account, exchange.exchange.clone());
                     self.handles.extend(exchange.handles);
                 }
             }
@@ -1020,7 +1014,7 @@ impl Engine {
         );
         for account in self.mock_accounts.get(&venue).cloned().unwrap_or_default() {
             let bound = MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
-            self.execution_exchanges.register(account, Arc::new(bound));
+            self.execution_exchanges.register_paper(account, Arc::new(bound));
         }
     }
 
@@ -1387,16 +1381,28 @@ impl Engine {
     }
 
 
-    pub fn register_execution_exchange<E>(&mut self, account: Account, exec: Arc<E>)
+    pub fn register_paper_execution_exchange<E>(&mut self, account: Account, exec: Arc<E>)
     where
-        E: rengine_interfaces::ExchangeExecution + Send + Sync + 'static,
+        E: rengine_interfaces::PaperExecution + Send + Sync + 'static,
     {
-        self.execution_exchanges.register(account, exec);
+        self.execution_exchanges.register_paper(account, exec);
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
     }
 
     pub async fn new(
+        config: Config,
+        events_tx: LiveEventTx,
+    ) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
+        Self::new_with_clock(config, events_tx, SystemClock::shared()).await
+    }
+
+    pub async fn new_with_clock(
         mut config: Config,
         events_tx: LiveEventTx,
+        clock: Arc<dyn Clock>,
     ) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let (tx, rx) = unbounded_channel();
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
@@ -1556,6 +1562,7 @@ impl Engine {
 
         let mut engine = Self {
             state: state.clone(),
+            clock: clock.clone(),
             strategies_handler: StrategiesHandler::new(state.clone(), db.duckdb.clone()).await?,
             transformers_handler: TransformersHandler::new(state.clone(), db.duckdb.clone())
                 .await?,
@@ -1566,7 +1573,7 @@ impl Engine {
             snapshot_requests_rx,
             order_health_revisions_seen: HashMap::new(),
             reader_exchanges: Exchanges::new(tx.clone()),
-            execution_exchanges: ExecutionExchanges::new(mappings.clone()),
+            execution_exchanges: ExecutionExchanges::new_with_clock(mappings.clone(), clock),
             mappings,
             spot_trades_exposures: TradesExposure::new(db.duckdb.clone()),
             handles: Default::default(),
@@ -1825,8 +1832,12 @@ impl Engine {
         info!(?position, "handle set perp position {book_key}");
 
 
-        let record =
-            perp_position_record(&book_key.account, instrument.key(), &position, Utc::now());
+        let record = perp_position_record(
+            &book_key.account,
+            instrument.key(),
+            &position,
+            self.clock.now_utc(),
+        );
 
 
         if position.size.is_zero() {
@@ -1865,7 +1876,7 @@ impl Engine {
                         return None;
                     };
                     Some(Record::PublicTrade(PublicTradeDb {
-                        received_at: Utc::now(),
+                        received_at: self.clock.now_utc(),
                         venue: key.venue.clone(),
                         instrument: key.instrument.clone(),
                         price: trade.price,
@@ -1889,7 +1900,7 @@ impl Engine {
         Ok(records)
     }
 
-    fn handle_actions(&mut self, actions: Vec<Action>) -> Result<ActionResult> {
+    fn handle_actions(&mut self, actions: impl IntoIterator<Item = Action>) -> Result<ActionResult> {
         let record_analytics = self.db.analytic_repo().is_some();
         let mut state = self.state.write();
         let mut records = Vec::new();
@@ -1897,7 +1908,7 @@ impl Engine {
 
         let mut updated_keys: HashSet<StateUpdateKey> = <_>::default();
 
-        let now = Utc::now();
+        let now = self.clock.now_utc();
 
         for action in actions {
             match action {
@@ -1923,7 +1934,7 @@ impl Engine {
 
                     if record_analytics {
                         records.push(Record::Indicator(IndicatorDb {
-                            set_at: Utc::now(),
+                            set_at: self.clock.now_utc(),
                             key,
                             value: indicator,
                         }));
@@ -2007,7 +2018,7 @@ impl Engine {
 
                     for (key, exposure) in exposures {
                         records.push(Record::Exposure(ExposureDb {
-                            set_at: Utc::now(),
+                            set_at: self.clock.now_utc(),
                             account: key.account.to_string(),
                             symbol: key.symbol.clone(),
                             balance: exposure,
@@ -2075,7 +2086,7 @@ impl Engine {
                     state.storage.insert(key.clone(), value.clone());
 
                     records.push(Record::Storage(StorageDb {
-                        set_at: Utc::now(),
+                        set_at: self.clock.now_utc(),
                         key,
                         value,
                     }));
@@ -2200,18 +2211,24 @@ impl Engine {
                         .and_then(|account| self.order_health_revisions_seen.get(account))
                         .copied()
                         .unwrap_or(0);
-                    let pending_guard = match PendingOrderGuard::begin(&self.state, &req, revision)
-                    {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            warn!(request = ?req, ?err, "rejecting order dispatch");
-                            continue;
-                        }
-                    };
                     let ExecutionRequest::Orderbook(actions) = req else {
                         unreachable!()
                     };
-                    if let Err(err) = self.execution_exchanges.dispatch_order_action(
+                    let now_ms = self.clock.now_ms();
+                    let (permit, pending_guard) = match PendingOrderGuard::authorize(
+                        &self.state,
+                        &actions,
+                        revision,
+                        now_ms,
+                    ) {
+                        Ok(authorized) => authorized,
+                        Err(err) => {
+                            warn!(?actions, ?err, "rejecting order dispatch");
+                            continue;
+                        }
+                    };
+                    if let Err(err) = self.execution_exchanges.dispatch_authorized(
+                        permit,
                         actions,
                         pending_guard.map(|g| Box::new(g) as Box<dyn std::any::Any + Send>),
                     ) {
@@ -2233,11 +2250,16 @@ impl Engine {
         size: usize,
         actions: &mut Vec<Vec<Action>>,
     ) -> Result<()> {
+        let mut flat: Vec<Action> = actions.drain(..size).flatten().collect();
+        self.handle_flat_actions(&mut flat).await
+    }
+
+    pub async fn handle_flat_actions(&mut self, actions: &mut Vec<Action>) -> Result<()> {
         let record_analytics = self.db.analytic_repo().is_some();
         let instant = Instant::now();
-        let actions: Vec<Action> = actions.drain(..size).flatten().collect();
 
-        let (mut records, mut updated_keys, aggregated_trades) = self.handle_actions(actions)?;
+        let (mut records, mut updated_keys, aggregated_trades) =
+            self.handle_actions(actions.drain(..))?;
         record_latency(LatencyId::HandleChanges, instant);
 
         let mut all_requests = vec![];
@@ -2246,7 +2268,7 @@ impl Engine {
         let mut transformer_actions = Vec::new();
         let transformer_results = self
             .transformers_handler
-            .execute_transformers(&updated_keys, instant, aggregated_trades)
+            .execute_transformers(&updated_keys, instant, self.clock.now_utc(), aggregated_trades)
             .await;
 
         let mut transformer_telemetry = Vec::new();
@@ -2274,7 +2296,7 @@ impl Engine {
         let instant = Instant::now();
         let strategy_results = self
             .strategies_handler
-            .execute_strategies(updated_keys, instant)
+            .execute_strategies(updated_keys, instant, self.clock.now_utc())
             .await;
 
         let mut strategy_telemetry = Vec::new();
@@ -2333,6 +2355,7 @@ impl Engine {
 
     pub async fn crank(&mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
         let mut actions = Vec::with_capacity(Self::BUFFER_SIZE);
+        let mut flat_actions = Vec::with_capacity(Self::BUFFER_SIZE);
 
         loop {
             let outer_instant = Instant::now();
@@ -2357,89 +2380,60 @@ impl Engine {
                 }
                 Some(_) = self.mock_retired_jobs.join_next() => {}
                 Some((_venue, batch)) = self.mock_changes.next() => {
-                    actions.push(batch);
-                    while actions.len() < Self::BUFFER_SIZE {
+                    flat_actions.extend(batch);
+                    while flat_actions.len() < Self::BUFFER_SIZE {
                         match self.mock_changes.next().now_or_never() {
-                            Some(Some((_venue, batch))) => actions.push(batch),
+                            Some(Some((_venue, batch))) => flat_actions.extend(batch),
                             _ => break,
                         }
                     }
-                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
+                    if let Err(err) = self.handle_flat_actions(&mut flat_actions).await {
                         error!(?err, "couldn't handle mock changes");
                     }
-                    actions.clear();
-                }
-                Some((key, update)) = self.l2_depth_streams.next() => {
-                    let action = Action::SetOrderbook(key, update);
-                    actions.push(vec![action]);
-
-                    loop {
-                        if actions.len() >= Self::BUFFER_SIZE {
-                            break;
-                        }
-                        match self.l2_depth_streams.next().now_or_never() {
-                            Some(Some((key, update))) => {
-                                actions.push(vec![Action::SetOrderbook(key, update)]);
-                            }
-                            _ => break,
-                        }
-                    }
-                    while actions.len() < Self::BUFFER_SIZE {
-                        match self.top_book_streams.next().now_or_never() {
-                            Some(Some((key, update))) => {
-                                actions.push(vec![Action::SetTopBook(key, update)]);
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
-                        error!(?err, "couldn't handle changes from l2 depth stream");
-                    }
-                    actions.clear();
+                    flat_actions.clear();
                 }
                 Some((key, update)) = self.top_book_streams.next() => {
-                    let action = Action::SetTopBook(key, update);
-                    actions.push(vec![action]);
-
-                    loop {
-                        if actions.len() >= Self::BUFFER_SIZE {
-                            break;
-                        }
-
+                    flat_actions.push(Action::SetTopBook(key, update));
+                    while flat_actions.len() < Self::BUFFER_SIZE {
                         match self.top_book_streams.next().now_or_never() {
                             Some(Some((key, update))) => {
-                                let action = Action::SetTopBook(key, update);
-                                actions.push(vec![action]);
+                                flat_actions.push(Action::SetTopBook(key, update));
                             }
                             _ => break,
                         }
                     }
-                    while actions.len() < Self::BUFFER_SIZE {
-                        match self.l2_depth_streams.next().now_or_never() {
-                            Some(Some((key, update))) => {
-                                actions.push(vec![Action::SetOrderbook(key, update)]);
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
+                    if let Err(err) = self.handle_flat_actions(&mut flat_actions).await {
                         error!(?err, "couldn't handle changes from top book stream");
                     }
-                    actions.clear();
+                    flat_actions.clear();
+                }
+                Some((key, update)) = self.l2_depth_streams.next() => {
+                    flat_actions.push(Action::SetOrderbook(key, update));
+                    while flat_actions.len() < Self::BUFFER_SIZE {
+                        match self.l2_depth_streams.next().now_or_never() {
+                            Some(Some((key, update))) => {
+                                flat_actions.push(Action::SetOrderbook(key, update));
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Err(err) = self.handle_flat_actions(&mut flat_actions).await {
+                        error!(?err, "couldn't handle changes from l2 depth stream");
+                    }
+                    flat_actions.clear();
                 }
                 size = self.changes_rx.recv_many(&mut actions, Self::BUFFER_SIZE) => {
                     if size == 0 {
                         break;
                     }
                     let instant = Instant::now();
+                    flat_actions.extend(actions.drain(..size).flatten());
 
-                    if let Err(err) = self.handle_changes(size, &mut actions).await {
+                    if let Err(err) = self.handle_flat_actions(&mut flat_actions).await {
                         error!(?err, "couldn't handle changes");
                     }
 
-
+                    flat_actions.clear();
                     actions.clear();
                     record_latency(LatencyId::CrankLoop, instant);
                 }
@@ -2542,11 +2536,11 @@ impl Engine {
         while let Ok(batch) = self.changes_rx.try_recv() {
             actions.push(batch);
             if actions.len() >= Self::BUFFER_SIZE {
-                let _ = self.handle_actions(actions.drain(..).flatten().collect());
+                let _ = self.handle_actions(actions.drain(..).flatten());
             }
         }
         if !actions.is_empty() {
-            let _ = self.handle_actions(actions.drain(..).flatten().collect());
+            let _ = self.handle_actions(actions.drain(..).flatten());
         }
 
         self.stop().await;

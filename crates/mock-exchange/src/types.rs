@@ -1,6 +1,7 @@
 use crate::utils::{duration_serde, ts_milliseconds};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
+use rengine_types::{NonNegativeDecimal, PositiveDecimal};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -115,17 +116,251 @@ impl<'de> Deserialize<'de> for Market {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum OrderState {
+    Resting {
+        remaining: PositiveDecimal,
+    },
+    PartiallyFilled {
+        filled: PositiveDecimal,
+        remaining: PositiveDecimal,
+    },
+    Filled {
+        filled: PositiveDecimal,
+    },
+    Cancelled {
+        filled: NonNegativeDecimal,
+        cancelled_remaining: PositiveDecimal,
+    },
+}
+
+impl OrderState {
+    pub const fn new_resting(quantity: PositiveDecimal) -> Self {
+        Self::Resting {
+            remaining: quantity,
+        }
+    }
+
+    pub fn from_wire(original_size: Decimal, remaining_size: Decimal) -> Result<Self> {
+        let orig = PositiveDecimal::new(original_size)
+            .map_err(|err| anyhow!("invalid order original_size: {err}"))?;
+        let rem = NonNegativeDecimal::new(remaining_size)
+            .map_err(|err| anyhow!("invalid order remaining size: {err}"))?;
+        if rem.get() > orig.get() {
+            bail!(
+                "invalid order state: remaining {} exceeds original_size {}",
+                rem,
+                orig
+            );
+        }
+        let filled_dec = orig.get() - rem.get();
+        match (
+            PositiveDecimal::new(filled_dec).ok(),
+            rem.as_positive(),
+        ) {
+            (None, Some(remaining)) => Ok(Self::Resting { remaining }),
+            (Some(filled), Some(remaining)) => Ok(Self::PartiallyFilled { filled, remaining }),
+            (Some(filled), None) => Ok(Self::Filled { filled }),
+            (None, None) => bail!("invalid zero-sized order state"),
+        }
+    }
+
+    pub fn apply_fill(self, fill_qty: PositiveDecimal) -> Result<Self> {
+        match self {
+            Self::Resting { remaining } => {
+                let next_rem = remaining
+                    .checked_sub(fill_qty)
+                    .ok_or_else(|| anyhow!("fill {fill_qty} exceeds resting {remaining}"))?;
+                match next_rem.as_positive() {
+                    Some(rem) => Ok(Self::PartiallyFilled {
+                        filled: fill_qty,
+                        remaining: rem,
+                    }),
+                    None => Ok(Self::Filled { filled: fill_qty }),
+                }
+            }
+            Self::PartiallyFilled { filled, remaining } => {
+                let next_rem = remaining
+                    .checked_sub(fill_qty)
+                    .ok_or_else(|| anyhow!("fill {fill_qty} exceeds remaining {remaining}"))?;
+                let total_filled = filled
+                    .checked_add(fill_qty)
+                    .ok_or_else(|| anyhow!("filled quantity overflow"))?;
+                match next_rem.as_positive() {
+                    Some(rem) => Ok(Self::PartiallyFilled {
+                        filled: total_filled,
+                        remaining: rem,
+                    }),
+                    None => Ok(Self::Filled {
+                        filled: total_filled,
+                    }),
+                }
+            }
+            Self::Filled { .. } => bail!("cannot fill already-filled order"),
+            Self::Cancelled { .. } => bail!("cannot fill cancelled order"),
+        }
+    }
+
+    pub fn cancel(self) -> Result<Self> {
+        match self {
+            Self::Resting { remaining } => Ok(Self::Cancelled {
+                filled: NonNegativeDecimal::ZERO,
+                cancelled_remaining: remaining,
+            }),
+            Self::PartiallyFilled { filled, remaining } => Ok(Self::Cancelled {
+                filled: filled.as_non_negative(),
+                cancelled_remaining: remaining,
+            }),
+            Self::Filled { .. } => bail!("cannot cancel already-filled order"),
+            Self::Cancelled { .. } => bail!("cannot cancel already-cancelled order"),
+        }
+    }
+
+    pub fn modify_remaining(self, new_remaining: PositiveDecimal) -> Result<Self> {
+        match self {
+            Self::Resting { .. } => Ok(Self::Resting {
+                remaining: new_remaining,
+            }),
+            Self::PartiallyFilled { filled, .. } => Ok(Self::PartiallyFilled {
+                filled,
+                remaining: new_remaining,
+            }),
+            Self::Filled { .. } => bail!("cannot modify already-filled order"),
+            Self::Cancelled { .. } => bail!("cannot modify cancelled order"),
+        }
+    }
+
+    pub fn remaining(self) -> NonNegativeDecimal {
+        match self {
+            Self::Resting { remaining } | Self::PartiallyFilled { remaining, .. } => {
+                remaining.as_non_negative()
+            }
+            Self::Filled { .. } | Self::Cancelled { .. } => NonNegativeDecimal::ZERO,
+        }
+    }
+
+    pub fn filled(self) -> NonNegativeDecimal {
+        match self {
+            Self::Resting { .. } => NonNegativeDecimal::ZERO,
+            Self::PartiallyFilled { filled, .. } | Self::Filled { filled } => {
+                filled.as_non_negative()
+            }
+            Self::Cancelled { filled, .. } => filled,
+        }
+    }
+
+    pub fn original_size(self) -> PositiveDecimal {
+        match self {
+            Self::Resting { remaining } => remaining,
+            Self::PartiallyFilled { filled, remaining } => {
+                PositiveDecimal::new(filled.get() + remaining.get()).unwrap_or(remaining)
+            }
+            Self::Filled { filled } => filled,
+            Self::Cancelled {
+                filled,
+                cancelled_remaining,
+            } => PositiveDecimal::new(filled.get() + cancelled_remaining.get())
+                .unwrap_or(cancelled_remaining),
+        }
+    }
+
+    pub const fn status(self) -> OrderStatus {
+        match self {
+            Self::Resting { .. } => OrderStatus::New,
+            Self::PartiallyFilled { .. } => OrderStatus::Updated,
+            Self::Filled { .. } => OrderStatus::Filled,
+            Self::Cancelled { .. } => OrderStatus::Cancelled,
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Filled { .. } | Self::Cancelled { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EngineOrder {
     pub id: u64,
     pub cloid: Option<String>,
     pub side: Side,
     pub order_type: OrderType,
-    pub original_size: Decimal,
-    pub size: Decimal,
+    pub state: OrderState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EngineOrderWire {
+    id: u64,
+    cloid: Option<String>,
+    side: Side,
+    order_type: OrderType,
+    original_size: Decimal,
+    size: Decimal,
+}
+
+impl Serialize for EngineOrder {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = EngineOrderWire {
+            id: self.id,
+            cloid: self.cloid.clone(),
+            side: self.side,
+            order_type: self.order_type.clone(),
+            original_size: self.original_size(),
+            size: self.remaining_size(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EngineOrder {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = EngineOrderWire::deserialize(deserializer)?;
+        let state = OrderState::from_wire(wire.original_size, wire.size)
+            .map_err(de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            cloid: wire.cloid,
+            side: wire.side,
+            order_type: wire.order_type,
+            state,
+        })
+    }
 }
 
 impl EngineOrder {
+    pub fn new(
+        id: u64,
+        cloid: Option<String>,
+        side: Side,
+        order_type: OrderType,
+        quantity: PositiveDecimal,
+    ) -> Self {
+        Self {
+            id,
+            cloid,
+            side,
+            order_type,
+            state: OrderState::new_resting(quantity),
+        }
+    }
+
+    pub fn remaining_size(&self) -> Decimal {
+        self.state.remaining().get()
+    }
+
+    pub fn original_size(&self) -> Decimal {
+        self.state.original_size().get()
+    }
+
+    pub fn apply_fill(&mut self, fill_qty: PositiveDecimal) -> Result<()> {
+        self.state = self.state.apply_fill(fill_qty)?;
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) -> Result<()> {
+        self.state = self.state.cancel()?;
+        Ok(())
+    }
+
     pub fn into_order(
         self,
         coin: String,
@@ -142,8 +377,8 @@ impl EngineOrder {
             cloid: self.cloid,
             side: self.side,
             price,
-            size: self.size,
-            original_size: self.original_size,
+            size: self.state.remaining().get(),
+            original_size: self.state.original_size().get(),
             timestamp: now,
             tif,
             status,
@@ -338,7 +573,77 @@ pub struct Account {
     pub fills: Vec<Trade>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginHealth {
+    Flat {
+        cash: Decimal,
+    },
+    Solvent {
+        equity: PositiveDecimal,
+        maintenance_margin: NonNegativeDecimal,
+    },
+    Liquidating {
+        equity: Decimal,
+        maintenance_margin: PositiveDecimal,
+    },
+}
+
 impl Account {
+    pub fn margin_health_for_quote(
+        &self,
+        quote: &str,
+        fallback_collateral: &str,
+        mut mark_price: impl FnMut(&Market) -> Option<Decimal>,
+    ) -> MarginHealth {
+        let wallet_balance = self
+            .balances
+            .get(quote)
+            .copied()
+            .or_else(|| self.balances.get(fallback_collateral).copied())
+            .unwrap_or_default();
+
+        let mut has_open_perp = false;
+        let mut total_upnl = Decimal::ZERO;
+        let mut total_mm = Decimal::ZERO;
+
+        for (market, position) in &self.positions {
+            if position.size.is_zero()
+                || market.market_type != MarketType::Perp
+                || market.quote != quote
+            {
+                continue;
+            }
+            let Some(mid) = mark_price(market) else {
+                continue;
+            };
+            has_open_perp = true;
+            total_upnl += position.size * (mid - position.entry_price);
+            total_mm += position.mm_rate * position.size.abs() * mid;
+        }
+
+        if !has_open_perp {
+            return MarginHealth::Flat {
+                cash: wallet_balance,
+            };
+        }
+
+        let equity = wallet_balance + total_upnl;
+        if equity <= total_mm {
+            let mm = PositiveDecimal::new(total_mm).unwrap_or(PositiveDecimal::ONE);
+            MarginHealth::Liquidating {
+                equity,
+                maintenance_margin: mm,
+            }
+        } else {
+            let eq = PositiveDecimal::new(equity).unwrap_or(PositiveDecimal::ONE);
+            let mm = NonNegativeDecimal::new(total_mm).unwrap_or(NonNegativeDecimal::ZERO);
+            MarginHealth::Solvent {
+                equity: eq,
+                maintenance_margin: mm,
+            }
+        }
+    }
+
     pub fn get_balances(&self) -> Vec<Balance> {
         let mut balances = Vec::new();
         for (currency, total) in &self.balances {

@@ -6,7 +6,6 @@ use crate::{
     },
 };
 use anyhow::{anyhow, Result};
-use chrono::Utc;
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -269,13 +268,15 @@ impl WsServer {
                                 };
 
                                 let market: Market = coin.parse()?;
-                                let book = exchange
-                                    .read()
-                                    .await
-                                    .state
-                                    .engine
-                                    .get_book_data(&market, Utc::now(), 10)
-                                    .unwrap_or_else(|| BookData::new(coin.clone()));
+                                let book = {
+                                    let guard = exchange.read().await;
+                                    let now = guard.clock.now_utc();
+                                    guard
+                                        .state
+                                        .engine
+                                        .get_book_data(&market, now, 10)
+                                        .unwrap_or_else(|| BookData::new(coin.clone()))
+                                };
 
                                 let json = serde_json::to_string(&book)?;
                                 debug!("send book to subscriber {book:?}");

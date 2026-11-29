@@ -197,7 +197,7 @@ impl PreEngineHarness {
         for spec in &subscriptions {
             let bound =
                 MockExchangeBoundExecutor::new(adapter.executor.clone(), spec.account.clone());
-            engine.register_execution_exchange(spec.account.clone(), Arc::new(bound));
+            engine.register_paper_execution_exchange(spec.account.clone(), Arc::new(bound));
         }
 
         for spec in strategies {

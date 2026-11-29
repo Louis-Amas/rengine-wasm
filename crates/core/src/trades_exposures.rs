@@ -58,11 +58,11 @@ impl TradesExposure {
             }
             let base_key = BalanceKey {
                 account: account.clone(),
-                symbol: exposure.base.clone(),
+                symbol: rengine_types::Symbol::from(exposure.base.clone()),
             };
             let quote_key = BalanceKey {
                 account: account.clone(),
-                symbol: exposure.quote.clone(),
+                symbol: rengine_types::Symbol::from(exposure.quote.clone()),
             };
 
             add_delta(&mut self.state.initial, base_key.clone(), exposure.base_exposure);

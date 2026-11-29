@@ -1,12 +1,13 @@
 use crate::{
     types::{
-        BookData, BookLevel, EngineOrder, EngineTrade, Market, MarketRisk, Order, OrderStatus,
-        OrderType, Side, TimeInForce,
+        BookData, BookLevel, EngineOrder, EngineTrade, Market, MarketRisk, Order, OrderType, Side,
+        TimeInForce,
     },
     utils::serde_atomic_u64,
 };
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
+use rengine_types::PositiveDecimal;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,7 +169,11 @@ impl MatchingEngine {
             .unwrap_or_default()
     }
 
-    pub fn collect_open_orders_clone(&self, open_ids: &HashSet<u64>) -> Vec<Order> {
+    pub fn collect_open_orders_clone_at(
+        &self,
+        open_ids: &HashSet<u64>,
+        now: DateTime<Utc>,
+    ) -> Vec<Order> {
         self.markets
             .iter()
             .flat_map(|(market, book)| {
@@ -176,13 +181,18 @@ impl MatchingEngine {
                     .iter()
                     .filter(|(&order_id, _)| open_ids.contains(&order_id))
                     .filter_map(|(_, order)| {
+                        let status = order.state.status();
                         order
                             .clone()
-                            .into_order(market.to_string(), Utc::now(), OrderStatus::New)
+                            .into_order(market.to_string(), now, status)
                             .ok()
                     })
             })
             .collect::<Vec<_>>()
+    }
+
+    pub fn collect_open_orders_clone(&self, open_ids: &HashSet<u64>) -> Vec<Order> {
+        self.collect_open_orders_clone_at(open_ids, Utc::now())
     }
 
     pub fn submit_order(
@@ -194,6 +204,12 @@ impl MatchingEngine {
         cloid: Option<String>,
         order_id: Option<u64>,
     ) -> Result<(EngineOrder, Vec<EngineTrade>)> {
+        let positive_qty = PositiveDecimal::new(quantity)
+            .map_err(|err| anyhow!("invalid order quantity: {err}"))?;
+        if let OrderType::Limit { price, .. } = order_type {
+            PositiveDecimal::new(price)
+                .map_err(|err| anyhow!("invalid limit order price: {err}"))?;
+        }
         let order_id = if let Some(id) = order_id {
             id
         } else {
@@ -207,14 +223,7 @@ impl MatchingEngine {
             .entry(market.clone())
             .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()));
 
-        let order = EngineOrder {
-            id: order_id,
-            cloid,
-            side,
-            order_type,
-            original_size: quantity,
-            size: quantity,
-        };
+        let order = EngineOrder::new(order_id, cloid, side, order_type, positive_qty);
 
         let trades = market_book.process_order(order.clone())?;
 
@@ -232,6 +241,12 @@ impl MatchingEngine {
             }
         }
         Ok((order, trades))
+    }
+
+    pub fn all_resting_orders(&self) -> impl Iterator<Item = &EngineOrder> {
+        self.markets
+            .values()
+            .flat_map(|book| book.order_map.values())
     }
 
     pub fn cancel_order(&mut self, market: &Market, order_id: u64) -> bool {
@@ -312,7 +327,9 @@ impl MarketBook {
             .rev()
             .take(n)
             .map(|(price, orders)| {
-                let total = orders.iter().fold(Decimal::ZERO, |acc, o| acc + o.size);
+                let total = orders
+                    .iter()
+                    .fold(Decimal::ZERO, |acc, o| acc + o.remaining_size());
                 (*price, total)
             })
             .collect();
@@ -322,7 +339,9 @@ impl MarketBook {
             .iter()
             .take(n)
             .map(|(price, orders)| {
-                let total = orders.iter().fold(Decimal::ZERO, |acc, o| acc + o.size);
+                let total = orders
+                    .iter()
+                    .fold(Decimal::ZERO, |acc, o| acc + o.remaining_size());
                 (*price, total)
             })
             .collect();
@@ -365,7 +384,7 @@ impl MarketBook {
                     px <= price
                 }
             })
-            .flat_map(|(_, orders)| orders.iter().map(|o| o.size))
+            .flat_map(|(_, orders)| orders.iter().map(EngineOrder::remaining_size))
             .sum()
     }
 
@@ -377,7 +396,7 @@ impl MarketBook {
 
         let mut result = Vec::new();
         for (price, orders) in book_iter.take(depth) {
-            let total_size = orders.iter().map(|o| o.size).sum();
+            let total_size = orders.iter().map(EngineOrder::remaining_size).sum();
             result.push((*price, total_size));
         }
 
@@ -390,7 +409,7 @@ impl MarketBook {
 
         match incoming.order_type {
             OrderType::Market | OrderType::ReduceOnlyMarket => {
-                let trades_executed = self.match_against_book(&mut incoming);
+                let trades_executed = self.match_against_book(&mut incoming)?;
                 if !trades_executed.is_empty() {
                     self.sequence_number += 1;
                     trades.extend(trades_executed);
@@ -401,11 +420,11 @@ impl MarketBook {
                 if tif == TimeInForce::PostOnly && would_cross {
                     bail!("PostOnly order would cross {incoming:?}");
                 }
-                let trades_executed = self.match_against_book(&mut incoming);
+                let trades_executed = self.match_against_book(&mut incoming)?;
                 let had_trades = !trades_executed.is_empty();
                 trades.extend(trades_executed);
                 let rests = matches!(tif, TimeInForce::Gtc | TimeInForce::PostOnly);
-                if rests && incoming.size > Decimal::ZERO {
+                if rests && !incoming.state.is_terminal() {
                     self.add_to_book(incoming, price);
                     self.sequence_number += 1;
                 } else if had_trades {
@@ -420,8 +439,10 @@ impl MarketBook {
                 Side::Sell => trade.buy_id,
             };
             if let Some(entry) = self.order_map.get_mut(&resting_id) {
-                entry.size -= trade.quantity;
-                if entry.size.is_zero() {
+                let fill_qty = PositiveDecimal::new(trade.quantity)
+                    .map_err(|err| anyhow!("invalid trade quantity: {err}"))?;
+                entry.apply_fill(fill_qty)?;
+                if entry.state.is_terminal() {
                     self.order_map.remove(&resting_id);
                 }
             }
@@ -451,7 +472,7 @@ impl MarketBook {
         }
     }
 
-    fn match_against_book(&mut self, incoming: &mut EngineOrder) -> Vec<EngineTrade> {
+    fn match_against_book(&mut self, incoming: &mut EngineOrder) -> Result<Vec<EngineTrade>> {
         let mut trades = Vec::new();
         let book = match incoming.side {
             Side::Buy => &mut self.asks,
@@ -476,9 +497,11 @@ impl MarketBook {
                     }
                 }
 
-                let trade_qty = incoming.size.min(head.size);
-                incoming.size -= trade_qty;
-                head.size -= trade_qty;
+                let raw_qty = incoming.remaining_size().min(head.remaining_size());
+                let trade_qty = PositiveDecimal::new(raw_qty)
+                    .map_err(|err| anyhow!("zero match quantity: {err}"))?;
+                incoming.apply_fill(trade_qty)?;
+                head.apply_fill(trade_qty)?;
 
                 let current_trade_id = self.next_trade_id.fetch_add(1, Ordering::SeqCst);
 
@@ -489,8 +512,8 @@ impl MarketBook {
                             incoming.cloid.clone(),
                             head.id,
                             head.cloid.clone(),
-                            incoming.size.is_zero(),
-                            head.size.is_zero(),
+                            incoming.state.is_terminal(),
+                            head.state.is_terminal(),
                         )
                     } else {
                         (
@@ -498,8 +521,8 @@ impl MarketBook {
                             head.cloid.clone(),
                             incoming.id,
                             incoming.cloid.clone(),
-                            head.size.is_zero(),
-                            incoming.size.is_zero(),
+                            head.state.is_terminal(),
+                            incoming.state.is_terminal(),
                         )
                     };
 
@@ -512,16 +535,16 @@ impl MarketBook {
                     sell_cloid,
                     sell_is_finished,
                     price,
-                    quantity: trade_qty,
+                    quantity: trade_qty.get(),
                 });
 
-                if head.size.is_zero() {
+                if head.state.is_terminal() {
                     orders_at_price.pop_front();
                     if orders_at_price.is_empty() {
                         to_remove.push(price);
                     }
                 }
-                if incoming.size.is_zero() {
+                if incoming.state.is_terminal() {
                     break 'outer;
                 }
             }
@@ -534,7 +557,7 @@ impl MarketBook {
             book.remove(&price);
         }
 
-        trades
+        Ok(trades)
     }
 
     fn add_to_book(&mut self, order: EngineOrder, price: Decimal) {

@@ -119,16 +119,17 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             };
 
             for o in results {
+                let coin_instrument = rengine_types::Instrument::new(o.coin.as_str());
                 if !self
                     .mapping
-                    .map_instrument(&self.account.venue, &o.coin)
+                    .map_instrument(&self.account.venue, &coin_instrument)
                     .is_ok_and(|details| details.market_type == self.account.market_type)
                 {
                     continue;
                 }
                 let key = BookKey {
                     account: self.account.clone(),
-                    instrument: o.coin.clone(),
+                    instrument: coin_instrument,
                 };
                 let mut info =
                     OrderInfo::new(o.side.into(), o.limit_px, o.sz, TimeInForce::Unknown);
@@ -258,9 +259,10 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
             };
 
             for trade in trades {
+                let coin_instrument = rengine_types::Instrument::new(trade.coin.as_str());
                 let instrument = self
                     .mapping
-                    .map_instrument(&self.account.venue, &trade.coin)
+                    .map_instrument(&self.account.venue, &coin_instrument)
                     .unwrap_or_else(|_| InstrumentDetails {
                         base: trade.coin.as_str().to_ascii_lowercase().into(),
                         quote: "usdc".into(),
@@ -269,7 +271,7 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
 
                 let book_key = BookKey {
                     account: self.account.clone(),
-                    instrument: trade.coin.clone(),
+                    instrument: coin_instrument,
                 };
 
                 if instrument.market_type != self.account.market_type {
@@ -354,7 +356,7 @@ impl ExchangePrivateReader for HyperLiquidPrivateReader {
                 let coin = &pos.position.coin;
                 let key = BookKey {
                     account: self.account.clone(),
-                    instrument: coin.clone(),
+                    instrument: rengine_types::Instrument::new(coin.as_str()),
                 };
 
                 let size = pos.position.szi;

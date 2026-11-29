@@ -17,7 +17,9 @@ use mock_exchange::{
     ws::AccountMessage,
     PUBLIC_TRADE_ACCOUNT,
 };
-use rengine_interfaces::{ExchangeExecution, ExchangePrivateReader, PublicExchangeReader};
+use rengine_interfaces::{
+    ExchangeExecution, ExchangePrivateReader, PaperExecution, PublicExchangeReader,
+};
 use rengine_non_wasm_types::{send_changes, ChangesTx, DEFAULT_L2_MAX_DEPTH};
 use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
@@ -247,7 +249,12 @@ impl PublicExchangeReader for MockExchangePublicReader {
                     continue;
                 };
                 let key = details.key();
-                let mut spec = MarketSpec::new(key.clone(), 6, 2, details.market_type);
+                let mut spec = MarketSpec::new(
+                    rengine_types::Symbol::new(key.as_str()),
+                    6,
+                    2,
+                    details.market_type,
+                );
                 spec.min_size = Decimal::new(1, 6);
                 spec.min_price = Decimal::new(1, 2);
                 actions.push(Action::SetMarketSpec(
@@ -330,13 +337,13 @@ impl ExchangePrivateReader for MockExchangePrivateReader {
                     let mut info = OrderInfo::new(
                         side_from_mock(order.side),
                         price,
-                        order.size,
+                        order.remaining_size(),
                         tif_from_mock(tif),
                     );
-                    info.client_order_id = order.cloid.map(Into::into);
+                    info.client_order_id = order.cloid.clone().map(Into::into);
                     let open = OpenOrder {
                         info,
-                        original_size: order.original_size,
+                        original_size: order.original_size(),
                         is_snapshot: true,
                     };
                     actions.push(Action::SetOpenOrder(
@@ -388,6 +395,8 @@ impl MockExchangeBoundExecutor {
         Self { inner, account }
     }
 }
+
+impl PaperExecution for MockExchangeBoundExecutor {}
 
 #[async_trait]
 impl ExchangeExecution for MockExchangeBoundExecutor {

@@ -110,13 +110,15 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
         match self.client.all_perp_market_specs().await {
             Ok(specs) => {
                 for (symbol, mut spec) in specs {
-                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
+                    let venue_instrument = rengine_types::Instrument::new(symbol.as_str());
+                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &venue_instrument)
+                    {
                         let mapped_symbol = details.key();
                         let key = VenueBookKey {
                             venue: self.venue.clone(),
                             instrument: mapped_symbol.clone(),
                         };
-                        spec.symbol = mapped_symbol.clone();
+                        spec.symbol = rengine_types::Symbol::new(mapped_symbol.as_str());
                         actions.push(Action::SetMarketSpec(key, spec));
                     }
                 }
@@ -129,13 +131,16 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             match self.client.hip3_market_specs(dex).await {
                 Ok(specs) => {
                     for (symbol, mut spec) in specs {
-                        if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
+                        let venue_instrument = rengine_types::Instrument::new(symbol.as_str());
+                        if let Ok(details) =
+                            self.mapping.map_instrument(&self.venue, &venue_instrument)
+                        {
                             let mapped_symbol = details.key();
                             let key = VenueBookKey {
                                 venue: self.venue.clone(),
                                 instrument: mapped_symbol.clone(),
                             };
-                            spec.symbol = mapped_symbol.clone();
+                            spec.symbol = rengine_types::Symbol::new(mapped_symbol.as_str());
                             actions.push(Action::SetMarketSpec(key, spec));
                         }
                     }
@@ -148,13 +153,15 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
         match self.client.all_spot_market_specs().await {
             Ok(specs) => {
                 for (symbol, mut spec) in specs {
-                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &symbol) {
+                    let venue_instrument = rengine_types::Instrument::new(symbol.as_str());
+                    if let Ok(details) = self.mapping.map_instrument(&self.venue, &venue_instrument)
+                    {
                         let mapped_symbol = details.key();
                         let key = VenueBookKey {
                             venue: self.venue.clone(),
                             instrument: mapped_symbol.clone(),
                         };
-                        spec.symbol = mapped_symbol.clone();
+                        spec.symbol = rengine_types::Symbol::new(mapped_symbol.as_str());
                         actions.push(Action::SetMarketSpec(key, spec));
                     }
                 }
@@ -194,7 +201,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
 
                     let key = VenueBookKey {
                         venue: self.venue.clone(),
-                        instrument: market.symbol.clone(),
+                        instrument: rengine_types::Instrument::new(market.symbol.as_str()),
                     };
 
                     let top_book_update = TopBookUpdate { top_bid, top_ask };

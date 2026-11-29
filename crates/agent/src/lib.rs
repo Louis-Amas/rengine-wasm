@@ -9,7 +9,10 @@ mod tools;
 #[cfg(feature = "nanocode")]
 mod wake;
 use anyhow::{ensure, Result};
-use rengine_types::{Account, Decimal, Instrument, MarketType};
+use rengine_types::{
+    Account, BasisPoints, CanonicalInstrument, Decimal, Instrument, MarketType, PerpAccount,
+    PositiveDecimal,
+};
 #[cfg(feature = "nanocode")]
 pub use runtime::{claude_login, spawn};
 use serde::Deserialize;
@@ -40,8 +43,8 @@ pub enum LlmConfig {
 pub enum RiskMode {
     Standard,
     EquityCapped {
-        max_leverage: Decimal,
-        max_position_risk_fraction: Decimal,
+        max_leverage: PositiveDecimal,
+        max_position_risk_fraction: PositiveDecimal,
         ai_led_entries: bool,
     },
 }
@@ -81,12 +84,12 @@ pub struct Config {
     pub instruments: Vec<Instrument>,
     #[serde(default)]
     pub allow_trading: bool,
-    pub max_order_notional: Decimal,
+    pub max_order_notional: PositiveDecimal,
 
 
-    pub max_leverage: Option<Decimal>,
+    pub max_leverage: Option<PositiveDecimal>,
 
-    pub max_position_risk_fraction: Option<Decimal>,
+    pub max_position_risk_fraction: Option<PositiveDecimal>,
 
     #[serde(default)]
     pub ai_led_entries: bool,
@@ -94,8 +97,8 @@ pub struct Config {
     pub history: Option<HistoryConfig>,
 
 
-    pub max_total_notional: Decimal,
-    pub max_price_deviation_bps: Decimal,
+    pub max_total_notional: PositiveDecimal,
+    pub max_price_deviation_bps: BasisPoints,
     pub max_book_age_secs: u64,
 
     #[serde(default = "default_interval_secs")]
@@ -236,6 +239,17 @@ impl Config {
         })
     }
 
+    pub fn perp_account(&self) -> Result<PerpAccount> {
+        PerpAccount::try_from(self.account.clone())
+    }
+
+    pub fn canonical_instruments(&self) -> Result<Vec<CanonicalInstrument>> {
+        self.instruments
+            .iter()
+            .map(|inst| CanonicalInstrument::try_from(inst.clone()).map_err(Into::into))
+            .collect()
+    }
+
     pub fn risk_mode(&self) -> Result<RiskMode> {
         match (self.max_leverage, self.max_position_risk_fraction) {
             (None, None) => Ok(RiskMode::Standard),
@@ -304,8 +318,8 @@ impl Config {
         if let (Some(leverage), Some(risk)) = (self.max_leverage, self.max_position_risk_fraction) {
             ensure!(
                 self.account.venue.as_str() == "mock-exchange"
-                    && leverage > Decimal::ZERO && leverage <= Decimal::from(2)
-                    && risk > Decimal::ZERO && risk <= Decimal::new(1, 2),
+                    && leverage.get() <= Decimal::from(2)
+                    && risk.get() <= Decimal::new(1, 2),
                 "equity risk limits require mock-exchange, 0 < max_leverage <= 2 and 0 < max_position_risk_fraction <= 0.01"
             );
         }
@@ -335,6 +349,8 @@ impl Config {
             !self.model.trim().is_empty() && !self.prompt.trim().is_empty(),
             "agent model and prompt must not be empty"
         );
+        let _ = self.perp_account()?;
+        let _ = self.canonical_instruments()?;
         ensure!(
             self.account.market_type == MarketType::Perp,
             "embedded agent requires a perpetuals account"
@@ -344,13 +360,12 @@ impl Config {
             "agent instrument allowlist must not be empty"
         );
         ensure!(
-            self.max_order_notional > Decimal::ZERO
-                && self.max_total_notional >= self.max_order_notional,
+            self.max_total_notional >= self.max_order_notional,
             "require 0 < max_order_notional <= max_total_notional"
         );
         ensure!(
-            self.max_price_deviation_bps > Decimal::ZERO
-                && self.max_price_deviation_bps <= Decimal::from(10_000),
+            self.max_price_deviation_bps.is_positive()
+                && self.max_price_deviation_bps.as_i64() <= 10_000,
             "max_price_deviation_bps must be in (0, 10000]"
         );
         ensure!(

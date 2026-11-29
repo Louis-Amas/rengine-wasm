@@ -1,4 +1,4 @@
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, SubscriptionIndex};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock as ParkingLotRwLock;
@@ -80,8 +80,20 @@ impl StrategyWrapper {
 
 struct StrategiesHandlerInner {
     strategies: HashMap<StrategyId, StrategyWrapper>,
+    index: SubscriptionIndex<StrategyId>,
+    candidate_scratch: Vec<StrategyId>,
     runtime: Runtime,
     db: Arc<dyn StrategyRepository>,
+}
+
+impl StrategiesHandlerInner {
+    fn rebuild_index(&mut self) {
+        self.index.rebuild(
+            self.strategies
+                .iter()
+                .map(|(id, w)| (id, &w.schedule, w.enabled)),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +109,8 @@ impl StrategiesHandler {
         let handler = Self {
             inner: Arc::new(RwLock::new(StrategiesHandlerInner {
                 strategies: Default::default(),
+                index: SubscriptionIndex::default(),
+                candidate_scratch: Vec::new(),
                 runtime: Runtime::new(state)?,
                 db: db.clone(),
             })),
@@ -160,7 +174,9 @@ impl StrategiesHandler {
         })
         .await?;
 
-        self.inner.write().await.strategies.insert(id, strategy);
+        let mut lock = self.inner.write().await;
+        lock.strategies.insert(id, strategy);
+        lock.rebuild_index();
 
         Ok(())
     }
@@ -197,6 +213,7 @@ impl StrategiesHandler {
         let interval_secs = strategy.schedule.interval_secs();
         let cooldown_secs = strategy.schedule.cooldown_secs();
         let trigger_count = strategy.schedule.trigger_count();
+        lock.rebuild_index();
         drop(lock);
 
         db.set_strategy_config(&id, &config_toml).await?;
@@ -223,6 +240,7 @@ impl StrategiesHandler {
             .ok_or_else(|| anyhow!("missing strategy with id {id}"))?;
 
         strategy.enabled = enabled;
+        lock.rebuild_index();
 
         Ok(())
     }
@@ -231,16 +249,27 @@ impl StrategiesHandler {
         &self,
         keys: HashSet<StateUpdateKey>,
         now: Instant,
+        time: DateTime<Utc>,
     ) -> Vec<StrategyExecutionResult> {
-        let mut results = vec![];
-        let time = Utc::now();
         let StrategiesHandlerInner {
             strategies,
+            index,
+            candidate_scratch,
             runtime: _,
             db: _,
         } = &mut *self.inner.write().await;
 
-        for (strategy_id, strategy) in strategies {
+        if !index.has_any_for(&keys) {
+            return Vec::new();
+        }
+
+        index.collect_candidates(&keys, candidate_scratch);
+        let mut results = Vec::with_capacity(candidate_scratch.len());
+
+        for strategy_id in candidate_scratch.iter() {
+            let Some(strategy) = strategies.get_mut(strategy_id) else {
+                continue;
+            };
             if !strategy.enabled {
                 continue;
             }

@@ -4,15 +4,16 @@ use crate::{
     execution::ExecutionResult,
     identifiers::{BalanceKey, BookKey, VenueBookKey},
     keys::{ExecutionLock, IndicatorKey, StorageKey},
-    order::{OpenOrder, OrderInfo},
+    order::{OpenOrder, OrderActions, OrderInfo},
     position::PerpPosition,
+    primitive::TimeInForce,
     trade::Trade,
     Account, PublicTrades,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +65,84 @@ impl ServiceHealth {
         self.trading_enabled && self.effective_status(now_ms) == EffectiveStatus::Healthy
     }
 }
+
+#[derive(Debug)]
+pub struct EntryPermit {
+    account: Account,
+    health_revision: u64,
+    _sealed: (),
+}
+
+impl EntryPermit {
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    pub const fn health_revision(&self) -> u64 {
+        self.health_revision
+    }
+}
+
+#[derive(Debug)]
+pub struct ReduceOnlyPermit {
+    account: Account,
+    _sealed: (),
+}
+
+impl ReduceOnlyPermit {
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+}
+
+#[derive(Debug)]
+pub enum OrderPermit {
+    Entry(EntryPermit),
+    ReduceOnly(ReduceOnlyPermit),
+}
+
+impl OrderPermit {
+    pub fn account(&self) -> &Account {
+        match self {
+            Self::Entry(permit) => permit.account(),
+            Self::ReduceOnly(permit) => permit.account(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermitDenied {
+    StaleHealthRevision {
+        account: Account,
+        expected: u64,
+        actual: u64,
+    },
+    BlockedByService {
+        account: Account,
+        service: String,
+    },
+}
+
+impl fmt::Display for PermitDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleHealthRevision {
+                account,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "order dispatch invalidated by health transition for {account} (expected rev {expected}, actual {actual})"
+            ),
+            Self::BlockedByService { account, service } => write!(
+                f,
+                "order dispatch blocked by service health: {service} (account {account})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PermitDenied {}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
@@ -118,6 +197,72 @@ impl State {
             (health.account.as_ref() == Some(account) && !health.permits_trading(now_ms))
                 .then_some(name.as_str())
         })
+    }
+
+    pub fn mint_entry_permit(
+        &self,
+        account: &Account,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<EntryPermit, PermitDenied> {
+        let actual_revision = self
+            .order_health_revisions
+            .get(account)
+            .copied()
+            .unwrap_or(0);
+        if actual_revision != expected_revision {
+            return Err(PermitDenied::StaleHealthRevision {
+                account: account.clone(),
+                expected: expected_revision,
+                actual: actual_revision,
+            });
+        }
+        if let Some(service) = self.blocking_order_service(account, now_ms) {
+            return Err(PermitDenied::BlockedByService {
+                account: account.clone(),
+                service: service.to_owned(),
+            });
+        }
+        Ok(EntryPermit {
+            account: account.clone(),
+            health_revision: actual_revision,
+            _sealed: (),
+        })
+    }
+
+    pub fn mint_reduce_only_permit(account: &Account) -> ReduceOnlyPermit {
+        ReduceOnlyPermit {
+            account: account.clone(),
+            _sealed: (),
+        }
+    }
+
+    pub fn mint_order_permit(
+        &self,
+        actions: &OrderActions,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<OrderPermit, PermitDenied> {
+        match actions {
+            OrderActions::BulkCancel((account, ..)) => {
+                Ok(OrderPermit::ReduceOnly(Self::mint_reduce_only_permit(account)))
+            }
+            OrderActions::BulkPost((account, orders, _)) => {
+                if !orders.is_empty()
+                    && orders
+                        .iter()
+                        .all(|(_, info)| info.tif == TimeInForce::ReduceOnly)
+                {
+                    Ok(OrderPermit::ReduceOnly(Self::mint_reduce_only_permit(account)))
+                } else {
+                    self.mint_entry_permit(account, expected_revision, now_ms)
+                        .map(OrderPermit::Entry)
+                }
+            }
+            OrderActions::BulkModify((account, ..)) => self
+                .mint_entry_permit(account, expected_revision, now_ms)
+                .map(OrderPermit::Entry),
+        }
     }
 
     pub fn assert_invariants(&self) {

@@ -116,9 +116,7 @@ impl HyperliquidAssetIndex {
     }
 
 
-    pub fn resolve(&self, asset: &Symbol) -> Result<u32> {
-
-
+    pub fn resolve(&self, asset: &str) -> Result<u32> {
         let guard = self.inner.read().expect("asset index lock poisoned");
         guard
             .get(asset)

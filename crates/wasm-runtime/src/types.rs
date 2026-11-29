@@ -13,6 +13,15 @@ pub struct WasmStateWrapper {
     pub trade_flow_encoded: Option<Vec<u8>>,
 }
 
+pub(crate) fn borsh_encode_sized<T: borsh::BorshSerialize>(
+    value: &T,
+    capacity: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(capacity);
+    borsh::BorshSerialize::serialize(value, &mut buf).map_err(|err| err.to_string())?;
+    Ok(buf)
+}
+
 #[macro_export]
 macro_rules! impl_imports_for {
     ($trait_name:ident,$struct_name:ident) => {
@@ -26,7 +35,7 @@ macro_rules! impl_imports_for {
                     .get(key.as_str())
                     .ok_or_else(|| format!("missing indicator {key}"))?;
 
-                borsh::to_vec(value).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(value, 16)
             }
 
             fn balance(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -40,7 +49,7 @@ macro_rules! impl_imports_for {
                     .get(&key)
                     .ok_or_else(|| format!("missing balance key {key}"))?;
 
-                borsh::to_vec(value).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(value, 16)
             }
 
             fn book(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -52,7 +61,7 @@ macro_rules! impl_imports_for {
                     .get(&venue_key)
                     .ok_or_else(|| format!("missing book for venue {venue_key:?}"))?;
 
-                borsh::to_vec(book).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(book, 64)
             }
 
             fn orderbook(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -64,7 +73,7 @@ macro_rules! impl_imports_for {
                     .get(&venue_key)
                     .ok_or_else(|| format!("missing orderbook for venue {venue_key:?}"))?;
 
-                borsh::to_vec(book).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(book, 1024)
             }
 
             fn open_orders(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -75,7 +84,7 @@ macro_rules! impl_imports_for {
                 let empty_venue_orders = std::collections::HashMap::new();
                 let orders = state.open_orders.get(&key).unwrap_or(&empty_venue_orders);
 
-                borsh::to_vec(orders).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(orders, 256)
             }
 
             fn perp_positions(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -89,7 +98,7 @@ macro_rules! impl_imports_for {
                     .ok_or_else(|| format!("missing position key {key}"))?;
 
 
-                borsh::to_vec(position).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(position, 64)
             }
 
             fn spot_exposure(&mut self, key: String) -> Result<Vec<u8>, String> {
@@ -102,7 +111,7 @@ macro_rules! impl_imports_for {
 
                 let value = state.spot_exposures.get(&key).copied().unwrap_or_default();
 
-                borsh::to_vec(&value).map_err(|err| err.to_string())
+                $crate::types::borsh_encode_sized(&value, 16)
             }
 
             fn trade_flow(&mut self) -> Result<Vec<u8>, String> {

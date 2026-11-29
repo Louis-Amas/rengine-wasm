@@ -13,11 +13,11 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use const_hex::Buffer;
-use rengine_interfaces::ExchangeExecution;
+use rengine_interfaces::{ExchangeExecution, LiveExecution};
 use rengine_metrics::latencies::{record_latency, LatencyId};
 use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
-    Action, ExecutionResult, Mapping, OrderInfo, OrderReference, OrderType, Side, Symbol,
+    Action, ExecutionResult, Instrument, Mapping, OrderInfo, OrderReference, OrderType, Side,
     TimeInForce, Timestamp, TimestampedData,
 };
 use rust_decimal::Decimal;
@@ -122,7 +122,7 @@ fn market_slippage_price(reference_price: Decimal, side: Side) -> Decimal {
 impl OrderRequest {
     fn from_order_info(
         asset_index: &HyperliquidAssetIndex,
-        asset: Symbol,
+        asset: Instrument,
         order: OrderInfo,
     ) -> Result<Self> {
         let id = asset_index.resolve(&asset)?;
@@ -396,9 +396,11 @@ impl HyperLiquidPerp {
     }
 }
 
+impl LiveExecution for HyperLiquidPerp {}
+
 #[async_trait]
 impl ExchangeExecution for HyperLiquidPerp {
-    async fn post_orders(&self, orders: Vec<(Symbol, OrderInfo)>) -> Result<()> {
+    async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
         let orders_cloned = orders.clone();
         let requests: Result<Vec<_>> = orders
             .into_iter()
@@ -438,7 +440,7 @@ impl ExchangeExecution for HyperLiquidPerp {
         Ok(())
     }
 
-    async fn cancel_orders(&self, cancels: Vec<(Symbol, OrderReference)>) -> Result<()> {
+    async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
         let mut oid_cancels = Vec::new();
         let mut cloid_cancels = Vec::new();
 
@@ -450,7 +452,7 @@ impl ExchangeExecution for HyperLiquidPerp {
         }
 
         if !oid_cancels.is_empty() {
-            let cancels_cloned: Vec<(Symbol, OrderReference)> = oid_cancels
+            let cancels_cloned: Vec<(Instrument, OrderReference)> = oid_cancels
                 .iter()
                 .map(|(a, o)| (a.clone(), OrderReference::ExternalOrderId(o.clone())))
                 .collect();
@@ -492,7 +494,7 @@ impl ExchangeExecution for HyperLiquidPerp {
         }
 
         if !cloid_cancels.is_empty() {
-            let cancels_cloned: Vec<(Symbol, OrderReference)> = cloid_cancels
+            let cancels_cloned: Vec<(Instrument, OrderReference)> = cloid_cancels
                 .iter()
                 .map(|(a, c)| (a.clone(), OrderReference::ClientOrderId(c.clone())))
                 .collect();
@@ -538,7 +540,7 @@ impl ExchangeExecution for HyperLiquidPerp {
 
     async fn modify_orders(
         &self,
-        modifies: Vec<(Symbol, OrderReference, OrderInfo)>,
+        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> Result<()> {
         if modifies.is_empty() {
             return Ok(());

@@ -6,8 +6,9 @@ use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
 use rengine_non_wasm_types::snapshots::{Snapshot, SnapshotClient};
 use rengine_types::{
-    BalanceKey, BookKey, Decimal, ExecutionRequest, ExecutionType, Instrument, OrderActions,
-    OrderInfo, OrderReference, Side, TimeInForce, VenueBookKey,
+    BalanceKey, BookKey, CanonicalInstrument, Decimal, ExecutionRequest, ExecutionType, Instrument,
+    OrderActions, OrderInfo, OrderReference, PositiveDecimal, ReduceOnlyPermit, Side, State,
+    TimeInForce, VenueBookKey,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,21 +24,23 @@ use tokio::sync::mpsc::UnboundedSender;
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlaceOrder {
     pub request_id: String,
-    pub instrument: Instrument,
+    pub instrument: CanonicalInstrument,
     pub side: Side,
-    pub price: Decimal,
-    pub size: Decimal,
+    pub price: PositiveDecimal,
+    pub size: PositiveDecimal,
     #[serde(default)]
     pub reduce_only: bool,
 }
 
 const OPENING_ACK_GRACE: Duration = Duration::from_secs(120);
 
-struct EntryPermit;
+struct AgentEntryPermit {
+    _sealed: (),
+}
 
 enum OrderIntent {
-    Entry(EntryPermit),
-    Exit,
+    Entry(AgentEntryPermit),
+    Exit(ReduceOnlyPermit),
 }
 
 #[derive(Default)]
@@ -198,12 +201,12 @@ impl TradingTools {
         })
     }
 
-    fn acquire_entry_permit(&self) -> Result<EntryPermit> {
+    fn acquire_entry_permit(&self) -> Result<AgentEntryPermit> {
         ensure!(
             self.entries_permitted(),
             "new entries paused: supervisor permit is missing, expired or revoked"
         );
-        Ok(EntryPermit)
+        Ok(AgentEntryPermit { _sealed: () })
     }
 
     pub(crate) async fn has_open_exposure(&self) -> bool {
@@ -419,32 +422,30 @@ impl TradingTools {
     pub(crate) async fn place(&self, order: PlaceOrder) -> Result<Value> {
         ensure!(self.config.allow_trading, "trading is disabled by the host");
         let intent = if order.reduce_only {
-            OrderIntent::Exit
+            OrderIntent::Exit(State::mint_reduce_only_permit(&self.config.account))
         } else {
             OrderIntent::Entry(self.acquire_entry_permit()?)
         };
-        let is_exit = matches!(intent, OrderIntent::Exit);
+        let is_exit = matches!(intent, OrderIntent::Exit(_));
+        let order_instrument = Instrument::from(order.instrument.clone());
         ensure!(
-            self.config.instruments.contains(&order.instrument),
+            self.config.instruments.contains(&order_instrument),
             "instrument is not allowed"
         );
         ensure!(
             !order.request_id.is_empty() && order.request_id.len() <= 64,
             "request_id must contain 1–64 bytes"
         );
-        ensure!(
-            order.price > Decimal::ZERO && order.size > Decimal::ZERO,
-            "price and size must be positive"
-        );
         let notional = order
             .price
-            .checked_mul(order.size)
+            .get()
+            .checked_mul(order.size.get())
             .context("order notional overflow")?;
         let risk_mode = self.config.risk_mode()?;
         let equity_risk = matches!(risk_mode, RiskMode::EquityCapped { .. });
         let protected_exit = equity_risk && is_exit;
         ensure!(
-            protected_exit || notional <= self.config.max_order_notional,
+            protected_exit || notional <= self.config.max_order_notional.get(),
             "per-order notional limit exceeded"
         );
 
@@ -482,7 +483,7 @@ impl TradingTools {
         let read_started = Instant::now();
         let state = self
             .snapshots
-            .read_order(&self.config.account, &order.instrument, indicators)
+            .read_order(&self.config.account, &order_instrument, indicators)
             .await
             .context("engine snapshot unavailable; retry order")?;
         let mut submitted = self.submitted.lock();
@@ -501,16 +502,16 @@ impl TradingTools {
             .checked_add(notional)
             .context("total notional overflow")?;
         ensure!(
-            protected_exit || total <= self.config.max_total_notional,
+            protected_exit || total <= self.config.max_total_notional.get(),
             "process-lifetime submitted-notional budget exhausted"
         );
         match intent {
-            OrderIntent::Exit => {
+            OrderIntent::Exit(_reduce_only_permit) => {
                 let position = state
                     .positions
                     .get(&BookKey {
                         account: self.config.account.clone(),
-                        instrument: order.instrument.clone(),
+                        instrument: order_instrument.clone(),
                     })
                     .context("reduce-only requires an existing opposing position")?;
                 ensure!(
@@ -521,11 +522,11 @@ impl TradingTools {
                     "reduce-only requires an existing opposing position"
                 );
                 ensure!(
-                    order.size <= position.size.abs(),
+                    order.size.get() <= position.size.abs(),
                     "reduce-only size exceeds remaining position"
                 );
             }
-            OrderIntent::Entry(_) => {
+            OrderIntent::Entry(_entry_permit) => {
                 if equity_risk {
                     ensure!(
                         matches!(submitted.opening, Opening::Idle),
@@ -547,7 +548,7 @@ impl TradingTools {
         );
         let key = VenueBookKey {
             venue: self.config.account.venue.clone(),
-            instrument: order.instrument.clone(),
+            instrument: order_instrument.clone(),
         };
         let spec = state
             .market_specs
@@ -559,7 +560,7 @@ impl TradingTools {
             "only matching unit-contract markets are supported"
         );
         ensure!(
-            order.size >= spec.min_size && order.price >= spec.min_price,
+            order.size.get() >= spec.min_size && order.price.get() >= spec.min_price,
             "order below market minimum"
         );
         ensure!(
@@ -567,11 +568,11 @@ impl TradingTools {
             "invalid market increments"
         );
         ensure!(
-            order.size.checked_rem(spec.size_increment) == Some(Decimal::ZERO),
+            order.size.get().checked_rem(spec.size_increment) == Some(Decimal::ZERO),
             "size is not aligned to market increment"
         );
         ensure!(
-            order.price.checked_rem(spec.price_increment) == Some(Decimal::ZERO),
+            order.price.get().checked_rem(spec.price_increment) == Some(Decimal::ZERO),
             "price is not aligned to market increment"
         );
         ensure!(
@@ -646,10 +647,10 @@ impl TradingTools {
                     "positive USDC balance required for flat equity"
                 );
                 let leverage_cap = equity
-                    .checked_mul(leverage)
+                    .checked_mul(leverage.get())
                     .context("equity leverage overflow")?;
                 let risk_cap = equity
-                    .checked_mul(risk)
+                    .checked_mul(risk.get())
                     .and_then(|risk| risk.checked_div(stop_bps / Decimal::from(10_000)))
                     .context("equity stop risk overflow")?;
                 ensure!(
@@ -703,11 +704,12 @@ impl TradingTools {
         };
         let deviation = order
             .price
+            .get()
             .checked_sub(reference)
             .and_then(|v| v.abs().checked_div(reference))
             .context("price deviation overflow")?;
         ensure!(
-            deviation <= self.config.max_price_deviation_bps / Decimal::from(10_000),
+            deviation <= self.config.max_price_deviation_bps.to_ratio(),
             "limit price is too far from the current book"
         );
 
@@ -717,11 +719,11 @@ impl TradingTools {
         } else {
             TimeInForce::ImmediateOrCancel
         };
-        let info = OrderInfo::new(order.side, order.price, order.size, tif)
+        let info = OrderInfo::new(order.side, order.price.get(), order.size.get(), tif)
             .with_client_order_id(client_order_id.as_str().into());
         if equity_risk && !order.reduce_only {
             submitted.opening = Opening::PendingAck {
-                instrument: order.instrument.clone(),
+                instrument: order_instrument.clone(),
                 side: order.side,
                 client_order_id: client_order_id.clone(),
                 submitted_at: Instant::now(),
@@ -730,7 +732,7 @@ impl TradingTools {
         self.requests
             .send(ExecutionRequest::Orderbook(OrderActions::BulkPost((
                 self.config.account.clone(),
-                vec![(order.instrument.clone(), info)],
+                vec![(order_instrument, info)],
                 ExecutionType::Unmanaged,
             ))))
             .context("engine execution channel is closed")?;
@@ -755,7 +757,7 @@ impl TradingTools {
             .send(ExecutionRequest::Orderbook(OrderActions::BulkCancel((
                 self.config.account.clone(),
                 vec![(
-                    order.instrument.clone(),
+                    order.instrument.clone().into(),
                     OrderReference::ClientOrderId(client_order_id.into()),
                 )],
                 ExecutionType::Unmanaged,
