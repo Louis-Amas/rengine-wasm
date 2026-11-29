@@ -18,12 +18,10 @@ pub(crate) struct HyperLiquidPrivateStreamer {
     account: Account,
     instrument_mapping: Mapping,
     changes_tx: ChangesTx,
-    /// Shared cache populated by the REST sync; user-fill deltas are merged
-    /// onto these entries before being emitted so strategies never see a
-    /// partial `PerpPosition`.
     position_cache: PerpPositionCache,
     order_cache: OrderCache,
     seen_fills: Mutex<(HashSet<u64>, VecDeque<u64>)>,
+    reconnect_tx: broadcast::Sender<()>,
 }
 
 fn order_update_to_action(account: Account, order: OrderUpdate) -> Option<Action> {
@@ -56,7 +54,7 @@ fn order_update_to_action(account: Account, order: OrderUpdate) -> Option<Action
         | OrderStatus::Canceled
         | OrderStatus::MarginCanceled
         | OrderStatus::Rejected => Some(Action::RemoveOpenOrder(key, order.oid.to_string())),
-        _ => None,
+        OrderStatus::Triggered | OrderStatus::Unknown => None,
     }
 }
 
@@ -81,6 +79,7 @@ impl HyperLiquidPrivateStreamer {
         changes_tx: ChangesTx,
         position_cache: PerpPositionCache,
         order_cache: OrderCache,
+        reconnect_tx: broadcast::Sender<()>,
     ) -> Self {
         Self {
             account,
@@ -89,6 +88,7 @@ impl HyperLiquidPrivateStreamer {
             position_cache,
             order_cache,
             seen_fills: Default::default(),
+            reconnect_tx,
         }
     }
 
@@ -273,7 +273,8 @@ impl HyperLiquidPrivateStreamer {
                     }
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "[hyperliquid] private streamer lagged");
+                    warn!(n, "[hyperliquid] private streamer lagged; requesting REST resync");
+                    let _ = self.reconnect_tx.send(());
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -329,12 +330,14 @@ mod tests {
             Default::default(),
         );
         let (tx, mut rx) = unbounded_channel();
+        let (reconnect_tx, _) = tokio::sync::broadcast::channel(4);
         let streamer = HyperLiquidPrivateStreamer::new(
             account,
             rengine_types::Mapping::new(mapping),
             tx,
             Default::default(),
             Default::default(),
+            reconnect_tx,
         );
         let fills: Vec<Trade> = ["BTC", "ETH"].into_iter().enumerate().map(|(id, coin)| serde_json::from_value(serde_json::json!({
             "coin":coin,"side":"B","px":"100","sz":"2","time":1000,"hash":"offline",

@@ -11,14 +11,17 @@ use rengine_types::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::{self, time::Duration};
+use std::{collections::HashMap, time::Duration};
 use tokio::{
+    net::TcpStream,
     select,
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, oneshot},
     time,
     time::{sleep, Instant as InstantTokio},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{
+    connect_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream,
+};
 use tracing::{debug, error, info, warn};
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -126,7 +129,8 @@ impl From<OrderDataStatus> for BulkPostStatus {
                 order_id: order.oid.to_string(),
             },
             OrderDataStatus::Error(err_msg) => Self::Error(err_msg),
-            _ => Self::Error("Unknown".to_string()),
+            OrderDataStatus::WaitingForFill => Self::Error("WaitingForFill".to_string()),
+            OrderDataStatus::WaitingForTrigger => Self::Error("WaitingForTrigger".to_string()),
         }
     }
 }
@@ -163,14 +167,22 @@ impl ExchangeDataStatuses<OrderDataStatus> {
         self,
         orders: Vec<(Instrument, OrderInfo)>,
     ) -> OrderbookResults {
-        let stats = self.statuses.into_iter().map(BulkPostStatus::from);
+        if self.statuses.len() != orders.len() {
+            warn!(
+                expected = orders.len(),
+                received = self.statuses.len(),
+                "[hyperliquid] bulk post status count mismatch"
+            );
+        }
+        let mut stats = self.statuses.into_iter().map(BulkPostStatus::from);
         let paired: Vec<_> = orders
             .into_iter()
-            .zip(stats)
-            .map(|((instrument, order), status)| BulkPostResult {
+            .map(|(instrument, order)| BulkPostResult {
                 instrument,
                 order,
-                status,
+                status: stats
+                    .next()
+                    .unwrap_or_else(|| BulkPostStatus::Error("missing status from exchange".into())),
             })
             .collect();
         OrderbookResults::BulkPost(paired)
@@ -180,15 +192,23 @@ impl ExchangeDataStatuses<OrderDataStatus> {
         self,
         modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> OrderbookResults {
-        let stats = self.statuses.into_iter().map(BulkModifyStatus::from);
+        if self.statuses.len() != modifies.len() {
+            warn!(
+                expected = modifies.len(),
+                received = self.statuses.len(),
+                "[hyperliquid] bulk modify status count mismatch"
+            );
+        }
+        let mut stats = self.statuses.into_iter().map(BulkModifyStatus::from);
         let paired: Vec<_> = modifies
             .into_iter()
-            .zip(stats)
-            .map(|((instrument, order_id, order), status)| BulkModifyResult {
+            .map(|(instrument, order_id, order)| BulkModifyResult {
                 instrument,
                 order_id,
                 order,
-                status,
+                status: stats.next().unwrap_or_else(|| {
+                    BulkModifyStatus::Error("missing status from exchange".into())
+                }),
             })
             .collect();
         OrderbookResults::BulkModify(paired)
@@ -200,14 +220,22 @@ impl ExchangeDataStatuses<CancelDataStatus> {
         self,
         cancels: Vec<(Instrument, OrderReference)>,
     ) -> OrderbookResults {
-        let stats = self.statuses.into_iter().map(BulkCancelStatus::from);
+        if self.statuses.len() != cancels.len() {
+            warn!(
+                expected = cancels.len(),
+                received = self.statuses.len(),
+                "[hyperliquid] bulk cancel status count mismatch"
+            );
+        }
+        let mut stats = self.statuses.into_iter().map(BulkCancelStatus::from);
         let paired: Vec<_> = cancels
             .into_iter()
-            .zip(stats)
-            .map(|((instrument, order_ref), status)| BulkCancelResult {
+            .map(|(instrument, order_ref)| BulkCancelResult {
                 instrument,
                 order_id: order_ref,
-                status,
+                status: stats.next().unwrap_or_else(|| {
+                    BulkCancelStatus::Error("missing status from exchange".into())
+                }),
             })
             .collect();
         OrderbookResults::BulkCancel(paired)
@@ -285,20 +313,33 @@ impl PostReply {
     }
 }
 
-// why: kept as a placeholder type — the outgoing channel still threads
-// Option<ExtraData> for backward compatibility with the public WsClient
-// usage, but the private path no longer populates it (replies are routed
-// via pending_posts instead).
 #[derive(Debug)]
-pub(crate) enum ExtraData {}
+pub(crate) enum Outgoing {
+    Post {
+        id: u64,
+        request: PostRequest,
+        reply: oneshot::Sender<PostReply>,
+        not_after: InstantTokio,
+    },
+}
+
+struct Session {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pending: HashMap<u64, oneshot::Sender<PostReply>>,
+}
+
+enum Link {
+    Down,
+    Up(Box<Session>),
+}
 
 pub(crate) const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 
 pub(crate) struct WsClient {
     subscriptions: Vec<Subscription>,
     reconnect_signal_tx: broadcast::Sender<()>,
-    incoming_message_sender: mpsc::UnboundedSender<(Message, Option<ExtraData>)>,
-    outcoming_message_receiver: mpsc::UnboundedReceiver<(WsHyperliquidMessage, Option<ExtraData>)>,
+    incoming_message_sender: mpsc::UnboundedSender<Message>,
+    outcoming_message_receiver: mpsc::UnboundedReceiver<Outgoing>,
     idle_timeout: Duration,
     ws_url: String,
 }
@@ -307,11 +348,8 @@ impl WsClient {
     pub(crate) fn new(
         subscriptions: Vec<Subscription>,
         reconnect_signal_tx: broadcast::Sender<()>,
-        incoming_message_sender: mpsc::UnboundedSender<(Message, Option<ExtraData>)>,
-        outcoming_message_receiver: mpsc::UnboundedReceiver<(
-            WsHyperliquidMessage,
-            Option<ExtraData>,
-        )>,
+        incoming_message_sender: mpsc::UnboundedSender<Message>,
+        outcoming_message_receiver: mpsc::UnboundedReceiver<Outgoing>,
         idle_timeout: Duration,
     ) -> Self {
         Self::new_with_url(
@@ -327,11 +365,8 @@ impl WsClient {
     pub(crate) const fn new_with_url(
         subscriptions: Vec<Subscription>,
         reconnect_signal_tx: broadcast::Sender<()>,
-        incoming_message_sender: mpsc::UnboundedSender<(Message, Option<ExtraData>)>,
-        outcoming_message_receiver: mpsc::UnboundedReceiver<(
-            WsHyperliquidMessage,
-            Option<ExtraData>,
-        )>,
+        incoming_message_sender: mpsc::UnboundedSender<Message>,
+        outcoming_message_receiver: mpsc::UnboundedReceiver<Outgoing>,
         idle_timeout: Duration,
         ws_url: String,
     ) -> Self {
@@ -357,121 +392,174 @@ impl WsClient {
             .map_err(|err| anyhow!(err))?;
 
         let ping_msg = serde_json::to_string(&WsHyperliquidMessage::Ping)?;
+        let mut link = Link::Down;
+
         loop {
-            info!("[hyperliquid] try to connect to stream");
-            if let Err(err) = self.reconnect_signal_tx.send(()) {
-                error!(
-                    "[hyperliquid] catastrophic failure couldn't send reconnection signal, {err:?}"
-                );
-            }
-            let (mut stream, _) = match connect_async(&self.ws_url).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    error!("couldn't connect to hyperliquid stream {err:?}");
-                    time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-
-            info!("[hyperliquid] connected stream");
-            for msg in &subs_msgs {
-                if let Err(err) = stream.send(WsMessage::text(msg)).await {
-                    warn!("couldn't send ws message {err:?}");
-                }
-            }
-            info!("[hyperliquid] subscribed to all channel");
-
-            let mut ticker = time::interval(Duration::from_secs(10));
-
-            let mut idle_timer = Box::pin(sleep(self.idle_timeout));
-
-            loop {
-                select! {
-                    _ = &mut idle_timer => {
-                        warn!("[hyperliquid] no message received for {:?}, reconnecting...", self.idle_timeout);
-                        break;
+            match &mut link {
+                Link::Down => {
+                    while let Ok(stale) = self.outcoming_message_receiver.try_recv() {
+                        drop(stale);
                     }
-                    received = stream.next() => {
-                        let msg = match received {
-                            Some(Ok(msg)) => msg,
-                            Some(Err(err)) => {
-                                warn!("[hyperliquid] websocket read failed: {err:?}, reconnecting...");
-                                break;
-                            }
-                            None => {
-                                info!("[hyperliquid] websocket stream ended, reconnecting...");
-                                break;
-                            }
-                        };
-                        match msg {
-                            WsMessage::Text(msg) => {
-                                let parsed = match serde_json::from_str::<Message>(&msg) {
-                                    Ok(msg) => msg,
+                    info!("[hyperliquid] try to connect to stream");
+                    let connect = connect_async(&self.ws_url);
+                    tokio::pin!(connect);
+                    let stream = loop {
+                        select! {
+                            res = &mut connect => {
+                                match res {
+                                    Ok((stream, _)) => break Some(stream),
                                     Err(err) => {
-                                        warn!("[hyperliquid] couldn't parse msg {msg} {err:?}");
-                                        continue;
+                                        error!("couldn't connect to hyperliquid stream {err:?}");
+                                        break None;
                                     }
-                                };
-                                idle_timer.as_mut().reset(InstantTokio::now() + self.idle_timeout);
-
-
-                                match &parsed {
-                                    Message::Unknown => {
-                                        warn!("[hyperliquid] unknown channel msg {msg}");
-                                        continue;
-                                    }
-                                    Message::Error { data } => {
-                                        if data.starts_with("Already subscribed") {
-                                            debug!("[hyperliquid] {data}");
-                                        } else {
-                                            warn!("[hyperliquid] ws error {data}");
-                                        }
-                                        continue;
-                                    }
-                                    _ => {}
-                                }
-
-                                if let Err(err) = self.incoming_message_sender.send((parsed, None)) {
-                                    error!("[hyperliquid] catastrophic error sending message {err:?}");
                                 }
                             }
-                            WsMessage::Close(frame) => {
-                                info!("[hyperliquid] websocket closed: {frame:?}, reconnecting...");
-                                // Tungstenite queues the close reply when reading the frame.
-                                if let Err(err) = stream.flush().await {
-                                    warn!("[hyperliquid] couldn't flush close reply: {err:?}");
-                                }
-                                break;
-                            }
-                            WsMessage::Ping(_) => {
-                                // Flush tungstenite's automatic Pong without sending a duplicate.
-                                if let Err(err) = stream.flush().await {
-                                    warn!("[hyperliquid] couldn't flush pong: {err:?}, reconnecting...");
-                                    break;
-                                }
-                            }
-                            WsMessage::Pong(_) => {}
-                            WsMessage::Binary(_) | WsMessage::Frame(_) => {
-                                warn!("[hyperliquid] ignoring unexpected non-text websocket data");
+                            Some(stale) = self.outcoming_message_receiver.recv() => {
+                                drop(stale);
                             }
                         }
-                    },
-                    Some((original_msg, _)) = self.outcoming_message_receiver.recv() => {
-                        let Ok(msg) = serde_json::to_string(&original_msg) else {
-                            warn!("[hyperliquid] couldn't serialize msg {original_msg:?}");
-                            continue;
-                        };
+                    };
+                    let Some(mut stream) = stream else {
+                        time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    };
 
-                        if let Err(err) = stream.send(WsMessage::Text(msg)).await {
-                            warn!("[hyperliquid] couldn't send ws message {err:?}");
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        if let Err(err) = stream.send(WsMessage::Text(ping_msg.clone())).await {
-                            error!("[hyperliquid] failed to send ping: {err:?}");
+                    info!("[hyperliquid] connected stream");
+                    let mut sub_ok = true;
+                    for msg in &subs_msgs {
+                        if let Err(err) = stream.send(WsMessage::text(msg)).await {
+                            warn!("couldn't send ws subscribe message {err:?}");
+                            sub_ok = false;
                             break;
                         }
                     }
+                    if !sub_ok {
+                        time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    info!("[hyperliquid] subscribed to all channel");
+                    let _ = self.reconnect_signal_tx.send(());
+                    link = Link::Up(Box::new(Session {
+                        stream,
+                        pending: HashMap::new(),
+                    }));
+                }
+                Link::Up(session) => {
+                    let mut ticker = time::interval(Duration::from_secs(10));
+                    let mut idle_timer = Box::pin(sleep(self.idle_timeout));
+
+                    loop {
+                        select! {
+                            _ = &mut idle_timer => {
+                                warn!("[hyperliquid] no message received for {:?}, reconnecting...", self.idle_timeout);
+                                break;
+                            }
+                            received = session.stream.next() => {
+                                let msg = match received {
+                                    Some(Ok(msg)) => msg,
+                                    Some(Err(err)) => {
+                                        warn!("[hyperliquid] websocket read failed: {err:?}, reconnecting...");
+                                        break;
+                                    }
+                                    None => {
+                                        info!("[hyperliquid] websocket stream ended, reconnecting...");
+                                        break;
+                                    }
+                                };
+                                match msg {
+                                    WsMessage::Text(msg) => {
+                                        let parsed = match serde_json::from_str::<Message>(&msg) {
+                                            Ok(msg) => msg,
+                                            Err(err) => {
+                                                warn!("[hyperliquid] couldn't parse msg {msg} {err:?}");
+                                                continue;
+                                            }
+                                        };
+                                        idle_timer.as_mut().reset(InstantTokio::now() + self.idle_timeout);
+
+                                        match parsed {
+                                            Message::Unknown => {
+                                                warn!("[hyperliquid] unknown channel msg {msg}");
+                                            }
+                                            Message::Error { data } => {
+                                                if data.starts_with("Already subscribed") {
+                                                    debug!("[hyperliquid] {data}");
+                                                } else {
+                                                    warn!("[hyperliquid] ws error {data}");
+                                                }
+                                            }
+                                            Message::Post(data) => {
+                                                let id = data.data.id;
+                                                let reply = PostReply::from_post(data);
+                                                match session.pending.remove(&id) {
+                                                    Some(tx) => {
+                                                        if tx.send(reply).is_err() {
+                                                            warn!(id, "[hyperliquid] post reply receiver dropped");
+                                                        }
+                                                    }
+                                                    None => {
+                                                        warn!(id, "[hyperliquid] no pending post for id; reply discarded");
+                                                    }
+                                                }
+                                            }
+                                            other => {
+                                                if let Err(err) = self.incoming_message_sender.send(other) {
+                                                    error!("[hyperliquid] catastrophic error sending message {err:?}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    WsMessage::Close(frame) => {
+                                        info!("[hyperliquid] websocket closed: {frame:?}, reconnecting...");
+                                        if let Err(err) = session.stream.flush().await {
+                                            warn!("[hyperliquid] couldn't flush close reply: {err:?}");
+                                        }
+                                        break;
+                                    }
+                                    WsMessage::Ping(_) => {
+                                        if let Err(err) = session.stream.flush().await {
+                                            warn!("[hyperliquid] couldn't flush pong: {err:?}, reconnecting...");
+                                            break;
+                                        }
+                                    }
+                                    WsMessage::Pong(_) => {}
+                                    WsMessage::Binary(_) | WsMessage::Frame(_) => {
+                                        warn!("[hyperliquid] ignoring unexpected non-text websocket data");
+                                    }
+                                }
+                            },
+                            Some(outgoing) = self.outcoming_message_receiver.recv() => {
+                                match outgoing {
+                                    Outgoing::Post { id, request, reply, not_after } => {
+                                        if InstantTokio::now() > not_after {
+                                            warn!(id, "[hyperliquid] dropping expired outgoing post");
+                                            drop(reply);
+                                            continue;
+                                        }
+                                        let ws_msg = WsHyperliquidMessage::Post { id, request };
+                                        let Ok(serialized) = serde_json::to_string(&ws_msg) else {
+                                            warn!(id, "[hyperliquid] couldn't serialize post");
+                                            drop(reply);
+                                            continue;
+                                        };
+                                        session.pending.insert(id, reply);
+                                        if let Err(err) = session.stream.send(WsMessage::Text(serialized)).await {
+                                            warn!(id, "[hyperliquid] couldn't send ws post {err:?}");
+                                            session.pending.remove(&id);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                if let Err(err) = session.stream.send(WsMessage::Text(ping_msg.clone())).await {
+                                    error!("[hyperliquid] failed to send ping: {err:?}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    link = Link::Down;
                 }
             }
         }
@@ -544,7 +632,7 @@ mod test {
             reconnect_rx.recv().await.unwrap();
             assert_eq!(peer.next().await.unwrap().unwrap(), subscription);
             peer.send(WsMessage::Text(r#"{"channel":"pong"}"#.into())).await.unwrap();
-            assert!(matches!(incoming_rx.recv().await, Some((Message::Pong, None))));
+            assert!(matches!(incoming_rx.recv().await, Some(Message::Pong)));
             if let Some(mut closing_peer) = closing_peer {
                 assert!(matches!(closing_peer.next().await, Some(Ok(WsMessage::Close(_)))));
             }

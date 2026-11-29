@@ -42,16 +42,15 @@ impl HyperLiquidPublicReader {
 
     pub(crate) async fn run_on_reconnect(self, mut reconnect: Receiver<()>) -> Result<()> {
         loop {
-            let _ = reconnect.recv().await;
-
-            let _ = self.fetch_book().await;
-
-            let _ = self.fetch_funding().await;
-
-            let _ = self.fetch_open_interest().await;
+            match reconnect.recv().await {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = self.fetch_book().await;
+                    let _ = self.fetch_funding().await;
+                    let _ = self.fetch_open_interest().await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
-
-        #[allow(unreachable_code)]
         Ok(())
     }
 

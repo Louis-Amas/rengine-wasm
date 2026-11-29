@@ -86,8 +86,18 @@ impl HyperLiquidPrivateReader {
         self,
         mut reconnect_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
-        while reconnect_rx.recv().await.is_ok() {
-            let _ = self.sync_state(&self.changes_tx).await;
+        let _ = self.sync_state(&self.changes_tx).await;
+        loop {
+            match reconnect_rx.recv().await {
+                Ok(()) => {
+                    let _ = self.sync_state(&self.changes_tx).await;
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "[hyperliquid] reconnect channel lagged; resyncing");
+                    let _ = self.sync_state(&self.changes_tx).await;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
         }
         Ok(())
     }

@@ -52,6 +52,7 @@ impl HyperLiquidPrivate {
             changes_tx.clone(),
             position_cache.clone(),
             order_cache.clone(),
+            ws_handle.reconnect_tx,
         );
 
         let handle_connection_handle =
@@ -85,7 +86,6 @@ impl HyperLiquidPrivate {
             ws_handle.outgoing_tx,
             config.max_response_duration,
             ws_handle.ws_id,
-            ws_handle.pending_posts,
             changes_tx,
         );
 

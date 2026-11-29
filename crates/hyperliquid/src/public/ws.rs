@@ -1,7 +1,7 @@
 use crate::{
     public::BookDepthUpdate,
     types::{HyperliquidTrades, L2Book},
-    ws::{ExtraData, Message},
+    ws::Message,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -11,26 +11,32 @@ use rengine_types::{
     Action, Level, OrderBook, PublicTrade, PublicTrades, TopBookUpdate, Venue, VenueBookKey,
 };
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tracing::{debug, error, warn};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    watch,
+};
+use tracing::{error, warn};
 
 pub(crate) struct HyperLiquidPublicStreamer {
     venue: Venue,
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
+    top_senders: HashMap<VenueBookKey, watch::Sender<TopBookUpdate>>,
     depth_tx: Option<UnboundedSender<BookDepthUpdate>>,
     l2_registry: Option<Arc<L2DepthRegistry>>,
+    l2_senders: HashMap<VenueBookKey, watch::Sender<OrderBook>>,
     sequence: AtomicU64,
 }
 
 impl HyperLiquidPublicStreamer {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         venue: Venue,
         changes_tx: ChangesTx,
         registry: Arc<TopBookRegistry>,
@@ -39,8 +45,10 @@ impl HyperLiquidPublicStreamer {
             venue,
             changes_tx,
             registry,
+            top_senders: HashMap::new(),
             depth_tx: None,
             l2_registry: None,
+            l2_senders: HashMap::new(),
             sequence: AtomicU64::new(0),
         }
     }
@@ -55,7 +63,7 @@ impl HyperLiquidPublicStreamer {
         self
     }
 
-    fn handle_book_message(&self, l2: L2Book) -> Result<()> {
+    fn handle_book_message(&mut self, l2: L2Book) -> Result<()> {
         let mut levels = l2.data.levels.into_iter();
         let bids = levels.next().ok_or_else(|| anyhow::anyhow!("no bids"))?;
         let asks = levels.next().ok_or_else(|| anyhow::anyhow!("no asks"))?;
@@ -79,14 +87,19 @@ impl HyperLiquidPublicStreamer {
             instrument: l2.data.coin,
         };
 
-        let sender = self.registry.get_sender(key.clone());
-        if let Err(e) = sender.send(upd) {
-            debug!("Failed to send TopBookUpdate for {:?}: {:?}", key, e);
-        }
+        let top_sender = self
+            .top_senders
+            .entry(key.clone())
+            .or_insert_with(|| self.registry.get_sender(key.clone()));
+        top_sender.send_if_modified(|current| {
+            if *current == upd {
+                false
+            } else {
+                *current = upd;
+                true
+            }
+        });
 
-        // Hyperliquid WS frames are full snapshots, so we can build the
-        // BookDepthUpdate + OrderBook straight from the frame without
-        // maintaining book state ourselves.
         let bids_out: Vec<Level> = bids
             .into_iter()
             .map(|b| Level {
@@ -126,10 +139,11 @@ impl HyperLiquidPublicStreamer {
                 sequence,
                 received_at_ms: Utc::now().timestamp_millis() as u64,
             };
-            let sender = l2_registry.get_sender(key.clone());
-            if sender.send(book).is_err() {
-                debug!("failed to publish OrderBook for {:?}", key);
-            }
+            let l2_sender = self
+                .l2_senders
+                .entry(key.clone())
+                .or_insert_with(|| l2_registry.get_sender(key.clone()));
+            let _ = l2_sender.send(book);
         }
         Ok(())
     }
@@ -163,11 +177,11 @@ impl HyperLiquidPublicStreamer {
     }
 
     pub(crate) async fn handle_connection(
-        self,
-        mut receiver: UnboundedReceiver<(Message, Option<ExtraData>)>,
+        mut self,
+        mut receiver: UnboundedReceiver<Message>,
     ) -> Result<()> {
         let mut book_instant = Instant::now();
-        while let Some((msg, _)) = receiver.recv().await {
+        while let Some(msg) = receiver.recv().await {
             match msg {
                 Message::L2Book(book) => {
                     if let Err(err) = self.handle_book_message(book) {

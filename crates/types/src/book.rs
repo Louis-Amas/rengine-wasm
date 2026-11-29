@@ -12,7 +12,7 @@ pub struct Level {
     pub price: Decimal,
 }
 
-#[derive(Clone, BorshSerialize, BorshDeserialize, Debug, Serialize, Deserialize)]
+#[derive(Clone, BorshSerialize, BorshDeserialize, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TopBookUpdate {
     pub top_ask: Level,
     pub top_bid: Level,

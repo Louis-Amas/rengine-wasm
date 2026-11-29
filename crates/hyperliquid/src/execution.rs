@@ -1,8 +1,7 @@
 use crate::{
     assets::HyperliquidAssetIndex,
     types::Tif,
-    ws::{ExtraData, Payload, PostReply, PostRequest, RequestType, WsHyperliquidMessage},
-    ws_hub::PendingPosts,
+    ws::{Outgoing, Payload, PostReply, PostRequest, RequestType},
 };
 use alloy::{
     primitives::{address, keccak256, Address, B256, U256},
@@ -325,9 +324,8 @@ async fn sign_hash(hash: B256, wallet: &PrivateKeySigner) -> Result<Signature> {
 
 pub struct HyperLiquidPerp {
     key: PrivateKeySigner,
-    outcoming_message_tx: UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
+    outcoming_message_tx: UnboundedSender<Outgoing>,
     ws_id: Arc<AtomicU64>,
-    pending_posts: PendingPosts,
     nonce_gen: NonceGen,
     pub instrument_mapping: Mapping,
     pub asset_index: HyperliquidAssetIndex,
@@ -341,17 +339,15 @@ impl HyperLiquidPerp {
         key: PrivateKeySigner,
         instrument_mapping: Mapping,
         asset_index: HyperliquidAssetIndex,
-        outcoming_message_tx: UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
+        outcoming_message_tx: UnboundedSender<Outgoing>,
         max_response_duration: Duration,
         ws_id: Arc<AtomicU64>,
-        pending_posts: PendingPosts,
         changes_tx: ChangesTx,
     ) -> Self {
         Self {
             key,
             outcoming_message_tx,
             ws_id,
-            pending_posts,
             nonce_gen: Default::default(),
             instrument_mapping,
             asset_index,
@@ -376,16 +372,17 @@ impl HyperLiquidPerp {
             request_type: RequestType::Action,
             payload,
         };
-        // why: unique ws message id matched against pending_posts in the hub fanout task
         let id = self.ws_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel::<PostReply>();
-        self.pending_posts.lock().await.insert(id, reply_tx);
+        let not_after = tokio::time::Instant::now() + self.max_response_duration;
 
-        let ws_message = WsHyperliquidMessage::Post { id, request };
-
-        if let Err(err) = self.outcoming_message_tx.send((ws_message, None)) {
+        if let Err(err) = self.outcoming_message_tx.send(Outgoing::Post {
+            id,
+            request,
+            reply: reply_tx,
+            not_after,
+        }) {
             error!(?err, "[hyperliquid] failure sending message");
-            self.pending_posts.lock().await.remove(&id);
             bail!("failure sending ws post message");
         }
 

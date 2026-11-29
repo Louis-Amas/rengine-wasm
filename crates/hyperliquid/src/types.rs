@@ -19,8 +19,8 @@ impl From<TimeInForce> for Tif {
     fn from(value: TimeInForce) -> Self {
         match value {
             TimeInForce::GoodUntilCancelled => Self::Gtc,
-            TimeInForce::ImmediateOrCancel => Self::Ioc,
-            _ => Self::Alo,
+            TimeInForce::ImmediateOrCancel | TimeInForce::ReduceOnly => Self::Ioc,
+            TimeInForce::PostOnly | TimeInForce::Unknown => Self::Alo,
         }
     }
 }
@@ -30,7 +30,7 @@ impl From<Tif> for TimeInForce {
         match value {
             Tif::Gtc => Self::GoodUntilCancelled,
             Tif::Alo => Self::PostOnly,
-            _ => Self::Unknown,
+            Tif::Ioc | Tif::FrontendMarket => Self::ImmediateOrCancel,
         }
     }
 }

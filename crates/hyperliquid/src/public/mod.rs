@@ -4,7 +4,7 @@ pub(crate) mod ws;
 use crate::{
     hyperliquid::HyperLiquidPublicConfig,
     public::{http::HyperLiquidPublicReader, ws::HyperLiquidPublicStreamer},
-    ws::{ExtraData, Subscription, WsClient, WsHyperliquidMessage},
+    ws::{Outgoing, Subscription, WsClient},
 };
 use anyhow::Result;
 use rengine_non_wasm_types::{ChangesTx, MarketDataRegistry};
@@ -66,8 +66,7 @@ impl HyperLiquidPublic {
         md: MarketDataRegistry,
         depth_tx: Option<mpsc::UnboundedSender<BookDepthUpdate>>,
     ) -> Self {
-        let (_, outcoming_message_rx) =
-            mpsc::unbounded_channel::<(WsHyperliquidMessage, Option<ExtraData>)>();
+        let (_, outcoming_message_rx) = mpsc::unbounded_channel::<Outgoing>();
 
         let (incoming_msgs_tx, incoming_msgs_rx) = mpsc::unbounded_channel();
 
@@ -89,7 +88,7 @@ impl HyperLiquidPublic {
             })
             .collect();
 
-        let (reconnect_tx, reconnect_rx) = broadcast::channel::<()>(1);
+        let (reconnect_tx, reconnect_rx) = broadcast::channel::<()>(16);
         let ws_client = WsClient::new(
             subs,
             reconnect_tx,

@@ -1,6 +1,4 @@
-use crate::ws::{
-    ExtraData, Message, PostReply, Subscription, WsClient, WsHyperliquidMessage, WS_URL,
-};
+use crate::ws::{Message, Outgoing, Subscription, WsClient, WS_URL};
 use alloy::primitives::Address;
 use anyhow::Result;
 use std::{
@@ -10,27 +8,24 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, oneshot, Mutex},
+    sync::{broadcast, mpsc},
     task::JoinHandle,
 };
 use tracing::{error, warn};
 
-pub(crate) type PendingPosts = Arc<Mutex<HashMap<u64, oneshot::Sender<PostReply>>>>;
-
 pub(crate) struct WsHandle {
-    pub(crate) outgoing_tx: mpsc::UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
+    pub(crate) outgoing_tx: mpsc::UnboundedSender<Outgoing>,
     pub(crate) incoming_rx: broadcast::Receiver<Arc<Message>>,
     pub(crate) reconnect_rx: broadcast::Receiver<()>,
+    pub(crate) reconnect_tx: broadcast::Sender<()>,
     pub(crate) ws_id: Arc<AtomicU64>,
-    pub(crate) pending_posts: PendingPosts,
 }
 
 struct WsConnection {
-    outgoing_tx: mpsc::UnboundedSender<(WsHyperliquidMessage, Option<ExtraData>)>,
+    outgoing_tx: mpsc::UnboundedSender<Outgoing>,
     incoming_bcast: broadcast::Sender<Arc<Message>>,
     reconnect_bcast: broadcast::Sender<()>,
     ws_id: Arc<AtomicU64>,
-    pending_posts: PendingPosts,
     subscribed_dexes: HashSet<Option<String>>,
     handles: Vec<JoinHandle<Result<()>>>,
 }
@@ -51,8 +46,7 @@ impl HyperliquidWsHub {
     pub fn new() -> Self {
         Self {
             connections: HashMap::new(),
-            // why: matches the previous per-instance setting in private/mod.rs
-            idle_timeout: Duration::from_secs(60 * 60 * 10),
+            idle_timeout: Duration::from_secs(30),
             ws_url: WS_URL.to_string(),
         }
     }
@@ -87,19 +81,16 @@ impl HyperliquidWsHub {
                 outgoing_tx: conn.outgoing_tx.clone(),
                 incoming_rx: conn.incoming_bcast.subscribe(),
                 reconnect_rx: conn.reconnect_bcast.subscribe(),
+                reconnect_tx: conn.reconnect_bcast.clone(),
                 ws_id: conn.ws_id.clone(),
-                pending_posts: conn.pending_posts.clone(),
             };
         }
 
-        let (outgoing_tx, outgoing_rx) =
-            mpsc::unbounded_channel::<(WsHyperliquidMessage, Option<ExtraData>)>();
-        let (incoming_tx, incoming_rx_raw) =
-            mpsc::unbounded_channel::<(Message, Option<ExtraData>)>();
+        let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (incoming_tx, incoming_rx_raw) = mpsc::unbounded_channel::<Message>();
         let (incoming_bcast, _) = broadcast::channel::<Arc<Message>>(1024);
-        let (reconnect_bcast, _) = broadcast::channel::<()>(1);
+        let (reconnect_bcast, _) = broadcast::channel::<()>(16);
         let ws_id: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-        let pending_posts: PendingPosts = Arc::new(Mutex::new(HashMap::new()));
 
         let mut subs: Vec<Subscription> = Vec::with_capacity(requested.len() * 2);
         for dex in &requested {
@@ -124,16 +115,14 @@ impl HyperliquidWsHub {
         let ws_handle = tokio::spawn(ws_client.run());
 
         let fanout_bcast = incoming_bcast.clone();
-        let fanout_pending = pending_posts.clone();
-        let fanout_handle =
-            tokio::spawn(fanout_task(incoming_rx_raw, fanout_bcast, fanout_pending));
+        let fanout_handle = tokio::spawn(fanout_task(incoming_rx_raw, fanout_bcast));
 
         let handle = WsHandle {
             outgoing_tx: outgoing_tx.clone(),
             incoming_rx: incoming_bcast.subscribe(),
             reconnect_rx: reconnect_bcast.subscribe(),
+            reconnect_tx: reconnect_bcast.clone(),
             ws_id: ws_id.clone(),
-            pending_posts: pending_posts.clone(),
         };
 
         self.connections.insert(
@@ -143,7 +132,6 @@ impl HyperliquidWsHub {
                 incoming_bcast,
                 reconnect_bcast,
                 ws_id,
-                pending_posts,
                 subscribed_dexes: requested,
                 handles: vec![ws_handle, fanout_handle],
             },
@@ -162,35 +150,11 @@ impl HyperliquidWsHub {
 }
 
 async fn fanout_task(
-    mut incoming_rx: mpsc::UnboundedReceiver<(Message, Option<ExtraData>)>,
+    mut incoming_rx: mpsc::UnboundedReceiver<Message>,
     incoming_bcast: broadcast::Sender<Arc<Message>>,
-    pending_posts: PendingPosts,
 ) -> Result<()> {
-    while let Some((msg, _)) = incoming_rx.recv().await {
-        match msg {
-            Message::Post(data) => {
-                let id = data.data.id;
-                let reply = PostReply::from_post(data);
-                let sender = pending_posts.lock().await.remove(&id);
-                match sender {
-                    Some(tx) => {
-                        if tx.send(reply).is_err() {
-                            warn!(id, "[hyperliquid hub] post reply receiver dropped");
-                        }
-                    }
-                    None => {
-                        warn!(
-                            id,
-                            "[hyperliquid hub] no pending post for id; reply discarded"
-                        );
-                    }
-                }
-            }
-            other => {
-                // why: ignore SendError — no receivers is a valid steady state at startup
-                let _ = incoming_bcast.send(Arc::new(other));
-            }
-        }
+    while let Some(msg) = incoming_rx.recv().await {
+        let _ = incoming_bcast.send(Arc::new(msg));
     }
     error!("[hyperliquid hub] fanout task exited");
     Ok(())
@@ -309,10 +273,30 @@ mod tests {
         assert!(matches!(&*recv_a, Message::User(_)));
         assert!(matches!(&*recv_b, Message::User(_)));
 
-        // Register a pending_posts entry and feed a synthetic Post reply with that id.
         let id = handle_a.ws_id.fetch_add(1, Ordering::Relaxed);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        handle_a.pending_posts.lock().await.insert(id, reply_tx);
+        let (reply_tx, reply_rx) = tokio_oneshot::channel();
+        handle_a
+            .outgoing_tx
+            .send(Outgoing::Post {
+                id,
+                request: crate::ws::PostRequest {
+                    request_type: crate::ws::RequestType::Action,
+                    payload: crate::ws::Payload {
+                        action: crate::execution::Actions::Cancel(crate::execution::BulkCancel {
+                            cancels: vec![],
+                        }),
+                        nonce: 1,
+                        signature: crate::execution::Signature {
+                            r: alloy::primitives::U256::ZERO,
+                            s: alloy::primitives::U256::ZERO,
+                            v: 27,
+                        },
+                    },
+                },
+                reply: reply_tx,
+                not_after: tokio::time::Instant::now() + TokioDuration::from_secs(5),
+            })
+            .expect("send outgoing post");
 
         let post_msg = format!(
             r#"{{"channel":"post","data":{{"id":{id},"response":{{"type":"action","payload":{{"status":"ok","response":{{"type":"cancel","data":{{"statuses":["success"]}}}}}}}}}}}}"#
@@ -323,7 +307,7 @@ mod tests {
             .await
             .expect("post reply timed out")
             .expect("post reply sender dropped");
-        assert!(matches!(reply, PostReply::Cancel(_)));
+        assert!(matches!(reply, crate::ws::PostReply::Cancel(_)));
 
         let _ = shutdown_tx.send(());
     }
