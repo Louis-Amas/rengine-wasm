@@ -145,6 +145,22 @@ static MIGRATIONS: &[(&str, &str)] = &[
         "0032_ttl_two_weeks_top_book.sql",
         include_str!("../clickhouse_migrations/0032_ttl_two_weeks_top_book.sql"),
     ),
+    (
+        "0033_ttl_exposure.sql",
+        include_str!("../clickhouse_migrations/0033_ttl_exposure.sql"),
+    ),
+    (
+        "0034_ttl_evm_tx.sql",
+        include_str!("../clickhouse_migrations/0034_ttl_evm_tx.sql"),
+    ),
+    (
+        "0035_ttl_counter_metric.sql",
+        include_str!("../clickhouse_migrations/0035_ttl_counter_metric.sql"),
+    ),
+    (
+        "0036_ttl_storage.sql",
+        include_str!("../clickhouse_migrations/0036_ttl_storage.sql"),
+    ),
 ];
 
 impl Migration {

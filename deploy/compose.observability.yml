@@ -17,10 +17,17 @@
 # Volume / config paths are resolved relative to this compose file
 # (i.e. relative to `deploy/`), so the grafana/loki/promtail config
 # trees are reached as `./grafana`, `./loki`, `./promtail`.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   grafana:
     image: grafana/grafana:11.3.0
     container_name: rengine-grafana
+    logging: *logging
     ports:
       - "9019:3000"
     environment:
@@ -43,6 +50,7 @@ services:
   loki:
     image: grafana/loki:3.3.0
     container_name: rengine-loki
+    logging: *logging
     command: ["-config.file=/etc/loki/config.yml"]
     volumes:
       - ./loki/config.yml:/etc/loki/config.yml:ro
@@ -54,6 +62,7 @@ services:
   promtail:
     image: grafana/promtail:3.3.0
     container_name: rengine-promtail
+    logging: *logging
     command: ["-config.file=/etc/promtail/config.yml"]
     volumes:
       - ./promtail/config.yml:/etc/promtail/config.yml:ro

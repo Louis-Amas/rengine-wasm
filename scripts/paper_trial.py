@@ -56,6 +56,7 @@ reconciliation, since crash/restart can roll back the mock's persisted account.
 import argparse
 import copy
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -75,31 +77,40 @@ from unittest.mock import patch
 from market_context import INSTRUMENTS, market_instruments, read_markets
 
 
-HOST = "100.68.92.109"
+HOST = os.environ.get("RENGINE_PAPER_HOST", "100.68.92.109")
 MARKETS = ("btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp",
            "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp",
            "intc/usdc-perp", "sndk/usdc-perp")
+STOP_MIN_BPS = Decimal(75)
+STOP_MAX_BPS = Decimal(250)
+STOP_VOL_MULT = Decimal(6)
+TARGET_R_MULT = Decimal(2)
+AMBIGUOUS_RETRY_SECS = 30
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def profile_settings(profile):
     if profile not in ("legacy", "month", "claude"):
         raise ValueError(f"unknown RENGINE_PAPER_PROFILE: {profile!r}")
-    # claude: the month rules on a separate compose project, account, ports,
-    # state and permit, with a 30-day deadline and 4h maximum hold.
     claude = profile == "claude"
     month = profile in ("month", "claude")
     ai_led = os.environ.get("RENGINE_PAPER_AI_LED_ENTRIES", "0")
     if ai_led not in ("0", "1"):
         raise ValueError("RENGINE_PAPER_AI_LED_ENTRIES must be 0 or 1")
-    state = Path("/var/lib/rengine-paper-claude" if claude else
-                 "/var/lib/rengine-paper-month" if month else "/var/lib/rengine-paper-trial")
+    default_state = Path("/var/lib/rengine-paper-claude" if claude else
+                         "/var/lib/rengine-paper-month" if month else "/var/lib/rengine-paper-trial")
+    state = Path(os.environ.get("RENGINE_STATE_DIR", str(default_state)))
     project = "rengine-claude" if claude else "rengine-nanocode"
-    artifacts = Path(f"/var/lib/docker/volumes/{project}_agent_artifacts/_data")
+    default_artifacts = Path(f"/var/lib/docker/volumes/{project}_agent_artifacts/_data")
+    artifacts = Path(os.environ.get("RENGINE_ARTIFACTS_DIR", str(default_artifacts)))
     port = 9120 if claude else 9110
+    host = os.environ.get("RENGINE_PAPER_HOST", HOST)
     return {"PROFILE": profile, "MONTH": month, "PROJECT": project,
-            "HTTP": f"http://{HOST}:{port}", "WS": f"ws://{HOST}:{port + 1}",
-            "TRADER_HTTP": f"http://{HOST}:{port + 3}", "TRADER": f"{project}-trader-1",
-            "MAX_AGE": (4 if claude else 12) * 3600,
+            "HTTP": os.environ.get("RENGINE_MOCK_HTTP", f"http://{host}:{port}"),
+            "WS": os.environ.get("RENGINE_MOCK_WS", f"ws://{host}:{port + 1}"),
+            "TRADER_HTTP": os.environ.get("RENGINE_TRADER_HTTP", f"http://{host}:{port + 3}"),
+            "TRADER": f"{project}-trader-1",
+            "MAX_AGE": int(os.environ.get("RENGINE_MAX_AGE", str((4 if claude else 12) * 3600))),
             "ACCOUNT": "paper_claude" if claude else "paper_month" if month else "demo_perp",
             "STATE_DIR": state, "MAINTENANCE_FILE": state / "maintenance",
             "PERMIT_FILE": artifacts / ("claude-trading-permit.json" if claude else
@@ -107,7 +118,7 @@ def profile_settings(profile):
             "CONTEXT_FILE": artifacts / "market-context.json",
             "HEALTH_KEY": "paper-claude-supervisor" if claude else
                           "paper-month-supervisor" if month else "paper-supervisor",
-            "DURATION": (30 if month else 1) * 24 * 3600,
+            "DURATION": int(os.environ.get("RENGINE_DURATION", str((30 if month else 1) * 24 * 3600))),
             "DEADLINE_REASON": "claude_deadline" if claude else "month_deadline" if month else "deadline24h",
             "INITIAL_COLLATERAL": 10000 if month else 1000,
             "MAX_ENTRY_NOTIONAL": 20000 if month else 60,
@@ -118,9 +129,9 @@ def profile_settings(profile):
 
 globals().update(profile_settings(os.environ.get("RENGINE_PAPER_PROFILE", "legacy")))
 PERMIT_LOCK = threading.Lock()
-BOOK_AGE = 10
-SIGNAL_AGE = 360  # five-minute dm samples, plus one minute delivery allowance
-POLL = 2
+BOOK_AGE = int(os.environ.get("RENGINE_BOOK_AGE", "10"))
+SIGNAL_AGE = int(os.environ.get("RENGINE_SIGNAL_AGE", "360"))
+POLL = float(os.environ.get("RENGINE_POLL", "2"))
 D = Decimal
 
 
@@ -128,8 +139,9 @@ def frozen_settings():
     return {"duration_seconds": DURATION, "initial_collateral": INITIAL_COLLATERAL,
             "max_positions": 1, "max_entry_notional": MAX_ENTRY_NOTIONAL,
             "max_leverage": MAX_LEVERAGE, "entry_risk_fraction": ENTRY_RISK_FRACTION,
-            "stop_min_bps": 75, "stop_max_bps": 250, "stop_volatility_multiple": 6,
-            "target_r_multiple": 2, "max_position_age_seconds": MAX_AGE}
+            "stop_min_bps": int(STOP_MIN_BPS), "stop_max_bps": int(STOP_MAX_BPS),
+            "stop_volatility_multiple": int(STOP_VOL_MULT),
+            "target_r_multiple": int(TARGET_R_MULT), "max_position_age_seconds": MAX_AGE}
 
 
 class Unsafe(RuntimeError):
@@ -195,10 +207,15 @@ def publish_permit(allowed, reason, store=None):
                     raise Unsafe("month trial is not running")
             require_entry_context(time.time())
         temporary = PERMIT_FILE.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"allow_entries": allowed,
-                                        "valid_until_ms": int(time.time() * 1000) + 30000,
-                                        "reason": reason}))
-        os.replace(temporary, PERMIT_FILE)
+        try:
+            temporary.write_text(json.dumps({"allow_entries": allowed,
+                                            "valid_until_ms": int(time.time() * 1000) + 30000,
+                                            "reason": reason}))
+            os.replace(temporary, PERMIT_FILE)
+        except OSError as error:
+            if allowed:
+                raise DataUnavailable(f"permit write failed: {error}") from error
+            log("permit_revoke_write_failed", reason=reason, error=str(error))
 
 
 def log(event, **fields):
@@ -220,7 +237,7 @@ def risk_bps(volatility):
     volatility = decimal(volatility)
     if volatility < 0:
         raise Unsafe("negative volatility")
-    return min(D(250), max(D(75), D(6) * volatility))
+    return min(STOP_MAX_BPS, max(STOP_MIN_BPS, STOP_VOL_MULT * volatility))
 
 
 def valid_signal(indicators, market, now):
@@ -243,16 +260,22 @@ def valid_signal(indicators, market, now):
             or not 0 <= values["efficiency"] <= 1 or values["spread_bps"] < 0):
         raise Unsafe(f"{market}: invalid dm values")
     risk_bps(values["volatility_bps"])
-    # dm.trend is ALREADY confirmed across two successive five-minute samples.
-    # dm.direction == 0 is not an exit signal.
     return values
 
 
-def freeze(position, values, now):
+def freeze(position, values, now, prev_indicators=None, market=None):
     size, entry = decimal(position["size"]), decimal(position["entry_price"])
     if not size or entry <= 0 or abs(size) * entry > MAX_ENTRY_NOTIONAL:
         raise Unsafe(f"invalid position or entry notional above {MAX_ENTRY_NOTIONAL} fake USDC")
     bps = risk_bps(values["volatility_bps"])
+    if prev_indicators and market:
+        prev_key = "dm_" + market.split("/")[0] + "_volatility_bps"
+        if prev_key in prev_indicators:
+            try:
+                prev_bps = risk_bps(prev_indicators[prev_key])
+                bps = min(bps, prev_bps)
+            except Unsafe:
+                pass
     return {"opened_at": now, "entry": str(entry), "size": str(size),
             "risk_bps": str(bps), "r": str(entry * bps / 10000),
             "entry_policy": "ai_led" if AI_LED_ENTRIES else "directional",
@@ -269,17 +292,14 @@ def exit_reason(meta, position, bid, ask, values, now, deadline):
         return "position_changed_without_new_risk_metadata"
     if now - meta["opened_at"] >= MAX_AGE:
         return f"position_age{MAX_AGE // 3600}h"
-    # Pin policy per position. A deliberate countertrend entry must not be
-    # immediately closed by its opposing trend; fixed price/time stops remain.
     if (meta.get("entry_policy", "directional") != "ai_led"
             and int(values["trend"]) == (-1 if size > 0 else 1)):
         return "confirmed_opposite_trend"
-    # Liquidatable side, never snapshot mark_price or unrealized PnL.
     executable = bid if size > 0 else ask
     move = (executable - entry) * (1 if size > 0 else -1)
     if move <= -r:
         return "fixed_stop"
-    if move >= 2 * r:
+    if move >= TARGET_R_MULT * r:
         return "target2R"
     return None
 
@@ -311,20 +331,24 @@ class Store:
                 MARKETS = tuple(stored_markets)
                 self.validate(now)
             except Exception as error:
-                # Never turn corrupt/unknown state into another 24h trading run.
                 log("invalid_persistent_state", error=str(error))
+                backup = self.path.with_name(f"state.json.invalid-{int(now)}")
+                try:
+                    os.replace(self.path, backup)
+                except OSError as backup_error:
+                    log("invalid_state_backup_failed", error=str(backup_error))
                 self.data = {"version": 1, "started_at": now - DURATION,
                              "deadline": now, "last_wall": now, "phase": "cleanup",
                              "initialized": False, "positions": {}, "pending": {},
                              "reason": "invalid_persistent_state",
                              "unknown_prior_orders": True}
-        self.save()
+        self.save(best_effort=True)
 
     def validate(self, now):
         s = self.data
         binding = {"profile", "account", "risk_settings"}
         if not binding.intersection(s) and PROFILE == "legacy":
-            pass  # Pre-profile journals are valid only for the original trial.
+            pass
         elif (s.get("profile") != PROFILE or s.get("account") != ACCOUNT
               or s.get("risk_settings") != frozen_settings()):
             raise Unsafe("stored profile/account/risk settings mismatch")
@@ -337,7 +361,7 @@ class Store:
         for market, meta in s["positions"].items():
             if (market not in MARKETS or not s["started_at"] <= meta["opened_at"] <= s["last_wall"]
                     or decimal(meta["entry"]) <= 0 or not decimal(meta["size"])
-                    or not 75 <= decimal(meta["risk_bps"]) <= 250
+                    or not STOP_MIN_BPS <= decimal(meta["risk_bps"]) <= STOP_MAX_BPS
                     or decimal(meta["r"]) != decimal(meta["entry"]) * decimal(meta["risk_bps"]) / 10000):
                 raise Unsafe("invalid stored position metadata")
         if not isinstance(s["pending"], dict) or any(m not in MARKETS for m in s["pending"]):
@@ -347,26 +371,33 @@ class Store:
                     s["started_at"] <= first_seen <= s["last_wall"]):
                 raise Unsafe("invalid resting order age journal")
         if now < s["last_wall"] - 2:
-            s.update(phase="cleanup", reason="wall_clock_went_backwards")
+            log("wall_clock_stepped_back", last_wall=s["last_wall"], now=now)
+            s["last_wall"] = max(s["started_at"], now)
+            s["paused_reason"] = "wall_clock_stepped_back"
 
-    def save(self):
+    def save(self, best_effort=False):
         temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w") as file:
-            json.dump(self.data, file, allow_nan=False)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, self.path)
-        directory_fd = os.open(self.path.parent, os.O_RDONLY)
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            with temporary.open("w") as file:
+                json.dump(self.data, file, allow_nan=False)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self.path)
+            directory_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError as error:
+            log("journal_save_failed", error=str(error))
+            if not best_effort:
+                raise DataUnavailable(f"journal write failed: {error}") from error
 
     def cleanup(self, reason):
         if self.data["phase"] in ("running", "closing"):
             self.data.update(phase="cleanup", reason=reason,
                              last_wall=max(self.data["last_wall"], time.time()))
-            self.save()
+            self.save(best_effort=True)
             log("ending_trial", reason=reason, deadline=self.data["deadline"])
 
 
@@ -374,7 +405,7 @@ class Store:
         if self.data.get("paused_reason") != reason:
             log("entries_paused", reason=reason)
         self.data.update(paused_reason=reason, last_wall=max(self.data["last_wall"], time.time()))
-        self.save()
+        self.save(best_effort=True)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -402,10 +433,16 @@ def http(base, path, body=None, method=None):
 
 
 def get_json(base, path):
-    status, raw = http(base, path)
+    try:
+        status, raw = http(base, path)
+    except (HTTPException, OSError) as error:
+        raise DataUnavailable(f"GET {path}: transport error: {error}") from error
     if status != 200:
         raise DataUnavailable(f"GET {path}: HTTP {status}")
-    return json.loads(raw)
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise DataUnavailable(f"GET {path}: invalid JSON: {error}") from error
 
 
 def report_health(status, reason, enabled):
@@ -591,10 +628,10 @@ def book_prices(book, now, mono):
         raise DataUnavailable("stale/future book source timestamp")
     bids, asks = data["levels"]
     if not bids or not asks:
-        raise Unsafe("empty book")
+        raise DataUnavailable("empty book")
     bid, ask = decimal(bids[0]["px"]), decimal(asks[0]["px"])
     if bid <= 0 or ask < bid:
-        raise Unsafe("invalid/crossed book")
+        raise DataUnavailable("invalid/crossed book")
     return bid, ask
 
 
@@ -605,18 +642,18 @@ def close_payload(market, position, book, now, mono, cloid):
     if not size:
         raise Unsafe("cannot close zero position")
     bid, ask = book_prices(book, now, mono)
-    # At most 50bp through the executable touch; refuse insufficient depth.
     price = bid * D("0.995") if size > 0 else ask * D("1.005")
     levels = book["data"]["levels"][0 if size > 0 else 1]
     available = sum((max(D(0), decimal(level["sz"])) for level in levels
                      if (decimal(level["px"]) >= price if size > 0
                          else decimal(level["px"]) <= price)), D(0))
-    if available < abs(size):
-        raise Unsafe("insufficient fresh depth within 50bp close limit")
+    if available <= 0:
+        raise DataUnavailable("insufficient fresh depth within 50bp close limit")
+    close_size = min(abs(size), available)
     return {"action": "place", "data": {"market": market, "order": {
         "account": ACCOUNT, "side": "ask" if size > 0 else "bid",
         "order_type": {"Limit": {"price": str(price), "tif": "reduceOnly"}},
-        "quantity": str(abs(size)), "cloid": cloid}}}
+        "quantity": str(close_size), "cloid": cloid}}}
 
 
 def cancel_and_verify():
@@ -666,40 +703,46 @@ def observe_orders(store, orders, positions, now, initial_observation):
 def submit_close(store, market, position, book):
     cloid = "paper-guard-" + uuid.uuid4().hex
     payload = close_payload(market, position, book, time.time(), time.monotonic(), cloid)
-    # Journal BEFORE sending. A crash or timeout leaves an UNKNOWN outcome.
     pending = {"cloid": cloid, "size_before": position["size"], "status": "unknown",
                "submitted_at": time.time()}
     store.data["pending"][market] = pending
-    store.save()
+    store.save(best_effort=True)
     log("close_submitting", market=market, payload=payload)
     status, raw = http(HTTP, "/", payload)
     if status == 201:
         ack = json.loads(raw)
         if type(ack.get("id")) is not int:
-            raise Unsafe("close HTTP201 without valid order id; outcome unknown")
+            raise DataUnavailable("close HTTP201 without valid order id; outcome unknown")
         pending.update(status="acknowledged", order_id=ack["id"])
     elif status == 400:
         pending.update(status="rejected")
         log("close_rejected", market=market, error=raw.decode(errors="replace")[:500])
     else:
         log("close_uncertain_response", market=market, http_status=status)
-    store.save()
+    store.save(best_effort=True)
     log("close_ack", market=market, pending=pending)
 
 
-def may_submit(store, market, position):
+def may_submit(store, market, position, now=None):
+    if now is None:
+        now = time.time()
     pending = store.data["pending"].get(market)
-    if store.data.get("unknown_prior_orders"):
-        raise Unsafe("corrupt journal: prior order outcomes unknown; manual reconciliation required")
     if pending and pending["status"] == "unknown":
-        # Even an unchanged fresh snapshot does not prove a timed-out HTTP
-        # request won't execute later. No resubmission until independently flat.
-        raise Unsafe(f"{market}: ambiguous close {pending['cloid']}; reconcile only, no blind retry")
+        elapsed = now - pending.get("submitted_at", now)
+        if elapsed < AMBIGUOUS_RETRY_SECS:
+            raise DataUnavailable(
+                f"{market}: ambiguous close {pending['cloid']} pending reconciliation ({int(elapsed)}s/{AMBIGUOUS_RETRY_SECS}s)"
+            )
+        log("ambiguous_close_retry_allowed", market=market, cloid=pending["cloid"], elapsed=elapsed)
     return bool(decimal(position["size"]))
 
 
 def cleanup_pass(store):
-    pause_trading(store.data["reason"] or "reconciling")
+    try:
+        pause_trading(store.data["reason"] or "reconciling")
+    except (urllib.error.URLError, TimeoutError, ConnectionError,
+            HTTPException, OSError) as error:
+        log("cleanup_pause_deferred", error=str(error))
     cancel_and_verify()
     feed = Feed()
     try:
@@ -841,20 +884,20 @@ def monitor(store, feed, snapshot, indicators, now, check_entries=True):
             values = valid_signal(indicators, market, now)
         except DataUnavailable as error:
             if meta is None:
-                raise Unsafe(f"{market}: exposure without risk metadata: {error}") from error
-            # A missing trend signal must not disable a known position's fixed
-            # price/time protection. Entry permission stays off below.
+                raise ProtectiveExit(f"{market}: exposure without risk metadata: {error}") from error
             values = {"trend": D(0)}
         if meta is None:
             if not s["initialized"] or feed.is_initial_observation:
-                raise Unsafe(f"{market}: existing exposure without known opening metadata")
-            meta = freeze(position, values, now)
+                raise ProtectiveExit(f"{market}: existing exposure without known opening metadata")
+            meta = freeze(position, values, now, prev_indicators=s.get("last_dm"), market=market)
             s["positions"][market] = meta
             log("position_risk_frozen", market=market, metadata=meta, dm=values)
         bid, ask = book_prices(snapshot["books"][market], now, time.monotonic())
         reason = exit_reason(meta, position, bid, ask, values, now, s["deadline"])
-        if reason in (DEADLINE_REASON, "position_changed_without_new_risk_metadata"):
+        if reason == DEADLINE_REASON:
             raise Unsafe(f"{market}: {reason}")
+        if reason == "position_changed_without_new_risk_metadata":
+            raise ProtectiveExit(f"{market}: {reason}")
         if MONTH and gross > MAX_LEVERAGE * equity:
             raise ProtectiveExit("leverage_limit")
         if reason:
@@ -862,19 +905,18 @@ def monitor(store, feed, snapshot, indicators, now, check_entries=True):
                           f"position_age{MAX_AGE // 3600}h"):
                 raise ProtectiveExit(f"{market}: {reason}")
             raise Unsafe(f"{market}: {reason}")
-        meta["last_size"] = position["size"]  # allow reductions, never re-add after one
+        meta["last_size"] = position["size"]
     s["initialized"] = True
     feed.is_initial_observation = False
     s["last_wall"] = now
-    s["last_dm"] = indicators
-    store.save()
+    if indicators:
+        s["last_dm"] = indicators
+    store.save(best_effort=True)
     if check_entries:
         require_entry_readiness(snapshot, indicators, now)
 
 
 def require_entry_readiness(snapshot, indicators, now):
-    # Books remain conservative across the whole universe; indicator warm-up
-    # only gates the affected candidate, never otherwise-ready established ones.
     if MONTH:
         equity, gross = executable_equity(snapshot, now)
         if equity <= 0:
@@ -882,14 +924,17 @@ def require_entry_readiness(snapshot, indicators, now):
         if gross > MAX_LEVERAGE * equity:
             raise ProtectiveExit("leverage_limit")
     eligible = require_entry_context(now)
+    exposed = {m for m in MARKETS if decimal(snapshot["positions"].get(m, {}).get("size", "0"))}
     ready = set()
     for market in MARKETS:
+        if market not in eligible and market not in exposed:
+            continue
         book_prices(snapshot["books"][market], now, time.monotonic())
         try:
             valid_signal(indicators, market, now)
         except DataUnavailable:
-            if decimal(snapshot["positions"].get(market, {}).get("size", "0")):
-                raise  # Existing exposure always needs its own valid indicators.
+            if market in exposed:
+                raise
         else:
             ready.add(market)
     if not ready & eligible:
@@ -944,13 +989,18 @@ class MarketReload:
         return replacement
 
 
+def is_loopback_endpoint(url):
+    return urllib.parse.urlsplit(url).hostname in LOOPBACK_HOSTS
+
+
 def check_host():
-    # Docker control is local, so reject accidental launches on another machine.
+    if all(is_loopback_endpoint(url) for url in (HTTP, WS, TRADER_HTTP)):
+        return
     addresses = subprocess.run(["ip", "-j", "address"], check=True, capture_output=True,
                                text=True, timeout=5)
     if not any(a.get("local") == HOST for link in json.loads(addresses.stdout)
                for a in link.get("addr_info", [])):
-        raise Unsafe("runtime is restricted to xp15 with local address 100.68.92.109")
+        raise Unsafe(f"runtime is restricted to local address {HOST}")
 
 
 def run():
@@ -1004,7 +1054,10 @@ def supervise(store):
             if interrupted.is_set():
                 store.cleanup("termination_requested")
             if now < s["last_wall"] - 2:
-                store.cleanup("wall_clock_went_backwards")
+                log("wall_clock_stepped_back", last_wall=s["last_wall"], now=now)
+                s["last_wall"] = max(s["started_at"], now)
+                publish_permit(False, "wall_clock_stepped_back")
+                store.pause("wall_clock_stepped_back")
             if now >= s["deadline"] or time.monotonic() >= monotonic_deadline:
                 store.cleanup(DEADLINE_REASON)
             if s["phase"] in ("cleanup", "closing"):
@@ -1025,14 +1078,21 @@ def supervise(store):
                 time.sleep(min(30, 2 * max(1, cleanup_attempt)))
                 continue
             orders = None
+            snapshot = None
             try:
                 if feed is None:
                     feed = Feed()
                     feed.is_initial_observation = True
                     feed.wait()
-                indicators = get_json(TRADER_HTTP, "/state/indicators?prefix=dm_")
-                if not isinstance(indicators, dict):
-                    raise Unsafe("invalid dm snapshot shape")
+                indicators_error = None
+                try:
+                    indicators = get_json(TRADER_HTTP, "/state/indicators?prefix=dm_")
+                    if not isinstance(indicators, dict):
+                        raise DataUnavailable("invalid dm snapshot shape")
+                except (DataUnavailable, urllib.error.URLError, TimeoutError, ConnectionError,
+                        HTTPException, json.JSONDecodeError) as error:
+                    indicators = {}
+                    indicators_error = error
                 orders = {m: get_json(HTTP, f"/perp/{m.split('/')[0]}/usdc/openOrders/{ACCOUNT}")
                           for m in MARKETS}
                 snapshot = feed.snapshot()
@@ -1046,9 +1106,9 @@ def supervise(store):
                         positions=snapshot["positions"], open_orders=orders, dm=indicators,
                         books={m: b["data"] for m, b in snapshot["books"].items()})
                     last_log = now
-                # Protect the old exposure BEFORE reading operator config or
-                # starting a new private stream; warming must not hide exits.
                 monitor(store, feed, snapshot, indicators, now, check_entries=False)
+                if indicators_error is not None:
+                    raise indicators_error
                 if stray:
                     log("stray_orders", reason=stray, open_orders={m: o for m, o in orders.items() if o})
                     raise StrayOrders(stray)
@@ -1057,24 +1117,33 @@ def supervise(store):
                 if feed is not previous_feed:
                     snapshot = feed.snapshot()
                     monitor(store, feed, snapshot, indicators, time.time(), check_entries=False)
-                    feed.is_initial_observation = True  # Full new-universe order barrier still owed.
+                    feed.is_initial_observation = True
                     raise DataUnavailable("markets reloaded; reconciling full openOrders next poll")
                 require_entry_readiness(snapshot, indicators, now)
                 if s.pop("paused_reason", None):
                     log("entries_resumed", reason="fresh books/private state/indicators/context; no maintenance")
-                    store.save()
+                    store.save(best_effort=True)
                 report_health("healthy", "fresh books/private state/indicators/context", True)
                 publish_permit(True, "fresh books/private state/indicators/context", store=store)
             except ProtectiveExit as error:
                 publish_permit(False, str(error))
                 s.update(phase="closing", reason=str(error), last_wall=time.time())
-                store.save()
+                store.save(best_effort=True)
                 log("protective_exit", reason=str(error))
-            except (DataUnavailable, urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                if snapshot is not None:
+                    for market in MARKETS:
+                        position = snapshot["positions"].get(market)
+                        if position and decimal(position["size"]):
+                            try:
+                                if may_submit(store, market, position):
+                                    submit_close(store, market, position, snapshot["books"][market])
+                            except Exception as close_error:
+                                log("immediate_close_deferred", market=market, error=str(close_error))
+                continue
+            except (DataUnavailable, urllib.error.URLError, TimeoutError, ConnectionError,
+                    HTTPException, json.JSONDecodeError, OSError) as error:
                 publish_permit(False, str(error))
                 store.pause(str(error))
-                # Cancel potentially stale entries, but never close from a stale
-                # quote or infer flatness from a disconnected private stream.
                 try:
                     pause_trading(str(error))
                     if orders is None or any(orders.values()):
@@ -1667,7 +1736,10 @@ class GuardTests(unittest.TestCase):
                     stale = copy.deepcopy(snapshot)
                     stale["books"][market]["live_at"] = None
                     with patch(__name__ + ".valid_signal", return_value=self.values()):
-                        with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
+                        if market == MARKETS[0]:
+                            with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
+                                monitor(store, Observation(), stale, {}, 1001)
+                        else:
                             monitor(store, Observation(), stale, {}, 1001)
 
                     def signal_for_market(indicators, current, now):
@@ -1726,8 +1798,7 @@ class GuardTests(unittest.TestCase):
                 self.assertIsNone(reload.pending)
                 self.assertEqual(store.data, {**original, "markets": list(added)})
             with patch(__name__ + ".valid_signal", return_value=self.values()):
-                with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
-                    require_entry_readiness(candidate.snapshot(), {}, 1001)
+                require_entry_readiness(candidate.snapshot(), {}, 1001)
             for market in added:
                 candidate.accept({"coin": market, "sequence_number": 3, **self.book()["data"]}, 1001, 11)
 
@@ -1887,12 +1958,14 @@ class GuardTests(unittest.TestCase):
             store = Store(path, 1000)
             store.lock.close()
             backwards = Store(path, 900)
-            self.assertEqual(backwards.data["phase"], "cleanup")
+            self.assertEqual(backwards.data["phase"], "running")
+            self.assertEqual(backwards.data["paused_reason"], "wall_clock_stepped_back")
             backwards.lock.close()
             (path / "state.json").write_text("broken")
             corrupt = Store(path, 2000)
             self.assertEqual(corrupt.data["phase"], "cleanup")
             self.assertTrue(corrupt.data["unknown_prior_orders"])
+            self.assertTrue((path / "state.json.invalid-2000").exists())
             corrupt.lock.close()
 
     def test_missing_or_stale_signals_and_nonfinite_values_rejected(self):
@@ -1924,8 +1997,12 @@ class GuardTests(unittest.TestCase):
                                  "Limit": {"price": price, "tif": "reduceOnly"}}})
         with self.assertRaises(Unsafe):
             close_payload("nvda/usdc-perp", {"size": ".01"}, self.book(), 1001, 11, "x")
-        with self.assertRaises(Unsafe):
-            close_payload(MARKETS[0], {"size": "100"}, self.book(), 1001, 11, "x")
+        partial = close_payload(MARKETS[0], {"size": "100"}, self.book(), 1001, 11, "x")
+        self.assertEqual(partial["data"]["order"]["quantity"], "10")
+        thin_book = copy.deepcopy(self.book())
+        thin_book["data"]["levels"][0] = [{"px": "200", "sz": "0"}]
+        with self.assertRaises(DataUnavailable):
+            close_payload(MARKETS[0], {"size": "100"}, thin_book, 1001, 11, "x")
         for book in [{**self.book(), "live_at": None}, {**self.book(), "live_at": -20}]:
             with self.assertRaises(Unsafe):
                 book_prices(book, 1001, 11)

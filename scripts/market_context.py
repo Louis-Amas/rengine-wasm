@@ -128,13 +128,17 @@ def source_url(value):
         return None
     try:
         parsed = urlsplit(value)
-        return value if parsed.scheme in ("http", "https") and parsed.hostname else None
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        clean = parsed._replace(query="", fragment="").geturl()
+        return clean if len(clean) <= 300 else None
     except ValueError:
         return None
 
 
 def news_item(title, url, published, fetched_at, publisher, max_age_seconds):
-    if not isinstance(title, str) or not title.strip() or not source_url(url):
+    clean_url = source_url(url)
+    if not isinstance(title, str) or not title.strip() or not clean_url:
         return None
     if published is None or published.tzinfo is None:
         return None
@@ -142,7 +146,7 @@ def news_item(title, url, published, fetched_at, publisher, max_age_seconds):
     if age < 0 or age > max_age_seconds:
         return None
     return {
-        "title": title[:500], "source_url": url,
+        "title": title[:500], "source_url": clean_url,
         "publisher": publisher[:200] if isinstance(publisher, str) else "unknown",
         "published_at_utc": published.astimezone(timezone.utc).isoformat(),
         "published_at_paris": published.astimezone(PARIS).isoformat(),
@@ -151,6 +155,9 @@ def news_item(title, url, published, fetched_at, publisher, max_age_seconds):
 
 
 def rss(data, fetched_at, symbol=None):
+    raw_bytes = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8", errors="ignore")
+    if b"<!DOCTYPE" in raw_bytes.upper() or b"<!ENTITY" in raw_bytes.upper():
+        raise ValueError("XML DTD/entity declarations refused")
     root = ET.fromstring(data)
     if root.tag != "rss" or root.find("channel") is None:
         raise ValueError("source did not return an RSS channel")
@@ -261,6 +268,7 @@ def calendar(data, fetched_at):
                 "source_dtstamp_raw": fields.get("DTSTAMP", "")[:100] or None,
                 "source_url": "https://www.bea.gov/news/schedule",
                 "kind": "scheduled_release_not_actual_result",
+                "trust": TRUST,
             })
     if not all_starts:
         raise ValueError("BEA calendar contains no events")

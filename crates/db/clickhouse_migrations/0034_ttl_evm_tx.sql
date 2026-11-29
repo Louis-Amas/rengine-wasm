@@ -1,0 +1,1 @@
+ALTER TABLE evm_tx MODIFY TTL created_at + INTERVAL 90 DAY;

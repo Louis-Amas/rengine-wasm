@@ -1,0 +1,1 @@
+ALTER TABLE exposure MODIFY TTL set_at + INTERVAL 30 DAY;

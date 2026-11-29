@@ -16,12 +16,13 @@ from market_context import INSTRUMENTS, read_markets
 from paper_trial import profile_settings
 
 ROOT = Path(__file__).resolve().parents[1]
-# RENGINE_PAPER_PROFILE selects the trader, account and supervisor; unset is legacy.
-PROFILE = profile_settings(os.environ.get("RENGINE_PAPER_PROFILE", "legacy"))
+PROFILE_NAME = os.environ.get("RENGINE_PAPER_PROFILE", "legacy")
+PROFILE = profile_settings(PROFILE_NAME)
 API = PROFILE["TRADER_HTTP"]
 STATE_DIR = PROFILE["STATE_DIR"]
 ACCOUNT = f"mock-exchange|perp|{PROFILE['ACCOUNT']}"
-MARKETS_FILE = os.environ.get("RENGINE_MARKETS_FILE") or ROOT / "config/runtime/markets.json"
+DEFAULT_MARKETS_FILE = ROOT / ("config/claude/markets.json" if PROFILE_NAME == "claude" else "config/runtime/markets.json")
+MARKETS_FILE = os.environ.get("RENGINE_MARKETS_FILE") or DEFAULT_MARKETS_FILE
 
 
 def request(path, payload=None, method=None):

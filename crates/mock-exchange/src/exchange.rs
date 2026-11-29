@@ -22,7 +22,16 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
 const BOOK_LEVEL_DEPTH: usize = 10;
+const MAX_ACCOUNT_HISTORY: usize = 10_000;
 pub(crate) const DEFAULT_PERP_COLLATERAL: &str = "usdc";
+
+fn push_bounded<T>(buf: &mut Vec<T>, item: T, cap: usize) {
+    if buf.len() >= cap {
+        let drop_count = buf.len() - cap + 1;
+        buf.drain(..drop_count);
+    }
+    buf.push(item);
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderExecutionSummary {
@@ -910,7 +919,7 @@ impl Exchange {
             *used = (*used - sub_amount).max(Decimal::ZERO);
         }
 
-        account.trades.push(trade.clone());
+        push_bounded(&mut account.trades, trade.clone(), MAX_ACCOUNT_HISTORY);
 
         let cloid = if is_buy {
             trade.buy_cloid.clone()
@@ -1029,13 +1038,13 @@ impl Exchange {
 
         pos.size = new_size;
         *account.balances.entry(market.quote.clone()).or_default() += realized - fee;
-        account.trades.push(trade.clone());
+        push_bounded(&mut account.trades, trade.clone(), MAX_ACCOUNT_HISTORY);
         let mut trade_msg = trade
             .clone()
             .into_trade(market.to_string(), Utc::now(), is_buy);
         trade_msg.fee = fee;
         trade_msg.fee_token = market.quote.clone();
-        account.fills.push(trade_msg.clone());
+        push_bounded(&mut account.fills, trade_msg.clone(), MAX_ACCOUNT_HISTORY);
 
         if is_finished {
             account.open_orders.remove(&order_id);

@@ -42,13 +42,6 @@ struct Metrics {
 
 impl Window {
     fn update(&mut self, at: u64, bid: f64, ask: f64) -> Option<Metrics> {
-        if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
-            *self = Self::default();
-            return Some(Metrics {
-                asof: at,
-                ..Metrics::default()
-            });
-        }
         if self.len > 0 {
             let previous = self.samples[self.len - 1].at;
             if at <= previous || at / STEP_MS == previous / STEP_MS {
@@ -57,6 +50,13 @@ impl Window {
             if at / STEP_MS != previous / STEP_MS + 1 || at - previous > STEP_MS + 60_000 {
                 *self = Self::default();
             }
+        }
+        if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
+            *self = Self::default();
+            return Some(Metrics {
+                asof: at,
+                ..Metrics::default()
+            });
         }
         let mid = bid + (ask - bid) / 2.0;
         if self.len == 49 {
@@ -104,7 +104,7 @@ impl Window {
             / 48.0)
             .sqrt();
         // Frozen trial assumptions, not calibrated fees or proven optimal risk distances.
-        result.stop_bps = 75.0_f64.max(6.0 * result.volatility_bps);
+        result.stop_bps = 75.0_f64.max(6.0 * result.volatility_bps).min(250.0);
         let raw_trend = if result.trend_gap_bps >= 10.0 && recent > earlier && mid > slow {
             1
         } else if result.trend_gap_bps <= -10.0 && recent < earlier && mid < slow {
