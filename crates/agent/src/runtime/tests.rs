@@ -182,7 +182,9 @@ async fn snapshot_bounds_news_without_truncating_risk_or_provenance() {
         visible
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-    *tools.wake_context.lock() = json!({"note":"x".repeat(50_000)});
+    *tools.wake_context.lock() = crate::wake::WakeContext::Timer {
+        note: "x".repeat(50_000),
+    };
     assert!(tools
         .snapshot()
         .await
@@ -193,7 +195,7 @@ async fn snapshot_bounds_news_without_truncating_risk_or_provenance() {
 
 #[tokio::test]
 async fn orders_are_scoped_deduplicated_and_budgeted_before_queueing() {
-    let (tools, _, mut rx) = fixture();
+    let (tools, state, mut rx) = fixture();
     let snapshot = tools.snapshot().await.unwrap();
     assert_eq!(snapshot["balances"].as_object().unwrap().len(), 1);
     let first = tools.place(order("first")).await.unwrap();
@@ -245,6 +247,20 @@ async fn orders_are_scoped_deduplicated_and_budgeted_before_queueing() {
         )]
     );
     assert!(tools.cancel("someone-elses-order").is_err());
+    state.write().positions.insert(
+        rengine_types::BookKey {
+            account: tools.config.account.clone(),
+            instrument: "xyz100/usdc-perp".into(),
+        },
+        rengine_types::PerpPosition {
+            size: dec!(5),
+            entry_price: dec!(10),
+            mark_price: dec!(10),
+            leverage: dec!(1),
+            liquidation_price: dec!(1),
+            unrealized_pnl: Decimal::ZERO,
+        },
+    );
     let mut exit = order("exit");
     exit.side = Side::Ask;
     exit.price = dec!(9.95);
@@ -386,7 +402,8 @@ async fn wake_timer_and_shutdown_interrupt_unanswered_snapshots() {
     let wake = timeout(Duration::from_secs(2), &mut wait)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .to_json();
     assert_eq!(wake["reason"], "timer");
     assert_eq!(start.elapsed(), Duration::from_secs(2));
     drop(wait);
@@ -540,9 +557,14 @@ async fn native_agent_reads_state_and_queues_a_short_without_mcp() {
         false,
     );
     let tools = Arc::new(tools);
-    let answer = decide(client, tools.clone(), &CancellationToken::new())
-        .await
-        .unwrap();
+    let answer = decide(
+        client,
+        tools.clone(),
+        &CancellationToken::new(),
+        DecisionTicket(()),
+    )
+    .await
+    .unwrap();
     assert_eq!(answer, "Short order queued, not a confirmed fill.");
     assert_eq!(
         tools.snapshot().await.unwrap()["scheduling"]["pending_plan"]["conditions"]
@@ -595,9 +617,14 @@ async fn model_request_budget_stops_an_endless_tool_loop() {
         ],
         false,
     );
-    let error = decide(client, Arc::new(tools), &CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = decide(
+        client,
+        Arc::new(tools),
+        &CancellationToken::new(),
+        DecisionTicket(()),
+    )
+    .await
+    .unwrap_err();
     assert!(
         error.to_string().contains("model-request budget exhausted"),
         "{error:#}"
@@ -708,9 +735,14 @@ async fn native_build_tool_saves_artifacts_without_trading_or_accepting_paths() 
         false,
     );
     assert_eq!(
-        decide(client, Arc::new(tools), &CancellationToken::new())
-            .await
-            .unwrap(),
+        decide(
+            client,
+            Arc::new(tools),
+            &CancellationToken::new(),
+            DecisionTicket(())
+        )
+        .await
+        .unwrap(),
         "Built only."
     );
     let requests = requests.lock();
@@ -750,7 +782,7 @@ async fn timeout_and_shutdown_stop_a_stalled_provider() {
         }
         let result = timeout(
             Duration::from_secs(6),
-            decide(client, Arc::new(tools), &stop),
+            decide(client, Arc::new(tools), &stop, DecisionTicket(())),
         )
         .await;
         assert!(result.unwrap().is_err());
@@ -896,7 +928,8 @@ async fn v2_wake_checks_short_lived_opportunities_after_one_minute() {
     let wake = timeout(Duration::from_secs(31), &mut waiting)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .to_json();
     assert_eq!(wake["reason"], "condition");
     assert_eq!(wake["observed_value"], "1");
 }
@@ -906,7 +939,7 @@ async fn history_tool_is_opt_in_and_has_a_per_decision_call_budget() {
     let (mut tools, _, _) = fixture();
     assert!(!definitions(&tools)
         .iter()
-        .any(|(name, _, _)| *name == "market_history"));
+        .any(|(name, _, _)| *name == ToolName::MarketHistory));
     tools.config.history = Some(crate::HistoryConfig {
         url: "http://localhost:8123".into(),
         database: "rengine".into(),
@@ -915,7 +948,7 @@ async fn history_tool_is_opt_in_and_has_a_per_decision_call_budget() {
     });
     assert!(definitions(&tools)
         .iter()
-        .any(|(name, _, _)| *name == "market_history"));
+        .any(|(name, _, _)| *name == ToolName::MarketHistory));
     let handler = ToolHandler {
         tools: Arc::new(tools),
         stop: CancellationToken::new(),
@@ -923,13 +956,13 @@ async fn history_tool_is_opt_in_and_has_a_per_decision_call_budget() {
     };
     for _ in 0..8 {
         let error = handler
-            .execute("market_history", json!({"sql":"not permitted"}))
+            .execute(ToolName::MarketHistory, json!({"sql":"not permitted"}))
             .await
             .unwrap_err();
         assert!(!error.contains("budget exhausted"));
     }
     assert!(handler
-        .execute("market_history", json!({}))
+        .execute(ToolName::MarketHistory, json!({}))
         .await
         .unwrap_err()
         .contains("budget exhausted"));
@@ -948,31 +981,29 @@ async fn multiple_wakes_are_one_shot_scoped_and_cooldown_limited() {
         {"kind":"indicator","name":"momentum","op":"gt","value":"2"}
     ],"after_secs":null,"note":"Watch entry or momentum"});
     handler
-        .execute("schedule_next", plan.clone())
+        .execute(ToolName::ScheduleNext, plan.clone())
         .await
         .unwrap();
     let mut bad = plan;
     bad["conditions"][0]["instrument"] = json!("not-allowed/usdc-perp");
-    assert!(handler.execute("schedule_next", bad).await.is_err());
+    assert!(handler.execute(ToolName::ScheduleNext, bad).await.is_err());
     let tools = &handler.tools;
     state.write().indicators.insert("momentum".into(), dec!(2));
     let stop = CancellationToken::new();
     let mut wait = Box::pin(wait_for_wake(tools, &stop));
-    // Ask=10 does not pass <9.97 even though bid=9.95 would. gt excludes equality.
     assert!(timeout(Duration::from_secs(31), &mut wait).await.is_err());
     state
         .write()
         .indicators
         .insert("momentum".into(), dec!(2.1));
-    let wake = wait.await.unwrap();
+    let wake = wait.await.unwrap().to_json();
     assert_eq!(wake["reason"], "condition");
     assert_eq!(wake["condition"]["name"], "momentum");
     assert_eq!(wake["observed_value"], "2.1");
     assert_eq!(wake["note"], "Watch entry or momentum");
-    // It does not repeat merely because the indicator stays true.
     let start = Instant::now();
     assert_eq!(
-        wait_for_wake(tools, &stop).await.unwrap()["reason"],
+        wait_for_wake(tools, &stop).await.unwrap().to_json()["reason"],
         "fallback"
     );
     assert_eq!(
@@ -982,7 +1013,7 @@ async fn multiple_wakes_are_one_shot_scoped_and_cooldown_limited() {
 
     handler
         .execute(
-            "schedule_next",
+            ToolName::ScheduleNext,
             json!({"conditions":[
         {"kind":"price","instrument":"xyz100/usdc-perp","side":"bid","op":"lte","value":"9.95"}
     ],"after_secs":null,"note":"Bid equality counts"}),
@@ -991,7 +1022,7 @@ async fn multiple_wakes_are_one_shot_scoped_and_cooldown_limited() {
         .unwrap();
     let mut wait = Box::pin(wait_for_wake(tools, &stop));
     assert!(timeout(Duration::from_secs(29), &mut wait).await.is_err());
-    let wake = wait.await.unwrap();
+    let wake = wait.await.unwrap().to_json();
     assert_eq!(wake["observed_value"], "9.95");
     assert!(orders.try_recv().is_err(), "waking never submits a trade");
 }
@@ -1015,11 +1046,11 @@ async fn wake_plans_replace_validate_and_fall_back_with_missing_stale_or_busy_st
     let tools = &handler.tools;
     let stop = CancellationToken::new();
     handler
-        .execute("schedule_next", plan.clone())
+        .execute(ToolName::ScheduleNext, plan.clone())
         .await
         .unwrap();
     assert_eq!(
-        wait_for_wake(tools, &stop).await.unwrap()["observed_value"],
+        wait_for_wake(tools, &stop).await.unwrap().to_json()["observed_value"],
         "10"
     );
     for invalid in [
@@ -1027,25 +1058,24 @@ async fn wake_plans_replace_validate_and_fall_back_with_missing_stale_or_busy_st
         json!({"conditions":[],"after_secs":86401,"note":"too late"}),
         json!({"conditions":vec![plan["conditions"][0].clone();17],"after_secs":null,"note":"too many"}),
     ] {
-        assert!(handler.execute("schedule_next", invalid).await.is_err());
+        assert!(handler.execute(ToolName::ScheduleNext, invalid).await.is_err());
     }
     handler
-        .execute("schedule_next", plan.clone())
+        .execute(ToolName::ScheduleNext, plan.clone())
         .await
         .unwrap();
     handler
         .execute(
-            "schedule_next",
+            ToolName::ScheduleNext,
             json!({"conditions":[],"after_secs":45,"note":"Replacement"}),
         )
         .await
         .unwrap();
     let start = Instant::now();
-    let wake = wait_for_wake(tools, &stop).await.unwrap();
+    let wake = wait_for_wake(tools, &stop).await.unwrap().to_json();
     assert_eq!(start.elapsed(), Duration::from_secs(45));
     assert_eq!(wake["reason"], "timer");
     assert_eq!(wake["note"], "Replacement");
-    // No fresh prices and no such indicator: fallback still wakes the agent.
     state
         .write()
         .orderbooks
@@ -1054,24 +1084,24 @@ async fn wake_plans_replace_validate_and_fall_back_with_missing_stale_or_busy_st
         .unwrap()
         .received_at_ms = 0;
     handler
-        .execute("schedule_next", plan.clone())
+        .execute(ToolName::ScheduleNext, plan.clone())
         .await
         .unwrap();
     assert_eq!(
-        wait_for_wake(tools, &stop).await.unwrap()["reason"],
+        wait_for_wake(tools, &stop).await.unwrap().to_json()["reason"],
         "fallback"
     );
     handler
-        .execute("schedule_next", plan.clone())
+        .execute(ToolName::ScheduleNext, plan.clone())
         .await
         .unwrap();
     let guard = state.write();
     assert_eq!(
-        wait_for_wake(tools, &stop).await.unwrap()["reason"],
+        wait_for_wake(tools, &stop).await.unwrap().to_json()["reason"],
         "fallback"
     );
     drop(guard);
-    handler.execute("schedule_next", plan).await.unwrap();
+    handler.execute(ToolName::ScheduleNext, plan).await.unwrap();
     let mut wait = Box::pin(wait_for_wake(tools, &stop));
     assert!(timeout(Duration::from_secs(31), &mut wait).await.is_err());
     stop.cancel();
@@ -1081,14 +1111,21 @@ async fn wake_plans_replace_validate_and_fall_back_with_missing_stale_or_busy_st
 #[tokio::test]
 async fn wake_reason_and_note_reach_the_next_fresh_model_session() {
     let (tools, _, _) = fixture();
-    *tools.wake_context.lock() = json!({"reason":"condition","note":"Recheck NVDA thesis 123"});
+    *tools.wake_context.lock() = crate::wake::WakeContext::Timer {
+        note: "Recheck NVDA thesis 123".into(),
+    };
     let snapshot = tools.snapshot().await.unwrap();
     assert!(snapshot["snapshot_at_ms"].as_u64().unwrap() > 0);
     assert_eq!(snapshot["wake_context"]["note"], "Recheck NVDA thesis 123");
     let (client, requests) = client(vec![json!({"type":"text","text":"Hold"})], false);
-    decide(client, Arc::new(tools), &CancellationToken::new())
-        .await
-        .unwrap();
+    decide(
+        client,
+        Arc::new(tools),
+        &CancellationToken::new(),
+        DecisionTicket(()),
+    )
+    .await
+    .unwrap();
     assert!(requests.lock()[0]["messages"]
         .to_string()
         .contains("Recheck NVDA thesis 123"));
@@ -1098,7 +1135,7 @@ async fn wake_reason_and_note_reach_the_next_fresh_model_session() {
 async fn supervisor_lease_pauses_entries_and_ai_but_keeps_exits_available() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("permit.json");
-    let (mut tools, _, mut rx) = fixture();
+    let (mut tools, state, mut rx) = fixture();
     tools.config.trading_permit_file = Some(path.clone());
     let tools = Arc::new(tools);
     assert!(tools.place(order("missing")).await.is_err());
@@ -1121,10 +1158,25 @@ async fn supervisor_lease_pauses_entries_and_ai_but_keeps_exits_available() {
     let task = tokio::spawn(run_loop(client.into(), tools.clone(), stop.clone()));
     sleep(Duration::from_millis(50)).await;
     assert!(calls.lock().is_empty(), "no paid request during pause");
+    state.write().positions.insert(
+        rengine_types::BookKey {
+            account: tools.config.account.clone(),
+            instrument: "xyz100/usdc-perp".into(),
+        },
+        rengine_types::PerpPosition {
+            size: dec!(-5),
+            entry_price: dec!(10),
+            mark_price: dec!(10),
+            leverage: dec!(1),
+            liquidation_price: dec!(20),
+            unrealized_pnl: Decimal::ZERO,
+        },
+    );
     let mut exit = order("exit-while-paused");
     exit.reduce_only = true;
     tools.place(exit).await.unwrap();
     assert!(rx.try_recv().is_ok());
+    state.write().positions.clear();
     fs::write(
         &path,
         json!({"allow_entries":true,"valid_until_ms":now + 20000}).to_string(),
@@ -1174,10 +1226,25 @@ async fn public_context_reaches_agent_and_gates_entries_not_exits() {
     }
     fs::write(&path, " ".repeat(65_537)).unwrap();
     assert!(tools.place(order("oversized-context")).await.is_err());
+    state.write().positions.insert(
+        rengine_types::BookKey {
+            account: tools.config.account.clone(),
+            instrument: "xyz100/usdc-perp".into(),
+        },
+        rengine_types::PerpPosition {
+            size: dec!(-5),
+            entry_price: dec!(10),
+            mark_price: dec!(10),
+            leverage: dec!(1),
+            liquidation_price: dec!(20),
+            unrealized_pnl: Decimal::ZERO,
+        },
+    );
     let mut exit = order("exit-without-context");
     exit.reduce_only = true;
     tools.place(exit).await.unwrap();
     assert!(rx.try_recv().is_ok());
+    state.write().positions.clear();
     fs::write(&path, context.to_string()).unwrap();
     assert!(tools
         .place(order("wide-spread"))
@@ -1213,9 +1280,14 @@ async fn public_context_reaches_agent_and_gates_entries_not_exits() {
         ],
         false,
     );
-    decide(client, Arc::new(tools), &CancellationToken::new())
-        .await
-        .unwrap();
+    decide(
+        client,
+        Arc::new(tools),
+        &CancellationToken::new(),
+        DecisionTicket(()),
+    )
+    .await
+    .unwrap();
     assert!(calls.lock()[1]["messages"]
         .to_string()
         .contains("No verified event coverage"));
@@ -1234,7 +1306,9 @@ async fn config_reload_preserves_accounting_and_rejects_privilege_changes() {
     let old_turn = tools.clone();
     let receipt = tools.place(order("before-reload")).await.unwrap();
     requests.try_recv().unwrap();
-    *tools.wake_context.lock() = json!({"reason":"condition","note":"preserve risk"});
+    *tools.wake_context.lock() = crate::wake::WakeContext::Timer {
+        note: "preserve risk".into(),
+    };
     let mut error = None;
     let updated = original.replace("Explain", "Carefully explain").replace(
         "[\"xyz100/usdc-perp\"]",
@@ -1254,7 +1328,7 @@ async fn config_reload_preserves_accounting_and_rejects_privilege_changes() {
             .unwrap(),
         dec!(25)
     );
-    assert_eq!(tools.wake_context.lock()["note"], "preserve risk");
+    assert_eq!(tools.wake_context.lock().to_json()["note"], "preserve risk");
     assert_eq!(
         tools.place(order("before-reload")).await.unwrap()["client_order_id"],
         receipt["client_order_id"]
@@ -1348,6 +1422,20 @@ async fn directional_readiness_is_per_market_and_never_blocks_reduce_only() {
     tools.place(order("warm")).await.unwrap();
     requests.try_recv().unwrap();
     state.write().indicators.clear();
+    state.write().positions.insert(
+        rengine_types::BookKey {
+            account: tools.config.account.clone(),
+            instrument: "xyz100/usdc-perp".into(),
+        },
+        rengine_types::PerpPosition {
+            size: dec!(-5),
+            entry_price: dec!(10),
+            mark_price: dec!(10),
+            leverage: dec!(1),
+            liquidation_price: dec!(20),
+            unrealized_pnl: Decimal::ZERO,
+        },
+    );
     let mut exit = order("cold-exit");
     exit.reduce_only = true;
     tools.place(exit).await.unwrap();

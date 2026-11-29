@@ -17,8 +17,48 @@ pub use runtime::{claude_login, spawn};
 use serde::Deserialize;
 use std::{
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LlmConfig {
+    Claude {
+        model: String,
+        api_base_url: String,
+        effort: Option<Effort>,
+    },
+    ClaudeSubscription {
+        model: String,
+        effort: Option<Effort>,
+    },
+    Codex {
+        model: String,
+        auth_file: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskMode {
+    Standard,
+    EquityCapped {
+        max_leverage: Decimal,
+        max_position_risk_fraction: Decimal,
+        ai_led_entries: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionBudget {
+    pub max_decisions: NonZeroU32,
+    pub file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryGate<'a> {
+    Open,
+    PermitFile(&'a Path),
+}
 
 /// Operator-owned configuration, separate from the model's tool arguments.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -174,6 +214,65 @@ impl Config {
             "hot reload requires at most 16 distinct instruments"
         );
         Ok(())
+    }
+
+    pub fn llm(&self) -> Result<LlmConfig> {
+        self.validate()?;
+        Ok(match self.provider {
+            Provider::Claude => LlmConfig::Claude {
+                model: self.model.clone(),
+                api_base_url: self
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.anthropic.com/v1".to_owned()),
+                effort: self.effort,
+            },
+            Provider::ClaudeSubscription => LlmConfig::ClaudeSubscription {
+                model: self.model.clone(),
+                effort: self.effort,
+            },
+            Provider::Codex => LlmConfig::Codex {
+                model: self.model.clone(),
+                auth_file: self
+                    .codex_auth_file
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("codex requires codex_auth_file"))?,
+            },
+        })
+    }
+
+    pub fn risk_mode(&self) -> Result<RiskMode> {
+        match (self.max_leverage, self.max_position_risk_fraction) {
+            (None, None) => Ok(RiskMode::Standard),
+            (Some(max_leverage), Some(max_position_risk_fraction)) => Ok(RiskMode::EquityCapped {
+                max_leverage,
+                max_position_risk_fraction,
+                ai_led_entries: self.ai_led_entries,
+            }),
+            _ => anyhow::bail!("max_leverage and max_position_risk_fraction must be paired"),
+        }
+    }
+
+    pub fn decision_budget(&self) -> Result<Option<DecisionBudget>> {
+        match (self.max_decisions, &self.decision_budget_file) {
+            (None, None) => Ok(None),
+            (Some(limit), Some(file)) => {
+                let max_decisions = NonZeroU32::new(limit)
+                    .ok_or_else(|| anyhow::anyhow!("max_decisions must be positive"))?;
+                Ok(Some(DecisionBudget {
+                    max_decisions,
+                    file: file.clone(),
+                }))
+            }
+            _ => anyhow::bail!("max_decisions must be positive and paired with decision_budget_file"),
+        }
+    }
+
+    pub fn entry_gate(&self) -> EntryGate<'_> {
+        match &self.trading_permit_file {
+            None => EntryGate::Open,
+            Some(path) => EntryGate::PermitFile(path.as_path()),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {

@@ -66,11 +66,13 @@ by the mock. Never call PnL live-executable.
 
 Queued is NOT filled. Verify with snapshot after submitting; cancel resting
 leftovers and report ambiguous fills instead of submitting another entry.
-Entries are IOC: the host cancels any unfilled remainder, so check the visible
-depth at your limit before sizing. A partial fill is your whole position; never
+Entries are native IOC on the mock exchange (unfilled remainder is dropped
+immediately without resting); check visible depth at your limit before sizing.
+Reduce-only exits also execute immediately against available liquidity (partial
+fills allowed without rejecting). A partial fill is your whole position; never
 top it up. Any resting order while holding makes the supervisor cancel all
-orders and pause new entries. An
-unresolved host opening reservation is a pause, not permission to retry.
+orders and pause new entries. An unresolved host opening reservation is a pause,
+not permission to retry.
 At entry freeze entry, size, R, opened_at_ms, stop and target and repeat them
 in every later note. Stop long=entry*(1-R/10000); target long=entry*(1+kR/10000)
 with your chosen k in 1.5..2; reverse for shorts. Use executable bid for long
@@ -78,7 +80,7 @@ exits and ask for short exits. Never widen stops. Reduce-only exits need no
 entry permission.
 
 Wakes: while holding, schedule price conditions at the stop, target and thesis-
-invalidation levels with after_secs=min(1800, time left to 4h). When flat, arm up
+invalidation levels with after_secs=clamp(time left to 4h, 300, 1800). When flat, arm up
 to 16 meaningful price or indicator thresholds for the shortlisted setups with
 after_secs 3600. Never arm an already-true level. Decisions are limited to 2100
 over 30 days with >=300s between them: use event wakes, not polling.

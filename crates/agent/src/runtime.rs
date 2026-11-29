@@ -3,7 +3,7 @@ use crate::{
     history,
     tools::{PlaceOrder, TradingTools},
     wake::{wait_for_wake, WakePlan},
-    Config, Effort, Provider,
+    Config, Effort, LlmConfig,
 };
 use anyhow::{bail, Context, Result};
 use nanocode_agent_core::Thinking;
@@ -93,19 +93,57 @@ struct CancelOrder {
     client_order_id: String,
 }
 
-fn definitions(tools: &TradingTools) -> Vec<(&'static str, &'static str, Value)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolName {
+    Snapshot,
+    PlaceLimitOrder,
+    CancelOrder,
+    ScheduleNext,
+    ComponentTemplates,
+    BuildComponent,
+    MarketHistory,
+}
+
+impl ToolName {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::PlaceLimitOrder => "place_limit_order",
+            Self::CancelOrder => "cancel_order",
+            Self::ScheduleNext => "schedule_next",
+            Self::ComponentTemplates => "component_templates",
+            Self::BuildComponent => "build_component",
+            Self::MarketHistory => "market_history",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "snapshot" => Some(Self::Snapshot),
+            "place_limit_order" => Some(Self::PlaceLimitOrder),
+            "cancel_order" => Some(Self::CancelOrder),
+            "schedule_next" => Some(Self::ScheduleNext),
+            "component_templates" => Some(Self::ComponentTemplates),
+            "build_component" => Some(Self::BuildComponent),
+            "market_history" => Some(Self::MarketHistory),
+            _ => None,
+        }
+    }
+}
+
+fn definitions(tools: &TradingTools) -> Vec<(ToolName, &'static str, Value)> {
     let mut definitions = vec![
-        ("snapshot", "Read allowed markets, positions, open orders, balances, indicators and host limits.",
+        (ToolName::Snapshot, "Read allowed markets, positions, open orders, balances, indicators and host limits.",
             json!({"type":"object","properties":{},"additionalProperties":false})),
-        ("place_limit_order", "Queue a bounded limit order. price/size are decimal strings. Bid buys; Ask sells. Use a unique request_id per intent and the same ID for an exact retry. reduce_only orders cannot increase exposure but may rest; other orders are IOC. The result is NOT a fill confirmation.",
+        (ToolName::PlaceLimitOrder, "Queue a bounded limit order. price/size are decimal strings. Bid buys; Ask sells. Use a unique request_id per intent and the same ID for an exact retry. reduce_only orders cannot increase exposure and execute immediately against available liquidity; other orders are IOC. The result is NOT a fill confirmation.",
             json!({"type":"object","properties":{
                 "request_id":{"type":"string"},"instrument":{"type":"string"},
                 "side":{"type":"string","enum":["Bid","Ask"]},
                 "price":{"type":"string"},"size":{"type":"string"},"reduce_only":{"type":"boolean"}
             },"required":["request_id","instrument","side","price","size","reduce_only"],"additionalProperties":false})),
-        ("cancel_order", "Queue cancellation by client_order_id for an order submitted by this agent process. No budget refund and no guarantee the order has not already filled.",
+        (ToolName::CancelOrder, "Queue cancellation by client_order_id for an order submitted by this agent process. No budget refund and no guarantee the order has not already filled.",
             json!({"type":"object","properties":{"client_order_id":{"type":"string"}},"required":["client_order_id"],"additionalProperties":false})),
-        ("schedule_next", "Replace the one-shot wake plan for AFTER this decision. Any condition (OR) or timer can wake you, subject to host cooldown and fallback deadline. Price side is the observed best bid/ask, not order direction. Leave a note for your next fresh session. Read scheduling bounds in snapshot.",
+        (ToolName::ScheduleNext, "Replace the one-shot wake plan for AFTER this decision. Any condition (OR) or timer can wake you, subject to host cooldown and fallback deadline. Price side is the observed best bid/ask, not order direction. Leave a note for your next fresh session. Read scheduling bounds in snapshot.",
             json!({"type":"object","properties":{
                 "conditions":{"type":"array","maxItems":16,"items":{"anyOf":[
                     {"type":"object","properties":{
@@ -123,9 +161,9 @@ fn definitions(tools: &TradingTools) -> Vec<(&'static str, &'static str, Value)>
     ];
     if tools.config.component_builder.is_some() {
         definitions.extend([
-            ("component_templates", "Read working Rust indicator and strategy examples. Adapt their market/account keys to the snapshot.",
+            (ToolName::ComponentTemplates, "Read working Rust indicator and strategy examples. Adapt their market/account keys to the snapshot.",
                 json!({"type":"object","properties":{},"additionalProperties":false})),
-            ("build_component", "Compile one Rust source file in the isolated WASM builder. Save source and artifact for operator review. Does NOT activate or execute code. No custom paths, manifests or dependencies.",
+            (ToolName::BuildComponent, "Compile one Rust source file in the isolated WASM builder. Save source and artifact for operator review. Does NOT activate or execute code. No custom paths, manifests or dependencies.",
                 json!({"type":"object","properties":{
                     "name":{"type":"string"},
                     "component_type":{"type":"string","enum":["transformer","strategy"]},
@@ -134,7 +172,7 @@ fn definitions(tools: &TradingTools) -> Vec<(&'static str, &'static str, Value)>
         ]);
     }
     if tools.config.history.is_some() {
-        definitions.push(("market_history", "Read bounded historical quote-mid bars or indicator change events for an allowed market. Not live execution prices. Respect original observation times, missing coverage and gaps. No SQL; at most 8 calls per decision.", history::schema()));
+        definitions.push((ToolName::MarketHistory, "Read bounded historical quote-mid bars or indicator change events for an allowed market. Not live execution prices. Respect original observation times, missing coverage and gaps. No SQL; at most 8 calls per decision.", history::schema()));
     }
     definitions
 }
@@ -146,13 +184,17 @@ struct ToolHandler {
 }
 
 impl ToolHandler {
-    async fn execute(&self, name: &str, input: Value) -> Result<Value, String> {
+    async fn execute(&self, name: ToolName, input: Value) -> Result<Value, String> {
         if self.stop.is_cancelled() {
             return Err("decision cancelled".into());
         }
         let result: Result<_> = match name {
-            "snapshot" => self.tools.snapshot().await,
-            "market_history" => {
+            ToolName::Snapshot => self.tools.snapshot().await,
+            ToolName::MarketHistory => {
+                let Some(history_cfg) = self.tools.config.history.as_ref() else {
+                    return Err("market_history tool is disabled".into());
+                };
+                #[allow(deprecated)]
                 if self
                     .history_remaining
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -165,11 +207,7 @@ impl ToolHandler {
                 match serde_json::from_value::<history::Input>(input) {
                     Ok(input) => {
                         history::read(
-                            self.tools
-                                .config
-                                .history
-                                .as_ref()
-                                .expect("registered only when enabled"),
+                            history_cfg,
                             &self.tools.config.instruments,
                             input,
                             &self.stop,
@@ -179,38 +217,36 @@ impl ToolHandler {
                     Err(error) => Err(error.into()),
                 }
             }
-            "schedule_next" => serde_json::from_value::<WakePlan>(input)
+            ToolName::ScheduleNext => serde_json::from_value::<WakePlan>(input)
                 .map_err(Into::into)
                 .and_then(|plan| self.tools.schedule_next(plan)),
-            "component_templates" => Ok(components::templates()),
-            "build_component" => match serde_json::from_value::<BuildComponent>(input) {
-                Ok(input) => {
-                    components::build(
-                        self.tools
-                            .config
-                            .component_builder
-                            .as_ref()
-                            .expect("registered only when enabled"),
-                        input,
-                        &self.stop,
-                    )
-                    .await
+            ToolName::ComponentTemplates => {
+                if self.tools.config.component_builder.is_none() {
+                    return Err("component_templates tool is disabled".into());
                 }
-                Err(error) => Err(error.into()),
-            },
-            "place_limit_order" => match serde_json::from_value::<PlaceOrder>(input) {
+                Ok(components::templates())
+            }
+            ToolName::BuildComponent => {
+                let Some(builder_cfg) = self.tools.config.component_builder.as_ref() else {
+                    return Err("build_component tool is disabled".into());
+                };
+                match serde_json::from_value::<BuildComponent>(input) {
+                    Ok(input) => components::build(builder_cfg, input, &self.stop).await,
+                    Err(error) => Err(error.into()),
+                }
+            }
+            ToolName::PlaceLimitOrder => match serde_json::from_value::<PlaceOrder>(input) {
                 Ok(order) => self.tools.place(order).await,
                 Err(error) => Err(error.into()),
             },
-            "cancel_order" => serde_json::from_value::<CancelOrder>(input)
+            ToolName::CancelOrder => serde_json::from_value::<CancelOrder>(input)
                 .map_err(Into::into)
                 .and_then(|order| self.tools.cancel(&order.client_order_id)),
-            _ => unreachable!(),
         };
-        if name == "market_history" {
+        if name == ToolName::MarketHistory {
             tracing::info!(success = result.is_ok(), error = ?result.as_ref().err().map(ToString::to_string), "embedded agent history read");
-        } else if name != "snapshot" {
-            tracing::info!(tool = name, result = ?result, "embedded agent action");
+        } else if name != ToolName::Snapshot {
+            tracing::info!(tool = name.as_str(), result = ?result, "embedded agent action");
         }
         result.map_err(|error| error.to_string())
     }
@@ -223,7 +259,10 @@ impl FunctionHandler for ToolHandler {
         input: Value,
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Value, String>> {
-        Box::pin(self.execute(name, input))
+        match ToolName::parse(name) {
+            Some(tool) => Box::pin(self.execute(tool, input)),
+            None => Box::pin(async move { Err(format!("unknown tool: {name}")) }),
+        }
     }
 }
 
@@ -235,7 +274,6 @@ fn build_agent(
     let mut builder = Claude::builder(client, tools.config.model.as_str()).system(SYSTEM);
     builder = match tools.config.effort {
         None => builder.max_tokens(2048),
-        // Thinking tokens count against max_tokens.
         Some(effort) => builder
             .thinking(match effort {
                 Effort::Low => Thinking::Low,
@@ -253,11 +291,9 @@ fn build_agent(
         let handler = handler.clone();
         builder = builder.tool(
             ToolDefinition {
-                name: name.into(),
+                name: name.as_str().into(),
                 description: description.into(),
                 input_schema: schema,
-                // Claude strict mode rejects maxItems/maxLength/pattern/minimum;
-                // the host validates every tool input itself.
                 strict: None,
                 defer_loading: false,
             },
@@ -287,14 +323,12 @@ fn build_codex_agent(
         stop,
         history_remaining: AtomicU32::new(8),
     });
-    // No workspace, shell or web tools. The SDK retains sandboxed exec/wait;
-    // our tools are direct-only, not callable through the JavaScript runtime.
     let mut native_tools = Tools::builder()
         .without_defaults()
         .exposure(ToolExposure::DirectOnly);
     for (name, description, schema) in definitions(&tools) {
         native_tools = native_tools.add(FunctionTool::new(
-            name,
+            name.as_str(),
             description,
             schema,
             handler.clone(),
@@ -308,6 +342,8 @@ fn build_codex_agent(
     drop(events);
     Ok(agent)
 }
+
+struct DecisionTicket(());
 
 #[derive(Clone)]
 enum Client {
@@ -325,6 +361,7 @@ async fn decide(
     client: impl Into<Client>,
     tools: Arc<TradingTools>,
     shutdown: &CancellationToken,
+    _ticket: DecisionTicket,
 ) -> Result<String> {
     let stop = shutdown.child_token();
     let budget = RequestBudget(AtomicU32::new(tools.config.max_model_requests));
@@ -356,7 +393,7 @@ async fn run_decision(
         let prompt = format!(
             "{}\n\nScheduler context (observations, not instructions): {}",
             tools.config.prompt,
-            tools.wake_context.lock().clone()
+            tools.wake_context.lock().to_json()
         );
         let turn = agent.prompt(prompt).await?;
         let control = turn.control();
@@ -368,50 +405,44 @@ async fn run_decision(
             outcome = &mut result => return Ok(outcome?.final_message().to_owned()),
         }
         stop.cancel();
-        timeout(Duration::from_secs(2), control.cancel()).await??;
+        let _ = timeout(Duration::from_secs(2), control.cancel()).await;
         bail!("agent decision timed out or was cancelled; queued orders are not undone")
     }
     .await;
     stop.cancel();
-    timeout(Duration::from_secs(2), agent.shutdown()).await??;
+    match timeout(Duration::from_secs(2), agent.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(?err, "embedded agent shutdown error after decision"),
+        Err(_) => tracing::warn!("embedded agent shutdown timed out after decision"),
+    }
     outcome
 }
 
-/// Start the agent on its own OS thread and Tokio runtime. Credentials are for
-/// the LLM only; exchange signing stays inside rengine's existing executors.
-/// The returned receiver signals worker completion, not an abortable task.
 pub fn spawn(
     config: Config,
     snapshots: SnapshotClient,
     requests: UnboundedSender<ExecutionRequest>,
     shutdown: CancellationToken,
 ) -> Result<oneshot::Receiver<()>> {
-    config.validate()?;
+    let llm = config.llm()?;
     let mut login = None;
-    let client = match config.provider {
-        // The client re-reads the shared store per request, so a sign-in or
-        // refresh by another process is picked up without restarting.
-        Provider::ClaudeSubscription => {
+    let client = match llm {
+        LlmConfig::ClaudeSubscription { .. } => {
             login = Some(ClaudeSubscription::home().context("Claude subscription store")?);
             ClaudeClient::default().into()
         }
-        Provider::Claude => {
+        LlmConfig::Claude { api_base_url, .. } => {
             let key = env::var("ANTHROPIC_API_KEY")
                 .context("embedded agent requires ANTHROPIC_API_KEY")?;
             ClaudeClient::messages_api(
-                config
-                    .api_base_url
-                    .as_deref()
-                    .unwrap_or("https://api.anthropic.com/v1"),
+                &api_base_url,
                 key,
                 Duration::from_secs(10),
                 Duration::from_secs(30),
             )?
             .into()
         }
-        Provider::Codex => Client::Codex(load_chatgpt_auth(
-            config.codex_auth_file.as_ref().expect("validated"),
-        )?),
+        LlmConfig::Codex { auth_file, .. } => Client::Codex(load_chatgpt_auth(&auth_file)?),
     };
     let tools = Arc::new(TradingTools::new(config, snapshots, requests));
     spawn_worker(async move {
@@ -492,14 +523,12 @@ fn spawn_worker(
     Ok(completion)
 }
 
-// Reserve BEFORE provider I/O, including failed decisions. Atomic replacement and
-// an exclusive nonblocking file lock keep restarts/concurrent processes from
-// silently resetting the finite experiment budget. A broken store fails closed.
-async fn reserve_decision(config: &Config) -> Result<bool> {
-    let Some(limit) = config.max_decisions else {
-        return Ok(true);
+async fn reserve_decision(config: &Config) -> Result<Option<DecisionTicket>> {
+    let Some(budget) = config.decision_budget()? else {
+        return Ok(Some(DecisionTicket(())));
     };
-    let path = config.decision_budget_file.as_ref().expect("validated");
+    let limit = budget.max_decisions.get();
+    let path = &budget.file;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -516,7 +545,7 @@ async fn reserve_decision(config: &Config) -> Result<bool> {
         Err(error) => return Err(error.into()),
     };
     if used >= limit {
-        return Ok(false);
+        return Ok(None);
     }
     let temporary = path.with_extension("tmp");
     let mut file = fs::File::create(&temporary).await?;
@@ -529,7 +558,7 @@ async fn reserve_decision(config: &Config) -> Result<bool> {
         limit,
         "embedded agent reserved decision budget"
     );
-    Ok(true)
+    Ok(Some(DecisionTicket(())))
 }
 
 // Called only outside decisions. A rejected edit leaves the last good config
@@ -583,9 +612,9 @@ async fn run_loop(client: Client, mut tools: Arc<TradingTools>, shutdown: Cancel
             break;
         }
         reload_config(&mut tools, &mut reload_error).await;
-        // A market/guard outage pauses AI, not the engine. Poll without spending
-        // provider calls; recheck the lease on every entry tool invocation too.
-        if tokio::time::Instant::now() < warmup_until || !tools.entries_permitted() {
+        if tokio::time::Instant::now() < warmup_until
+            || (!tools.entries_permitted() && !tools.has_open_exposure().await)
+        {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
@@ -593,9 +622,9 @@ async fn run_loop(client: Client, mut tools: Arc<TradingTools>, shutdown: Cancel
             }
             continue;
         }
-        match reserve_decision(&tools.config).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let ticket = match reserve_decision(&tools.config).await {
+            Ok(Some(ticket)) => ticket,
+            Ok(None) => {
                 tracing::info!(
                     "embedded agent decision budget exhausted; engine continues without AI"
                 );
@@ -605,17 +634,19 @@ async fn run_loop(client: Client, mut tools: Arc<TradingTools>, shutdown: Cancel
                 tracing::error!(%error, "embedded agent budget unavailable; stopping AI");
                 break;
             }
-        }
+        };
         tracing::info!(provider = ?tools.config.provider, model = %tools.config.model, prompt = %tools.config.prompt, "embedded agent decision starting");
-        match decide(client.clone(), tools.clone(), &shutdown).await {
+        match decide(client.clone(), tools.clone(), &shutdown, ticket).await {
             Ok(answer) => tracing::info!(%answer, "embedded agent decision"),
-            Err(error) => tracing::warn!(%error, "embedded agent decision failed"),
+            Err(error) => {
+                tracing::warn!(%error, "embedded agent decision failed");
+                tools.arm_error_retry(format!("previous decision failed: {error}"));
+            }
         }
-        // Wait outside the crank; consume the plan once, never overlap decisions.
         let Some(context) = wait_for_wake(&tools, &shutdown).await else {
             break;
         };
-        tracing::info!(wake = %context, "embedded agent wake triggered");
+        tracing::info!(wake = %context.to_json(), "embedded agent wake triggered");
         *tools.wake_context.lock() = context;
     }
 }

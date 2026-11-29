@@ -4,8 +4,21 @@ use anyhow::{bail, ensure, Result};
 use rengine_types::Instrument;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio_util::sync::CancellationToken;
+
+static HISTORY_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(READ_TIMEOUT)
+        .build()
+        .map_err(|err| err.to_string())
+});
 
 const MAX_LOOKBACK: u64 = 7 * 86_400;
 const MAX_BARS: u64 = 64;
@@ -187,12 +200,8 @@ async fn query(
             && url.fragment().is_none(),
         "invalid history endpoint"
     );
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(READ_TIMEOUT)
-        .build()
+    let client = HISTORY_CLIENT
+        .as_ref()
         .map_err(|_| anyhow::anyhow!("history HTTP client unavailable"))?;
     let mut response = client
         .post(url)

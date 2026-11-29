@@ -141,13 +141,71 @@ impl Condition {
     }
 }
 
-/// Starts after completion. Consume a plan once; a new decision must re-arm it.
-/// Conditions are levels, not crossing detectors: already-true levels also fire.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(crate) enum WakeContext {
+    Startup,
+    Timer {
+        note: String,
+    },
+    Fallback {
+        note: String,
+    },
+    Condition {
+        condition: Condition,
+        observed_value: Decimal,
+        note: String,
+    },
+    RetryAfterError {
+        note: String,
+    },
+}
+
+impl WakeContext {
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({"reason": "fallback"}))
+    }
+}
+
+pub(crate) struct ArmedWake {
+    plan: WakePlan,
+    retry_after_error: bool,
+}
+
+impl ArmedWake {
+    pub(crate) fn from_plan(plan: WakePlan) -> Self {
+        Self {
+            plan,
+            retry_after_error: false,
+        }
+    }
+
+    pub(crate) fn retry_after_error(min_wake_secs: u64, reason: String) -> Self {
+        Self {
+            plan: WakePlan {
+                conditions: Vec::new(),
+                after_secs: Some(min_wake_secs),
+                note: reason,
+            },
+            retry_after_error: true,
+        }
+    }
+
+    pub(crate) fn plan(&self) -> &WakePlan {
+        &self.plan
+    }
+}
+
 pub(crate) async fn wait_for_wake(
     tools: &TradingTools,
     shutdown: &CancellationToken,
-) -> Option<Value> {
-    let plan = tools.wake_plan.lock().take().unwrap_or_default();
+) -> Option<WakeContext> {
+    let armed = tools
+        .wake_plan
+        .lock()
+        .take()
+        .unwrap_or_else(|| ArmedWake::from_plan(WakePlan::default()));
+    let plan = armed.plan;
     let instruments: Vec<_> = plan
         .conditions
         .iter()
@@ -179,12 +237,14 @@ pub(crate) async fn wait_for_wake(
             return None;
         }
         if Instant::now() >= deadline {
-            return Some(
-                json!({"reason": if plan.after_secs.is_some() { "timer" } else { "fallback" }, "note": plan.note}),
-            );
+            return Some(if armed.retry_after_error {
+                WakeContext::RetryAfterError { note: plan.note }
+            } else if plan.after_secs.is_some() {
+                WakeContext::Timer { note: plan.note }
+            } else {
+                WakeContext::Fallback { note: plan.note }
+            });
         }
-        // The crank returns an owned copy; a missing reply must not delay the
-        // fallback timer or cancellation. Timer-only plans need no snapshot.
         let state = if plan.conditions.is_empty() {
             None
         } else {
@@ -206,10 +266,11 @@ pub(crate) async fn wait_for_wake(
                 })
         });
         if let Some((index, value)) = matched {
-            return Some(
-                json!({"reason":"condition", "condition":plan.conditions[index],
-                "observed_value":value, "note":plan.note}),
-            );
+            return Some(WakeContext::Condition {
+                condition: plan.conditions[index].clone(),
+                observed_value: value,
+                note: plan.note,
+            });
         }
         tokio::select! {
             biased;

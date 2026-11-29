@@ -1,4 +1,7 @@
-use crate::{wake::WakePlan, Config};
+use crate::{
+    wake::{ArmedWake, WakeContext, WakePlan},
+    Config, EntryGate, RiskMode,
+};
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
 use rengine_non_wasm_types::snapshots::{Snapshot, SnapshotClient};
@@ -16,7 +19,6 @@ use std::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Only these arguments come from the model. The account and limits belong to the host.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlaceOrder {
@@ -31,19 +33,36 @@ pub(crate) struct PlaceOrder {
 
 const OPENING_ACK_GRACE: Duration = Duration::from_secs(120);
 
+struct EntryPermit;
+
+enum OrderIntent {
+    Entry(EntryPermit),
+    Exit,
+}
+
+#[derive(Default)]
+enum Opening {
+    #[default]
+    Idle,
+    PendingAck {
+        instrument: Instrument,
+        side: Side,
+        client_order_id: String,
+        submitted_at: Instant,
+    },
+    Observed {
+        instrument: Instrument,
+        side: Side,
+        client_order_id: String,
+        observed_at: Instant,
+    },
+}
+
 #[derive(Default)]
 struct Submitted {
     notional: Decimal,
     orders: HashMap<String, (PlaceOrder, String)>,
-    opening: Option<OpeningReservation>,
-}
-
-struct OpeningReservation {
-    instrument: Instrument,
-    side: Side,
-    client_order_id: String,
-    submitted_at: Instant,
-    observed_at: Option<Instant>,
+    opening: Opening,
 }
 
 fn portfolio_flat(state: &Snapshot) -> bool {
@@ -55,60 +74,89 @@ fn portfolio_flat(state: &Snapshot) -> bool {
 }
 
 impl Submitted {
-    /// A read begun before submission/observation cannot reconcile a newer
-    /// reservation. Queue acceptance is not an exchange acknowledgement or
-    /// rejection, so an unacknowledged submission stays reserved until
-    /// OPENING_ACK_GRACE has passed with a flat account.
     fn observe(&mut self, state: &Snapshot, read_started: Instant) {
-        let Some(reservation) = &mut self.opening else {
-            return;
-        };
-        if read_started <= reservation.submitted_at {
-            return;
-        }
-        if let Some(observed_at) = reservation.observed_at {
-            if read_started > observed_at && portfolio_flat(state) {
-                self.opening = None;
-            }
-            return;
-        }
-        let exposure = state.positions.iter().any(|(key, position)| {
-            key.instrument == reservation.instrument
-                && match reservation.side {
-                    Side::Bid => position.size > Decimal::ZERO,
-                    Side::Ask => position.size < Decimal::ZERO,
+        let next = match &self.opening {
+            Opening::Idle => return,
+            Opening::Observed { observed_at, .. } => {
+                if read_started > *observed_at && portfolio_flat(state) {
+                    Some(Opening::Idle)
+                } else {
+                    None
                 }
-        });
-        let open_order = state.open_orders.values().any(|orders| {
-            orders.values().any(|order| {
-                order
-                    .client_order_id
-                    .as_ref()
-                    .is_some_and(|id| id.as_str() == reservation.client_order_id)
-            })
-        });
-        if exposure || open_order {
-            reservation.observed_at = Some(Instant::now());
-        } else if read_started > reservation.submitted_at + OPENING_ACK_GRACE
-            && portfolio_flat(state)
-        {
-            // Never seen as an order or position and the account is still
-            // flat well after submission: the exchange rejected it (the
-            // engine only logs rejections). Resting orders stay visible.
-            tracing::warn!(client_order_id = %reservation.client_order_id,
-                "opening reservation released: never acknowledged, account flat");
-            self.opening = None;
+            }
+            Opening::PendingAck {
+                instrument,
+                side,
+                client_order_id,
+                submitted_at,
+            } => {
+                if read_started <= *submitted_at {
+                    return;
+                }
+                let exposure = state.positions.iter().any(|(key, position)| {
+                    key.instrument == *instrument
+                        && match side {
+                            Side::Bid => position.size > Decimal::ZERO,
+                            Side::Ask => position.size < Decimal::ZERO,
+                        }
+                });
+                let open_order = state.open_orders.values().any(|orders| {
+                    orders.values().any(|order| {
+                        order
+                            .client_order_id
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == client_order_id)
+                    })
+                });
+                if exposure || open_order {
+                    Some(Opening::Observed {
+                        instrument: instrument.clone(),
+                        side: *side,
+                        client_order_id: client_order_id.clone(),
+                        observed_at: Instant::now(),
+                    })
+                } else if read_started > *submitted_at + OPENING_ACK_GRACE
+                    && portfolio_flat(state)
+                {
+                    tracing::warn!(
+                        client_order_id = %client_order_id,
+                        "opening reservation released: never acknowledged, account flat"
+                    );
+                    Some(Opening::Idle)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(state) = next {
+            self.opening = state;
         }
     }
 
     fn reservation_status(&self) -> Value {
         match &self.opening {
-            None => json!({"status":"none"}),
-            Some(reservation) => json!({
-                "status": if reservation.observed_at.is_some() { "observed_waiting_for_flat" } else { "unresolved" },
-                "instrument": reservation.instrument,
-                "side": reservation.side,
-                "client_order_id": reservation.client_order_id,
+            Opening::Idle => json!({"status":"none"}),
+            Opening::PendingAck {
+                instrument,
+                side,
+                client_order_id,
+                ..
+            } => json!({
+                "status": "unresolved",
+                "instrument": instrument,
+                "side": side,
+                "client_order_id": client_order_id,
+            }),
+            Opening::Observed {
+                instrument,
+                side,
+                client_order_id,
+                ..
+            } => json!({
+                "status": "observed_waiting_for_flat",
+                "instrument": instrument,
+                "side": side,
+                "client_order_id": client_order_id,
             }),
         }
     }
@@ -119,14 +167,14 @@ pub(crate) struct TradingTools {
     pub config: Config,
     pub snapshots: SnapshotClient,
     pub requests: UnboundedSender<ExecutionRequest>,
-    pub wake_plan: Arc<Mutex<Option<WakePlan>>>,
-    pub wake_context: Arc<Mutex<Value>>,
+    pub wake_plan: Arc<Mutex<Option<ArmedWake>>>,
+    pub wake_context: Arc<Mutex<WakeContext>>,
     submitted: Arc<Mutex<Submitted>>,
 }
 
 impl TradingTools {
     pub(crate) fn entries_permitted(&self) -> bool {
-        let Some(path) = &self.config.trading_permit_file else {
+        let EntryGate::PermitFile(path) = self.config.entry_gate() else {
             return true;
         };
         #[derive(Deserialize)]
@@ -150,6 +198,25 @@ impl TradingTools {
         })
     }
 
+    fn acquire_entry_permit(&self) -> Result<EntryPermit> {
+        ensure!(
+            self.entries_permitted(),
+            "new entries paused: supervisor permit is missing, expired or revoked"
+        );
+        Ok(EntryPermit)
+    }
+
+    pub(crate) async fn has_open_exposure(&self) -> bool {
+        let Some(state) = self
+            .snapshots
+            .read(&self.config.account, &self.config.instruments)
+            .await
+        else {
+            return false;
+        };
+        !portfolio_flat(&state)
+    }
+
     pub(crate) fn new(
         config: Config,
         snapshots: SnapshotClient,
@@ -160,13 +227,11 @@ impl TradingTools {
             snapshots,
             requests,
             wake_plan: Arc::new(Mutex::new(None)),
-            wake_context: Arc::new(Mutex::new(json!({"reason":"startup"}))),
+            wake_context: Arc::new(Mutex::new(WakeContext::Startup)),
             submitted: Arc::new(Mutex::new(Submitted::default())),
         }
     }
 
-    /// A turn gets an immutable configuration snapshot; lifetime accounting and
-    /// wake state remain shared even if an old tool future is still unwinding.
     pub(crate) fn reconfigure(&self, config: Config) -> Result<Self> {
         self.config.validate_reload(&config)?;
         Ok(Self {
@@ -179,8 +244,18 @@ impl TradingTools {
         plan.validate(&self.config)?;
         let result = json!({"status":"scheduled", "plan":plan,
             "fallback_secs":self.config.interval_secs, "min_wake_secs":self.config.min_wake_secs});
-        *self.wake_plan.lock() = Some(plan);
+        *self.wake_plan.lock() = Some(ArmedWake::from_plan(plan));
         Ok(result)
+    }
+
+    pub(crate) fn arm_error_retry(&self, reason: String) {
+        let mut guard = self.wake_plan.lock();
+        if guard.is_none() {
+            *guard = Some(ArmedWake::retry_after_error(
+                self.config.min_wake_secs,
+                reason,
+            ));
+        }
     }
 
     fn public_context(&self) -> Result<Value> {
@@ -287,10 +362,10 @@ impl TradingTools {
             .collect();
         let mut snapshot = json!({
             "snapshot_at_ms": snapshot_at_ms,
-            "wake_context": self.wake_context.lock().clone(),
+            "wake_context": self.wake_context.lock().to_json(),
             "scheduling": {"fallback_secs":self.config.interval_secs,
                 "min_wake_secs":self.config.min_wake_secs, "poll_ms":self.config.wake_poll_ms,
-                "pending_plan": self.wake_plan.lock().clone()},
+                "pending_plan": self.wake_plan.lock().as_ref().map(|w| w.plan().clone())},
             "account": account,
             "markets": markets,
             "account_positions": account_positions,
@@ -344,10 +419,12 @@ impl TradingTools {
 
     pub(crate) async fn place(&self, order: PlaceOrder) -> Result<Value> {
         ensure!(self.config.allow_trading, "trading is disabled by the host");
-        ensure!(
-            order.reduce_only || self.entries_permitted(),
-            "new entries paused: supervisor permit is missing, expired or revoked"
-        );
+        let intent = if order.reduce_only {
+            OrderIntent::Exit
+        } else {
+            OrderIntent::Entry(self.acquire_entry_permit()?)
+        };
+        let is_exit = matches!(intent, OrderIntent::Exit);
         ensure!(
             self.config.instruments.contains(&order.instrument),
             "instrument is not allowed"
@@ -364,14 +441,15 @@ impl TradingTools {
             .price
             .checked_mul(order.size)
             .context("order notional overflow")?;
-        let equity_risk = self.config.max_leverage.is_some();
-        let protected_exit = equity_risk && order.reduce_only;
+        let risk_mode = self.config.risk_mode()?;
+        let equity_risk = matches!(risk_mode, RiskMode::EquityCapped { .. });
+        let protected_exit = equity_risk && is_exit;
         ensure!(
             protected_exit || notional <= self.config.max_order_notional,
             "per-order notional limit exceeded"
         );
 
-        if !order.reduce_only && self.config.public_context_file.is_some() {
+        if matches!(intent, OrderIntent::Entry(_)) && self.config.public_context_file.is_some() {
             let context = self.public_context()?;
             let market = &context["markets"][order.instrument.as_str()];
             ensure!(
@@ -380,30 +458,28 @@ impl TradingTools {
             );
         }
 
-        // Wait for an owned snapshot before taking any agent bookkeeping lock.
-        // The crank never waits for this consumer or shares its mutexes.
-        // Reservations include queued/in-flight orders, not just exchange snapshots.
-        let indicators =
-            if !order.reduce_only && (self.config.require_directional_readiness || equity_risk) {
-                let market = order
-                    .instrument
-                    .as_str()
-                    .strip_suffix("/usdc-perp")
-                    .context("directional trial requires a USDC perpetual")?;
-                [
-                    "version",
-                    "ready",
-                    "asof_ms",
-                    "horizon_ms",
-                    "direction",
-                    "stop_bps",
-                ]
-                .into_iter()
-                .map(|field| format!("dm_{market}_{field}").into())
-                .collect()
-            } else {
-                Vec::new()
-            };
+        let indicators = if matches!(intent, OrderIntent::Entry(_))
+            && (self.config.require_directional_readiness || equity_risk)
+        {
+            let market = order
+                .instrument
+                .as_str()
+                .strip_suffix("/usdc-perp")
+                .context("directional trial requires a USDC perpetual")?;
+            [
+                "version",
+                "ready",
+                "asof_ms",
+                "horizon_ms",
+                "direction",
+                "stop_bps",
+            ]
+            .into_iter()
+            .map(|field| format!("dm_{market}_{field}").into())
+            .collect()
+        } else {
+            Vec::new()
+        };
         let read_started = Instant::now();
         let state = self
             .snapshots
@@ -429,8 +505,8 @@ impl TradingTools {
             protected_exit || total <= self.config.max_total_notional,
             "process-lifetime submitted-notional budget exhausted"
         );
-        if equity_risk {
-            if order.reduce_only {
+        match intent {
+            OrderIntent::Exit => {
                 let position = state
                     .positions
                     .get(&BookKey {
@@ -449,15 +525,18 @@ impl TradingTools {
                     order.size <= position.size.abs(),
                     "reduce-only size exceeds remaining position"
                 );
-            } else {
-                ensure!(
-                    submitted.opening.is_none(),
-                    "opening reservation unresolved or awaiting flat portfolio"
-                );
-                ensure!(
-                    portfolio_flat(&state),
-                    "new entry requires a flat account with no open orders"
-                );
+            }
+            OrderIntent::Entry(_) => {
+                if equity_risk {
+                    ensure!(
+                        matches!(submitted.opening, Opening::Idle),
+                        "opening reservation unresolved or awaiting flat portfolio"
+                    );
+                    ensure!(
+                        portfolio_flat(&state),
+                        "new entry requires a flat account with no open orders"
+                    );
+                }
             }
         }
         ensure!(
@@ -536,12 +615,14 @@ impl TradingTools {
                         .contains(&indicator("horizon_ms")?),
                 "market directional indicators are cold, stale or incompatible"
             );
-            if let (Some(leverage), Some(risk)) = (
-                self.config.max_leverage,
-                self.config.max_position_risk_fraction,
-            ) {
+            if let RiskMode::EquityCapped {
+                max_leverage: leverage,
+                max_position_risk_fraction: risk,
+                ai_led_entries,
+            } = risk_mode
+            {
                 ensure!(
-                    self.config.ai_led_entries
+                    ai_led_entries
                         || indicator("direction")?
                             == match order.side {
                                 Side::Bid => Decimal::ONE,
@@ -640,15 +721,12 @@ impl TradingTools {
         let info = OrderInfo::new(order.side, order.price, order.size, tif)
             .with_client_order_id(client_order_id.as_str().into());
         if equity_risk && !order.reduce_only {
-            // Install before sending while holding the same mutex used by all
-            // turns. Even a failed/ambiguous send fails closed until reconciled.
-            submitted.opening = Some(OpeningReservation {
+            submitted.opening = Opening::PendingAck {
                 instrument: order.instrument.clone(),
                 side: order.side,
                 client_order_id: client_order_id.clone(),
                 submitted_at: Instant::now(),
-                observed_at: None,
-            });
+            };
         }
         self.requests
             .send(ExecutionRequest::Orderbook(OrderActions::BulkPost((
