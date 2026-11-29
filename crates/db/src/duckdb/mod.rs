@@ -22,23 +22,19 @@ use rengine_types::{
     Account, Instrument, MultiCallId, Symbol, Venue,
 };
 use rust_decimal::Decimal;
-use tokio::{
-    sync::{
-        mpsc::{self, unbounded_channel},
-        oneshot,
-    },
-    task::JoinHandle,
+use std::{
+    sync::Mutex,
+    thread::{self, JoinHandle},
+};
+use tokio::sync::{
+    mpsc::{self, unbounded_channel},
+    oneshot,
 };
 use tracing::error;
 
-/// A unit of work for the `DuckDB` actor: a closure that runs on the single
-/// connection-owning thread. Repository methods build one of these, hand it
-/// to the actor, and await the result over a `oneshot`. This replaces the
-/// former hand-written message enum + dispatch match — adding an operation is
-/// now just one repository method, no enum variant or dispatch arm.
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
-async fn run_duckdb_actor(
+fn spawn_duckdb_actor(
     mut rx: mpsc::UnboundedReceiver<Job>,
     db_path: &str,
 ) -> Result<JoinHandle<()>> {
@@ -161,49 +157,61 @@ async fn run_duckdb_actor(
         [],
     )?;
 
-    let handle = tokio::spawn(async move {
-        while let Some(job) = rx.recv().await {
-            job(&mut conn);
-        }
-        error!("duckdb actor exited: job channel closed (all senders dropped)");
-    });
+    let handle = thread::Builder::new()
+        .name("rengine-duckdb".into())
+        .spawn(move || {
+            while let Some(job) = rx.blocking_recv() {
+                job(&mut conn);
+            }
+            error!("duckdb actor exited: job channel closed (all senders dropped)");
+        })?;
 
     Ok(handle)
 }
 
 pub struct DuckDb {
-    tx: mpsc::UnboundedSender<Job>,
-    handle: JoinHandle<()>,
+    tx: Mutex<Option<mpsc::UnboundedSender<Job>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DuckDb {
     pub async fn new(db_path: &str) -> Result<Self> {
         let (tx, rx) = unbounded_channel::<Job>();
-        let handle = run_duckdb_actor(rx, db_path).await?;
+        let handle = spawn_duckdb_actor(rx, db_path)?;
 
-        Ok(Self { tx, handle })
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            handle: Mutex::new(Some(handle)),
+        })
     }
 
     pub fn stop(&self) {
-        self.handle.abort();
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut handle) = self.handle.lock() {
+            if let Some(handle) = handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
-    /// Run `f` against the actor-owned `Connection` and await its result. The
-    /// closure executes on the single DB thread, so every operation is
-    /// serialized and the (non-`Send`-friendly) `Connection` never leaves its
-    /// thread. This is the one chokepoint every repository method goes
-    /// through.
     async fn call<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(Box::new(move |conn| {
-                let _ = resp_tx.send(f(conn));
-            }))
-            .map_err(|_| anyhow!("duckdb actor channel closed"))?;
+        let tx = self
+            .tx
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| anyhow!("duckdb actor stopped"))?;
+        tx.send(Box::new(move |conn| {
+            let _ = resp_tx.send(f(conn));
+        }))
+        .map_err(|_| anyhow!("duckdb actor channel closed"))?;
         resp_rx
             .await
             .map_err(|_| anyhow!("duckdb actor dropped the response"))?
@@ -564,9 +572,7 @@ mod tests {
                 vec![counterparty.clone()]
             );
             assert!(db.record_trades(vec![first.clone()]).await.is_err());
-            // Wait for the actor to release its connection before reopening.
-            drop(db.tx);
-            db.handle.await.unwrap();
+            db.stop();
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -922,8 +928,8 @@ mod tests {
         let exposure = exposures.first().unwrap();
         assert_eq!(exposure.base, "BTC");
         assert_eq!(exposure.quote, "USD");
-        assert_eq!(exposure.base_exposure, dec!(0.15));
-        assert_eq!(exposure.quote_exposure, dec!(-5000));
+        assert_eq!(exposure.base_exposure, dec!(0.1485));
+        assert_eq!(exposure.quote_exposure, dec!(-5007.5));
 
         let date: DateTime<Utc> = exposure.latest_emitted_at.into();
         assert_eq!(date.timestamp_micros(), latest_time.timestamp_micros());

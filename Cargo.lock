@@ -7344,7 +7344,6 @@ name = "rengine-metrics"
 version = "0.0.1"
 dependencies = [
  "chrono",
- "once_cell",
  "phf",
  "rengine-types",
  "scc",

@@ -22,7 +22,7 @@ use alloy::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use evm_types::EvmTxRequest;
-use rengine_types::ExecutionLabel;
+use rengine_types::ExecutionLock;
 use safe_wallet::{
     contracts::v130::Safe as SafeV130,
     encode_multi_send_data, get_multi_send_call_only_address,
@@ -37,40 +37,47 @@ use std::sync::{
 use tokio::sync::{mpsc::Sender, oneshot};
 use tracing::{info, warn};
 
-/// Cached Safe nonce. Safe transactions consume a contract-internal nonce
-/// (`Safe.nonce()`) that is independent of the owner EOA's nonce.
-#[derive(Debug, Default)]
+const UNINIT_NONCE: u64 = u64::MAX;
+
+#[derive(Debug)]
 pub struct SafeNonceCache {
     nonce: AtomicU64,
-    initialized: AtomicBool,
+}
+
+impl Default for SafeNonceCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SafeNonceCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            nonce: AtomicU64::new(UNINIT_NONCE),
+        }
     }
 
-    /// Increment and return the previous value.
     pub fn get_and_increment(&self) -> u64 {
-        self.nonce.fetch_add(1, Ordering::SeqCst)
+        let prev = self.nonce.fetch_add(1, Ordering::SeqCst);
+        debug_assert!(prev != UNINIT_NONCE, "SafeNonceCache used before init");
+        prev
     }
 
-    /// Read the cached value without consuming it. Used for gas estimation.
-    pub fn peek(&self) -> u64 {
-        self.nonce.load(Ordering::SeqCst)
+    pub fn peek(&self) -> Option<u64> {
+        let v = self.nonce.load(Ordering::SeqCst);
+        (v != UNINIT_NONCE).then_some(v)
     }
 
     pub fn reset(&self, nonce: u64) {
         self.nonce.store(nonce, Ordering::SeqCst);
-        self.initialized.store(true, Ordering::SeqCst);
     }
 
     pub fn invalidate(&self) {
-        self.initialized.store(false, Ordering::SeqCst);
+        self.nonce.store(UNINIT_NONCE, Ordering::SeqCst);
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.initialized.load(Ordering::SeqCst)
+        self.nonce.load(Ordering::SeqCst) != UNINIT_NONCE
     }
 }
 
@@ -243,7 +250,7 @@ impl SafeExecutor {
     /// surfaced via the returned `oneshot::Receiver` once mined.
     pub async fn execute_safe_tx(
         &self,
-        label: ExecutionLabel,
+        lock: ExecutionLock,
         safe_tx: SafeTransaction,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let client = self.safe_client();
@@ -321,7 +328,7 @@ impl SafeExecutor {
                 max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas),
                 data: calldata,
                 result_sender: tx_sender,
-                label,
+                lock,
                 chain_id: self.chain_id,
             })
             .await
@@ -345,11 +352,9 @@ impl SafeExecutor {
         Ok(caller_rx)
     }
 
-    /// Convenience: build a single-call Safe transaction, consuming the next
-    /// nonce, and execute it.
     pub async fn execute_call(
         &self,
-        label: ExecutionLabel,
+        lock: ExecutionLock,
         to: Address,
         value: U256,
         data: Bytes,
@@ -357,25 +362,22 @@ impl SafeExecutor {
         self.initialize_safe_nonce().await?;
         let nonce = U256::from(self.safe_nonce.get_and_increment());
         let safe_tx = self.build_single_call_tx(to, value, data, nonce);
-        self.execute_safe_tx(label, safe_tx).await
+        self.execute_safe_tx(lock, safe_tx).await
     }
 
-    /// Decode an ABI-encoded [`EvmTxRequest`] (the same payload the regular
-    /// `EvmExecutor` accepts) and route it through this Safe.
     pub async fn execute_evm_tx(
         &self,
-        label: ExecutionLabel,
+        lock: ExecutionLock,
         tx: Vec<u8>,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let req = EvmTxRequest::abi_decode(&tx)
             .map_err(|e| anyhow!("failed to decode evm tx request: {e}"))?;
-        self.execute_call(label, req.to, req.value, req.data).await
+        self.execute_call(lock, req.to, req.value, req.data).await
     }
 
-    /// Convenience: execute a [`SafeTxRequest`] (possibly batched via `MultiSend`).
     pub async fn execute_request(
         &self,
-        label: ExecutionLabel,
+        lock: ExecutionLock,
         req: &SafeTxRequest,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         self.initialize_safe_nonce().await?;
@@ -402,7 +404,7 @@ impl SafeExecutor {
             self.build_multi_send_tx(&req.transactions, nonce)
         };
 
-        self.execute_safe_tx(label, safe_tx).await
+        self.execute_safe_tx(lock, safe_tx).await
     }
 
     /// Ensure the Safe's fallback handler is the canonical v1.3.0
@@ -456,11 +458,12 @@ mod tests {
         assert!(!cache.is_initialized());
         cache.reset(5);
         assert!(cache.is_initialized());
-        assert_eq!(cache.peek(), 5);
+        assert_eq!(cache.peek(), Some(5));
         assert_eq!(cache.get_and_increment(), 5);
-        assert_eq!(cache.peek(), 6);
+        assert_eq!(cache.peek(), Some(6));
         cache.invalidate();
         assert!(!cache.is_initialized());
+        assert_eq!(cache.peek(), None);
     }
 
     #[test]

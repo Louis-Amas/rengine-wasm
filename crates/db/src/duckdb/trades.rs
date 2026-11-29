@@ -155,6 +155,8 @@ pub(super) fn load_exposures(conn: &Connection, account: Account) -> Result<Vec<
                 CASE WHEN side = 'bid' THEN CAST(size AS DECIMAL(28,18))
                      WHEN side = 'ask' THEN -CAST(size AS DECIMAL(28,18))
                      ELSE CAST(0 AS DECIMAL(28,18)) END
+                - CASE WHEN fee > 0 AND fee_symbol = base THEN CAST(fee AS DECIMAL(28,18))
+                       ELSE CAST(0 AS DECIMAL(28,18)) END
             ) AS DECIMAL(28,18)
         ) AS base_exposure,
         CAST(
@@ -166,6 +168,8 @@ pub(super) fn load_exposures(conn: &Connection, account: Account) -> Result<Vec<
                     CAST(size AS DECIMAL(28,18)) * CAST(price AS DECIMAL(28,10))
                 )
                 ELSE CAST(0 AS DECIMAL(28,18)) END
+                - CASE WHEN fee > 0 AND fee_symbol = quote THEN CAST(fee AS DECIMAL(28,18))
+                       ELSE CAST(0 AS DECIMAL(28,18)) END
             ) AS DECIMAL(28,18)
         ) AS quote_exposure,
         MAX(emitted_at) as latest_emitted,

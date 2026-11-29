@@ -59,9 +59,9 @@ use strategy_api::{
 
 // Execution labels — the engine tracks `pending_transactions` per label so
 // the strategy can see whether the previous tx is still in flight.
-const LABEL_APPROVE: &str = "aave-rebalance:approve";
-const LABEL_SUPPLY: &str = "aave-rebalance:supply";
-const LABEL_WITHDRAW: &str = "aave-rebalance:withdraw";
+const LOCK_APPROVE: &str = "aave-rebalance:approve";
+const LOCK_SUPPLY: &str = "aave-rebalance:supply";
+const LOCK_WITHDRAW: &str = "aave-rebalance:withdraw";
 
 sol! {
     /// Aave V3 Pool — minimal subset.
@@ -195,9 +195,9 @@ impl Plugin for AaveRebalance {
         // dispatches an `EvmTx` and decrements it via `EndExecution` when
         // the receipt lands. Any non-zero count means "still pending" —
         // emitting another tx would race the network state.
-        let approve_pending = get_pending_transactions(LABEL_APPROVE) > 0;
-        let supply_pending = get_pending_transactions(LABEL_SUPPLY) > 0;
-        let withdraw_pending = get_pending_transactions(LABEL_WITHDRAW) > 0;
+        let approve_pending = get_pending_transactions(LOCK_APPROVE) > 0;
+        let supply_pending = get_pending_transactions(LOCK_SUPPLY) > 0;
+        let withdraw_pending = get_pending_transactions(LOCK_WITHDRAW) > 0;
         if approve_pending || supply_pending || withdraw_pending {
             return Ok(Vec::new());
         }
@@ -239,7 +239,7 @@ impl Plugin for AaveRebalance {
                         .abi_encode(),
                     );
                     return Ok(vec![ExecutionRequest::EvmTx((
-                        LABEL_SUPPLY.into(),
+                        LOCK_SUPPLY.into(),
                         account,
                         supply.into(),
                     ))]);
@@ -274,11 +274,11 @@ impl Plugin for AaveRebalance {
                 );
                 Ok(vec![
                     ExecutionRequest::EvmTx((
-                        LABEL_APPROVE.into(),
+                        LOCK_APPROVE.into(),
                         account.clone(),
                         approve.into(),
                     )),
-                    ExecutionRequest::EvmTx((LABEL_SUPPLY.into(), account, supply.into())),
+                    ExecutionRequest::EvmTx((LOCK_SUPPLY.into(), account, supply.into())),
                 ])
             }
             Decision::Withdraw(amount) => {
@@ -300,7 +300,7 @@ impl Plugin for AaveRebalance {
                     .abi_encode(),
                 );
                 Ok(vec![ExecutionRequest::EvmTx((
-                    LABEL_WITHDRAW.into(),
+                    LOCK_WITHDRAW.into(),
                     account,
                     withdraw.into(),
                 ))])

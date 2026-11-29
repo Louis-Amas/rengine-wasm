@@ -215,7 +215,10 @@ async fn mock_reload_candidate_drop_aborts_pump_and_swap_rejects_old_feed() {
     let (old_tx, old_rx) = unbounded_channel();
     engine.mock_changes.insert(
         venue.clone(),
-        Box::pin(UnboundedReceiverStream::new(old_rx)),
+        MockChangesStream {
+            first: None,
+            rx: old_rx,
+        },
     );
     let key = VenueBookKey {
         venue: venue.clone(),

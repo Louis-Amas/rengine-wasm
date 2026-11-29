@@ -3,7 +3,7 @@ use crate::{
     config::MarketSpec,
     execution::ExecutionResult,
     identifiers::{BalanceKey, BookKey, VenueBookKey},
-    keys::{ExecutionLabel, IndicatorKey, StorageKey},
+    keys::{ExecutionLock, IndicatorKey, StorageKey},
     order::{OpenOrder, OrderInfo},
     position::PerpPosition,
     trade::Trade,
@@ -14,11 +14,36 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
-/// A server-timestamped lease. Unscoped reports are informational; an account
-/// lease blocks posts/modifications unless fresh, healthy and trading-enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportedStatus {
+    Healthy,
+    Degraded,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffectiveStatus {
+    Healthy,
+    Degraded,
+    Paused,
+    Stale,
+}
+
+impl From<ReportedStatus> for EffectiveStatus {
+    fn from(status: ReportedStatus) -> Self {
+        match status {
+            ReportedStatus::Healthy => Self::Healthy,
+            ReportedStatus::Degraded => Self::Degraded,
+            ReportedStatus::Paused => Self::Paused,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceHealth {
-    pub status: String,
+    pub status: ReportedStatus,
     pub message: String,
     pub observed_at_ms: u64,
     pub valid_until_ms: u64,
@@ -27,16 +52,16 @@ pub struct ServiceHealth {
 }
 
 impl ServiceHealth {
-    pub fn effective_status(&self, now_ms: u64) -> &str {
+    pub fn effective_status(&self, now_ms: u64) -> EffectiveStatus {
         if now_ms >= self.valid_until_ms {
-            "stale"
+            EffectiveStatus::Stale
         } else {
-            &self.status
+            self.status.into()
         }
     }
 
     pub fn permits_trading(&self, now_ms: u64) -> bool {
-        self.trading_enabled && self.effective_status(now_ms) == "healthy"
+        self.trading_enabled && self.effective_status(now_ms) == EffectiveStatus::Healthy
     }
 }
 
@@ -73,7 +98,7 @@ pub struct State {
     /// dropped when the count hits zero so strategies can use
     /// `pending_transactions.contains_key(&label)` as a guard against
     /// double-firing.
-    pub pending_transactions: HashMap<ExecutionLabel, u32>,
+    pub pending_transactions: HashMap<ExecutionLock, u32>,
 }
 
 impl State {
@@ -127,7 +152,7 @@ pub enum Action {
     /// (success, revert, or timeout). The engine uses this to clear the
     /// matching entry in `State.pending_transactions`. Carries the chain id
     /// and last observed block number for telemetry.
-    EndExecution(ExecutionLabel, u64, u64),
+    EndExecution(ExecutionLock, u64, u64),
 }
 
 #[derive(
@@ -202,7 +227,7 @@ mod health_tests {
         let account: Account = "mock-exchange|perp|demo_perp".parse().unwrap();
         let mut state = State::default();
         let mut report = ServiceHealth {
-            status: "healthy".into(),
+            status: ReportedStatus::Healthy,
             message: String::new(),
             observed_at_ms: 1000,
             valid_until_ms: 2000,
@@ -212,11 +237,11 @@ mod health_tests {
         state.set_service_health("guard".into(), report.clone(), 1000);
         state.set_service_health("guard".into(), report.clone(), 1500);
         assert!(state.order_health_revisions.is_empty());
-        report.status = "paused".into();
+        report.status = ReportedStatus::Paused;
         state.set_service_health("guard".into(), report.clone(), 1500);
         let paused_revision = state.order_health_revisions[&account];
         assert!(paused_revision > 0);
-        report.status = "healthy".into();
+        report.status = ReportedStatus::Healthy;
         state.set_service_health("guard".into(), report.clone(), 1500);
         let resumed_revision = state.order_health_revisions[&account];
         assert!(resumed_revision > paused_revision);
@@ -233,7 +258,7 @@ mod health_tests {
         let mut state = State::default();
         assert!(state.blocking_order_service(&account, 1000).is_none());
         let mut report = ServiceHealth {
-            status: "healthy".into(),
+            status: ReportedStatus::Healthy,
             message: String::new(),
             observed_at_ms: 1000,
             valid_until_ms: 2000,
@@ -249,15 +274,15 @@ mod health_tests {
             Some("supervisor")
         );
         assert!(state.blocking_order_service(&other, 2000).is_none());
-        assert_eq!(report.effective_status(2000), "stale");
-        for status in ["degraded", "paused"] {
-            report.status = status.into();
+        assert_eq!(report.effective_status(2000), EffectiveStatus::Stale);
+        for status in [ReportedStatus::Degraded, ReportedStatus::Paused] {
+            report.status = status;
             state
                 .service_health
                 .insert("supervisor".into(), report.clone());
             assert!(state.blocking_order_service(&account, 1000).is_some());
         }
-        report.status = "healthy".into();
+        report.status = ReportedStatus::Healthy;
         report.trading_enabled = false;
         state
             .service_health

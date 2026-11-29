@@ -13,10 +13,10 @@ use evm_types::EvmTxRequest;
 use rengine_metrics::counters::increment_counter;
 use rengine_types::{
     db::{EvmTxDb, Record},
-    ExecutionLabel, Venue,
+    ExecutionLock, Venue,
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 use tokio::sync::{mpsc::Sender, oneshot};
@@ -34,17 +34,13 @@ pub struct PendingTx {
     pub max_priority_fee_per_gas: Option<u128>,
     pub data: Bytes,
     pub result_sender: oneshot::Sender<Result<()>>,
-    /// Label that the strategy used to correlate this tx with its own
-    /// pending-tx tracking. Forwarded to `Action::EndExecution` once the
-    /// receipt poller settles the transaction.
-    pub label: ExecutionLabel,
+    pub lock: ExecutionLock,
     pub chain_id: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct NonceManager {
-    pub nonce: AtomicU64,
-    pub initialized: AtomicBool,
+    nonce: std::sync::OnceLock<AtomicU64>,
 }
 
 impl NonceManager {
@@ -52,20 +48,32 @@ impl NonceManager {
         Self::default()
     }
 
+    pub fn init(&self, nonce: u64) {
+        let cell = self.nonce.get_or_init(|| AtomicU64::new(nonce));
+        cell.store(nonce, Ordering::SeqCst);
+    }
+
     pub fn get_and_increment(&self) -> u64 {
-        self.nonce.fetch_add(1, Ordering::SeqCst)
+        self.nonce
+            .get()
+            .expect("NonceManager used before init")
+            .fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn reset(&self, nonce: u64) {
-        self.nonce.store(nonce, Ordering::SeqCst);
+        self.init(nonce);
     }
 
     pub fn set_initialized(&self) {
-        self.initialized.store(true, Ordering::SeqCst);
+        let _ = self.nonce.get_or_init(|| AtomicU64::new(0));
+    }
+
+    pub fn peek(&self) -> Option<u64> {
+        self.nonce.get().map(|n| n.load(Ordering::SeqCst))
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.initialized.load(Ordering::SeqCst)
+        self.nonce.get().is_some()
     }
 }
 
@@ -167,7 +175,7 @@ impl EvmExecutor {
 
     pub async fn execute_evm_tx(
         &self,
-        label: ExecutionLabel,
+        lock: ExecutionLock,
         tx: Vec<u8>,
     ) -> Result<Option<Record>> {
         let req = EvmTxRequest::abi_decode(&tx)
@@ -325,7 +333,7 @@ impl EvmExecutor {
                 max_priority_fee_per_gas: Some(fees.max_priority_fee_per_gas),
                 data: req.data.clone(),
                 result_sender: tx_sender,
-                label,
+                lock,
                 chain_id: self.chain_id,
             })
             .await
@@ -473,7 +481,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Nonce should be reset to the current value on chain
-        let reset_nonce = nonce_manager.nonce.load(Ordering::SeqCst);
+        let reset_nonce = nonce_manager.peek().unwrap();
         let chain_nonce = provider.get_transaction_count(from).await.unwrap();
         assert_eq!(
             reset_nonce, chain_nonce,

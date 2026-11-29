@@ -1,8 +1,8 @@
+use crate::schedule::Schedule;
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock as ParkingLotRwLock;
 use rengine_interfaces::db::StrategyRepository;
-use rengine_metrics::latencies::record_latency;
 use rengine_types::{
     db::StrategyDb, ExecutionRequestsWithLogs, State, StateUpdateKey, StrategyConfiguration,
     StrategyExecutionResult, StrategyId,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -20,32 +20,20 @@ use wasm_runtime::{
     FuelConfig, Runtime,
 };
 
-/// Runtime view of a strategy for the control UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StrategyInfo {
     pub id: StrategyId,
     pub enabled: bool,
     pub source: Option<String>,
-    /// Current TOML config the plugin was initialised with. Shipped to the
-    /// UI so operators can read/edit without rebuilding the component.
     #[serde(default)]
     pub config_toml: String,
 }
 
 struct StrategyWrapper {
     strategy: Strategy,
-    /// Per-instance runtime (own `Store`, shared `Engine`). Dropping this
-    /// wrapper on redeploy frees the instance's wasm linear memory instead of
-    /// leaving it stranded in a process-wide store.
     runtime: Runtime,
-    keys: HashSet<StateUpdateKey>,
+    schedule: Schedule,
     enabled: bool,
-    interval: Option<Duration>,
-    next_execution: Option<Instant>,
-    utc_interval: Option<Duration>,
-    next_utc_execution: Option<DateTime<Utc>>,
-    cooldown: Option<Duration>,
-    last_execution: Option<Instant>,
     latency_ids: LatencyIds,
     source: Option<String>,
     config_toml: String,
@@ -60,36 +48,17 @@ impl StrategyWrapper {
         enabled: bool,
         source: Option<String>,
         config_toml: String,
-    ) -> Self {
-        let mut interval = None;
-        let mut utc_interval = None;
-        for key in &config.triggers_keys {
-            match key {
-                StateUpdateKey::Timer { interval: i } => {
-                    interval = Some(*i);
-                }
-                StateUpdateKey::UtcTimer { interval: i } => {
-                    utc_interval = Some(*i);
-                }
-                _ => {}
-            }
-        }
-
-        Self {
+    ) -> Result<Self> {
+        let schedule = Schedule::from_config(config)?;
+        Ok(Self {
             strategy,
             runtime,
-            keys: config.triggers_keys,
+            schedule,
             enabled,
-            interval,
-            next_execution: None,
-            utc_interval,
-            next_utc_execution: None,
-            cooldown: config.cooldown,
-            last_execution: None,
             latency_ids: LatencyIds::new("strategy", id),
             source,
             config_toml,
-        }
+        })
     }
 
     fn execute_with_filter(
@@ -97,68 +66,15 @@ impl StrategyWrapper {
         updated_keys: &HashSet<StateUpdateKey>,
         now: Instant,
         utc_now: DateTime<Utc>,
-    ) -> Result<ExecutionRequestsWithLogs> {
-        if let Some(cooldown) = self.cooldown {
-            if let Some(last_exec) = self.last_execution {
-                if now < last_exec + cooldown {
-                    return Ok(Default::default());
-                }
-            }
+    ) -> Result<Option<ExecutionRequestsWithLogs>> {
+        if !self.schedule.due(updated_keys, now, utc_now) {
+            return Ok(None);
         }
-
-        let mut should_run = !self.keys.is_disjoint(updated_keys);
-
-        if let (Some(interval), Some(next_exec)) = (self.interval, self.next_execution) {
-            if now >= next_exec {
-                should_run = true;
-                self.next_execution = Some(now + interval);
-            }
-        } else if let Some(interval) = self.interval {
-            // First run or reset
-            if self.next_execution.is_none() {
-                self.next_execution = Some(now + interval);
-            }
-        }
-
-        if let Some(interval) = self.utc_interval {
-            let interval_chrono = chrono::Duration::from_std(interval)?;
-            if let Some(next_exec) = self.next_utc_execution {
-                if utc_now >= next_exec {
-                    should_run = true;
-                    let mut next = next_exec + interval_chrono;
-                    // Skip missed intervals
-                    while next <= utc_now {
-                        next += interval_chrono;
-                    }
-                    self.next_utc_execution = Some(next);
-                }
-            } else {
-                let now_ts =
-                    utc_now.timestamp() * 1_000_000_000 + utc_now.timestamp_subsec_nanos() as i64;
-                let interval_nanos = interval_chrono
-                    .num_nanoseconds()
-                    .ok_or_else(|| anyhow!("Interval too large"))?;
-
-                if interval_nanos > 0 {
-                    let remainder = now_ts % interval_nanos;
-                    let next_ts = now_ts - remainder + interval_nanos;
-                    let next_ts_secs = next_ts / 1_000_000_000;
-                    let next_ts_nanos = (next_ts % 1_000_000_000) as u32;
-                    self.next_utc_execution =
-                        Utc.timestamp_opt(next_ts_secs, next_ts_nanos).single();
-                }
-            }
-        }
-
-        if should_run {
-            self.runtime
-                .execute(&self.strategy, Some(&self.latency_ids))
-                .inspect(|_| {
-                    self.last_execution = Some(now);
-                })
-        } else {
-            Ok(Default::default())
-        }
+        let result = self
+            .runtime
+            .execute(&self.strategy, Some(&self.latency_ids))?;
+        self.schedule.record_run(now);
+        Ok(Some(result))
     }
 }
 
@@ -213,15 +129,17 @@ impl StrategiesHandler {
         source: Option<String>,
         config_toml: String,
     ) -> Result<()> {
-        let mut lock = self.inner.write().await;
+        let (engine, state, db) = {
+            let lock = self.inner.read().await;
+            (
+                lock.runtime.engine(),
+                lock.runtime.state(),
+                lock.db.clone(),
+            )
+        };
 
-        // Build a sibling runtime (own Store, shared Engine) so this instance's
-        // memory is reclaimed when the wrapper is dropped on the next redeploy,
-        // rather than accumulating in a single process-wide store.
-        let mut runtime =
-            Runtime::new_with_engine(lock.runtime.engine(), lock.runtime.state(), FuelConfig::default())?;
+        let mut runtime = Runtime::new_with_engine(engine, state, FuelConfig::default())?;
         let strategy = runtime.instantiate_strategy(wasm)?;
-
         let config = runtime.subscriptions(&strategy, &config_toml)?;
         let strategy = StrategyWrapper::new(
             &id,
@@ -231,24 +149,22 @@ impl StrategiesHandler {
             enabled,
             source.clone(),
             config_toml.clone(),
-        );
+        )?;
 
-        lock.db
-            .add_strategy(StrategyDb {
-                enabled,
-                wasm: wasm.to_vec(),
-                strategy_name: id.to_string(),
-                source,
-                config_toml,
-            })
-            .await?;
+        db.add_strategy(StrategyDb {
+            enabled,
+            wasm: wasm.to_vec(),
+            strategy_name: id.to_string(),
+            source,
+            config_toml,
+        })
+        .await?;
 
-        lock.strategies.insert(id, strategy);
+        self.inner.write().await.strategies.insert(id, strategy);
 
         Ok(())
     }
 
-    /// List every registered strategy along with its last-deployed source (if any).
     pub async fn list(&self) -> Vec<StrategyInfo> {
         let lock = self.inner.read().await;
         lock.strategies
@@ -262,54 +178,34 @@ impl StrategiesHandler {
             .collect()
     }
 
-    /// Hot-swap just the TOML config of a running strategy. Re-initialises
-    /// the existing wasm instance with the new TOML; trigger keys /
-    /// interval / cooldown are picked up immediately, and the plugin's
-    /// state (which lives inside the component's linear memory) is
-    /// reset — `init` in the guest macro writes a fresh `State::default()`
-    /// on every call.
     pub async fn update_config(&self, id: StrategyId, config_toml: String) -> Result<()> {
+        let db = self.inner.read().await.db.clone();
         let mut lock = self.inner.write().await;
-        let StrategiesHandlerInner {
-            strategies,
-            runtime: _,
-            db,
-        } = &mut *lock;
 
-        let strategy = strategies
+        let strategy = lock
+            .strategies
             .get_mut(&id)
             .ok_or_else(|| anyhow!("missing strategy with id {id}"))?;
 
-        // Re-init on the instance's own runtime/store.
         let config = strategy
             .runtime
             .subscriptions(&strategy.strategy, &config_toml)?;
+        let schedule = Schedule::from_config(config)?;
+        strategy.schedule = schedule;
+        strategy.config_toml = config_toml.clone();
+
+        let interval_secs = strategy.schedule.interval_secs();
+        let cooldown_secs = strategy.schedule.cooldown_secs();
+        let trigger_count = strategy.schedule.trigger_count();
+        drop(lock);
 
         db.set_strategy_config(&id, &config_toml).await?;
 
-        strategy.keys = config.triggers_keys.clone();
-        strategy.cooldown = config.cooldown;
-        strategy.interval = None;
-        strategy.utc_interval = None;
-        for key in &config.triggers_keys {
-            match key {
-                StateUpdateKey::Timer { interval } => strategy.interval = Some(*interval),
-                StateUpdateKey::UtcTimer { interval } => strategy.utc_interval = Some(*interval),
-                _ => {}
-            }
-        }
-        strategy.next_execution = None;
-        strategy.next_utc_execution = None;
-        strategy.last_execution = None;
-        strategy.config_toml = config_toml;
-
-        // Re-init wipes plugin state (see init in impl_guest_from_plugin), so
-        // operators can correlate a stale-state symptom with the config push.
         tracing::info!(
             strategy_id = %id,
-            interval_secs = strategy.interval.map(|d| d.as_secs()),
-            cooldown_secs = strategy.cooldown.map(|d| d.as_secs()),
-            trigger_count = strategy.keys.len(),
+            interval_secs,
+            cooldown_secs,
+            trigger_count,
             "applied new strategy config (plugin state reset)"
         );
 
@@ -317,10 +213,10 @@ impl StrategiesHandler {
     }
 
     pub async fn set_enabled(&self, id: StrategyId, enabled: bool) -> Result<()> {
+        let db = self.inner.read().await.db.clone();
+        db.set_enable(&id, enabled).await?;
+
         let mut lock = self.inner.write().await;
-
-        lock.db.set_enable(&id, enabled).await?;
-
         let strategy = lock
             .strategies
             .get_mut(&id)
@@ -349,19 +245,15 @@ impl StrategiesHandler {
                 continue;
             }
 
-            let strategy_start = Instant::now();
             match strategy.execute_with_filter(&keys, now, time) {
-                Ok(result) => {
-                    record_latency(strategy.latency_ids.wasm_exec.clone(), strategy_start);
-
-                    let result = StrategyExecutionResult {
+                Ok(Some(result)) => {
+                    results.push(StrategyExecutionResult {
                         emitted_at: time,
                         strategy_id: strategy_id.clone(),
                         execution_result: result,
-                    };
-
-                    results.push(result);
+                    });
                 }
+                Ok(None) => {}
                 Err(err) => warn!("error in strategy {err}"),
             }
         }
@@ -374,11 +266,12 @@ impl StrategiesHandler {
         wasm: &[u8],
         config_toml: &str,
     ) -> Result<ExecutionRequestsWithLogs> {
-        self.inner
-            .write()
-            .await
-            .runtime
-            .instantiate_and_run(wasm, config_toml)
+        let (engine, state) = {
+            let lock = self.inner.read().await;
+            (lock.runtime.engine(), lock.runtime.state())
+        };
+        let mut runtime = Runtime::new_with_engine(engine, state, FuelConfig::default())?;
+        runtime.instantiate_and_run(wasm, config_toml)
     }
 }
 

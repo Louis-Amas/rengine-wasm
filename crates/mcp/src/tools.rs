@@ -514,7 +514,19 @@ impl McpState {
         description = "Get a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP GET /state."
     )]
     async fn get_state(&self) -> Result<String, String> {
-        let snapshot = self.state.read().clone();
+        let mut snapshot = rengine_types::State::default();
+        snapshot.service_health = self.state.read().service_health.clone();
+        snapshot.inflight_order_requests = self.state.read().inflight_order_requests.clone();
+        snapshot.indicators = self.state.read().indicators.clone();
+        snapshot.balances = self.state.read().balances.clone();
+        snapshot.book = self.state.read().book.clone();
+        snapshot.orderbooks = self.state.read().orderbooks.clone();
+        snapshot.open_orders = self.state.read().open_orders.clone();
+        snapshot.positions = self.state.read().positions.clone();
+        snapshot.spot_exposures = self.state.read().spot_exposures.clone();
+        snapshot.market_specs = self.state.read().market_specs.clone();
+        snapshot.storage = self.state.read().storage.clone();
+        snapshot.pending_transactions = self.state.read().pending_transactions.clone();
         serde_json::to_value(snapshot)
             .map(json_text)
             .map_err(|e| format!("serialization error: {e}"))

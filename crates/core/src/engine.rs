@@ -46,7 +46,7 @@ use rengine_types::{
         TransformerLogsDb,
     },
     Account, Action, BalanceKey, BookKey, BulkCancelStatus, BulkPostStatus, EvmAccount,
-    ExecutionLabel, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
+    ExecutionLock, ExecutionRequest, ExecutionResult, Instrument, InstrumentDetails, Mapping,
     MappingInner, MarketType, OpenOrder, OrderActions, OrderBook, OrderInfo, OrderReference,
     OrderbookResults, PerpPosition, PublicTrade, PublicTrades, State, StateUpdateKey,
     TopBookUpdate, Venue, VenueBookKey,
@@ -75,20 +75,56 @@ use tokio_stream::{
 };
 use tracing::{error, info, warn};
 
-/// Owns the candidate's pump until installation transfers teardown to Exchanges.
-/// Dropping a failed/cancelled preparation must not detach a live WS task.
-struct MockReaderCandidate {
-    adapter: Arc<MockExchangeAdapter>,
-    changes: Option<ChangesRx>,
-    first_changes: Option<Vec<Action>>,
-    installed: bool,
+struct MockChangesStream {
+    first: Option<Vec<Action>>,
+    rx: ChangesRx,
 }
 
-impl Drop for MockReaderCandidate {
-    fn drop(&mut self) {
-        if !self.installed {
-            self.adapter.ws_handle.abort();
+impl futures::Stream for MockChangesStream {
+    type Item = Vec<Action>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(batch) = self.first.take() {
+            return std::task::Poll::Ready(Some(batch));
         }
+        self.rx.poll_recv(cx)
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct MockReaderCandidate {
+    adapter: Arc<MockExchangeAdapter>,
+    changes: ChangesRx,
+    first_changes: Option<Vec<Action>>,
+    abort_guard: AbortOnDrop,
+}
+
+impl MockReaderCandidate {
+    fn into_installed(mut self) -> (Arc<MockExchangeAdapter>, MockChangesStream) {
+        self.abort_guard.disarm();
+        let stream = MockChangesStream {
+            first: self.first_changes.take(),
+            rx: self.changes,
+        };
+        (self.adapter, stream)
     }
 }
 
@@ -142,11 +178,13 @@ async fn build_mock_candidate(
         subs,
     )
     .await?;
+    let adapter = Arc::new(adapter);
+    let abort_guard = AbortOnDrop(Some(adapter.ws_handle.abort_handle()));
     Ok(MockReaderCandidate {
-        adapter: Arc::new(adapter),
-        changes: Some(changes_rx),
+        adapter,
+        changes: changes_rx,
         first_changes: None,
-        installed: false,
+        abort_guard,
     })
 }
 
@@ -187,13 +225,10 @@ async fn prepare_mock_reload(
     // an endlessly reconnecting candidate. Empty selections need no feed.
     if !config.markets.is_empty() {
         candidate.first_changes = Some(
-            time::timeout(
-                Duration::from_secs(5),
-                candidate.changes.as_mut().unwrap().recv(),
-            )
-            .await
-            .context("mock reader connection timed out")?
-            .context("mock reader closed before becoming ready")?,
+            time::timeout(Duration::from_secs(5), candidate.changes.recv())
+                .await
+                .context("mock reader connection timed out")?
+                .context("mock reader closed before becoming ready")?,
         );
     }
     // Persist last: discovery/connection failures leave both the running
@@ -326,9 +361,19 @@ fn remove_open_order_by_reference(
 
 fn order_admission_account(request: &ExecutionRequest) -> Option<&Account> {
     match request {
-        ExecutionRequest::Orderbook(OrderActions::BulkPost((account, ..)))
-        | ExecutionRequest::Orderbook(OrderActions::BulkModify((account, ..))) => Some(account),
-        _ => None, // Cancellations must remain available.
+        ExecutionRequest::Orderbook(OrderActions::BulkPost((account, orders, _))) => {
+            let all_reduce_only = !orders.is_empty()
+                && orders
+                    .iter()
+                    .all(|(_, info)| info.tif == rengine_types::TimeInForce::ReduceOnly);
+            if all_reduce_only {
+                None
+            } else {
+                Some(account)
+            }
+        }
+        ExecutionRequest::Orderbook(OrderActions::BulkModify((account, ..))) => Some(account),
+        _ => None,
     }
 }
 
@@ -401,7 +446,7 @@ impl Drop for PendingOrderGuard {
 /// leaves it armed, in which case `Drop` emits the clearing `EndExecution`.
 struct PendingTxGuard {
     changes_tx: ChangesTx,
-    label: ExecutionLabel,
+    lock: ExecutionLock,
     chain_id: u64,
     armed: bool,
 }
@@ -416,12 +461,12 @@ impl Drop for PendingTxGuard {
     fn drop(&mut self) {
         if self.armed {
             warn!(
-                label = ?self.label,
+                lock = ?self.lock,
                 "evm dispatch task exited without settling; emitting EndExecution to clear pending"
             );
             send_changes(
                 &self.changes_tx,
-                vec![Action::EndExecution(self.label.clone(), self.chain_id, 0)],
+                vec![Action::EndExecution(self.lock.clone(), self.chain_id, 0)],
             );
         }
     }
@@ -540,8 +585,7 @@ pub struct Engine {
     mock_retired_jobs: JoinSet<()>,
     /// Receivers are swapped on crank, so retired generations cannot inject
     /// queued book/private updates after a reload installs.
-    mock_changes:
-        StreamMap<Venue, std::pin::Pin<Box<dyn futures::Stream<Item = Vec<Action>> + Send>>>,
+    mock_changes: StreamMap<Venue, MockChangesStream>,
     /// Channel for out-of-band commands (market selection edits coming
     /// from HTTP/MCP). Processed in the crank loop so we keep the engine
     /// single-threaded for config mutations.
@@ -1028,18 +1072,12 @@ impl Engine {
         &mut self,
         venue: Venue,
         config: &rengine_config::MockExchangePublicConfig,
-        mut candidate: MockReaderCandidate,
+        candidate: MockReaderCandidate,
     ) {
         self.reader_exchanges.stop_public_venue(&venue);
         self.public_reader_handles.remove(&venue);
-        let stream = tokio_stream::iter(candidate.first_changes.take()).chain(
-            UnboundedReceiverStream::new(candidate.changes.take().unwrap()),
-        );
-        if let Some(mut retired) = self.mock_changes.insert(venue.clone(), Box::pin(stream)) {
-            // Orders already dispatched against the old executor may still
-            // finish after the swap. Preserve acknowledgements and historical
-            // fills (account/trade-id deduped by TradesExposure), but never
-            // forward retired market/private-feed snapshots.
+        let (adapter, stream) = candidate.into_installed();
+        if let Some(mut retired) = self.mock_changes.insert(venue.clone(), stream) {
             let tx = self.changes_tx.clone();
             self.mock_retired_jobs.spawn(async move {
                 while let Some(mut batch) = retired.next().await {
@@ -1055,7 +1093,6 @@ impl Engine {
                 }
             });
         }
-        let adapter = &candidate.adapter;
         self.reader_exchanges
             .track_public_handle(venue.clone(), adapter.ws_handle.abort_handle());
         self.reader_exchanges.register_public_exchange(
@@ -1068,7 +1105,6 @@ impl Engine {
             let bound = MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
             self.execution_exchanges.register(account, Arc::new(bound));
         }
-        candidate.installed = true;
     }
 
     fn start_mock_reload(
@@ -1771,6 +1807,7 @@ impl Engine {
         self.mock_reload_jobs.shutdown().await;
         self.mock_reload_busy.clear();
         self.mock_retired_jobs.shutdown().await;
+        self.execution_exchanges.flush().await;
         self.db.stop().await;
         self.reader_exchanges.stop();
 
@@ -1854,47 +1891,48 @@ impl Engine {
         time: DateTime<Utc>,
         mut venue_key: VenueBookKey,
         book: TopBookUpdate,
-    ) -> Result<Record> {
+        record_analytics: bool,
+    ) -> Result<Option<Record>> {
         let instrument = self
             .mappings
             .map_instrument(&venue_key.venue, &venue_key.instrument)?;
 
         venue_key.instrument = instrument.key();
-        let venue = venue_key.venue.clone();
+        let record = if record_analytics {
+            Some(Record::TopBook(top_book_record(
+                venue_key.venue.clone(),
+                &instrument,
+                &book,
+                time,
+            )))
+        } else {
+            None
+        };
         updated_keys.insert(StateUpdateKey::SetTopBook(venue_key.clone()));
-        state.book.insert(venue_key, book.clone());
+        state.book.insert(venue_key, book);
 
-        Ok(Record::TopBook(top_book_record(
-            venue,
-            &instrument,
-            &book,
-            time,
-        )))
+        Ok(record)
     }
 
     fn handle_set_open_order(
-        &self,
+        mappings: &Mapping,
+        execution_exchanges: &mut ExecutionExchanges,
         state: &mut State,
         mut book_key: BookKey,
         id: String,
         open_order: OpenOrder,
     ) -> Result<()> {
-        let instrument = self
-            .mappings
-            .map_instrument(&book_key.account.venue, &book_key.instrument)?;
+        let instrument =
+            mappings.map_instrument(&book_key.account.venue, &book_key.instrument)?;
 
         if instrument.market_type != book_key.account.market_type {
             return Ok(());
         }
 
         book_key.instrument = instrument.key();
-        info!(?id, ?open_order, "handle set open order {book_key}");
 
         if !open_order.is_snapshot {
-            if let Err(err) = self
-                .execution_exchanges
-                .remove_open_order(&book_key, &open_order)
-            {
+            if let Err(err) = execution_exchanges.remove_open_order(&book_key, &open_order) {
                 warn!(?err)
             }
         }
@@ -2050,6 +2088,7 @@ impl Engine {
     }
 
     fn handle_actions(&mut self, actions: Vec<Action>) -> Result<ActionResult> {
+        let record_analytics = self.db.analytic_repo().is_some();
         let mut state = self.state.write();
         let mut records = Vec::new();
         let mut aggregated_trades: HashMap<VenueBookKey, Vec<PublicTrade>> = HashMap::new();
@@ -2062,14 +2101,11 @@ impl Engine {
             match action {
                 Action::SetBalance(key, balance) => {
                     let record = self.handle_set_balance(&mut state, now, key, balance);
-                    records.push(record);
+                    if record_analytics {
+                        records.push(record);
+                    }
                 }
                 Action::SetIndicator(key, indicator) => {
-                    // Multicalls fire every block and re-emit the same value
-                    // most of the time; without a dedup we'd hammer ClickHouse
-                    // with identical rows and re-trigger any subscribed
-                    // strategy on every tick. Only persist + announce when
-                    // the value actually moves.
                     let changed = state
                         .indicators
                         .get(&key)
@@ -2083,11 +2119,13 @@ impl Engine {
 
                     updated_keys.insert(StateUpdateKey::SetIndicator(key.clone()));
 
-                    records.push(Record::Indicator(IndicatorDb {
-                        set_at: Utc::now(),
-                        key,
-                        value: indicator,
-                    }));
+                    if record_analytics {
+                        records.push(Record::Indicator(IndicatorDb {
+                            set_at: Utc::now(),
+                            key,
+                            value: indicator,
+                        }));
+                    }
                 }
                 Action::SetTopBook(book_key, book) => {
                     match self.handle_set_top_book(
@@ -2096,8 +2134,10 @@ impl Engine {
                         now,
                         book_key,
                         book,
+                        record_analytics,
                     ) {
-                        Ok(record) => records.push(record),
+                        Ok(Some(record)) => records.push(record),
+                        Ok(None) => {}
                         Err(err) => error!("couldn't create top book record {err}"),
                     };
                 }
@@ -2115,9 +2155,14 @@ impl Engine {
                     }
                 }
                 Action::SetOpenOrder(book_key, id, open_order) => {
-                    if let Err(err) =
-                        self.handle_set_open_order(&mut state, book_key, id, open_order)
-                    {
+                    if let Err(err) = Self::handle_set_open_order(
+                        &self.mappings,
+                        &mut self.execution_exchanges,
+                        &mut state,
+                        book_key,
+                        id,
+                        open_order,
+                    ) {
                         warn!("couldn't send open order {err:?}");
                     };
                 }
@@ -2179,6 +2224,7 @@ impl Engine {
                     let ExecutionResult::Orderbook(results) = results;
                     match results.data {
                         OrderbookResults::BulkPost(post_results) => {
+                            self.execution_exchanges.release_post_results(&post_results);
                             for post in post_results {
                                 match &post.status {
                                     BulkPostStatus::Error(err) => {
@@ -2232,12 +2278,12 @@ impl Engine {
                         value,
                     }));
                 }
-                Action::EndExecution(label, chain_id, block_number) => {
-                    info!(?label, chain_id, block_number, "execution ended");
-                    if let Some(count) = state.pending_transactions.get_mut(&label) {
+                Action::EndExecution(lock, chain_id, block_number) => {
+                    info!(?lock, chain_id, block_number, "execution ended");
+                    if let Some(count) = state.pending_transactions.get_mut(&lock) {
                         *count = count.saturating_sub(1);
                         if *count == 0 {
-                            state.pending_transactions.remove(&label);
+                            state.pending_transactions.remove(&lock);
                         }
                     }
                 }
@@ -2262,23 +2308,24 @@ impl Engine {
     {
         let records = Vec::new();
         let mut requests: Vec<_> = requests.collect();
-        // Producers use an untagged channel. Conservatively discard ALL queued
-        // posts/modifies for accounts whose pause/recovery epoch changed,
-        // including orders submitted immediately after recovery. Cancels and
-        // other accounts survive. This also handles pause+resume while an
-        // executor call was awaiting: old channel entries cannot revive.
-        let revisions = {
+        let mut revisions_changed = false;
+        {
             let state = self.state.read();
-            let changed: HashSet<_> = state
-                .order_health_revisions
-                .iter()
-                .filter(|(account, revision)| {
-                    self.order_health_revisions_seen.get(*account) != Some(*revision)
-                })
-                .map(|(account, _)| account.clone())
-                .collect();
-            if !changed.is_empty() {
-                // Snapshot length keeps a busy producer from starving the crank.
+            let has_change = state.order_health_revisions.len()
+                != self.order_health_revisions_seen.len()
+                || state.order_health_revisions.iter().any(|(account, revision)| {
+                    self.order_health_revisions_seen.get(account) != Some(revision)
+                });
+            if has_change {
+                revisions_changed = true;
+                let changed: HashSet<_> = state
+                    .order_health_revisions
+                    .iter()
+                    .filter(|(account, revision)| {
+                        self.order_health_revisions_seen.get(*account) != Some(*revision)
+                    })
+                    .map(|(account, _)| account.clone())
+                    .collect();
                 for _ in 0..self.external_requests_rx.len() {
                     if let Ok(request) = self.external_requests_rx.try_recv() {
                         requests.push(request);
@@ -2292,25 +2339,16 @@ impl Engine {
                     }
                     !discard
                 });
+                self.order_health_revisions_seen = state.order_health_revisions.clone();
             }
-            self.order_health_revisions_seen = state.order_health_revisions.clone();
-            state.order_health_revisions.clone()
-        };
+        }
+        let _ = revisions_changed;
 
         for request in requests {
             match request {
-                ExecutionRequest::EvmTx((label, account, tx)) => {
-                    // EVM dispatch awaits `eth_estimateGas` + `eth_sendRawTransaction`
-                    // RPC roundtrips, which used to block the engine crank
-                    // loop for the duration of the slowest tx in the batch.
-                    // Spawn it instead and let the receipt poller (or the
-                    // failure-path End Execution emitted from inside the task)
-                    // feed back via `changes_tx` through the normal change
-                    // loop. CEX `handle_execution_request` already returns
-                    // immediately (their impls queue onto a WS channel and
-                    // handle replies in their own tasks), so it stays inline.
+                ExecutionRequest::EvmTx((lock, account, tx)) => {
                     let Some(executor) = self.evm_executors.get(&account).cloned() else {
-                        error!(?label, ?account, "no evm executor for account");
+                        error!(?lock, ?account, "no evm executor for account");
                         continue;
                     };
 
@@ -2318,100 +2356,78 @@ impl Engine {
                         .state
                         .write()
                         .pending_transactions
-                        .entry(label.clone())
+                        .entry(lock.clone())
                         .or_insert(0) += 1;
 
                     let chain_id = executor.chain_id();
                     let changes_tx = self.changes_tx.clone();
                     let analytic_repo = self.db.analytic_repo();
                     let tx_bytes = tx.0.clone();
-                    let task_label = label.clone();
+                    let task_lock = lock.clone();
 
                     tokio::spawn(async move {
-                        // Armed until settlement responsibility is handed off
-                        // below; if this task unwinds before then, the guard's
-                        // Drop emits EndExecution so the strategy gate can't
-                        // wedge permanently.
                         let mut pending_guard = PendingTxGuard {
                             changes_tx: changes_tx.clone(),
-                            label: task_label.clone(),
+                            lock: task_lock.clone(),
                             chain_id,
                             armed: true,
                         };
-                        let result = executor.execute(task_label.clone(), tx_bytes).await;
-                        // Did the tx actually reach the chain? If not, the
-                        // receipt poller will never emit `EndExecution`, so
-                        // we synthesise one here through `changes_tx` to
-                        // unblock the strategy's pending-gate. Mirrors what
-                        // the previous in-crank cleanup did.
+                        let result = executor.execute(task_lock.clone(), tx_bytes).await;
                         let failed = match &result {
-                            // EOA executor returned a record but the tx never
-                            // made it onto the chain (gas estimation reverted,
-                            // RPC error before send, etc).
                             Ok(Some(Record::EvmTx(db))) => {
                                 db.error.is_some() || db.tx_hash.is_empty()
                             }
-                            // executor call itself errored — no record, no
-                            // receipt to ever clear pending.
                             Err(_) => true,
-                            // SafeExecutor: queued, receipt poller will
-                            // settle; any other record type: not an evm tx.
                             _ => false,
                         };
                         if failed {
                             warn!(
-                                label = ?task_label,
+                                lock = ?task_lock,
                                 "evm tx never reached the chain; emitting EndExecution to clear pending"
                             );
                             send_changes(
                                 &changes_tx,
-                                vec![Action::EndExecution(task_label.clone(), chain_id, 0)],
+                                vec![Action::EndExecution(task_lock.clone(), chain_id, 0)],
                             );
                         }
 
-                        // Settlement responsibility handed off: the failure
-                        // path emitted EndExecution just now, the success path
-                        // leaves it to the receipt poller. Disarm so the guard
-                        // only fires on an abnormal (panic) exit. A panic in the
-                        // persist below then can't double-clear pending.
                         pending_guard.defuse();
 
-                        // Persist the per-tx record (success or failed) on
-                        // its own. The crank loop's batch-insert at the end
-                        // of `handle_changes` no longer sees these records,
-                        // which is fine — they're independent of the rest.
                         if let (Some(repo), Ok(Some(record))) = (analytic_repo, result) {
                             if let Err(err) = repo.batch_insert(vec![record]).await {
-                                error!(?err, label = ?task_label, "couldn't persist evm tx record");
+                                error!(?err, lock = ?task_lock, "couldn't persist evm tx record");
                             }
                         }
                     });
                 }
-                other => {
-                    let revision = order_admission_account(&other)
-                        .and_then(|account| revisions.get(account))
+                ExecutionRequest::Orderbook(actions) => {
+                    let req = ExecutionRequest::Orderbook(actions);
+                    let revision = order_admission_account(&req)
+                        .and_then(|account| self.order_health_revisions_seen.get(account))
                         .copied()
                         .unwrap_or(0);
-                    let pending_guard =
-                        match PendingOrderGuard::begin(&self.state, &other, revision) {
-                            Ok(guard) => guard,
-                            Err(err) => {
-                                warn!(request = ?other, ?err, "rejecting order dispatch");
-                                continue;
-                            }
-                        };
-                    // MOCK awaits the HTTP result; WS venues may only enqueue.
-                    // The guard also clears counts on errors, panic or cancellation.
-                    info!(request = ?other, "handling execution request");
-                    if let Err(err) = self
-                        .execution_exchanges
-                        .handle_execution_request(other.clone())
-                        .await
+                    let pending_guard = match PendingOrderGuard::begin(&self.state, &req, revision)
                     {
-                        error!(request = ?other, ?err, "error handling request");
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            warn!(request = ?req, ?err, "rejecting order dispatch");
+                            continue;
+                        }
+                    };
+                    let ExecutionRequest::Orderbook(actions) = req else {
+                        unreachable!()
+                    };
+                    if let Err(err) = self.execution_exchanges.dispatch_order_action(
+                        actions,
+                        pending_guard.map(|g| Box::new(g) as Box<dyn std::any::Any + Send>),
+                    ) {
+                        error!(?err, "error dispatching order action");
                     }
-                    drop(pending_guard);
                 }
+                ExecutionRequest::SetIndicator(key, value) => {
+                    self.state.write().indicators.insert(key, value);
+                }
+                ExecutionRequest::Nothing => {}
             }
         }
 
@@ -2423,6 +2439,7 @@ impl Engine {
         size: usize,
         actions: &mut Vec<Vec<Action>>,
     ) -> Result<()> {
+        let record_analytics = self.db.analytic_repo().is_some();
         let instant = Instant::now();
         let actions: Vec<Action> = actions.drain(..size).flatten().collect();
 
@@ -2431,30 +2448,18 @@ impl Engine {
 
         let mut all_requests = vec![];
 
-        // Transformers execution
         let instant = Instant::now();
         let mut transformer_actions = Vec::new();
-
-        // We need to clone updated_keys because we need them for strategies later,
-        // and we might add more keys from transformers.
-        for result in self
+        let transformer_results = self
             .transformers_handler
             .execute_transformers(&updated_keys, instant, aggregated_trades)
-            .await
-        {
-            if !result.execution_result.logs.is_empty() {
-                let transformer_db = TransformerLogsDb::try_from(&result)?;
-                records.push(Record::TransformerLog(transformer_db));
-            }
+            .await;
 
-            let _ = self.events_tx.send(LiveEvent::Transformer {
-                emitted_at: result.emitted_at,
-                id: result.transformer_id.clone(),
-                logs: result.execution_result.logs.clone(),
-                request_count: result.execution_result.requests.len(),
-            });
-
-            for request in result.execution_result.requests {
+        let mut transformer_telemetry = Vec::new();
+        for mut result in transformer_results {
+            let req_count = result.execution_result.requests.len();
+            let requests = std::mem::take(&mut result.execution_result.requests);
+            for request in requests {
                 match request {
                     ExecutionRequest::SetIndicator(key, value) => {
                         transformer_actions.push(Action::SetIndicator(key, value));
@@ -2462,6 +2467,7 @@ impl Engine {
                     other => all_requests.push(other),
                 }
             }
+            transformer_telemetry.push((result, req_count));
         }
 
         if !transformer_actions.is_empty() {
@@ -2472,26 +2478,21 @@ impl Engine {
         record_latency(LatencyId::TransformersExecution, instant);
 
         let instant = Instant::now();
-        for result in self
+        let strategy_results = self
             .strategies_handler
             .execute_strategies(updated_keys, instant)
-            .await
-        {
-            if !result.execution_result.requests.is_empty()
-                || !result.execution_result.logs.is_empty()
-            {
-                let strategy_db = StrategyLogsDb::try_from(&result)?;
-                records.push(Record::StrategyLog(strategy_db));
+            .await;
+
+        let mut strategy_telemetry = Vec::new();
+        for mut result in strategy_results {
+            let req_count = result.execution_result.requests.len();
+            if record_analytics && (req_count > 0 || !result.execution_result.logs.is_empty()) {
+                if let Ok(strategy_db) = StrategyLogsDb::try_from(&result) {
+                    records.push(Record::StrategyLog(strategy_db));
+                }
             }
-
-            let _ = self.events_tx.send(LiveEvent::Strategy {
-                emitted_at: result.emitted_at,
-                id: result.strategy_id.clone(),
-                logs: result.execution_result.logs.clone(),
-                request_count: result.execution_result.requests.len(),
-            });
-
-            all_requests.extend(result.execution_result.requests);
+            all_requests.extend(std::mem::take(&mut result.execution_result.requests));
+            strategy_telemetry.push((result, req_count));
         }
         record_latency(LatencyId::StrategiesExecution, instant);
 
@@ -2500,12 +2501,37 @@ impl Engine {
         records.extend(request_records);
         record_latency(LatencyId::HandleRequests, instant);
 
-        if let Some(repo) = self.db.analytic_repo() {
-            tokio::spawn(async move {
-                if let Err(err) = repo.batch_insert(records).await {
-                    error!(?err, "couldn't batch insert record");
+        for (result, request_count) in transformer_telemetry {
+            if record_analytics && !result.execution_result.logs.is_empty() {
+                if let Ok(transformer_db) = TransformerLogsDb::try_from(&result) {
+                    records.push(Record::TransformerLog(transformer_db));
                 }
+            }
+            let _ = self.events_tx.send(LiveEvent::Transformer {
+                emitted_at: result.emitted_at,
+                id: result.transformer_id,
+                logs: result.execution_result.logs,
+                request_count,
             });
+        }
+
+        for (result, request_count) in strategy_telemetry {
+            let _ = self.events_tx.send(LiveEvent::Strategy {
+                emitted_at: result.emitted_at,
+                id: result.strategy_id,
+                logs: result.execution_result.logs,
+                request_count,
+            });
+        }
+
+        if let Some(repo) = self.db.analytic_repo() {
+            if !records.is_empty() {
+                tokio::spawn(async move {
+                    if let Err(err) = repo.batch_insert(records).await {
+                        error!(?err, "couldn't batch insert record");
+                    }
+                });
+            }
         }
 
         Ok(())
@@ -2538,6 +2564,12 @@ impl Engine {
                 Some(_) = self.mock_retired_jobs.join_next() => {}
                 Some((_venue, batch)) = self.mock_changes.next() => {
                     actions.push(batch);
+                    while actions.len() < Self::BUFFER_SIZE {
+                        match self.mock_changes.next().now_or_never() {
+                            Some(Some((_venue, batch))) => actions.push(batch),
+                            _ => break,
+                        }
+                    }
                     if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
                         error!(?err, "couldn't handle mock changes");
                     }
@@ -2554,6 +2586,14 @@ impl Engine {
                         match self.l2_depth_streams.next().now_or_never() {
                             Some(Some((key, update))) => {
                                 actions.push(vec![Action::SetOrderbook(key, update)]);
+                            }
+                            _ => break,
+                        }
+                    }
+                    while actions.len() < Self::BUFFER_SIZE {
+                        match self.top_book_streams.next().now_or_never() {
+                            Some(Some((key, update))) => {
+                                actions.push(vec![Action::SetTopBook(key, update)]);
                             }
                             _ => break,
                         }
@@ -2577,6 +2617,14 @@ impl Engine {
                             Some(Some((key, update))) => {
                                 let action = Action::SetTopBook(key, update);
                                 actions.push(vec![action]);
+                            }
+                            _ => break,
+                        }
+                    }
+                    while actions.len() < Self::BUFFER_SIZE {
+                        match self.l2_depth_streams.next().now_or_never() {
+                            Some(Some((key, update))) => {
+                                actions.push(vec![Action::SetOrderbook(key, update)]);
                             }
                             _ => break,
                         }
@@ -2699,6 +2747,16 @@ impl Engine {
             record_latency(LatencyId::OuterCrankLoop, outer_instant);
         }
 
+        while let Ok(batch) = self.changes_rx.try_recv() {
+            actions.push(batch);
+            if actions.len() >= Self::BUFFER_SIZE {
+                let _ = self.handle_actions(actions.drain(..).flatten().collect());
+            }
+        }
+        if !actions.is_empty() {
+            let _ = self.handle_actions(actions.drain(..).flatten().collect());
+        }
+
         self.stop().await;
         Ok(())
     }
@@ -2723,7 +2781,7 @@ mod helper_tests {
 
     fn paused_health() -> rengine_types::ServiceHealth {
         rengine_types::ServiceHealth {
-            status: "paused".into(),
+            status: rengine_types::ReportedStatus::Paused,
             message: "cleanup".into(),
             observed_at_ms: 0,
             valid_until_ms: u64::MAX,
@@ -2947,8 +3005,8 @@ mod helper_tests {
             vec![(instrument.clone(), info.clone())],
             ExecutionType::Unmanaged,
         )));
-        // Control: the same post reaches the executor with no health lease.
         engine.handle_requests(iter::once(post.clone())).await;
+        engine.execution_exchanges.flush().await;
         assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
         engine
             .state
@@ -2968,6 +3026,7 @@ mod helper_tests {
             ))),
         ];
         engine.handle_requests(requests.into_iter()).await;
+        engine.execution_exchanges.flush().await;
         assert!(engine.state.read().inflight_order_requests.is_empty());
         assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
         assert!(mock.modified_orders.lock().unwrap().is_empty());
@@ -2982,19 +3041,20 @@ mod helper_tests {
         ))))
         .unwrap();
         let mut healthy = paused_health();
-        healthy.status = "healthy".into();
+        healthy.status = rengine_types::ReportedStatus::Healthy;
         healthy.trading_enabled = true;
         engine
             .state
             .write()
             .set_service_health("supervisor".into(), healthy, 0);
-        // An already-extracted batch also carries a stale admission revision.
         assert!(PendingOrderGuard::begin(&engine.state, &post, 0).is_err());
         engine.handle_requests(iter::empty()).await;
+        engine.execution_exchanges.flush().await;
         assert!(engine.external_requests_rx.is_empty());
         assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
         assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 2);
         engine.handle_requests(iter::once(post)).await;
+        engine.execution_exchanges.flush().await;
         assert_eq!(mock.posted_orders.lock().unwrap().len(), 2);
         let other: Account = "MOCK|perp|unregistered".parse().unwrap();
         engine
@@ -3002,6 +3062,7 @@ mod helper_tests {
                 OrderActions::BulkPost((other, vec![], ExecutionType::Unmanaged)),
             )))
             .await;
+        engine.execution_exchanges.flush().await;
         assert!(engine.state.read().inflight_order_requests.is_empty());
     }
 

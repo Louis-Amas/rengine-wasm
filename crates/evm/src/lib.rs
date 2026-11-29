@@ -28,7 +28,7 @@ use rengine_non_wasm_types::{send_changes, ChangesTx};
 use rengine_types::{
     db::{EvmLogsDb, EvmTxDb, MultiCallDb, Record},
     evm::MulticallPluginConfig,
-    Action, Decimal, ExecutionLabel, MultiCallId, State, Venue,
+    Action, Decimal, ExecutionLock, MultiCallId, State, Venue,
 };
 use safe_executor::SafeExecutor;
 use serde_json::json;
@@ -62,11 +62,11 @@ pub enum AnyEvmExecutor {
 }
 
 impl AnyEvmExecutor {
-    pub async fn execute(&self, label: ExecutionLabel, tx: Vec<u8>) -> Result<Option<Record>> {
+    pub async fn execute(&self, lock: ExecutionLock, tx: Vec<u8>) -> Result<Option<Record>> {
         match self {
-            Self::Eoa(executor) => executor.execute_evm_tx(label, tx).await,
+            Self::Eoa(executor) => executor.execute_evm_tx(lock, tx).await,
             Self::Safe(executor) => {
-                executor.execute_evm_tx(label, tx).await?;
+                executor.execute_evm_tx(lock, tx).await?;
                 Ok(None)
             }
         }
@@ -833,7 +833,7 @@ impl EvmReader {
                     tokio::spawn(async move {
                         let start = Instant::now();
                         let mut interval = interval(poll_interval);
-                        let label = tx.label.clone();
+                        let lock = tx.lock.clone();
                         let chain_id = tx.chain_id;
                         let mut last_block: u64 = 0;
 
@@ -908,7 +908,7 @@ impl EvmReader {
                         // clear `State.pending_transactions`.
                         send_changes(
                             &changes_tx,
-                            vec![Action::EndExecution(label, chain_id, last_block)],
+                            vec![Action::EndExecution(lock, chain_id, last_block)],
                         );
                     });
                 }

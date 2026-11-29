@@ -1,12 +1,11 @@
 use chrono::Utc;
-use once_cell::sync::Lazy;
 use rengine_types::db::{LatencySnapshotDb, LatencySnapshotRow};
 use scc::HashMap;
 use smol_str::SmolStr;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, LazyLock,
     },
     time::Instant,
 };
@@ -102,8 +101,7 @@ impl LatencyStat {
     }
 }
 
-/// Static registry of all latency metrics.
-pub static LATENCIES: Lazy<HashMap<SmolStr, Arc<LatencyStat>>> = Lazy::new(|| {
+pub static LATENCIES: LazyLock<HashMap<SmolStr, Arc<LatencyStat>>> = LazyLock::new(|| {
     let map = HashMap::new();
     for id in LatencyId::iter() {
         map.insert(SmolStr::from(id.as_ref()), Arc::new(LatencyStat::default()))
@@ -112,38 +110,33 @@ pub static LATENCIES: Lazy<HashMap<SmolStr, Arc<LatencyStat>>> = Lazy::new(|| {
     map
 });
 
-/// Record a latency duration since `start`.
 #[inline(always)]
-pub fn record_latency(id: impl Into<SmolStr>, start: Instant) {
-    let latency_us = start.elapsed().as_micros() as u64;
+fn record_us(id: impl Into<SmolStr>, latency_us: u64) {
     let key = id.into();
-
-    // Fast path: try to get existing
-    if let Some(stat) = LATENCIES.get(&key) {
-        stat.record(latency_us);
-    } else {
-        // Slow path: insert if missing
+    if LATENCIES
+        .read(&key, |_, stat| {
+            stat.record(latency_us);
+        })
+        .is_none()
+    {
         let stat = Arc::new(LatencyStat::default());
         stat.record(latency_us);
-        let _ = LATENCIES.insert(key, stat);
+        if LATENCIES.insert(key.clone(), stat).is_err() {
+            let _ = LATENCIES.read(&key, |_, stat| {
+                stat.record(latency_us);
+            });
+        }
     }
 }
 
-/// Record a latency given a raw nanosecond value (converts to microseconds internally).
+#[inline(always)]
+pub fn record_latency(id: impl Into<SmolStr>, start: Instant) {
+    record_us(id, start.elapsed().as_micros() as u64);
+}
+
 #[inline(always)]
 pub fn record_latency_nanos(id: impl Into<SmolStr>, latency_ns: u64) {
-    let latency_us = latency_ns / 1000;
-    let key = id.into();
-
-    // Fast path: try to get existing
-    if let Some(stat) = LATENCIES.get(&key) {
-        stat.record(latency_us);
-    } else {
-        // Slow path: insert if missing
-        let stat = Arc::new(LatencyStat::default());
-        stat.record(latency_us);
-        let _ = LATENCIES.insert(key, stat);
-    }
+    record_us(id, latency_ns / 1000);
 }
 
 /// Reset all latencies to default.

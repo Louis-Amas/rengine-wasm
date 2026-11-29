@@ -10,7 +10,8 @@ use tokio::task;
 use tracing::{debug, error, info, warn};
 
 fn add_delta(map: &mut HashMap<BalanceKey, Decimal>, key: BalanceKey, delta: Decimal) {
-    *map.entry(key).or_insert(Decimal::ZERO) += delta;
+    let entry = map.entry(key).or_insert(Decimal::ZERO);
+    *entry = entry.saturating_add(delta);
 }
 
 /// Upper bound on retained `(account, trade_id)` dedup entries. The dedup set
@@ -65,6 +66,9 @@ impl TradesExposure {
         let exposures = self.trades_repo.load_exposures(account.clone()).await?;
 
         for exposure in exposures {
+            if exposure.account != account {
+                continue;
+            }
             let base_key = BalanceKey {
                 account: account.clone(),
                 symbol: exposure.base.clone(),
@@ -74,19 +78,27 @@ impl TradesExposure {
                 symbol: exposure.quote.clone(),
             };
 
-            self.state
-                .initial
-                .insert(base_key.clone(), exposure.base_exposure);
-            self.state
-                .initial
-                .insert(quote_key.clone(), exposure.quote_exposure);
+            add_delta(&mut self.state.initial, base_key.clone(), exposure.base_exposure);
+            add_delta(&mut self.state.initial, quote_key.clone(), exposure.quote_exposure);
 
             self.state
                 .initial_cutoff
-                .insert(base_key, exposure.latest_emitted_at);
+                .entry(base_key)
+                .and_modify(|ts| {
+                    if exposure.latest_emitted_at > *ts {
+                        *ts = exposure.latest_emitted_at;
+                    }
+                })
+                .or_insert(exposure.latest_emitted_at);
             self.state
                 .initial_cutoff
-                .insert(quote_key, exposure.latest_emitted_at);
+                .entry(quote_key)
+                .and_modify(|ts| {
+                    if exposure.latest_emitted_at > *ts {
+                        *ts = exposure.latest_emitted_at;
+                    }
+                })
+                .or_insert(exposure.latest_emitted_at);
         }
 
         // Subtract manual (non-trade) deposits so they don't count as
@@ -167,6 +179,11 @@ impl TradesExposure {
                 continue;
             }
 
+            let Some(notional) = trade.price.checked_mul(trade.size) else {
+                warn!(?trade, "trade notional overflowed Decimal range; skipping");
+                continue;
+            };
+
             let seen_key = (trade.account.clone(), trade.trade_id);
             self.state.seen_trade.insert(seen_key.clone());
             self.state.seen_trade_order.push_back(seen_key);
@@ -176,11 +193,6 @@ impl TradesExposure {
                 }
             }
             info!(?trade, "handle trade");
-
-            let Some(notional) = trade.price.checked_mul(trade.size) else {
-                warn!(?trade, "trade notional overflowed Decimal range; skipping");
-                continue;
-            };
 
             match trade.side {
                 Side::Bid => {
@@ -339,26 +351,15 @@ mod tests {
         let quote_sym = usdc.clone().symbol;
         repo.expect_load_exposures().return_once(move |_| {
             Box::pin(async move {
-                Ok(vec![
-                    Exposure {
-                        account: account_clone,
-                        base: base_sym.clone(),
-                        quote: quote_sym.clone(),
-                        base_exposure: -dec!(10),
-                        quote_exposure: -dec!(5000),
-                        at: Utc::now().into(),
-                        latest_emitted_at: Utc::now().into(),
-                    },
-                    Exposure {
-                        account: account2,
-                        base: base_sym,
-                        quote: quote_sym,
-                        base_exposure: dec!(10),
-                        quote_exposure: dec!(5000),
-                        at: Utc::now().into(),
-                        latest_emitted_at: Utc::now().into(),
-                    },
-                ])
+                Ok(vec![Exposure {
+                    account: account_clone,
+                    base: base_sym,
+                    quote: quote_sym,
+                    base_exposure: dec!(10),
+                    quote_exposure: dec!(5000),
+                    at: Utc::now().into(),
+                    latest_emitted_at: Utc::now().into(),
+                }])
             })
         });
         expect_no_overrides(&mut repo);

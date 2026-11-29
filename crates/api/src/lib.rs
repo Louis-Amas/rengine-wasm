@@ -400,10 +400,25 @@ async fn remove_evm_reader(
     }
 }
 
-/// GET /state
+fn clone_state_chunked(lock: &parking_lot::RwLock<State>) -> State {
+    let mut out = State::default();
+    out.service_health = lock.read().service_health.clone();
+    out.inflight_order_requests = lock.read().inflight_order_requests.clone();
+    out.indicators = lock.read().indicators.clone();
+    out.balances = lock.read().balances.clone();
+    out.book = lock.read().book.clone();
+    out.orderbooks = lock.read().orderbooks.clone();
+    out.open_orders = lock.read().open_orders.clone();
+    out.positions = lock.read().positions.clone();
+    out.spot_exposures = lock.read().spot_exposures.clone();
+    out.market_specs = lock.read().market_specs.clone();
+    out.storage = lock.read().storage.clone();
+    out.pending_transactions = lock.read().pending_transactions.clone();
+    out
+}
+
 async fn get_state(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
-    let state = state.state.read().clone();
-    Json(state)
+    Json(clone_state_chunked(&state.state))
 }
 
 #[derive(Deserialize)]
@@ -426,9 +441,12 @@ impl HealthPayload {
         {
             return Err("service must be 1..64 ASCII letters, digits, '.', '_' or '-'");
         }
-        if !matches!(self.status.as_str(), "healthy" | "degraded" | "paused") {
-            return Err("status must be healthy, degraded or paused");
-        }
+        let status = match self.status.as_str() {
+            "healthy" => rengine_types::ReportedStatus::Healthy,
+            "degraded" => rengine_types::ReportedStatus::Degraded,
+            "paused" => rengine_types::ReportedStatus::Paused,
+            _ => return Err("status must be healthy, degraded or paused"),
+        };
         if self.message.len() > 2048 {
             return Err("message must be at most 2048 bytes");
         }
@@ -436,7 +454,7 @@ impl HealthPayload {
             return Err("ttl_secs must be 1..30");
         }
         Ok(ServiceHealth {
-            status: self.status,
+            status,
             message: self.message,
             observed_at_ms: now_ms,
             valid_until_ms: now_ms.saturating_add(self.ttl_secs * 1000),
@@ -450,14 +468,14 @@ impl HealthPayload {
 struct HealthView {
     #[serde(flatten)]
     report: ServiceHealth,
-    effective_status: String,
+    effective_status: rengine_types::EffectiveStatus,
     effective_trading_enabled: bool,
 }
 
 impl HealthView {
     fn new(report: ServiceHealth, now_ms: u64) -> Self {
         Self {
-            effective_status: report.effective_status(now_ms).to_owned(),
+            effective_status: report.effective_status(now_ms),
             effective_trading_enabled: report.permits_trading(now_ms),
             report,
         }

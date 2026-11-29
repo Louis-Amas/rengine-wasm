@@ -2,6 +2,7 @@ pub(crate) mod engine;
 pub mod events;
 pub(crate) mod execution_exchanges;
 pub(crate) mod reader_exchanges;
+pub(crate) mod schedule;
 mod strategies;
 mod transformers;
 mod venue_config;
