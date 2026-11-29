@@ -16,3 +16,6 @@ serde_json = { workspace = true }
 alloy = { workspace = true, default-features = false, features = ["sol-types"] }
 
 rust_decimal.workspace = true
+
+[lints]
+workspace = true

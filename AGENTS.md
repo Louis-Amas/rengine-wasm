@@ -15,10 +15,10 @@
 
 ```bash
 DUCKDB_LIB_DIR=/opt/homebrew/lib DUCKDB_INCLUDE_DIR=/opt/homebrew/include DYLD_LIBRARY_PATH=/opt/homebrew/lib \
-  cargo +1.99.0 check --workspace --tests
+  cargo check --workspace --tests
 DUCKDB_LIB_DIR=/opt/homebrew/lib DUCKDB_INCLUDE_DIR=/opt/homebrew/include DYLD_LIBRARY_PATH=/opt/homebrew/lib \
-  cargo +1.99.0 check -p trader --features nanocode
+  cargo check -p trader --features nanocode
 DUCKDB_LIB_DIR=/opt/homebrew/lib DUCKDB_INCLUDE_DIR=/opt/homebrew/include DYLD_LIBRARY_PATH=/opt/homebrew/lib \
-  cargo +1.99.0 test -p integration-tests --test paper_trading_dst
+  cargo test -p integration-tests --test paper_trading_dst
 python3 -B -m py_compile scripts/*.py
 ```

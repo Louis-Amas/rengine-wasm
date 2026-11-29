@@ -13,3 +13,6 @@ rengine-types.workspace = true
 alloy = { workspace = true, features = ["sol-types"] }
 evm-types = { workspace = true, features = ["providers"] }
 borsh = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

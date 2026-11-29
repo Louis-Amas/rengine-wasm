@@ -17,10 +17,15 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error};
 
+const ACCOUNT_MAILBOX_CAPACITY: usize = 1024;
+const MAX_CACHE_ENTRIES_PER_ACCOUNT: usize = 4096;
+
 #[derive(Debug, Error)]
 pub(crate) enum ExecutionError {
     #[error("no exchange registered for venue {0:?}")]
     UnknownAccount(Account),
+    #[error("execution mailbox full for account {0:?}")]
+    MailboxFull(Account),
     #[error(transparent)]
     Exchange(#[from] anyhow::Error),
 }
@@ -57,7 +62,7 @@ enum AccountCmd {
 
 struct AccountActor {
     max_response_duration: Duration,
-    tx: mpsc::UnboundedSender<AccountCmd>,
+    tx: mpsc::Sender<AccountCmd>,
 }
 
 pub(crate) struct ExecutionExchanges {
@@ -85,7 +90,7 @@ impl ExecutionExchanges {
         let exec: Arc<dyn ExchangeExecution + Send + Sync> = exec;
         let counter_key: rengine_types::SharedStr =
             format!("{}|execution", account.venue.as_str()).into();
-        let (tx, mut rx) = mpsc::unbounded_channel::<AccountCmd>();
+        let (tx, mut rx) = mpsc::channel::<AccountCmd>(ACCOUNT_MAILBOX_CAPACITY);
         let actor_account = account.clone();
 
         tokio::spawn(async move {
@@ -132,7 +137,7 @@ impl ExecutionExchanges {
         let mut waiters = Vec::with_capacity(self.actors.len());
         for actor in self.actors.values() {
             let (tx, rx) = oneshot::channel();
-            if actor.tx.send(AccountCmd::Flush(tx)).is_ok() {
+            if actor.tx.send(AccountCmd::Flush(tx)).await.is_ok() {
                 waiters.push(rx);
             }
         }
@@ -159,12 +164,13 @@ impl ExecutionExchanges {
             return Vec::new();
         }
 
-        let mut to_send = Vec::with_capacity(items.len());
-        for item in items {
+        let mut to_send = Vec::with_capacity(items.len().min(MAX_CACHE_ENTRIES_PER_ACCOUNT));
+        for item in items.into_iter().take(MAX_CACHE_ENTRIES_PER_ACCOUNT) {
             let key = make_key(&item);
             cache.insert(key, now);
             to_send.push(item);
         }
+        debug_assert!(cache.len() <= MAX_CACHE_ENTRIES_PER_ACCOUNT);
 
         to_send
     }
@@ -253,11 +259,18 @@ impl ExecutionExchanges {
                     return Ok(());
                 }
 
-                tx.send(AccountCmd::Post {
+                tx.try_send(AccountCmd::Post {
                     orders: to_send,
                     _guard: guard,
                 })
-                .map_err(|_| ExecutionError::UnknownAccount(account.clone()))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        ExecutionError::MailboxFull(account.clone())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        ExecutionError::UnknownAccount(account.clone())
+                    }
+                })
             }
 
             OrderActions::BulkCancel((account, cancels, execution_type)) => {
@@ -294,11 +307,18 @@ impl ExecutionExchanges {
                     return Ok(());
                 }
 
-                tx.send(AccountCmd::Cancel {
+                tx.try_send(AccountCmd::Cancel {
                     cancels: to_send,
                     _guard: guard,
                 })
-                .map_err(|_| ExecutionError::UnknownAccount(account.clone()))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        ExecutionError::MailboxFull(account.clone())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        ExecutionError::UnknownAccount(account.clone())
+                    }
+                })
             }
 
             OrderActions::BulkModify((account, modifies, _execution_type)) => {
@@ -320,11 +340,18 @@ impl ExecutionExchanges {
                     return Ok(());
                 }
 
-                tx.send(AccountCmd::Modify {
+                tx.try_send(AccountCmd::Modify {
                     modifies: to_send,
                     _guard: guard,
                 })
-                .map_err(|_| ExecutionError::UnknownAccount(account.clone()))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        ExecutionError::MailboxFull(account.clone())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        ExecutionError::UnknownAccount(account.clone())
+                    }
+                })
             }
         }
     }

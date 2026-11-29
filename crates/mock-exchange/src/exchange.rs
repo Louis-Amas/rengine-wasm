@@ -220,6 +220,49 @@ impl Exchange {
             .collect_open_orders_clone_for_market(market, &account.open_orders)
     }
 
+    pub fn assert_invariants(&self) {
+        for (acct_id, account) in &self.state.accounts {
+            assert!(
+                account.trades.len() <= MAX_ACCOUNT_HISTORY,
+                "account {acct_id} trades exceeded cap: {}",
+                account.trades.len()
+            );
+            assert!(
+                account.fills.len() <= MAX_ACCOUNT_HISTORY,
+                "account {acct_id} fills exceeded cap: {}",
+                account.fills.len()
+            );
+            for (token, &locked) in &account.used_balances {
+                assert!(
+                    locked >= Decimal::ZERO,
+                    "account {acct_id} negative locked balance on {token}: {locked}"
+                );
+            }
+            for (market, pos) in &account.positions {
+                if !pos.size.is_zero() {
+                    assert!(
+                        pos.entry_price > Decimal::ZERO,
+                        "account {acct_id} nonzero position on {market} has non-positive entry_price {}",
+                        pos.entry_price
+                    );
+                }
+            }
+        }
+        for (market, book) in &self.state.engine.markets {
+            let best_bid = book.get_top_levels(Side::Buy, 1).first().map(|l| l.0);
+            let best_ask = book.get_top_levels(Side::Sell, 1).first().map(|l| l.0);
+            if let (Some(bid), Some(ask)) = (best_bid, best_ask) {
+                assert!(
+                    bid <= ask,
+                    "crossed book on {market}: bid {bid} > ask {ask}"
+                );
+            }
+            if let Some(mid) = book.get_mid_price() {
+                assert!(mid > Decimal::ZERO, "non-positive mid {mid} on {market}");
+            }
+        }
+    }
+
     fn emit_balance_events(&mut self) {
         for account_id in &self.state.updated_account {
             if let Some(account) = self.state.accounts.get(account_id) {
@@ -316,7 +359,7 @@ impl Exchange {
             );
             anyhow::ensure!(
                 tif != TimeInForce::ReduceOnly || remaining < order.quantity,
-                "no executable liquidity for reduce-only limit"
+                "no executable liquidity for resting reduce-only limit"
             );
             if matches!(tif, TimeInForce::Gtc | TimeInForce::PostOnly) {
                 cost = price * order.quantity;

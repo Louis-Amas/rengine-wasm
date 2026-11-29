@@ -14,7 +14,7 @@ resolver = "2"
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100.1"
 authors = ["Louis AMAS"]
 
 [workspace.lints]
@@ -115,7 +115,6 @@ evm = { path = "crates/evm" }
 evm-multicall-api = { path = "crates/evm_multicall_api" }
 evm-logs-api = { path = "crates/evm_logs_api" }
 evm-types = { path = "crates/evm_types" }
-farb = { path = "strategies/farb" }
 frunk_ws = { path = "crates/frunk_ws" }
 hyperliquid = { path = "crates/hyperliquid" }
 binance-spot = { path = "crates/binance-spot" }
@@ -134,7 +133,6 @@ rengine-non-wasm-types = { path = "crates/non_wasm_types" }
 rengine-serde-utils = { path = "crates/serde-utils" }
 rengine-types = { path = "crates/types" }
 rengine-utils = { path = "crates/utils" }
-simple-strategy = { path = "strategies/simple_strategy" }
 strategy-api = { path = "crates/strategy_api" }
 wasm-runtime = { path = "crates/wasm-runtime" }
 prediction-markets = { path = "crates/prediction-markets" }

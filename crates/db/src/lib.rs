@@ -70,6 +70,6 @@ impl Db {
         if let Some(h) = self.offload_handle.take() {
             h.abort();
         }
-        self.duckdb.stop();
+        self.duckdb.stop_async().await;
     }
 }

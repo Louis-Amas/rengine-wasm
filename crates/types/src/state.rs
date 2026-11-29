@@ -119,6 +119,34 @@ impl State {
                 .then_some(name.as_str())
         })
     }
+
+    pub fn assert_invariants(&self) {
+        for (lock, &count) in &self.pending_transactions {
+            assert!(count > 0, "zero-count pending_transactions entry for {lock:?}");
+        }
+        for (account, &count) in &self.inflight_order_requests {
+            assert!(count > 0, "zero-count inflight_order_requests entry for {account:?}");
+        }
+        for (key, top) in &self.book {
+            if top.top_bid.price > Decimal::ZERO && top.top_ask.price > Decimal::ZERO {
+                assert!(
+                    top.top_bid.price <= top.top_ask.price,
+                    "crossed top book for {key:?}: bid {} > ask {}",
+                    top.top_bid.price,
+                    top.top_ask.price
+                );
+            }
+        }
+        for (key, pos) in &self.positions {
+            if !pos.size.is_zero() {
+                assert!(
+                    pos.entry_price > Decimal::ZERO,
+                    "nonzero perp position for {key:?} has non-positive entry_price {}",
+                    pos.entry_price
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, BorshSerialize, BorshDeserialize)]

@@ -16,3 +16,6 @@ alloy = { workspace = true, features = ["sol-types"] }
 borsh = { workspace = true }
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
+
+[lints]
+workspace = true

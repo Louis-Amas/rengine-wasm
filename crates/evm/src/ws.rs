@@ -24,34 +24,30 @@ struct JsonRpcRequest<'a> {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(bound(deserialize = "T: DeserializeOwned"))]
-pub struct SubscriptionParams<T: DeserializeOwned> {
-
-    pub result: T,
+pub(crate) struct SubscriptionParams<T: DeserializeOwned> {
+    pub(crate) result: T,
 }
-
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(bound(deserialize = "T: DeserializeOwned"))]
 #[serde(tag = "method", rename_all = "camelCase")]
-pub enum EthWsMessage<T: DeserializeOwned> {
+pub(crate) enum EthWsMessage<T: DeserializeOwned> {
     #[serde(rename = "eth_subscription")]
     Subscription { params: SubscriptionParams<T> },
     #[serde(other)]
     Unknown,
 }
 
+#[derive(Clone)]
+pub(crate) struct BlockSender(pub(crate) watch::Sender<NewHead>);
 
 #[derive(Clone)]
-pub struct BlockSender(pub watch::Sender<NewHead>);
+pub(crate) struct ReconnectSender(pub(crate) broadcast::Sender<()>);
 
-#[derive(Clone)]
-pub struct ReconnectSender(pub broadcast::Sender<()>);
-
-
-pub type WsState =
+pub(crate) type WsState =
     HCons<BlockSender, HCons<LastMsg, HCons<ReconnectSender, HCons<ContextState, HNil>>>>;
 
-pub struct EvmWebsocketClient {
+pub(crate) struct EvmWebsocketClient {
     reconnect_signal_tx: broadcast::Sender<()>,
     latest_block: watch::Sender<NewHead>,
     idle_timeout: Duration,

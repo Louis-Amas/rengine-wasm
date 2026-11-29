@@ -19,7 +19,7 @@ x-rengine-build: &rengine-build
   context: ..
   dockerfile: deploy/Dockerfile
   args:
-    RUST_VERSION: "1.99"
+    RUST_VERSION: "1.100.1"
     TRADER_FEATURES: "trader/nanocode"
     CARGO_BUILD_JOBS: "4"
 

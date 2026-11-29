@@ -48,7 +48,7 @@ pub fn get_spot_exposure(key: &str) -> Result<Decimal, String> {
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
-pub fn trace(args: Arguments) {
+pub fn trace(args: Arguments<'_>) {
     bindings::trace(&args.to_string());
 }
 

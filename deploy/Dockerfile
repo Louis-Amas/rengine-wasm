@@ -25,7 +25,7 @@
 # Default Rust matches rust-toolchain.toml. Optional trader features may
 # require a newer toolchain; RUSTUP_TOOLCHAIN keeps the file from overriding it.
 
-ARG RUST_VERSION=1.95
+ARG RUST_VERSION=1.100.1
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-bookworm AS builder
 
 ARG RUST_VERSION

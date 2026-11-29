@@ -17,3 +17,6 @@ rust_decimal_macros.workspace = true
 wit-bindgen.workspace = true
 serde.workspace = true
 toml.workspace = true
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@
 # Used by the builder stage and the runtime stage so this work is
 # done once, not twice.
 # ============================================================
-ARG RUST_VERSION=1.91
+ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}-slim AS base
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}

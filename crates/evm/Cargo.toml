@@ -50,3 +50,6 @@ alloy = { workspace = true, features = [
   "signer-local",
   "network",
 ] }
+
+[lints]
+workspace = true

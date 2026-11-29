@@ -89,12 +89,24 @@ impl PreEngineHarness {
         mapping_inner: MappingInner,
         config: MockExchangeConfig,
     ) -> Result<Self> {
+        Self::boot_with_sources(mapping_inner, config, Vec::new()).await
+    }
+
+    pub async fn boot_with_sources(
+        mapping_inner: MappingInner,
+        config: MockExchangeConfig,
+        sources: Vec<Box<dyn mock_exchange::live_replay::LiveBookSource>>,
+    ) -> Result<Self> {
         let http_port = get_available_port();
         let ws_port = get_available_port();
         let http_base_url = format!("http://127.0.0.1:{http_port}");
         let ws_url = format!("ws://127.0.0.1:{ws_port}");
 
-        let exchange = MockExchange::new(http_port, ws_port, Some(config)).await?;
+        let exchange = if sources.is_empty() {
+            MockExchange::new(http_port, ws_port, Some(config)).await?
+        } else {
+            MockExchange::new_with_sources(http_port, ws_port, Some(config), sources).await?
+        };
         sleep(Duration::from_millis(100)).await;
 
         let client = ExchangeClient::new(http_base_url.clone());

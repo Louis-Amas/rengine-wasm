@@ -12,3 +12,6 @@ strategy-api.workspace = true
 
 anyhow.workspace = true
 borsh.workspace = true
+
+[lints]
+workspace = true

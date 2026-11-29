@@ -26,16 +26,20 @@ use std::{
     sync::Mutex,
     thread::{self, JoinHandle},
 };
-use tokio::sync::{
-    mpsc::{self, unbounded_channel},
-    oneshot,
-};
-use tracing::error;
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+const DUCKDB_MAILBOX_CAPACITY: usize = 4096;
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
+enum DuckDbCmd {
+    Run(Job),
+    Shutdown(oneshot::Sender<()>),
+}
+
 fn spawn_duckdb_actor(
-    mut rx: mpsc::UnboundedReceiver<Job>,
+    mut rx: mpsc::Receiver<DuckDbCmd>,
     db_path: &str,
 ) -> Result<JoinHandle<()>> {
     let mut conn = Connection::open(db_path)?;
@@ -153,23 +157,30 @@ fn spawn_duckdb_actor(
     let handle = thread::Builder::new()
         .name("rengine-duckdb".into())
         .spawn(move || {
-            while let Some(job) = rx.blocking_recv() {
-                job(&mut conn);
+            while let Some(cmd) = rx.blocking_recv() {
+                match cmd {
+                    DuckDbCmd::Run(job) => job(&mut conn),
+                    DuckDbCmd::Shutdown(ack) => {
+                        drop(conn);
+                        let _ = ack.send(());
+                        return;
+                    }
+                }
             }
-            error!("duckdb actor exited: job channel closed (all senders dropped)");
+            debug!("duckdb actor exited: mailbox closed");
         })?;
 
     Ok(handle)
 }
 
 pub struct DuckDb {
-    tx: Mutex<Option<mpsc::UnboundedSender<Job>>>,
+    tx: Mutex<Option<mpsc::Sender<DuckDbCmd>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DuckDb {
     pub async fn new(db_path: &str) -> Result<Self> {
-        let (tx, rx) = unbounded_channel::<Job>();
+        let (tx, rx) = mpsc::channel::<DuckDbCmd>(DUCKDB_MAILBOX_CAPACITY);
         let handle = spawn_duckdb_actor(rx, db_path)?;
 
         Ok(Self {
@@ -178,9 +189,28 @@ impl DuckDb {
         })
     }
 
+    pub async fn stop_async(&self) {
+        let tx = self.tx.lock().ok().and_then(|mut g| g.take());
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(DuckDbCmd::Shutdown(ack_tx)).await.is_ok() {
+                let _ = ack_rx.await;
+            }
+        }
+        let handle = self.handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+
     pub fn stop(&self) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
+        let tx = self.tx.lock().ok().and_then(|mut g| g.take());
+        if let Some(tx) = tx {
+            let (ack_tx, _ack_rx) = oneshot::channel();
+            let _ = tx.try_send(DuckDbCmd::Shutdown(ack_tx));
         }
         if let Ok(mut handle) = self.handle.lock() {
             if let Some(handle) = handle.take() {
@@ -201,9 +231,10 @@ impl DuckDb {
             .ok()
             .and_then(|guard| guard.clone())
             .ok_or_else(|| anyhow!("duckdb actor stopped"))?;
-        tx.send(Box::new(move |conn| {
+        tx.send(DuckDbCmd::Run(Box::new(move |conn| {
             let _ = resp_tx.send(f(conn));
-        }))
+        })))
+        .await
         .map_err(|_| anyhow!("duckdb actor channel closed"))?;
         resp_rx
             .await

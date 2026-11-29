@@ -13,3 +13,6 @@ rengine-types.workspace = true
 anyhow.workspace = true
 serde_json = { workspace = true }
 alloy = { workspace = true, default-features = false, features = ["rpc-types"] }
+
+[lints]
+workspace = true

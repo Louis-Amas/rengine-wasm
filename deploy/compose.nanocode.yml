@@ -15,7 +15,7 @@ x-rengine-build: &rengine-build
   context: ..
   dockerfile: deploy/Dockerfile
   args:
-    RUST_VERSION: "1.99"
+    RUST_VERSION: "1.100.1"
     TRADER_FEATURES: "trader/nanocode"
     CARGO_BUILD_JOBS: "4"
 
@@ -78,7 +78,7 @@ services:
       context: ..
       dockerfile: services/wasm-builder/Dockerfile
       args:
-        RUST_VERSION: "1.99"
+        RUST_VERSION: "1.100.1"
         CARGO_BUILD_JOBS: "4"
     logging: *logging
     cpus: 2.0
