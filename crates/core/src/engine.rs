@@ -37,6 +37,7 @@ use rengine_interfaces::db::{
     MarketSelectionRepository, MultiCallRepository, TradesRepository,
 };
 use rengine_metrics::latencies::{record_latency, LatencyId};
+use rengine_non_wasm_types::snapshots::{SnapshotClient, SnapshotRequest};
 use rengine_non_wasm_types::{send_changes, ChangesRx, ChangesTx, MarketDataRegistry};
 use rengine_types::{
     db::{
@@ -65,11 +66,146 @@ use tokio::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
         oneshot, watch,
     },
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time,
 };
-use tokio_stream::{wrappers::WatchStream, StreamExt, StreamMap};
+use tokio_stream::{
+    wrappers::{UnboundedReceiverStream, WatchStream},
+    StreamExt, StreamMap,
+};
 use tracing::{error, info, warn};
+
+/// Owns the candidate's pump until installation transfers teardown to Exchanges.
+/// Dropping a failed/cancelled preparation must not detach a live WS task.
+struct MockReaderCandidate {
+    adapter: Arc<MockExchangeAdapter>,
+    changes: Option<ChangesRx>,
+    first_changes: Option<Vec<Action>>,
+    installed: bool,
+}
+
+impl Drop for MockReaderCandidate {
+    fn drop(&mut self) {
+        if !self.installed {
+            self.adapter.ws_handle.abort();
+        }
+    }
+}
+
+struct PreparedMockReload {
+    config: rengine_config::MockExchangePublicConfig,
+    mapping: MappingInner,
+    markets: Vec<MarketSelectionDb>,
+    candidate: MockReaderCandidate,
+}
+
+type MockReloadCompletion = (
+    Venue,
+    oneshot::Sender<Result<()>>,
+    Result<PreparedMockReload>,
+);
+
+async fn build_mock_candidate(
+    venue: &Venue,
+    config: &rengine_config::MockExchangePublicConfig,
+    accounts: &[Account],
+    mapping: Mapping,
+) -> Result<MockReaderCandidate> {
+    let accounts = if accounts.is_empty() {
+        vec![Account {
+            venue: venue.clone(),
+            market_type: config
+                .markets
+                .first()
+                .and_then(|k| parse_market_type_from_instrument(k.as_str()))
+                .unwrap_or(MarketType::Spot),
+            account_id: "__readonly__".into(),
+        }]
+    } else {
+        accounts.to_vec()
+    };
+    let subs = accounts
+        .into_iter()
+        .map(|account| SubscriptionSpec {
+            account,
+            instruments: config.markets.clone(),
+        })
+        .collect();
+    // A private channel per generation is essential: neither a preparing
+    // candidate nor queued messages from a retired reader reach changes_rx.
+    let (changes_tx, changes_rx) = unbounded_channel();
+    let adapter = MockExchangeAdapter::new(
+        config.http_url.clone(),
+        config.ws_url.clone(),
+        mapping,
+        changes_tx,
+        subs,
+    )
+    .await?;
+    Ok(MockReaderCandidate {
+        adapter: Arc::new(adapter),
+        changes: Some(changes_rx),
+        first_changes: None,
+        installed: false,
+    })
+}
+
+/// Only owned configuration and repository handles enter this worker, never Engine.
+async fn prepare_mock_reload(
+    venue: Venue,
+    mut config: rengine_config::MockExchangePublicConfig,
+    accounts: Vec<Account>,
+    markets: Vec<MarketSelectionDb>,
+    repository: Arc<dyn MarketSelectionRepository>,
+) -> Result<PreparedMockReload> {
+    let mapping = time::timeout(
+        Duration::from_secs(3),
+        mock_exchange_adapter::discover_mapping(&config.http_url, venue.clone()),
+    )
+    .await
+    .context("mock market discovery timed out")??;
+    let discovered = mapping
+        .instrument_mapping()
+        .get(&venue)
+        .context("mock returned no market catalogue")?;
+    for market in &markets {
+        anyhow::ensure!(market.venue == venue, "mock market venue mismatch");
+        let details = discovered
+            .get(&market.instrument)
+            .context("requested mock market is not available")?;
+        anyhow::ensure!(
+            details.market_type == market.market_type,
+            "mock market type mismatch"
+        );
+    }
+    // Unlike apply_market_selection, this also handles an empty selection.
+    config.markets = markets.iter().map(|m| m.instrument.clone()).collect();
+    let mut candidate =
+        build_mock_candidate(&venue, &config, &accounts, Mapping::new(mapping.clone())).await?;
+    // new() only spawns the WS pump. A received action proves it actually
+    // connected and subscribed, rather than replacing a healthy reader with
+    // an endlessly reconnecting candidate. Empty selections need no feed.
+    if !config.markets.is_empty() {
+        candidate.first_changes = Some(
+            time::timeout(
+                Duration::from_secs(5),
+                candidate.changes.as_mut().unwrap().recv(),
+            )
+            .await
+            .context("mock reader connection timed out")?
+            .context("mock reader closed before becoming ready")?,
+        );
+    }
+    // Persist last: discovery/connection failures leave both the running
+    // generation and the stored selection intact. No DB future reaches crank.
+    repository.set_markets(venue, markets.clone()).await?;
+    Ok(PreparedMockReload {
+        config,
+        mapping,
+        markets,
+        candidate,
+    })
+}
 
 /// Best-effort extract of the `MarketType` encoded in an instrument key like
 /// `BTC/USDC-spot` or `ETH/USDC-perp`. Returns `None` if the key has no
@@ -359,6 +495,8 @@ pub struct Engine {
     changes_tx: ChangesTx,
     changes_rx: ChangesRx,
     external_requests_rx: UnboundedReceiver<ExecutionRequest>,
+    snapshot_client: SnapshotClient,
+    snapshot_requests_rx: tokio::sync::mpsc::Receiver<SnapshotRequest>,
     order_health_revisions_seen: HashMap<Account, u64>,
     reader_exchanges: Exchanges,
     execution_exchanges: ExecutionExchanges,
@@ -397,6 +535,13 @@ pub struct Engine {
     /// when it builds the `MockExchangeAdapter` so public + private sides
     /// share a single WS pump. Non-mock venues don't appear here.
     mock_accounts: HashMap<Venue, Vec<Account>>,
+    mock_reload_jobs: JoinSet<MockReloadCompletion>,
+    mock_reload_busy: HashSet<Venue>,
+    mock_retired_jobs: JoinSet<()>,
+    /// Receivers are swapped on crank, so retired generations cannot inject
+    /// queued book/private updates after a reload installs.
+    mock_changes:
+        StreamMap<Venue, std::pin::Pin<Box<dyn futures::Stream<Item = Vec<Action>> + Send>>>,
     /// Channel for out-of-band commands (market selection edits coming
     /// from HTTP/MCP). Processed in the crank loop so we keep the engine
     /// single-threaded for config mutations.
@@ -543,7 +688,8 @@ impl Engine {
     /// `monitored_spenders` to avoid issuing empty multicalls.
     async fn register_generic_evm_multicalls(&self) {
         for (venue, handler) in self.evm_readers.snapshot().await {
-            self.register_generic_evm_multicall_for(&venue, &handler).await;
+            self.register_generic_evm_multicall_for(&venue, &handler)
+                .await;
         }
     }
 
@@ -768,14 +914,12 @@ impl Engine {
                         .track_public_handle(venue.clone(), h.abort_handle());
                 }
 
-                self.reader_exchanges
-                    .register_public_exchange(
-                        venue.clone(),
-                        Arc::new(exchange.http),
-                        config.public_exchange_polling_config,
-                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
-                    )
-                    .await;
+                self.reader_exchanges.register_public_exchange(
+                    venue.clone(),
+                    Arc::new(exchange.http),
+                    config.public_exchange_polling_config,
+                    Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                );
 
                 self.public_reader_handles
                     .entry(venue.clone())
@@ -797,14 +941,12 @@ impl Engine {
                         .track_public_handle(venue.clone(), h.abort_handle());
                 }
 
-                self.reader_exchanges
-                    .register_public_exchange(
-                        venue.clone(),
-                        Arc::new(exchange.http),
-                        config.public_exchange_polling_config,
-                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
-                    )
-                    .await;
+                self.reader_exchanges.register_public_exchange(
+                    venue.clone(),
+                    Arc::new(exchange.http),
+                    config.public_exchange_polling_config,
+                    Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                );
 
                 self.public_reader_handles
                     .entry(venue.clone())
@@ -826,14 +968,12 @@ impl Engine {
                         .track_public_handle(venue.clone(), h.abort_handle());
                 }
 
-                self.reader_exchanges
-                    .register_public_exchange(
-                        venue.clone(),
-                        Arc::new(exchange.http),
-                        config.public_exchange_polling_config,
-                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
-                    )
-                    .await;
+                self.reader_exchanges.register_public_exchange(
+                    venue.clone(),
+                    Arc::new(exchange.http),
+                    config.public_exchange_polling_config,
+                    Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                );
 
                 self.public_reader_handles
                     .entry(venue.clone())
@@ -858,14 +998,12 @@ impl Engine {
                     self.reader_exchanges
                         .track_public_handle(venue.clone(), h.abort_handle());
                 }
-                self.reader_exchanges
-                    .register_public_exchange(
-                        venue.clone(),
-                        exchange.http,
-                        polling,
-                        Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
-                    )
-                    .await;
+                self.reader_exchanges.register_public_exchange(
+                    venue.clone(),
+                    exchange.http,
+                    polling,
+                    Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+                );
             }
         }
 
@@ -877,92 +1015,129 @@ impl Engine {
         venue: Venue,
         config: &rengine_config::MockExchangePublicConfig,
     ) -> Result<()> {
-        // Accounts registered in the exchanges loop with `type = "mock"`
-        // pool into `self.mock_accounts`. The reader + adapter get a
-        // SubscriptionSpec for each (account × instruments) pair. When
-        // there's no mock exchange account, we still want the adapter to
-        // stream book updates, so we fall back to a readonly placeholder.
-        //
-        // `clone` — not `remove` — because `set_enabled_markets` respawns
-        // the venue through this same path. Draining would leave the
-        // second spawn with no accounts and silently fall through to the
-        // readonly subscription.
         let accounts = self.mock_accounts.get(&venue).cloned().unwrap_or_default();
+        let candidate =
+            build_mock_candidate(&venue, config, &accounts, self.mappings.clone()).await?;
+        self.install_mock_reader(venue, config, candidate);
+        Ok(())
+    }
 
-        let mut subs: Vec<SubscriptionSpec> = if accounts.is_empty() {
-            let market_type = config
-                .markets
-                .first()
-                .and_then(|k| parse_market_type_from_instrument(k.as_str()))
-                .unwrap_or(MarketType::Spot);
-            vec![SubscriptionSpec {
-                account: Account {
-                    venue: venue.clone(),
-                    market_type,
-                    account_id: "__readonly__".into(),
-                },
-                instruments: config.markets.clone(),
-            }]
-        } else {
-            accounts
-                .iter()
-                .map(|account| SubscriptionSpec {
-                    account: account.clone(),
-                    instruments: config.markets.clone(),
-                })
-                .collect()
-        };
-        subs.shrink_to_fit();
-
-        let adapter = Arc::new(
-            MockExchangeAdapter::new(
-                config.http_url.clone(),
-                config.ws_url.clone(),
-                self.mappings.clone(),
-                self.changes_tx.clone(),
-                subs,
-            )
-            .await?,
+    /// No I/O or awaiting here: swap ownership, register polling tasks, and
+    /// replace the generation-specific receiver as one crank operation.
+    fn install_mock_reader(
+        &mut self,
+        venue: Venue,
+        config: &rengine_config::MockExchangePublicConfig,
+        mut candidate: MockReaderCandidate,
+    ) {
+        self.reader_exchanges.stop_public_venue(&venue);
+        self.public_reader_handles.remove(&venue);
+        let stream = tokio_stream::iter(candidate.first_changes.take()).chain(
+            UnboundedReceiverStream::new(candidate.changes.take().unwrap()),
         );
-
-        // The adapter's WS pump handle is tracked per-venue so a restart
-        // on `set_enabled_markets` tears it down cleanly.
+        if let Some(mut retired) = self.mock_changes.insert(venue.clone(), Box::pin(stream)) {
+            // Orders already dispatched against the old executor may still
+            // finish after the swap. Preserve acknowledgements and historical
+            // fills (account/trade-id deduped by TradesExposure), but never
+            // forward retired market/private-feed snapshots.
+            let tx = self.changes_tx.clone();
+            self.mock_retired_jobs.spawn(async move {
+                while let Some(mut batch) = retired.next().await {
+                    batch.retain(|a| {
+                        matches!(
+                            a,
+                            Action::HandleExecutionResult(_) | Action::RecordTrades(_)
+                        )
+                    });
+                    if !batch.is_empty() {
+                        send_changes(&tx, batch);
+                    }
+                }
+            });
+        }
+        let adapter = &candidate.adapter;
         self.reader_exchanges
             .track_public_handle(venue.clone(), adapter.ws_handle.abort_handle());
-
-        self.reader_exchanges
-            .register_public_exchange(
-                venue.clone(),
-                adapter.public_reader.clone(),
-                config.public_exchange_polling_config.clone(),
-                Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
-            )
-            .await;
-
-        for account in accounts {
+        self.reader_exchanges.register_public_exchange(
+            venue.clone(),
+            adapter.public_reader.clone(),
+            config.public_exchange_polling_config.clone(),
+            Some(self.db.duckdb.clone() as Arc<dyn MarketMetadataRepository>),
+        );
+        for account in self.mock_accounts.get(&venue).cloned().unwrap_or_default() {
             let bound = MockExchangeBoundExecutor::new(adapter.executor.clone(), account.clone());
             self.execution_exchanges.register(account, Arc::new(bound));
         }
+        candidate.installed = true;
+    }
 
-        Ok(())
+    fn start_mock_reload(
+        &mut self,
+        venue: Venue,
+        config: rengine_config::MockExchangePublicConfig,
+        markets: Vec<MarketSelectionDb>,
+        resp: oneshot::Sender<Result<()>>,
+    ) {
+        if !self.mock_reload_busy.insert(venue.clone()) {
+            let _ = resp.send(Err(anyhow!(
+                "mock market reload already in progress for {venue}"
+            )));
+            return;
+        }
+        let accounts = self.mock_accounts.get(&venue).cloned().unwrap_or_default();
+        let repository = self.db.duckdb.clone();
+        self.mock_reload_jobs.spawn(async move {
+            // An accepted operation runs to completion even if its caller
+            // disconnects: cancelling a DB write cannot reliably roll it back.
+            let result = std::panic::AssertUnwindSafe(prepare_mock_reload(
+                venue.clone(),
+                config,
+                accounts,
+                markets,
+                repository,
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("mock market preparation panicked")));
+            (venue, resp, result)
+        });
+    }
+
+    fn finish_mock_reload(&mut self, completion: MockReloadCompletion) {
+        let (venue, resp, result) = completion;
+        self.mock_reload_busy.remove(&venue);
+        let result = result.map(|prepared| {
+            self.mappings.extend(prepared.mapping);
+            self.install_mock_reader(venue.clone(), &prepared.config, prepared.candidate);
+            self.readers_config
+                .insert(venue.clone(), ReaderExchangeConfig::Mock(prepared.config));
+            self.purge_unsubscribed_state(&venue, &prepared.markets);
+        });
+        if resp.send(result).is_err() {
+            warn!(%venue, "mock reload response channel closed");
+        }
     }
 
     /// Apply a new persisted market selection for `venue`: write to the
     /// `DuckDB` table, mutate the live reader config, and tear down + respawn
-    /// the venue's public reader. Other venues are not touched.
+    /// the venue's public reader. Other venues are not touched. MOCK must use
+    /// `VenueConfigurator::set_enabled_markets` so preparation runs off-crank.
     pub async fn set_enabled_markets(
         &mut self,
         venue: Venue,
         markets: Vec<MarketSelectionDb>,
     ) -> Result<()> {
+        let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
+            bail!("no reader configured for venue {venue}");
+        };
+
+        if matches!(reader, ReaderExchangeConfig::Mock(_)) {
+            bail!("mock market reloads must be submitted through VenueConfigurator");
+        }
         self.db
             .duckdb
             .set_markets(venue.clone(), markets.clone())
             .await?;
-
-        let Some(mut reader) = self.readers_config.get(&venue).cloned() else {
-            bail!("no reader configured for venue {venue}");
-        };
 
         // Build a Config-shaped wrapper so we can reuse apply_market_selection.
         let mut tmp = rengine_config::Config::default();
@@ -1040,6 +1215,12 @@ impl Engine {
         metadata: Vec<MarketMetadataDb>,
         markets_to_enable: Vec<MarketSelectionDb>,
     ) -> Result<()> {
+        if matches!(
+            self.readers_config.get(&venue),
+            Some(ReaderExchangeConfig::Mock(_))
+        ) {
+            bail!("mock market reloads must use SetEnabledMarkets");
+        }
         // 1. Atomic mapping swap. Other readers (different venues) keep
         // their old Arc; this venue's existing reader will be torn down in
         // step 4 and respawned with the new mapping.
@@ -1256,7 +1437,11 @@ impl Engine {
         .with_context(|| format!("building evm reader for {venue}"))?;
         let handler = Arc::new(handler);
 
-        if let Some(old) = self.evm_readers.insert(venue.clone(), handler.clone()).await {
+        if let Some(old) = self
+            .evm_readers
+            .insert(venue.clone(), handler.clone())
+            .await
+        {
             old.abort();
         }
 
@@ -1325,6 +1510,7 @@ impl Engine {
     ) -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
         let (tx, rx) = unbounded_channel();
         let (external_requests_tx, external_requests_rx) = unbounded_channel::<ExecutionRequest>();
+        let (snapshot_client, snapshot_requests_rx) = SnapshotClient::channel();
 
         let state: Arc<RwLock<State>> = Default::default();
 
@@ -1483,7 +1669,10 @@ impl Engine {
                     }
                 }
             }
-            Err(err) => warn!(?err, "failed to load persisted evm readers — using TOML only"),
+            Err(err) => warn!(
+                ?err,
+                "failed to load persisted evm readers — using TOML only"
+            ),
         }
         // Re-merge curated default tokens so overlaid chains get them too
         // (idempotent: dedup is by token address).
@@ -1515,6 +1704,8 @@ impl Engine {
             changes_tx: tx.clone(),
             changes_rx: rx,
             external_requests_rx,
+            snapshot_client,
+            snapshot_requests_rx,
             order_health_revisions_seen: HashMap::new(),
             reader_exchanges: Exchanges::new(tx.clone()),
             execution_exchanges: ExecutionExchanges::new(mappings.clone()),
@@ -1535,6 +1726,10 @@ impl Engine {
             md_registry,
             readers_config: Default::default(),
             mock_accounts: Default::default(),
+            mock_reload_jobs: JoinSet::new(),
+            mock_reload_busy: HashSet::new(),
+            mock_retired_jobs: JoinSet::new(),
+            mock_changes: StreamMap::new(),
             venue_cmd_tx,
             venue_cmd_rx,
             events_tx,
@@ -1560,6 +1755,11 @@ impl Engine {
         self.state.clone()
     }
 
+    /// Agent consumers get replies, never a guard or handle to live state.
+    pub fn snapshot_client(&self) -> SnapshotClient {
+        self.snapshot_client.clone()
+    }
+
     /// Shared handle to the trades/exposures store, so HTTP and MCP handlers
     /// can read historical trades, aggregated exposures, and manage
     /// initial-balance overrides without going through the engine crank loop.
@@ -1568,6 +1768,9 @@ impl Engine {
     }
 
     pub async fn stop(&mut self) {
+        self.mock_reload_jobs.shutdown().await;
+        self.mock_reload_busy.clear();
+        self.mock_retired_jobs.shutdown().await;
         self.db.stop().await;
         self.reader_exchanges.stop();
 
@@ -2317,11 +2520,28 @@ impl Engine {
                 _ = &mut shutdown => {
                     break;
                 }
+                Some(request) = self.snapshot_requests_rx.recv() => {
+                    request.respond(self.state.try_read().as_deref());
+                }
                 Some((key, rx)) = self.register_rx.recv() => {
                     self.top_book_streams.insert(key, WatchStream::new(rx));
                 }
                 Some((key, rx)) = self.l2_register_rx.recv() => {
                     self.l2_depth_streams.insert(key, WatchStream::new(rx));
+                }
+                Some(completion) = self.mock_reload_jobs.join_next() => {
+                    match completion {
+                        Ok(completion) => self.finish_mock_reload(completion),
+                        Err(err) => error!(?err, "mock reload worker failed"),
+                    }
+                }
+                Some(_) = self.mock_retired_jobs.join_next() => {}
+                Some((_venue, batch)) = self.mock_changes.next() => {
+                    actions.push(batch);
+                    if let Err(err) = self.handle_changes(actions.len(), &mut actions).await {
+                        error!(?err, "couldn't handle mock changes");
+                    }
+                    actions.clear();
                 }
                 Some((key, update)) = self.l2_depth_streams.next() => {
                     let action = Action::SetOrderbook(key, update);
@@ -2384,9 +2604,13 @@ impl Engine {
                 Some(cmd) = self.venue_cmd_rx.recv() => {
                     match cmd {
                         VenueCommand::SetEnabledMarkets { venue, markets, resp } => {
-                            let result = self.set_enabled_markets(venue, markets).await;
-                            if let Err(err) = resp.send(result) {
-                                warn!(?err, "venue command response channel closed");
+                            if let Some(ReaderExchangeConfig::Mock(config)) = self.readers_config.get(&venue).cloned() {
+                                self.start_mock_reload(venue, config, markets, resp);
+                            } else {
+                                let result = self.set_enabled_markets(venue, markets).await;
+                                if let Err(err) = resp.send(result) {
+                                    warn!(?err, "venue command response channel closed");
+                                }
                             }
                         }
                         VenueCommand::RefreshMarketMetadata { venue, resp } => {
@@ -2481,6 +2705,9 @@ impl Engine {
 }
 
 #[cfg(test)]
+mod mock_reload_tests;
+
+#[cfg(test)]
 mod helper_tests {
     use super::*;
     use rengine_types::{Level, Side, TimeInForce};
@@ -2503,6 +2730,122 @@ mod helper_tests {
             account: Some(acc()),
             trading_enabled: false,
         }
+    }
+
+    #[tokio::test]
+    async fn held_agent_snapshot_is_scoped_and_cannot_pin_crank_updates() {
+        let (mut engine, _requests) = Engine::new_test().await.unwrap();
+        let account = acc();
+        let instruments = vec![Instrument::from("btc/usdc-perp")];
+        {
+            let mut state = engine.state.write();
+            state.balances.insert(
+                BalanceKey {
+                    account: account.clone(),
+                    symbol: "usdc".into(),
+                },
+                dec!(123),
+            );
+            state
+                .balances
+                .insert("hl|perp|other|usdc".parse().unwrap(), dec!(999));
+            for instrument in ["btc/usdc-perp", "eth/usdc-perp"] {
+                state.orderbooks.insert(
+                    VenueBookKey {
+                        venue: account.venue.clone(),
+                        instrument: instrument.into(),
+                    },
+                    OrderBook {
+                        bids: vec![
+                            Level {
+                                price: dec!(99),
+                                size: dec!(1),
+                            },
+                            Level {
+                                price: dec!(98),
+                                size: dec!(2),
+                            },
+                        ],
+                        asks: vec![
+                            Level {
+                                price: dec!(101),
+                                size: dec!(3),
+                            },
+                            Level {
+                                price: dec!(102),
+                                size: dec!(4),
+                            },
+                        ],
+                        ..OrderBook::default()
+                    },
+                );
+            }
+            state.indicators.insert("progress".into(), dec!(1));
+            state.indicators.insert("unwatched".into(), dec!(77));
+            state.storage.insert("private-storage".into(), vec![7]);
+        }
+        let snapshots = engine.snapshot_client();
+        let changes = engine.changes_tx.clone();
+        let (stop, stopped) = oneshot::channel();
+        let consumer = async move {
+            let mut held = snapshots.read(&account, &instruments).await.unwrap();
+            assert_eq!(held.balances.len(), 1);
+            assert_eq!(held.balances.values().next(), Some(&dec!(123)));
+            assert_eq!(held.orderbooks.len(), 1);
+            assert_eq!(
+                held.orderbooks.keys().next().unwrap().instrument,
+                instruments[0]
+            );
+            assert_eq!(held.orderbooks.values().next().unwrap().asks.len(), 1);
+            let wake = snapshots
+                .read_wake(&account, &instruments, vec!["progress".into()])
+                .await
+                .unwrap();
+            assert!(wake.balances.is_empty());
+            assert!(wake.market_specs.is_empty());
+            assert_eq!(wake.indicators.len(), 1);
+            assert_eq!(wake.indicators.get("progress"), Some(&dec!(1)));
+            assert_eq!(wake.orderbooks.values().next().unwrap().bids.len(), 1);
+            let order = snapshots
+                .read_order(&account, &instruments[0], vec!["progress".into()])
+                .await
+                .unwrap();
+            assert_eq!(order.balances.len(), 1);
+            assert_eq!(order.indicators.len(), 1);
+            assert_eq!(order.orderbooks.len(), 1);
+            let depth = order.orderbooks.values().next().unwrap();
+            assert_eq!(depth.asks.len(), 2);
+            assert_eq!(depth.asks[1].price, dec!(102));
+            send_changes(
+                &changes,
+                vec![Action::SetIndicator("progress".into(), dec!(2))],
+            );
+            time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let current = snapshots.read(&account, &instruments).await.unwrap();
+                    if current.indicators.get("progress") == Some(&dec!(2)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("holding an agent snapshot must not stall crank updates");
+            assert_eq!(held.indicators.get("progress"), Some(&dec!(1)));
+            held.indicators.insert("progress".into(), dec!(99));
+            assert_eq!(
+                snapshots
+                    .read(&account, &instruments)
+                    .await
+                    .unwrap()
+                    .indicators
+                    .get("progress"),
+                Some(&dec!(2))
+            );
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(engine.crank(stopped), consumer);
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 pub mod reconciliation;
+pub mod snapshots;
 
 use rengine_types::{Action, Level, OrderBook, TopBookUpdate, VenueBookKey};
 use rust_decimal::Decimal;

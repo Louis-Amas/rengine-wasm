@@ -6,6 +6,7 @@ target/
 .amp/in/
 proof/
 codex-auth/
+claude-auth/
 source.tar.gz
 *.md
 node_modules/

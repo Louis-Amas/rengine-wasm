@@ -22,4 +22,4 @@ type = "mock"
 type = "mock"
 http_url = "http://mock-exchange:9000"
 ws_url = "ws://mock-exchange:9001"
-markets = ["nvda/usdc-perp", "tsla/usdc-perp"]
+markets = ["btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp", "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp", "intc/usdc-perp", "sndk/usdc-perp"]

@@ -135,20 +135,25 @@ impl Window {
 mod component {
     use super::Window;
     use rengine_types::{Decimal, ExecutionRequest, StateUpdateKey, StrategyConfiguration};
+    use serde::Deserialize;
     use std::{collections::HashSet, str::FromStr, time::Duration};
     use strategy_api::{export, get_orderbook, impl_guest_from_plugin, Plugin};
 
     struct DirectionalMomentum;
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Config {
+        market: String,
+    }
     #[derive(Default)]
     pub struct State {
-        nvda: Window,
-        tsla: Window,
+        window: Window,
     }
 
     impl Plugin for DirectionalMomentum {
-        type Config = ();
+        type Config = Config;
         type State = State;
-        fn init(_: &()) -> StrategyConfiguration {
+        fn init(_: &Config) -> StrategyConfiguration {
             StrategyConfiguration {
                 triggers_keys: HashSet::from([StateUpdateKey::UtcTimer {
                     interval: Duration::from_secs(10),
@@ -156,51 +161,57 @@ mod component {
                 cooldown: None,
             }
         }
-        fn execute(_: &(), state: &mut State) -> Result<Vec<ExecutionRequest>, String> {
-            let mut out = Vec::with_capacity(24);
-            for (market, window) in [("nvda", &mut state.nvda), ("tsla", &mut state.tsla)] {
-                // One missing market must not prevent the other from updating.
-                let Ok(book) = get_orderbook(&format!("mock-exchange|{market}/usdc-perp")) else {
-                    continue;
-                };
-                let Some(bid) = book.bids.first() else {
-                    continue;
-                };
-                let Some(ask) = book.asks.first() else {
-                    continue;
-                };
-                let bid = bid
-                    .price
-                    .to_string()
-                    .parse::<f64>()
-                    .map_err(|e| e.to_string())?;
-                let ask = ask
-                    .price
-                    .to_string()
-                    .parse::<f64>()
-                    .map_err(|e| e.to_string())?;
-                if let Some(m) = window.update(book.received_at_ms, bid, ask) {
-                    for (field, value) in [
-                        ("version", 2.0),
-                        ("asof_ms", m.asof as f64),
-                        ("ready", if m.ready { 1.0 } else { 0.0 }),
-                        ("horizon_ms", m.horizon_ms as f64),
-                        ("momentum_bps", m.momentum_bps),
-                        ("trend_gap_bps", m.trend_gap_bps),
-                        ("efficiency", m.efficiency),
-                        ("volatility_bps", m.volatility_bps),
-                        ("spread_bps", m.spread_bps),
-                        ("stop_bps", m.stop_bps),
-                        ("trend", f64::from(m.trend)),
-                        ("direction", f64::from(m.direction)),
-                    ] {
-                        let value =
-                            Decimal::from_str(&format!("{value:.8}")).map_err(|e| e.to_string())?;
-                        out.push(ExecutionRequest::SetIndicator(
-                            format!("dm_{market}_{field}").into(),
-                            value,
-                        ));
-                    }
+        fn execute(config: &Config, state: &mut State) -> Result<Vec<ExecutionRequest>, String> {
+            let mut out = Vec::with_capacity(12);
+            let market = &config.market;
+            if market.is_empty()
+                || market.len() > 16
+                || !market.bytes().all(|c| c.is_ascii_lowercase())
+            {
+                return Err("market must be a lowercase base symbol".into());
+            }
+            // Each deployment owns exactly one rolling window. Adding another
+            // instance never changes this instance's state or indicator keys.
+            let Ok(book) = get_orderbook(&format!("mock-exchange|{market}/usdc-perp")) else {
+                return Ok(out);
+            };
+            let Some(bid) = book.bids.first() else {
+                return Ok(out);
+            };
+            let Some(ask) = book.asks.first() else {
+                return Ok(out);
+            };
+            let bid = bid
+                .price
+                .to_string()
+                .parse::<f64>()
+                .map_err(|e| e.to_string())?;
+            let ask = ask
+                .price
+                .to_string()
+                .parse::<f64>()
+                .map_err(|e| e.to_string())?;
+            if let Some(m) = state.window.update(book.received_at_ms, bid, ask) {
+                for (field, value) in [
+                    ("version", 2.0),
+                    ("asof_ms", m.asof as f64),
+                    ("ready", if m.ready { 1.0 } else { 0.0 }),
+                    ("horizon_ms", m.horizon_ms as f64),
+                    ("momentum_bps", m.momentum_bps),
+                    ("trend_gap_bps", m.trend_gap_bps),
+                    ("efficiency", m.efficiency),
+                    ("volatility_bps", m.volatility_bps),
+                    ("spread_bps", m.spread_bps),
+                    ("stop_bps", m.stop_bps),
+                    ("trend", f64::from(m.trend)),
+                    ("direction", f64::from(m.direction)),
+                ] {
+                    let value =
+                        Decimal::from_str(&format!("{value:.8}")).map_err(|e| e.to_string())?;
+                    out.push(ExecutionRequest::SetIndicator(
+                        format!("dm_{market}_{field}").into(),
+                        value,
+                    ));
                 }
             }
             Ok(out)

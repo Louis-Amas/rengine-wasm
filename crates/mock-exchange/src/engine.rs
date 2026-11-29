@@ -105,6 +105,27 @@ impl MatchingEngine {
         self.orders_to_market.get(&order_id).cloned()
     }
 
+    /// Rebuild live routes and rejoin deserialized per-book counter Arcs.
+    /// Historical fills are untouched; no previously issued ID is reused.
+    pub(crate) fn restore_indexes(&mut self) {
+        self.orders_to_market = self
+            .markets
+            .iter()
+            .flat_map(|(market, book)| book.order_map.keys().map(move |id| (*id, market.clone())))
+            .collect();
+        let next = self
+            .markets
+            .values()
+            .map(|book| book.next_trade_id.load(Ordering::SeqCst))
+            .chain(std::iter::once(self.next_trade_id.load(Ordering::SeqCst)))
+            .max()
+            .unwrap();
+        self.next_trade_id.store(next, Ordering::SeqCst);
+        for book in self.markets.values_mut() {
+            book.next_trade_id = self.next_trade_id.clone();
+        }
+    }
+
     pub fn get_book_data(
         &self,
         market: &Market,
@@ -178,7 +199,6 @@ impl MatchingEngine {
             id
         } else {
             let order_id = self.next_order_id;
-            self.orders_to_market.insert(order_id, market.clone());
             self.next_order_id += 1;
             order_id
         };
@@ -198,14 +218,33 @@ impl MatchingEngine {
         };
 
         let trades = market_book.process_order(order.clone())?;
+        // Includes replacements reusing an ID after cancel. Rejected and
+        // immediately filled orders must not accumulate in the live index.
+        if market_book.order_map.contains_key(&order_id) {
+            self.orders_to_market.insert(order_id, market.clone());
+        } else {
+            self.orders_to_market.remove(&order_id);
+        }
+        for trade in &trades {
+            for id in [trade.buy_id, trade.sell_id] {
+                if !market_book.order_map.contains_key(&id) {
+                    self.orders_to_market.remove(&id);
+                }
+            }
+        }
         Ok((order, trades))
     }
 
     pub fn cancel_order(&mut self, market: &Market, order_id: u64) -> bool {
-        self.markets
+        let cancelled = self
+            .markets
             .get_mut(market)
             .map(|book| book.cancel_order(order_id))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if cancelled {
+            self.orders_to_market.remove(&order_id);
+        }
+        cancelled
     }
 
     pub fn get_book(&self, market: &Market) -> Option<&MarketBook> {
@@ -561,6 +600,59 @@ mod tests {
 
         let book = engine.get_book(&market).unwrap();
         assert!(book.bids.is_empty());
+        assert_eq!(engine.get_market_from_order_id(order.id), None);
+        // Cancel/replace reuses the ID and must restore its routing.
+        engine
+            .submit_order(
+                &market,
+                Side::Buy,
+                limit(dec!(99)),
+                dec!(2),
+                None,
+                Some(order.id),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.get_market_from_order_id(order.id),
+            Some(market.clone())
+        );
+        assert!(engine.cancel_order(&market, order.id));
+    }
+
+    #[test]
+    fn restored_and_repeated_replay_orders_keep_only_live_routes() {
+        let market: Market = MARKET.parse().unwrap();
+        let mut engine = MatchingEngine::default();
+        let (resting, _) = engine
+            .submit_order(&market, Side::Sell, limit(dec!(102)), dec!(3), None, None)
+            .unwrap();
+        for _ in 0..1000 {
+            let (order, _) = engine
+                .submit_order(&market, Side::Buy, limit(dec!(99)), dec!(1), None, None)
+                .unwrap();
+            assert!(engine.cancel_order(&market, order.id));
+        }
+        // Reproduce legacy persisted index drift without changing the book.
+        engine.orders_to_market.insert(100_000, market.clone());
+        let bytes = serde_json::to_vec(&engine).unwrap();
+        let mut restored: MatchingEngine = serde_json::from_slice(&bytes).unwrap();
+        restored.restore_indexes();
+        assert_eq!(restored.orders_to_market.len(), 1);
+        assert_eq!(
+            restored.get_market_from_order_id(resting.id),
+            Some(market.clone())
+        );
+        assert_eq!(restored.next_order_id, engine.next_order_id);
+        let (taker, fills) = restored
+            .submit_order(&market, Side::Buy, OrderType::Market, dec!(3), None, None)
+            .unwrap();
+        assert_eq!(fills[0].quantity, dec!(3));
+        assert_eq!(restored.get_market_from_order_id(resting.id), None);
+        assert_eq!(restored.get_market_from_order_id(taker.id), None);
+        assert!(restored.orders_to_market.is_empty());
+        // The running engine also stays bounded, without waiting for restore.
+        engine.orders_to_market.remove(&100_000);
+        assert_eq!(engine.orders_to_market.len(), 1);
     }
 
     #[test]
@@ -571,6 +663,39 @@ mod tests {
             .submit_order(&market, Side::Buy, OrderType::Market, dec!(1.0), None, None)
             .unwrap();
         assert!(trades.is_empty());
+    }
+
+    #[test]
+    fn restored_markets_share_one_monotonic_fill_sequence() {
+        let markets: Vec<Market> = ["btc/usdc-perp", "sol/usdc-perp"]
+            .iter()
+            .map(|name| name.parse().unwrap())
+            .collect();
+        let mut engine = MatchingEngine::default();
+        for market in &markets {
+            engine
+                .submit_order(market, Side::Sell, limit(dec!(101)), dec!(3), None, None)
+                .unwrap();
+        }
+        let bytes = serde_json::to_vec(&engine).unwrap();
+        let mut restored: MatchingEngine = serde_json::from_slice(&bytes).unwrap();
+        // Old restores deserialized independent Arcs. Preserve the highest
+        // already-issued sequence if a persisted book has advanced further.
+        restored
+            .markets
+            .get_mut(&markets[1])
+            .unwrap()
+            .next_trade_id
+            .store(42, Ordering::SeqCst);
+        restored.restore_indexes();
+        let mut ids = Vec::new();
+        for market in &markets {
+            let (_, trades) = restored
+                .submit_order(market, Side::Buy, OrderType::Market, dec!(1), None, None)
+                .unwrap();
+            ids.push(trades[0].trade_id);
+        }
+        assert_eq!(ids, vec![42, 43]);
     }
 
     #[test]

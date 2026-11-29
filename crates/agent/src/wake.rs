@@ -1,7 +1,8 @@
 //! One-shot, sampled wake plans. No model calls or lock waits in the crank.
 use crate::{tools::TradingTools, Config};
 use anyhow::{ensure, Result};
-use rengine_types::{Decimal, Instrument, State, VenueBookKey};
+use rengine_non_wasm_types::snapshots::Snapshot;
+use rengine_types::{Decimal, Instrument, VenueBookKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime};
@@ -97,7 +98,7 @@ impl WakePlan {
 }
 
 impl Condition {
-    fn matched_value(&self, state: &State, config: &Config) -> Option<Decimal> {
+    fn matched_value(&self, state: &Snapshot, config: &Config) -> Option<Decimal> {
         let (actual, op, threshold) = match self {
             Self::Price {
                 instrument,
@@ -147,6 +148,22 @@ pub(crate) async fn wait_for_wake(
     shutdown: &CancellationToken,
 ) -> Option<Value> {
     let plan = tools.wake_plan.lock().take().unwrap_or_default();
+    let instruments: Vec<_> = plan
+        .conditions
+        .iter()
+        .filter_map(|condition| match condition {
+            Condition::Price { instrument, .. } => Some(instrument.clone()),
+            _ => None,
+        })
+        .collect();
+    let indicators: Vec<_> = plan
+        .conditions
+        .iter()
+        .filter_map(|condition| match condition {
+            Condition::Indicator { name, .. } => Some(name.as_str().into()),
+            _ => None,
+        })
+        .collect();
     let start = Instant::now();
     let deadline =
         start + Duration::from_secs(plan.after_secs.unwrap_or(tools.config.interval_secs));
@@ -166,14 +183,25 @@ pub(crate) async fn wait_for_wake(
                 json!({"reason": if plan.after_secs.is_some() { "timer" } else { "fallback" }, "note": plan.note}),
             );
         }
-        // Only inspect up to 16 keys, then release the guard before serializing.
-        let matched = tools.state.try_read().and_then(|state| {
+        // The crank returns an owned copy; a missing reply must not delay the
+        // fallback timer or cancellation. Timer-only plans need no snapshot.
+        let state = if plan.conditions.is_empty() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return None,
+                () = sleep_until(deadline) => continue,
+                state = tools.snapshots.read_wake(&tools.config.account, &instruments, indicators.clone()) => state,
+            }
+        };
+        let matched = state.as_ref().and_then(|state| {
             plan.conditions
                 .iter()
                 .enumerate()
                 .find_map(|(index, condition)| {
                     condition
-                        .matched_value(&state, &tools.config)
+                        .matched_value(state, &tools.config)
                         .map(|value| (index, value))
                 })
         });

@@ -17,6 +17,7 @@ nanocode-backend-claude = { git = "https://github.com/gakonst/nanocode", rev = "
 nanocode-backend-codex = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
 nanocode-agent-core = { git = "https://github.com/gakonst/nanocode", rev = "2c81984d0c1ceefde032379b7f9b50563d7327bd", optional = true }
 rengine-types.workspace = true
+rengine-non-wasm-types.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

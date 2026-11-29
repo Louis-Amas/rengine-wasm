@@ -1,0 +1,29 @@
+# Keyless read-only public data; no model calls or exchange credentials.
+[Unit]
+Description=Rengine public portfolio context collector
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rengine-nanocode-sandbox
+Environment=RENGINE_MARKETS_FILE=/opt/rengine-nanocode-sandbox/config/runtime/markets.json
+ExecStart=/usr/bin/python3 -B -u scripts/market_context.py --loop --output /var/lib/docker/volumes/rengine-nanocode_agent_artifacts/_data/market-context.json
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/docker/volumes/rengine-nanocode_agent_artifacts/_data
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=128M
+CPUQuota=20%
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

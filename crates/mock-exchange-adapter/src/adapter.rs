@@ -29,16 +29,13 @@ use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
     BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
     InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo, OrderReference,
-    OrderbookResults, PerpPosition, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade,
-    Venue, VenueBookKey,
+    OrderType, OrderbookResults, PerpPosition, Symbol, TimeInForce, Timestamp, TimestampedData,
+    TopBookUpdate, Trade, Venue, VenueBookKey,
 };
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{net::TcpStream, task::JoinHandle, time::sleep};
@@ -59,7 +56,6 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct OrderRegistry {
     cloid_to_oid: Mutex<HashMap<String, u64>>,
     oid_to_cloid: Mutex<HashMap<u64, String>>,
-    next_trade_id: AtomicU64,
     known_orders: Mutex<HashMap<BookKey, HashSet<String>>>,
     seen_trades: Mutex<HashSet<(String, u64)>>,
 }
@@ -81,10 +77,6 @@ impl OrderRegistry {
 
     fn oid_for_cloid(&self, cloid: &str) -> Option<u64> {
         self.cloid_to_oid.lock().unwrap().get(cloid).copied()
-    }
-
-    fn next_trade_id(&self) -> i64 {
-        self.next_trade_id.fetch_add(1, Ordering::SeqCst) as i64
     }
 }
 
@@ -419,6 +411,7 @@ impl ExchangeExecution for MockExchangeExecutor {
 
             match self.client.place_order(market, place).await {
                 Ok(oid) => {
+                    cancel_ioc_remainder(&self.client, &account.account_id, oid, &info).await;
                     let _book_key = BookKey {
                         account: account.clone(),
                         instrument: details.key(),
@@ -624,6 +617,8 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
 
             match self.inner.client.place_order(market, place).await {
                 Ok(oid) => {
+                    cancel_ioc_remainder(&self.inner.client, &self.account.account_id, oid, &info)
+                        .await;
                     let _book_key = BookKey {
                         account: self.account.clone(),
                         instrument: details.key(),
@@ -761,6 +756,30 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
 
     fn max_response_duration(&self) -> Duration {
         Duration::from_millis(200)
+    }
+}
+
+/// The mock has no IOC time-in-force: it matches what it can and rests the
+/// rest as GTC. Cancel that remainder straight away so IOC entries never leave
+/// a resting order. A fully filled order is already gone, so a failed cancel
+/// is expected then; the WS stream reports the fills and the removal.
+async fn cancel_ioc_remainder(
+    client: &ExchangeClient,
+    account_id: &str,
+    oid: u64,
+    info: &OrderInfo,
+) {
+    if !matches!(info.tif, TimeInForce::ImmediateOrCancel)
+        || !matches!(info.order_type, OrderType::Limit)
+    {
+        return;
+    }
+    if let Err(err) = client.cancel_order(account_id, oid).await {
+        debug!(
+            oid,
+            ?err,
+            "IOC remainder cancel failed; order already filled or gone"
+        );
     }
 }
 
@@ -1110,6 +1129,10 @@ fn handle_trade_frame(
         .ok_or_else(|| anyhow!("unknown account in trade frame: {}", msg.account))?;
     let (details, _) = instrument_from_coin(mapping, &account.venue, &trade.coin)
         .ok_or_else(|| anyhow!("couldn't map coin {}", trade.coin))?;
+    // Preserve exchange identity across adapter recreation and replay ordering.
+    // A session-local counter collides with fills already persisted by the trader.
+    let trade_id = i64::try_from(trade.tid)
+        .map_err(|_| anyhow!("mock trade id exceeds signed storage range: {}", trade.tid))?;
 
     // A reconnect replays account fill history; delivery must be idempotent.
     if !registry
@@ -1130,7 +1153,7 @@ fn handle_trade_frame(
         emitted_at: Timestamp::from(trade.time),
         received_at: Timestamp::from(Utc::now()),
         order_id: trade.oid as i64,
-        trade_id: registry.next_trade_id(),
+        trade_id,
         account: account.clone(),
         base: details.base.clone(),
         quote: details.quote.clone(),

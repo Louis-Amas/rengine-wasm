@@ -1,0 +1,28 @@
+# Separate rengine-claude project: fake accounts on its own mock exchange.
+http_api_port = 8080
+mcp_port = 9521
+wasm_builder_url = "http://wasm-builder:3001"
+
+[db]
+duckDbPath = "/db/rengine.duckdb"
+
+[db.clickhouse]
+url = "http://clickhouse:8123"
+user = "user"
+password = "password"
+db_name = "rengine"
+metrics_interval = "5s"
+
+# Strategy run; its supervisor requires exactly 10000 fake USDC at start.
+[exchanges."mock-exchange|perp|paper_claude"]
+type = "mock"
+
+# Disposable end-to-end smoke test, kept off the strategy account's books.
+[exchanges."mock-exchange|perp|paper_claude_smoke"]
+type = "mock"
+
+[readers."mock-exchange"]
+type = "mock"
+http_url = "http://mock-exchange:9000"
+ws_url = "ws://mock-exchange:9001"
+markets = ["btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp", "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp", "intc/usdc-perp", "sndk/usdc-perp", "nvda/usdc-perp"]

@@ -24,6 +24,11 @@ fn install_panic_abort_hook() {
 async fn main() -> Result<()> {
     install_panic_abort_hook();
 
+    #[cfg(feature = "nanocode")]
+    if env::args().nth(1).as_deref() == Some("claude-login") {
+        return rengine_agent::claude_login().await;
+    }
+
     let filter_layer = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,wasmtime=warn,cranelift=warn,cranelift_codegen=warn")
     });
@@ -78,7 +83,7 @@ async fn main() -> Result<()> {
         .map(|config| {
             rengine_agent::spawn(
                 config,
-                engine.state(),
+                engine.snapshot_client(),
                 external_requests_tx.clone(),
                 agent_ct.clone(),
             )
@@ -160,12 +165,12 @@ async fn main() -> Result<()> {
 
     agent_ct.cancel();
     #[cfg(feature = "nanocode")]
-    if let Some(mut handle) = agent_handle {
-        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+    if let Some(completion) = agent_handle {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), completion)
             .await
             .is_err()
         {
-            handle.abort();
+            tracing::warn!("agent worker did not stop within shutdown grace period");
         }
     }
     http_handle.abort();

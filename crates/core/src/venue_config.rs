@@ -13,6 +13,10 @@ use tokio::sync::{mpsc, oneshot};
 /// from `ExecutionRequest` so venue-config plumbing doesn't pollute the hot
 /// trading path.
 pub enum VenueCommand {
+    /// MOCK prepares discovery, connection and persistence off-crank, then
+    /// installs on crank before replying. A second edit for that mock venue
+    /// is rejected while preparation is in flight. Accepted edits complete
+    /// even if the response receiver is dropped (DB writes are not cancellable).
     SetEnabledMarkets {
         venue: Venue,
         markets: Vec<MarketSelectionDb>,
@@ -146,8 +150,9 @@ impl VenueConfigurator {
     }
 
     /// Ask the engine to persist + apply a new selection for `venue`.
-    /// Blocks on the engine's oneshot response so callers know whether the
-    /// restart actually happened.
+    /// Awaits the engine's oneshot response so callers know whether the
+    /// replacement actually installed. MOCK keeps the current reader active
+    /// while preparing off-crank and rejects concurrent edits as busy.
     pub async fn set_enabled_markets(
         &self,
         venue: Venue,

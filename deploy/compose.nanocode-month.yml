@@ -1,0 +1,15 @@
+# Layer after base, codex and directional overlays. Paper account only.
+services:
+  mock-exchange:
+    image: rengine-nanocode:paper-month-v1
+    environment:
+      MOCK_SEED: "false"
+      # Conservative flat simulation assumption, not a live fee-tier quote.
+      MOCK_MAKER_FEE: "0.001"
+      MOCK_TAKER_FEE: "0.001"
+  trader:
+    image: rengine-nanocode:paper-month-v2
+    environment:
+      RENGINE_AGENT_CONFIG: /runtime-config/agent.paper-month.toml
+    volumes:
+      - ../config/nanocode-month.toml:/config/nanocode-mock.toml:ro

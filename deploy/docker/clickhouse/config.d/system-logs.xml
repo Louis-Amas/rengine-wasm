@@ -18,6 +18,10 @@
          1.2B text_log rows. `information` keeps warnings/errors. -->
     <logger>
         <level>information</level>
+        <!-- Stock rotation is 1000M x 10 per file (log and err.log), in the
+             container layer. Keep at most ~400M each. -->
+        <size>100M</size>
+        <count>3</count>
     </logger>
 
     <!-- Stop mirroring the log stream into a table entirely. This is the 47 GiB
@@ -35,12 +39,13 @@
     <part_log>
         <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
     </part_log>
-    <trace_log>
-        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
-    </trace_log>
-    <metric_log>
-        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
-    </metric_log>
+    <!-- Memory-profiler samples (~380 rows/s); 331M rows / 5 GiB in a week on
+         the sandbox. Not needed outside profiling. -->
+    <trace_log remove="1"/>
+    <!-- ~1,500 columns per row. Merges of its monthly parts exceeded the 3 GiB
+         container memory cap and retried forever, burning a core and ~2 GB/day
+         of error log; the 3-day TTL never ran because it runs on merge. -->
+    <metric_log remove="1"/>
     <asynchronous_metric_log>
         <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
     </asynchronous_metric_log>

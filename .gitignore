@@ -8,3 +8,4 @@ evm_multicalls_wasm/
 evm_logs_wasm/
 .claude/
 /codex-auth/
+/claude-auth/

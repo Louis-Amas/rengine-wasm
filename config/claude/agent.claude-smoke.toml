@@ -1,0 +1,28 @@
+# End-to-end check of Claude subscription decisions and execution; fake money.
+provider = "claude_subscription"
+model = "claude-opus-5-5"
+effort = "medium"
+account = "mock-exchange|perp|paper_claude_smoke"
+instruments = ["btc/usdc-perp", "eth/usdc-perp"]
+allow_trading = true
+max_order_notional = "20"
+max_total_notional = "100"
+max_price_deviation_bps = "50"
+max_book_age_secs = 30
+interval_secs = 3600
+turn_timeout_secs = 300
+max_model_requests = 10
+max_decisions = 1
+decision_budget_file = "/agent-artifacts/claude-smoke-budget.json"
+prompt = """
+End-to-end smoke test with FAKE money on a mock exchange that replicates live
+Hyperliquid BTC and ETH perpetual books. Read snapshot first and report balances,
+positions, open orders and book freshness. Then open ONE small position of 10-15
+USDC notional in either market with a marketable limit price aligned to the
+price tick (within 5 bps beyond the ask for buys or the bid for sells) and a
+size aligned to the size increment. Call snapshot to verify the fill: queued is
+NOT filled. If it filled, flatten it with a reduce-only marketable limit order and
+verify flat again. Cancel any unfilled order you submitted. Report every order,
+fill and the final balance exactly as observed; never invent fills. Finish with
+schedule_next (timer only, after_secs 3600).
+"""

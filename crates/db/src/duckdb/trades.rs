@@ -8,6 +8,58 @@ use rengine_types::{
 };
 use rust_decimal::Decimal;
 
+const CREATE_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS trade (
+        received_at   TIMESTAMP    NOT NULL,
+        emitted_at    TIMESTAMP    NOT NULL,
+        order_id      BIGINT       NOT NULL,
+        trade_id      BIGINT       NOT NULL,
+        account       TEXT         NOT NULL,
+        base          TEXT         NOT NULL,
+        quote         TEXT         NOT NULL,
+        side          TEXT         NOT NULL,
+        market_type   TEXT         NOT NULL,
+        price         DECIMAL(28,18) NOT NULL,
+        size          DECIMAL(28,18) NOT NULL,
+        fee           DECIMAL(28,18) NOT NULL,
+        fee_symbol    TEXT         NOT NULL,
+        UNIQUE (account, trade_id)
+    );
+"#;
+
+pub(super) fn initialize(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(CREATE_SQL)?;
+    let legacy_unique: bool = tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM duckdb_constraints()
+            WHERE database_name = current_database()
+              AND schema_name = current_schema()
+              AND table_name = 'trade'
+              AND constraint_type = 'UNIQUE'
+              AND constraint_column_names = ['trade_id']
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if legacy_unique {
+        // DuckDB cannot DROP CONSTRAINT. Rebuild in one transaction so any
+        // failure restores the original table and its rows. Copy in SQL to
+        // preserve timestamp/decimal precision; BY NAME also tolerates column
+        // reordering and rejects unexpected columns rather than losing them.
+        tx.execute_batch("ALTER TABLE trade RENAME TO trade_legacy_global_id;")?;
+        tx.execute_batch(CREATE_SQL)?;
+        tx.execute_batch(
+            "INSERT INTO trade BY NAME SELECT * FROM trade_legacy_global_id;
+             DROP TABLE trade_legacy_global_id;",
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn add_trades(conn: &mut Connection, trades: Vec<TradeDb>) -> Result<()> {
     let tx = conn.transaction()?;
 

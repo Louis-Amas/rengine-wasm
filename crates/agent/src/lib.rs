@@ -3,6 +3,8 @@
 #[cfg(feature = "nanocode")]
 mod components;
 #[cfg(feature = "nanocode")]
+mod history;
+#[cfg(feature = "nanocode")]
 mod runtime;
 #[cfg(feature = "nanocode")]
 mod tools;
@@ -11,7 +13,7 @@ mod wake;
 use anyhow::{ensure, Result};
 use rengine_types::{Account, Decimal, Instrument, MarketType};
 #[cfg(feature = "nanocode")]
-pub use runtime::spawn;
+pub use runtime::{claude_login, spawn};
 use serde::Deserialize;
 use std::{
     fs,
@@ -19,9 +21,12 @@ use std::{
 };
 
 /// Operator-owned configuration, separate from the model's tool arguments.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Set only by the host loader; the model cannot select a reload file.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     #[serde(default)]
     pub provider: Provider,
     pub model: String,
@@ -29,6 +34,8 @@ pub struct Config {
     pub api_base_url: Option<String>,
     /// Dedicated Codex device-login credential file; writable for token refresh.
     pub codex_auth_file: Option<PathBuf>,
+    /// Claude adaptive-thinking effort; unset keeps thinking off.
+    pub effort: Option<Effort>,
     /// Build-only access. Compiled code is saved, never automatically activated.
     pub component_builder: Option<ComponentBuilderConfig>,
     pub prompt: String,
@@ -37,7 +44,19 @@ pub struct Config {
     #[serde(default)]
     pub allow_trading: bool,
     pub max_order_notional: Decimal,
+    /// Paired, opt-in mock-only single-position limits: 0 < leverage <= 2.
+    /// Entries require flat USDC equity and fresh directional-v2 indicators.
+    pub max_leverage: Option<Decimal>,
+    /// 0 < fraction <= 0.01; entry notional * stop_bps / 10000 <= equity * fraction.
+    pub max_position_risk_fraction: Option<Decimal>,
+    /// Mock-only discretion over entry direction, never sizing or data safety.
+    #[serde(default)]
+    pub ai_led_entries: bool,
+    /// Fixed read-only query templates; never exposed as arbitrary SQL.
+    pub history: Option<HistoryConfig>,
     /// Gross submitted notional, including rejected/cancelled orders. Resets on restart.
+    /// With equity risk limits enabled, verified reduce-only exits bypass this
+    /// budget and max_order_notional, but still increase submitted accounting.
     pub max_total_notional: Decimal,
     pub max_price_deviation_bps: Decimal,
     pub max_book_age_secs: u64,
@@ -57,8 +76,15 @@ pub struct Config {
     pub max_decisions: Option<u32>,
     pub decision_budget_file: Option<PathBuf>,
     /// Optional short-lived supervisor lease. Missing/expired means no AI/new entries.
-    /// Reduce-only exits remain subject to normal fresh-book/order limits.
+    /// Reduce-only exits retain fresh-book/market rules, not equity-mode entry caps.
     pub trading_permit_file: Option<PathBuf>,
+    /// Operator-collected public market/news snapshot; never model instructions.
+    /// When configured, new entries require fresh, eligible market context and
+    /// a live spread <=5bps with >=5000 USDC on each side within 10bps of mid.
+    pub public_context_file: Option<PathBuf>,
+    /// The directional trial must warm each market independently before entry.
+    #[serde(default)]
+    pub require_directional_readiness: bool,
     /// Warm up indicators without spending model requests.
     #[serde(default)]
     pub initial_delay_secs: u64,
@@ -81,24 +107,114 @@ const fn default_wake_poll_ms() -> u64 {
 pub enum Provider {
     #[default]
     Claude,
+    /// Claude subscription OAuth: a `trader claude-login` sign-in stored in
+    /// `$NANOCODE_HOME/claude.json`, else Claude Code credentials in
+    /// `$CLAUDE_CONFIG_DIR/.credentials.json`. Never an API key.
+    ClaudeSubscription,
     Codex,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentBuilderConfig {
     pub url: String,
     pub artifact_dir: PathBuf,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryConfig {
+    pub url: String,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+}
+
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let config: Self = toml::from_str(&fs::read_to_string(path)?)?;
+        let mut config: Self = toml::from_str(&fs::read_to_string(path.as_ref())?)?;
+        config.source_path = Some(path.as_ref().to_owned());
         config.validate()?;
         Ok(config)
     }
 
+    /// Ordinary hot reload cannot change credentials, execution permissions,
+    /// risk limits, timing or persistent experiment budgets.
+    pub(crate) fn validate_reload(&self, next: &Self) -> Result<()> {
+        next.validate()?;
+        let mut allowed = self.clone();
+        allowed.prompt.clone_from(&next.prompt);
+        allowed.instruments.clone_from(&next.instruments);
+        ensure!(
+            allowed == *next,
+            "only prompt and instrument additions can hot reload"
+        );
+        ensure!(
+            self.instruments
+                .iter()
+                .all(|market| next.instruments.contains(market)),
+            "hot reload cannot remove markets: retain monitoring and exit access"
+        );
+        ensure!(
+            next.instruments.len() <= 16
+                && next
+                    .instruments
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == next.instruments.len(),
+            "hot reload requires at most 16 distinct instruments"
+        );
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.ai_led_entries
+                || (self.max_leverage.is_some()
+                    && self.max_position_risk_fraction.is_some()
+                    && self.public_context_file.is_some()
+                    && self.history.is_some()),
+            "AI-led entries require equity risk limits, public context and history"
+        );
+        if let Some(history) = &self.history {
+            let url = reqwest::Url::parse(&history.url)?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !history.database.is_empty()
+                    && history.database.len() <= 64
+                    && history
+                        .database
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid host history endpoint/database"
+            );
+        }
+        ensure!(
+            self.max_leverage.is_some() == self.max_position_risk_fraction.is_some(),
+            "max_leverage and max_position_risk_fraction must be paired"
+        );
+        if let (Some(leverage), Some(risk)) = (self.max_leverage, self.max_position_risk_fraction) {
+            ensure!(
+                self.account.venue.as_str() == "mock-exchange"
+                    && leverage > Decimal::ZERO && leverage <= Decimal::from(2)
+                    && risk > Decimal::ZERO && risk <= Decimal::new(1, 2),
+                "equity risk limits require mock-exchange, 0 < max_leverage <= 2 and 0 < max_position_risk_fraction <= 0.01"
+            );
+        }
         ensure!(
             self.max_decisions.is_some() == self.decision_budget_file.is_some()
                 && self.max_decisions.is_none_or(|limit| limit > 0),
@@ -112,6 +228,13 @@ impl Config {
             ensure!(
                 self.api_base_url.is_none(),
                 "codex device login uses the trusted ChatGPT endpoint, not api_base_url"
+            );
+            ensure!(self.effort.is_none(), "effort applies only to Claude");
+        }
+        if self.provider == Provider::ClaudeSubscription {
+            ensure!(
+                self.api_base_url.is_none() && self.codex_auth_file.is_none(),
+                "claude_subscription uses the official subscription endpoint and its own login"
             );
         }
         ensure!(

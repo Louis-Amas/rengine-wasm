@@ -13,10 +13,10 @@ pub mod utils;
 pub mod ws;
 
 use crate::exchange::Exchange;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use http::HttpServer;
 use live_replay::{spawn_live_replay, LiveBookFeed, LiveBookSource};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{
     sync::{
         mpsc::{unbounded_channel, UnboundedSender},
@@ -25,8 +25,60 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::{error, info, warn};
-use types::{EventReceiver, ExchangeConfig, LatencyConfig};
+use types::{EventReceiver, ExchangeConfig, LatencyConfig, Market};
 use ws::WsServer;
+
+/// Parse an operator's complete desired replication set. Unlike `Market`'s
+/// permissive parser, this requires nonempty, unique, lowercase canonical names.
+/// Venue discovery must still validate that every name is actually supported.
+pub fn parse_replicated_markets(json: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = serde_json::from_str(json)?;
+    ensure!(!names.is_empty(), "replicated market set must not be empty");
+    let mut seen = HashSet::new();
+    for name in &names {
+        let market: Market = name.parse()?;
+        ensure!(
+            !market.base.is_empty()
+                && !market.quote.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && !market.base.contains('/')
+                && !market.quote.contains('/')
+                && name == &name.to_lowercase()
+                && name == &market.to_string(),
+            "expected canonical market name: {name}"
+        );
+        ensure!(seen.insert(name), "duplicate replicated market: {name}");
+    }
+    Ok(names)
+}
+
+/// Pending source tasks must never detach if connection/validation fails or
+/// the caller cancels an attachment future while it awaits another source.
+#[derive(Default)]
+struct PendingSources {
+    feeds: Vec<LiveBookFeed>,
+    handles: Vec<JoinHandle<Result<()>>>,
+}
+
+impl PendingSources {
+    async fn connect(sources: Vec<Box<dyn LiveBookSource>>) -> Result<Self> {
+        let mut pending = Self::default();
+        for source in sources {
+            let connection = source.connect().await?;
+            pending.feeds.extend(connection.feeds);
+            pending.handles.extend(connection.handles);
+        }
+        Ok(pending)
+    }
+}
+
+impl Drop for PendingSources {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
 
 /// Periodic task that drives [`Exchange::check_liquidations`]. Runs until the
 /// `JoinHandle` is aborted (which happens on `MockExchange::stop`). Logs and
@@ -65,6 +117,8 @@ pub const PUBLIC_TRADE_ACCOUNT: &str = "__public_trade_tape__";
 pub struct MockExchange {
     pub exchange: Arc<RwLock<Exchange>>,
     handles: Vec<JoinHandle<Result<()>>>,
+    live_markets: HashSet<Market>,
+    stopped: bool,
     persistence_path: Option<String>,
     reconnection_tx: Option<UnboundedSender<()>>,
     latency_config: Arc<RwLock<LatencyConfig>>,
@@ -86,7 +140,16 @@ impl MockExchange {
         config: Option<ExchangeConfig>,
         live_feeds: Vec<LiveBookFeed>,
     ) -> Result<Self> {
-        Self::boot(http_port, ws_port, config, live_feeds, Vec::new()).await
+        Self::boot(
+            http_port,
+            ws_port,
+            config,
+            PendingSources {
+                feeds: live_feeds,
+                handles: Vec::new(),
+            },
+        )
+        .await
     }
 
     /// Preferred entry point for live replay: accepts one or more
@@ -100,23 +163,79 @@ impl MockExchange {
         config: Option<ExchangeConfig>,
         sources: Vec<Box<dyn LiveBookSource>>,
     ) -> Result<Self> {
-        let mut feeds = Vec::new();
-        let mut source_handles = Vec::new();
-        for source in sources {
-            let connection = source.connect().await?;
-            feeds.extend(connection.feeds);
-            source_handles.extend(connection.handles);
+        let pending = PendingSources::connect(sources).await?;
+        Self::boot(http_port, ws_port, config, pending).await
+    }
+
+    /// Attach only new live markets, without replacing any existing task or
+    /// account. The entire batch is connected and validated before any market
+    /// is registered. On failure/cancellation all returned source handles are
+    /// aborted. Sources are responsible for tasks not yet returned by connect.
+    pub async fn add_sources(&mut self, sources: Vec<Box<dyn LiveBookSource>>) -> Result<()> {
+        ensure!(!self.stopped, "mock exchange is stopped");
+        ensure!(!sources.is_empty(), "source additions must not be empty");
+        let pending = PendingSources::connect(sources).await?;
+        self.attach_live_feeds(pending).await
+    }
+
+    /// Channel-based counterpart of [`Self::add_sources`]. Duplicate markets
+    /// (including already attached feeds) reject the entire batch.
+    pub async fn add_live_feeds(&mut self, feeds: Vec<LiveBookFeed>) -> Result<()> {
+        self.attach_live_feeds(PendingSources {
+            feeds,
+            handles: Vec::new(),
+        })
+        .await
+    }
+
+    pub fn live_markets(&self) -> &HashSet<Market> {
+        &self.live_markets
+    }
+
+    async fn attach_live_feeds(&mut self, mut pending: PendingSources) -> Result<()> {
+        ensure!(!self.stopped, "mock exchange is stopped");
+        ensure!(
+            !pending.feeds.is_empty(),
+            "live feed additions must not be empty"
+        );
+        let mut markets = self.live_markets.clone();
+        for feed in &pending.feeds {
+            ensure!(
+                markets.insert(feed.market.clone()),
+                "duplicate live feed: {}",
+                feed.market
+            );
         }
-        Self::boot(http_port, ws_port, config, feeds, source_handles).await
+        let mut exchange = self.exchange.write().await;
+        // No fallible operation or await after registration starts: cancellation
+        // cannot leave a partially attached batch or detach pending tasks.
+        for feed in pending.feeds.drain(..) {
+            exchange
+                .state
+                .engine
+                .register_market(feed.market.clone(), None);
+            self.handles
+                .push(spawn_live_replay(self.exchange.clone(), feed));
+        }
+        self.handles.append(&mut pending.handles);
+        self.live_markets = markets;
+        Ok(())
     }
 
     async fn boot(
         http_port: u16,
         ws_port: u16,
         config: Option<ExchangeConfig>,
-        live_feeds: Vec<LiveBookFeed>,
-        source_handles: Vec<JoinHandle<Result<()>>>,
+        mut pending: PendingSources,
     ) -> Result<Self> {
+        let mut live_markets = HashSet::new();
+        for feed in &pending.feeds {
+            ensure!(
+                live_markets.insert(feed.market.clone()),
+                "duplicate live feed: {}",
+                feed.market
+            );
+        }
         let latency_config: Arc<RwLock<LatencyConfig>> = Default::default();
 
         let (exchange, events_rx) =
@@ -159,7 +278,7 @@ impl MockExchange {
         // server starts keeps the risk gate consistent from tick zero.
         {
             let mut ex = exchange.write().await;
-            for feed in &live_feeds {
+            for feed in &pending.feeds {
                 let risk = risk_overrides.get(&feed.market).cloned();
                 ex.state.engine.register_market(feed.market.clone(), risk);
             }
@@ -175,6 +294,8 @@ impl MockExchange {
         let mut mock = Self {
             exchange: exchange.clone(),
             handles: Vec::new(),
+            live_markets,
+            stopped: false,
             persistence_path,
             reconnection_tx: None,
             latency_config: latency_config.clone(),
@@ -195,11 +316,11 @@ impl MockExchange {
         ));
         mock.handles.push(liquidation_handle);
 
-        for feed in live_feeds {
+        for feed in pending.feeds.drain(..) {
             let handle = spawn_live_replay(exchange.clone(), feed);
             mock.handles.push(handle);
         }
-        mock.handles.extend(source_handles);
+        mock.handles.append(&mut pending.handles);
 
         info!("MockExchange started on http: {http_port} and ws: {ws_port}");
 
@@ -229,11 +350,14 @@ impl MockExchange {
     }
 
     pub async fn stop(&mut self) {
+        self.stopped = true;
         for handle in &self.handles {
             handle.abort();
         }
 
-        self.handles.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.await;
+        }
         if let Some(path) = &self.persistence_path {
             if let Err(err) = self.exchange.write().await.save_to_file(path) {
                 error!("couldn't save to file {err:?}");
@@ -252,5 +376,13 @@ impl MockExchange {
     pub async fn update_latency(&self, latency_config: LatencyConfig) {
         let mut config = self.latency_config.write().await;
         *config = latency_config;
+    }
+}
+
+impl Drop for MockExchange {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
     }
 }

@@ -16,7 +16,7 @@ It keeps retrying outages, without claiming success or
 blindly retrying an ambiguously acknowledged close. No AI calls or credentials.
 
 Private WS positions have no completion message. On each fresh connection we
-subscribe to positions FIRST, then both books and balances. The mock processes
+subscribe to positions FIRST, then all configured books and balances. The mock processes
 subscriptions serially; the first balance response is an ordered barrier AFTER
 the entire positions snapshot. Absence before that barrier is never flatness.
 Thereafter position messages are ordered on that connection; heartbeat/data
@@ -34,8 +34,23 @@ health lease and agent permit are required; do not manually bypass them during
 cleanup. This is not a host/power-failure kill switch.
 The final trial sizing is about 50 USDC: at most one position with entry notional
 <=60 USDC is allowed. Model/decision budgets belong to the engine, not this guard.
-Resting entries expire after 60s of first observation; unknown-age orders on
-startup, or any resting order alongside an exposure, end the trial immediately.
+Resting entries expire after 60s of first observation. Unknown-age orders on
+startup, expired entries, or any resting order alongside an exposure are stray:
+entries pause and all orders are cancelled, while exits keep protecting exposure.
+The operator-owned maintenance marker pauses entries without changing the trial
+deadline or protection. Fresh market context must allow at least one market;
+news is not a permission input. The host order tool checks each opening market.
+RENGINE_MARKETS_FILE optionally names an additive-only canonical JSON array;
+unset means the original eight markets (plus any previously journaled additions).
+Reload keeps the old protecting stream until the full new barrier is available.
+RENGINE_PAPER_PROFILE=month explicitly selects an isolated 30-day paper_month
+trial with exactly 10000 initial USDC, one position, 20000 absolute entry cap,
+2x executable-equity leverage and 1% risk per entry (enforced by the host tool).
+Its permit shares the existing artifacts volume and market-context.json. No
+profile ever funds an account or opens positions; unset retains legacy behavior.
+Month pins the mock container StartedAt in its journal. Every observation and
+positive permit rechecks it; a change permanently ends this trial for audited
+reconciliation, since crash/restart can roll back the mock's persisted account.
 """
 
 import argparse
@@ -57,23 +72,64 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from unittest.mock import patch
 
+from market_context import INSTRUMENTS, market_instruments, read_markets
+
 
 HOST = "100.68.92.109"
-HTTP = f"http://{HOST}:9110"
-WS = f"ws://{HOST}:9111"
-TRADER_HTTP = f"http://{HOST}:9113"
-TRADER = "rengine-nanocode-trader-1"
-ACCOUNT = "demo_perp"
-MARKETS = ("nvda/usdc-perp", "tsla/usdc-perp")
-STATE_DIR = Path("/var/lib/rengine-paper-trial")
-PERMIT_FILE = Path("/var/lib/docker/volumes/rengine-nanocode_agent_artifacts/_data/trading-permit.json")
+MARKETS = ("btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp",
+           "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp",
+           "intc/usdc-perp", "sndk/usdc-perp")
+
+
+def profile_settings(profile):
+    if profile not in ("legacy", "month", "claude"):
+        raise ValueError(f"unknown RENGINE_PAPER_PROFILE: {profile!r}")
+    # claude: the month rules on a separate compose project, account, ports,
+    # state and permit, with a 30-day deadline and 4h maximum hold.
+    claude = profile == "claude"
+    month = profile in ("month", "claude")
+    ai_led = os.environ.get("RENGINE_PAPER_AI_LED_ENTRIES", "0")
+    if ai_led not in ("0", "1"):
+        raise ValueError("RENGINE_PAPER_AI_LED_ENTRIES must be 0 or 1")
+    state = Path("/var/lib/rengine-paper-claude" if claude else
+                 "/var/lib/rengine-paper-month" if month else "/var/lib/rengine-paper-trial")
+    project = "rengine-claude" if claude else "rengine-nanocode"
+    artifacts = Path(f"/var/lib/docker/volumes/{project}_agent_artifacts/_data")
+    port = 9120 if claude else 9110
+    return {"PROFILE": profile, "MONTH": month, "PROJECT": project,
+            "HTTP": f"http://{HOST}:{port}", "WS": f"ws://{HOST}:{port + 1}",
+            "TRADER_HTTP": f"http://{HOST}:{port + 3}", "TRADER": f"{project}-trader-1",
+            "MAX_AGE": (4 if claude else 12) * 3600,
+            "ACCOUNT": "paper_claude" if claude else "paper_month" if month else "demo_perp",
+            "STATE_DIR": state, "MAINTENANCE_FILE": state / "maintenance",
+            "PERMIT_FILE": artifacts / ("claude-trading-permit.json" if claude else
+                                        "month-trading-permit.json" if month else "trading-permit.json"),
+            "CONTEXT_FILE": artifacts / "market-context.json",
+            "HEALTH_KEY": "paper-claude-supervisor" if claude else
+                          "paper-month-supervisor" if month else "paper-supervisor",
+            "DURATION": (30 if month else 1) * 24 * 3600,
+            "DEADLINE_REASON": "claude_deadline" if claude else "month_deadline" if month else "deadline24h",
+            "INITIAL_COLLATERAL": 10000 if month else 1000,
+            "MAX_ENTRY_NOTIONAL": 20000 if month else 60,
+            "MAX_LEVERAGE": 2 if month else None,
+            "AI_LED_ENTRIES": month and ai_led == "1",
+            "ENTRY_RISK_FRACTION": "0.01" if month else None}
+
+
+globals().update(profile_settings(os.environ.get("RENGINE_PAPER_PROFILE", "legacy")))
 PERMIT_LOCK = threading.Lock()
-DURATION = 24 * 3600
-MAX_AGE = 12 * 3600
 BOOK_AGE = 10
 SIGNAL_AGE = 360  # five-minute dm samples, plus one minute delivery allowance
 POLL = 2
 D = Decimal
+
+
+def frozen_settings():
+    return {"duration_seconds": DURATION, "initial_collateral": INITIAL_COLLATERAL,
+            "max_positions": 1, "max_entry_notional": MAX_ENTRY_NOTIONAL,
+            "max_leverage": MAX_LEVERAGE, "entry_risk_fraction": ENTRY_RISK_FRACTION,
+            "stop_min_bps": 75, "stop_max_bps": 250, "stop_volatility_multiple": 6,
+            "target_r_multiple": 2, "max_position_age_seconds": MAX_AGE}
 
 
 class Unsafe(RuntimeError):
@@ -88,8 +144,56 @@ class ProtectiveExit(Unsafe):
     """Close this position without ending the trial or stopping any service."""
 
 
-def publish_permit(allowed, reason):
+class StrayOrders(DataUnavailable):
+    """Resting orders that must not stay: cancel them, pause entries, keep the trial."""
+
+
+class MockRestarted(Unsafe):
+    """The month account may have rolled back; only audited recovery is safe."""
+
+
+def require_entry_context(now):
+    # lstat treats even a dangling marker symlink as maintenance. Read failures
+    # fail closed, but are recoverable and never bypass position protection.
+    try:
+        MAINTENANCE_FILE.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise DataUnavailable("maintenance marker cannot be checked") from error
+    else:
+        raise DataUnavailable("operator maintenance")
+    try:
+        context = json.loads(CONTEXT_FILE.read_text())
+    except (OSError, ValueError, UnicodeError) as error:
+        raise DataUnavailable("market context unavailable") from error
+    if (not isinstance(context, dict)
+            or type(context.get("schema_version")) is not int
+            or context["schema_version"] != 1
+            or type(context.get("fetched_at_ms")) is not int
+            or not 0 <= now * 1000 - context["fetched_at_ms"] <= 180000
+            or not isinstance(context.get("markets"), dict)):
+        raise DataUnavailable("invalid or stale market context")
+    if context.get("markets_reload_error"):
+        raise DataUnavailable("collector markets reload rejected")
+    eligible = {m for m in MARKETS if isinstance(context["markets"].get(m), dict)
+                and context["markets"][m].get("status") == "ok"
+                and context["markets"][m].get("eligible") is True}
+    if not eligible:
+        raise DataUnavailable("no eligible allowed market in context")
+    return eligible
+
+
+def publish_permit(allowed, reason, store=None):
     with PERMIT_LOCK:
+        if allowed:
+            if MONTH:
+                if store is None:
+                    raise Unsafe("month permit requires pinned mock generation journal")
+                require_mock_generation(store)
+                if store.data["phase"] != "running":
+                    raise Unsafe("month trial is not running")
+            require_entry_context(time.time())
         temporary = PERMIT_FILE.with_suffix(".tmp")
         temporary.write_text(json.dumps({"allow_entries": allowed,
                                         "valid_until_ms": int(time.time() * 1000) + 30000,
@@ -146,25 +250,29 @@ def valid_signal(indicators, market, now):
 
 def freeze(position, values, now):
     size, entry = decimal(position["size"]), decimal(position["entry_price"])
-    if not size or entry <= 0 or abs(size) * entry > 60:
-        raise Unsafe("invalid position or entry notional above 60 fake USDC")
+    if not size or entry <= 0 or abs(size) * entry > MAX_ENTRY_NOTIONAL:
+        raise Unsafe(f"invalid position or entry notional above {MAX_ENTRY_NOTIONAL} fake USDC")
     bps = risk_bps(values["volatility_bps"])
     return {"opened_at": now, "entry": str(entry), "size": str(size),
             "risk_bps": str(bps), "r": str(entry * bps / 10000),
+            "entry_policy": "ai_led" if AI_LED_ENTRIES else "directional",
             "signal_asof_ms": str(values["asof_ms"])}
 
 
 def exit_reason(meta, position, bid, ask, values, now, deadline):
     if now >= deadline:
-        return "deadline24h"
+        return DEADLINE_REASON
     size, original = decimal(position["size"]), decimal(meta["size"])
     entry, r = decimal(meta["entry"]), decimal(meta["r"])
     if (size * original <= 0 or abs(size) > abs(decimal(meta.get("last_size", original)))
             or decimal(position["entry_price"]) != entry):
         return "position_changed_without_new_risk_metadata"
     if now - meta["opened_at"] >= MAX_AGE:
-        return "position_age12h"
-    if int(values["trend"]) == (-1 if size > 0 else 1):
+        return f"position_age{MAX_AGE // 3600}h"
+    # Pin policy per position. A deliberate countertrend entry must not be
+    # immediately closed by its opposing trend; fixed price/time stops remain.
+    if (meta.get("entry_policy", "directional") != "ai_led"
+            and int(values["trend"]) == (-1 if size > 0 else 1)):
         return "confirmed_opposite_trend"
     # Liquidatable side, never snapshot mark_price or unrealized PnL.
     executable = bid if size > 0 else ask
@@ -178,6 +286,7 @@ def exit_reason(meta, position, bid, ask, values, now, deadline):
 
 class Store:
     def __init__(self, directory, now):
+        global MARKETS
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "state.json"
         self.lock = (directory / "lock").open("a")
@@ -186,10 +295,20 @@ class Store:
         if self.fresh:
             self.data = {"version": 1, "started_at": now, "deadline": now + DURATION,
                          "last_wall": now, "phase": "running", "initialized": False,
-                         "positions": {}, "pending": {}, "orders": {}, "reason": None}
+                         "positions": {}, "pending": {}, "orders": {}, "reason": None,
+                         "profile": PROFILE, "account": ACCOUNT, "risk_settings": frozen_settings()}
+            if MONTH:
+                self.data["mock_started_at"] = mock_generation()
         else:
             try:
                 self.data = json.loads(self.path.read_text())
+                # Recover the accepted universe BEFORE validating risk journals.
+                # A removed/broken operator file must not erase known protection.
+                stored_markets = self.data.get("markets", list(INSTRUMENTS))
+                market_instruments(stored_markets)
+                if not set(INSTRUMENTS) <= set(stored_markets):
+                    raise Unsafe("stored universe removed original markets")
+                MARKETS = tuple(stored_markets)
                 self.validate(now)
             except Exception as error:
                 # Never turn corrupt/unknown state into another 24h trading run.
@@ -203,6 +322,14 @@ class Store:
 
     def validate(self, now):
         s = self.data
+        binding = {"profile", "account", "risk_settings"}
+        if not binding.intersection(s) and PROFILE == "legacy":
+            pass  # Pre-profile journals are valid only for the original trial.
+        elif (s.get("profile") != PROFILE or s.get("account") != ACCOUNT
+              or s.get("risk_settings") != frozen_settings()):
+            raise Unsafe("stored profile/account/risk settings mismatch")
+        if MONTH and not isinstance(s.get("mock_started_at"), str):
+            raise Unsafe("missing pinned mock generation")
         if (s["version"] != 1 or s["phase"] not in ("running", "closing", "cleanup", "done")
                 or decimal(s["deadline"]) - decimal(s["started_at"]) != DURATION
                 or decimal(s["last_wall"]) < decimal(s["started_at"])):
@@ -282,8 +409,8 @@ def get_json(base, path):
 
 
 def report_health(status, reason, enabled):
-    code, raw = http(TRADER_HTTP, "/state/health/paper-supervisor", {
-        "status": status, "message": reason[:1000], "account": "mock-exchange|perp|demo_perp",
+    code, raw = http(TRADER_HTTP, f"/state/health/{HEALTH_KEY}", {
+        "status": status, "message": reason[:1000], "account": f"mock-exchange|perp|{ACCOUNT}",
         "trading_enabled": enabled, "ttl_secs": 30,
     }, method="PUT")
     if code != 200:
@@ -295,7 +422,7 @@ def pause_trading(reason):
     publish_permit(False, reason)
     report_health("paused", reason, False)
     health = get_json(TRADER_HTTP, "/state/health")
-    pending = health["inflight_order_requests"].get("mock-exchange|perp|demo_perp", 0)
+    pending = health["inflight_order_requests"].get(f"mock-exchange|perp|{ACCOUNT}", 0)
     if pending != 0:
         raise DataUnavailable("waiting for in-flight mock order requests to settle")
 
@@ -308,7 +435,7 @@ def docker(*args):
 
 def trader_running():
     # Inspect only labels/state, never container environment (credentials).
-    expected = "rengine-nanocode trader"
+    expected = f"{PROJECT} trader"
     labels = docker("inspect", "--format",
                     '{{index .Config.Labels "com.docker.compose.project"}} '
                     '{{index .Config.Labels "com.docker.compose.service"}}', TRADER)
@@ -318,9 +445,41 @@ def trader_running():
     return status == "true false"
 
 
+def mock_generation():
+    # One atomic inspect, restricted to labels/state (never credentials).
+    try:
+        observed = docker("inspect", "--format",
+                          '{{index .Config.Labels "com.docker.compose.project"}} '
+                          '{{index .Config.Labels "com.docker.compose.service"}}|'
+                          '{{.State.StartedAt}}|{{.State.Running}} {{.State.Restarting}}',
+                          f"{PROJECT}-mock-exchange-1")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DataUnavailable("mock generation inspection unavailable") from error
+    parts = observed.split("|")
+    if len(parts) != 3 or parts[0] != f"{PROJECT} mock-exchange":
+        raise Unsafe("fixed mock container project/service mismatch")
+    if not parts[1] or parts[1].startswith("0001-") or parts[2] != "true false":
+        raise DataUnavailable("mock generation is not running/stable")
+    return parts[1]
+
+
+def require_mock_generation(store):
+    reason = "mock_restarted_reconciliation_required"
+    if store.data.get("mock_restart_detected"):
+        raise MockRestarted(reason)
+    observed = mock_generation()
+    if observed != store.data.get("mock_started_at"):
+        store.data.update(phase="cleanup", reason=reason, mock_restart_detected=True,
+                          last_wall=max(store.data["last_wall"], time.time()))
+        store.save()
+        log("ending_trial", reason=reason, expected=store.data.get("mock_started_at"), observed=observed)
+        raise MockRestarted(reason)
+
+
 class Feed:
     """One ordered private stream; no auto-reconnect and no silence=>flat shortcut."""
-    def __init__(self):
+    def __init__(self, markets=None):
+        self.markets = tuple(MARKETS if markets is None else markets)
         self.lock = threading.Lock()
         self.positions = {}
         self.books = {}
@@ -339,7 +498,7 @@ class Feed:
             self.socket = websocket.create_connection(WS, timeout=1,
                                                        http_no_proxy=[HOST])
             for subscription in [{"type": "positions", "accountId": ACCOUNT},
-                                 *[{"type": "l2Book", "coin": m} for m in MARKETS],
+                                 *[{"type": "l2Book", "coin": m} for m in self.markets],
                                  {"type": "balances", "accountId": ACCOUNT}]:
                 self.socket.send(json.dumps({"method": "subscribe", "subscription": subscription}))
             while not self.closed.is_set():
@@ -362,7 +521,7 @@ class Feed:
     def accept(self, data, now, mono):
         if "coin" in data and "levels" in data:
             market = data["coin"]
-            if market not in MARKETS:
+            if market not in self.markets:
                 raise Unsafe("unexpected book market")
             seq = int(data["sequence_number"])
             previous = self.books.get(market)
@@ -375,7 +534,7 @@ class Feed:
         elif data.get("account") == ACCOUNT:
             message = data["message"]
             if isinstance(message, list):
-                if set(self.books) != set(MARKETS):
+                if set(self.books) != set(self.markets):
                     raise Unsafe("balance barrier arrived before book subscription barriers")
                 self.balances = {b["currency"].lower(): str(decimal(b["total"])) for b in message}
                 self.complete = True
@@ -474,10 +633,17 @@ def cancel_and_verify():
 
 
 def observe_orders(store, orders, positions, now, initial_observation):
+    """Journal resting-order ages; return why they must be cancelled, if they must.
+
+    The mock rejects resting reduce-only limits, so every resting order is an
+    entry, typically an unfilled IOC remainder. A stray one is cancelled and
+    entries pause; it never ends the trial by itself.
+    """
     if set(orders) != set(MARKETS) or any(not isinstance(v, list) for v in orders.values()):
         raise Unsafe("incomplete private openOrders observations")
+    stray = None
     if any(orders.values()) and any(decimal(p["size"]) for p in positions.values()):
-        raise Unsafe("resting order alongside exposure (possible add/reversal)")
+        stray = "resting order alongside exposure (possible add/reversal)"
     seen = {}
     for market, pending in orders.items():
         for order in pending:
@@ -487,13 +653,14 @@ def observe_orders(store, orders, positions, now, initial_observation):
             first_seen = store.data.get("orders", {}).get(key)
             if first_seen is None:
                 if initial_observation:
-                    raise Unsafe("existing resting entry without known age")
+                    stray = stray or "existing resting entry without known age"
                 first_seen = now
                 log("resting_entry_observed", market=market, order_id=order["id"], expires_at=now + 60)
             if now - first_seen >= 60:
-                raise Unsafe(f"{market}: resting entry exceeded 60s TTL")
+                stray = stray or f"{market}: resting entry exceeded 60s TTL"
             seen[key] = first_seen
     store.data["orders"] = seen
+    return stray
 
 
 def submit_close(store, market, position, book):
@@ -555,6 +722,22 @@ def cleanup_pass(store):
                 # Reconfirm the gate and drained dispatches, not container death.
                 pause_trading(store.data["reason"] or "reconciling")
                 resume = store.data["phase"] == "closing" and time.time() < store.data["deadline"]
+                if MONTH:
+                    try:
+                        require_mock_generation(store)
+                    except MockRestarted:
+                        resume = False
+                    now = time.time()
+                    equity, gross = executable_equity(confirmed, now)
+                    record_equity(store, equity, gross, now)
+                    if store.data.get("mock_restart_detected"):
+                        resume = False
+                    elif now >= store.data["deadline"]:
+                        resume = False
+                        store.data["reason"] = DEADLINE_REASON
+                    elif equity <= 0:
+                        resume = False
+                        store.data["reason"] = "nonpositive_equity"
                 store.data.update(phase="running" if resume else "done", positions={}, pending={}, orders={})
                 if not resume:
                     store.data["completed_at"] = time.time()
@@ -589,18 +772,65 @@ def cleanup_pass(store):
         feed.close()
 
 
-def monitor(store, feed, snapshot, indicators, now):
+def executable_equity(snapshot, now):
+    """Ordered private cash plus signed executable PnL, never mock mark/PnL."""
+    if "usdc" not in snapshot.get("balances", {}):
+        raise DataUnavailable("private USDC balance unavailable")
+    equity = decimal(snapshot["balances"]["usdc"])
+    gross = D(0)
+    mono = time.monotonic()
+    for market, position in snapshot["positions"].items():
+        size = decimal(position["size"])
+        if not size:
+            continue
+        if market not in MARKETS:
+            raise Unsafe("unexpected account exposure outside fixed allowlist")
+        entry = decimal(position["entry_price"])
+        if entry <= 0:
+            raise Unsafe("nonzero position without valid confirmed entry")
+        book = snapshot.get("books", {}).get(market)
+        if book is None:
+            raise DataUnavailable("executable equity book unavailable")
+        bid, ask = book_prices(book, now, mono)
+        executable = bid if size > 0 else ask
+        equity += size * (executable - entry)
+        gross += abs(size) * executable
+    return equity, gross
+
+
+def record_equity(store, equity, gross, now):
+    previous = store.data.get("equity_metrics", {})
+    peak = max(D(INITIAL_COLLATERAL), decimal(previous.get("peak_equity", INITIAL_COLLATERAL)), equity)
+    drawdown = peak - equity
+    drawdown_bps = drawdown / peak * 10000  # Positive initial collateral anchors peak.
+    store.data["equity_metrics"] = {
+        "observed_at": now, "equity": str(equity), "gross_notional": str(gross),
+        "peak_equity": str(peak), "drawdown_usdc": str(drawdown),
+        "drawdown_bps": str(drawdown_bps),
+        "max_drawdown_bps": str(max(decimal(previous.get("max_drawdown_bps", 0)), drawdown_bps))}
+    store.data["last_wall"] = now
+    store.save()  # Keep the breach observation even when protection raises below.
+
+
+def monitor(store, feed, snapshot, indicators, now, check_entries=True):
     s = store.data
+    if MONTH:
+        require_mock_generation(store)
     if not s["initialized"]:
         if (set(snapshot["balances"]) != {"usdc"}
-                or decimal(snapshot["balances"]["usdc"]) != 1000):
-            raise Unsafe("initial demo_perp collateral must be exactly 1000 fake USDC only")
+                or decimal(snapshot["balances"]["usdc"]) != INITIAL_COLLATERAL):
+            raise Unsafe(f"initial {ACCOUNT} collateral must be exactly {INITIAL_COLLATERAL} fake USDC only")
     positions = snapshot["positions"]
     if sum(bool(decimal(p["size"])) for p in positions.values()) > 1:
         raise Unsafe("more than one open position")
     for market, position in positions.items():
         if decimal(position["size"]) and market not in MARKETS:
             raise Unsafe("unexpected account exposure outside fixed allowlist")
+    if MONTH:
+        equity, gross = executable_equity(snapshot, now)
+        record_equity(store, equity, gross, now)
+        if equity <= 0:
+            raise Unsafe("nonpositive_equity")
     for market in MARKETS:
         position = positions.get(market, {"size": "0"})
         if not decimal(position["size"]):
@@ -623,8 +853,13 @@ def monitor(store, feed, snapshot, indicators, now):
             log("position_risk_frozen", market=market, metadata=meta, dm=values)
         bid, ask = book_prices(snapshot["books"][market], now, time.monotonic())
         reason = exit_reason(meta, position, bid, ask, values, now, s["deadline"])
+        if reason in (DEADLINE_REASON, "position_changed_without_new_risk_metadata"):
+            raise Unsafe(f"{market}: {reason}")
+        if MONTH and gross > MAX_LEVERAGE * equity:
+            raise ProtectiveExit("leverage_limit")
         if reason:
-            if reason in ("fixed_stop", "target2R", "confirmed_opposite_trend", "position_age12h"):
+            if reason in ("fixed_stop", "target2R", "confirmed_opposite_trend",
+                          f"position_age{MAX_AGE // 3600}h"):
                 raise ProtectiveExit(f"{market}: {reason}")
             raise Unsafe(f"{market}: {reason}")
         meta["last_size"] = position["size"]  # allow reductions, never re-add after one
@@ -633,10 +868,80 @@ def monitor(store, feed, snapshot, indicators, now):
     s["last_wall"] = now
     s["last_dm"] = indicators
     store.save()
-    # Check all entry inputs only AFTER protecting the existing position.
+    if check_entries:
+        require_entry_readiness(snapshot, indicators, now)
+
+
+def require_entry_readiness(snapshot, indicators, now):
+    # Books remain conservative across the whole universe; indicator warm-up
+    # only gates the affected candidate, never otherwise-ready established ones.
+    if MONTH:
+        equity, gross = executable_equity(snapshot, now)
+        if equity <= 0:
+            raise Unsafe("nonpositive_equity")
+        if gross > MAX_LEVERAGE * equity:
+            raise ProtectiveExit("leverage_limit")
+    eligible = require_entry_context(now)
+    ready = set()
     for market in MARKETS:
         book_prices(snapshot["books"][market], now, time.monotonic())
-        valid_signal(indicators, market, now)
+        try:
+            valid_signal(indicators, market, now)
+        except DataUnavailable:
+            if decimal(snapshot["positions"].get(market, {}).get("size", "0")):
+                raise  # Existing exposure always needs its own valid indicators.
+        else:
+            ready.add(market)
+    if not ready & eligible:
+        raise DataUnavailable("no ready eligible market")
+
+
+class MarketReload:
+    """Keep the protecting stream live until a replacement crosses its barriers."""
+    def __init__(self):
+        self.path = os.environ.get("RENGINE_MARKETS_FILE")
+        self.pending = None
+
+    def close(self):
+        if self.pending is not None:
+            self.pending.close()
+            self.pending = None
+
+    def check(self, store, feed):
+        global MARKETS
+        try:
+            requested = read_markets(self.path, MARKETS)
+        except (OSError, ValueError, RecursionError) as error:
+            self.close()
+            raise DataUnavailable(f"markets reload rejected: {str(error)[:500]}") from error
+        if self.pending and self.pending.markets != requested:
+            self.close()
+        if requested == MARKETS:
+            return feed
+        if self.pending is None:
+            self.pending = Feed(requested)
+            self.pending.is_initial_observation = True
+            log("markets_reload_warming", markets=requested)
+        try:
+            snapshot = self.pending.snapshot()
+            # No handoff to synthetic snapshot prices for an existing position.
+            exposed = {m for m, p in snapshot["positions"].items() if decimal(p["size"])}
+            exposed.update(store.data["positions"])
+            for market in exposed:
+                if market not in requested:
+                    raise Unsafe("unexpected exposure during markets reload")
+                book_prices(snapshot["books"][market], time.time(), time.monotonic())
+        except DataUnavailable:
+            if self.pending.error or time.monotonic() - self.pending.last_rx > 12:
+                self.close()
+            raise
+        store.data["markets"] = list(requested)
+        store.save()
+        MARKETS = requested
+        replacement, self.pending = self.pending, None
+        feed.close()
+        log("markets_reloaded", markets=MARKETS, deadline=store.data["deadline"])
+        return replacement
 
 
 def check_host():
@@ -665,7 +970,7 @@ def deadline_watchdog(end, finished):
         return
     while not finished.is_set():
         try:
-            pause_trading("deadline24h")
+            pause_trading(DEADLINE_REASON)
             log("deadline_watchdog_paused_trading")
             return
         except Exception as error:
@@ -675,6 +980,7 @@ def deadline_watchdog(end, finished):
 
 def supervise(store):
     s = store.data
+    reload = MarketReload()
     monotonic_deadline = time.monotonic() + max(0, s["deadline"] - time.time())
     finished = threading.Event()
     watchdog = threading.Thread(target=deadline_watchdog,
@@ -700,8 +1006,9 @@ def supervise(store):
             if now < s["last_wall"] - 2:
                 store.cleanup("wall_clock_went_backwards")
             if now >= s["deadline"] or time.monotonic() >= monotonic_deadline:
-                store.cleanup("deadline24h")
+                store.cleanup(DEADLINE_REASON)
             if s["phase"] in ("cleanup", "closing"):
+                reload.close()
                 if feed:
                     feed.close()
                     feed = None
@@ -731,19 +1038,33 @@ def supervise(store):
                 snapshot = feed.snapshot()
                 now = time.time()
                 if now >= s["deadline"] or time.monotonic() >= monotonic_deadline:
-                    raise Unsafe("deadline24h")
-                observe_orders(store, orders, snapshot["positions"], now, feed.is_initial_observation)
+                    raise Unsafe(DEADLINE_REASON)
+                stray = observe_orders(store, orders, snapshot["positions"], now,
+                                       feed.is_initial_observation)
                 if now - last_log >= 60 or indicators != s.get("last_dm"):
                     log("observation", balances=snapshot["balances"],
                         positions=snapshot["positions"], open_orders=orders, dm=indicators,
                         books={m: b["data"] for m, b in snapshot["books"].items()})
                     last_log = now
-                monitor(store, feed, snapshot, indicators, now)
+                # Protect the old exposure BEFORE reading operator config or
+                # starting a new private stream; warming must not hide exits.
+                monitor(store, feed, snapshot, indicators, now, check_entries=False)
+                if stray:
+                    log("stray_orders", reason=stray, open_orders={m: o for m, o in orders.items() if o})
+                    raise StrayOrders(stray)
+                previous_feed = feed
+                feed = reload.check(store, feed)
+                if feed is not previous_feed:
+                    snapshot = feed.snapshot()
+                    monitor(store, feed, snapshot, indicators, time.time(), check_entries=False)
+                    feed.is_initial_observation = True  # Full new-universe order barrier still owed.
+                    raise DataUnavailable("markets reloaded; reconciling full openOrders next poll")
+                require_entry_readiness(snapshot, indicators, now)
                 if s.pop("paused_reason", None):
-                    log("entries_resumed", reason="fresh books, private state and ready indicators")
+                    log("entries_resumed", reason="fresh books/private state/indicators/context; no maintenance")
                     store.save()
-                report_health("healthy", "fresh books/private state/indicators", True)
-                publish_permit(True, "fresh books/private state/indicators")
+                report_health("healthy", "fresh books/private state/indicators/context", True)
+                publish_permit(True, "fresh books/private state/indicators/context", store=store)
             except ProtectiveExit as error:
                 publish_permit(False, str(error))
                 s.update(phase="closing", reason=str(error), last_wall=time.time())
@@ -770,14 +1091,21 @@ def supervise(store):
     finally:
         finished.set()
         publish_permit(False, "trial not accepting entries")
+        reload.close()
         if feed:
             feed.close()
 
 
 def verify():
     """Read-only independent status; no state creation, cancel, stop, or orders."""
+    global MARKETS
     check_host()
     state = json.loads((STATE_DIR / "state.json").read_text())
+    stored_markets = state.get("markets", list(INSTRUMENTS))
+    market_instruments(stored_markets)
+    if not set(INSTRUMENTS) <= set(stored_markets):
+        raise Unsafe("stored universe removed original markets")
+    MARKETS = tuple(stored_markets)
     if state["phase"] == "running" and (
             time.time() >= state["deadline"] or time.time() - state["last_wall"] > 30):
         raise Unsafe("stored running guard is stale/overdue; check systemd immediately")
@@ -807,14 +1135,707 @@ def self_test():
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
+        profile = patch.multiple(__name__, **profile_settings("legacy"))
+        profile.start()
+        self.addCleanup(profile.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        permit = patch(__name__ + ".PERMIT_FILE", Path(directory.name) / "permit.json")
-        permit.start()
-        self.addCleanup(permit.stop)
+        environment = patch.dict(os.environ, {"RENGINE_MARKETS_FILE": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
+        markets = patch(__name__ + ".MARKETS", tuple(INSTRUMENTS))
+        markets.start()
+        self.addCleanup(markets.stop)
+        for name, filename in (("PERMIT_FILE", "permit.json"),
+                               ("CONTEXT_FILE", "market-context.json"),
+                               ("MAINTENANCE_FILE", "maintenance")):
+            replacement = patch(__name__ + "." + name, Path(directory.name) / filename)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        self.context = {"schema_version": 1, "fetched_at_ms": 1_000_000,
+                        "markets": {MARKETS[0]: {"status": "ok", "eligible": True}}}
+        CONTEXT_FILE.write_text(json.dumps(self.context))
 
     def values(self, trend=0):
         return {"volatility_bps": D(20), "asof_ms": D(1_000_000), "trend": D(trend)}
+
+    def use_month(self):
+        settings = {k: v for k, v in profile_settings("month").items()
+                    if not k.endswith(("_FILE", "_DIR"))}
+        profile = patch.multiple(__name__, **settings)
+        profile.start()
+        self.addCleanup(profile.stop)
+        generation = patch(__name__ + ".mock_generation", return_value="2026-10-31T00:00:00.000000000Z")
+        generation.start()
+        self.addCleanup(generation.stop)
+
+    def test_mock_generation_validates_exact_container_labels_and_running_state(self):
+        started = "2026-10-31T00:00:00.000000000Z"
+        with patch(__name__ + ".docker", return_value=f"rengine-nanocode mock-exchange|{started}|true false") as inspect:
+            self.assertEqual(mock_generation(), started)
+            self.assertEqual(inspect.call_args.args[-1], "rengine-nanocode-mock-exchange-1")
+            self.assertNotIn("Env", inspect.call_args.args[2])
+        for observed, exception in ((f"other mock-exchange|{started}|true false", Unsafe),
+                                     (f"rengine-nanocode trader|{started}|true false", Unsafe),
+                                     (f"rengine-nanocode mock-exchange|{started}|false false", DataUnavailable),
+                                     (f"rengine-nanocode mock-exchange|{started}|true true", DataUnavailable)):
+            with patch(__name__ + ".docker", return_value=observed), self.assertRaises(exception):
+                mock_generation()
+        with patch(__name__ + ".docker", side_effect=subprocess.TimeoutExpired("docker", 15)):
+            with self.assertRaises(DataUnavailable):
+                mock_generation()
+
+    def test_month_mock_restart_cannot_be_accepted_as_flat_or_reinitialized(self):
+        self.use_month()
+        class Observation:
+            is_initial_observation = False
+
+        class FlatFeed:
+            def wait(self):
+                return {"positions": {}, "balances": {"usdc": "10000"}}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            original_generation = store.data["mock_started_at"]
+            position = {"size": "1", "entry_price": "200"}
+            meta = freeze(position, self.values(), 1000)
+            store.data.update(initialized=True, positions={MARKETS[0]: meta})
+            store.save()
+            snapshot = {"positions": {}, "balances": {"usdc": "10000"}, "books": {}}
+            publish_permit(False, "test")
+            with patch(__name__ + ".time.time", return_value=1001), \
+                 patch(__name__ + ".mock_generation", return_value="2026-10-31T00:01:00.000000000Z"):
+                with self.assertRaisesRegex(MockRestarted, "mock_restarted_reconciliation_required"):
+                    monitor(store, Observation(), snapshot, {}, 1001, check_entries=False)
+                self.assertEqual(store.data["positions"], {MARKETS[0]: meta})
+                self.assertEqual(store.data["mock_started_at"], original_generation)
+                self.assertEqual(store.data["phase"], "cleanup")
+                with self.assertRaises(MockRestarted):
+                    publish_permit(True, "must not resume", store=store)
+                self.assertFalse(json.loads(PERMIT_FILE.read_text())["allow_entries"])
+            store.lock.close()
+            resumed = Store(Path(tmp), 1002)
+            self.addCleanup(resumed.lock.close)
+            self.assertEqual(resumed.data["reason"], "mock_restarted_reconciliation_required")
+            self.assertTrue(resumed.data["initialized"])
+            # Even restoration of the old observed generation cannot clear the latch.
+            with self.assertRaises(MockRestarted):
+                require_mock_generation(resumed)
+            with patch(__name__ + ".Feed", FlatFeed), patch(__name__ + ".pause_trading"), \
+                 patch(__name__ + ".cancel_and_verify"), patch(__name__ + ".time.sleep"), \
+                 patch(__name__ + ".time.time", return_value=1003):
+                self.assertTrue(cleanup_pass(resumed))
+            self.assertEqual(resumed.data["phase"], "done")
+            self.assertEqual(resumed.data["reason"], "mock_restarted_reconciliation_required")
+            self.assertEqual(resumed.data["deadline"], 1000 + DURATION)
+
+    def test_ai_led_countertrend_entry_keeps_fixed_exit_protection(self):
+        self.use_month()
+        position = {"size": "2", "entry_price": "200"}
+        values = self.values()
+        values["trend"] = D(-1)
+        with patch(__name__ + ".AI_LED_ENTRIES", True):
+            meta = freeze(position, values, 1000)
+        # Policy survives a later process/config change; legacy positions keep
+        # their original opposite-trend protection.
+        self.assertIsNone(exit_reason(meta, position, D(200), D(201), values, 1001, 100000))
+        legacy = dict(meta)
+        legacy.pop("entry_policy")
+        self.assertEqual(exit_reason(legacy, position, D(200), D(201), values, 1001, 100000),
+                         "confirmed_opposite_trend")
+        r = decimal(meta["r"])
+        self.assertEqual(exit_reason(meta, position, D(200)-r, D(201), values, 1001, 100000), "fixed_stop")
+        self.assertEqual(exit_reason(meta, position, D(200)+2*r, D(201)+2*r, values, 1001, 100000), "target2R")
+        self.assertEqual(exit_reason(meta, position, D(200), D(201), values, 1000+MAX_AGE, 100000), "position_age12h")
+        self.assertEqual(exit_reason(meta, position, D(200), D(201), values, 1001, 1001), DEADLINE_REASON)
+
+    def test_month_positive_permit_rechecks_generation_without_cached_grace(self):
+        self.use_month()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            store.data["initialized"] = True
+            with patch(__name__ + ".time.time", return_value=1001), \
+                 patch(__name__ + ".mock_generation", side_effect=[store.data["mock_started_at"], "changed"]) as generation:
+                publish_permit(True, "fresh", store=store)
+                self.assertTrue(json.loads(PERMIT_FILE.read_text())["allow_entries"])
+                with self.assertRaises(MockRestarted):
+                    publish_permit(True, "fresh", store=store)
+                self.assertEqual(generation.call_count, 2)
+                self.assertEqual(store.data["phase"], "cleanup")
+
+    def test_profiles_isolate_account_state_permit_and_health_not_context(self):
+        legacy, month = profile_settings("legacy"), profile_settings("month")
+        self.assertEqual(legacy["ACCOUNT"], "demo_perp")
+        self.assertEqual(legacy["DURATION"], 86400)
+        self.assertEqual(legacy["MAX_ENTRY_NOTIONAL"], 60)
+        self.assertEqual(month["ACCOUNT"], "paper_month")
+        self.assertEqual(month["STATE_DIR"], Path("/var/lib/rengine-paper-month"))
+        self.assertEqual(month["MAINTENANCE_FILE"], month["STATE_DIR"] / "maintenance")
+        self.assertEqual(month["PERMIT_FILE"].name, "month-trading-permit.json")
+        self.assertEqual(month["PERMIT_FILE"].parent, legacy["PERMIT_FILE"].parent)
+        self.assertEqual(month["CONTEXT_FILE"], legacy["CONTEXT_FILE"])
+        self.assertEqual(month["CONTEXT_FILE"].name, "market-context.json")
+        for invalid in ("", "Month", "monthly", "live"):
+            with self.assertRaisesRegex(ValueError, "unknown RENGINE_PAPER_PROFILE"):
+                profile_settings(invalid)
+        self.use_month()
+        with patch(__name__ + ".http", return_value=(200, b"")) as request:
+            report_health("paused", "test", False)
+            self.assertEqual(request.call_args.args[1], "/state/health/paper-month-supervisor")
+            self.assertEqual(request.call_args.args[2]["account"], "mock-exchange|perp|paper_month")
+        with patch(__name__ + ".report_health"), patch(__name__ + ".publish_permit"), \
+             patch(__name__ + ".get_json", return_value={"inflight_order_requests": {
+                 "mock-exchange|perp|paper_month": 1, "mock-exchange|perp|demo_perp": 0}}):
+            with self.assertRaisesRegex(DataUnavailable, "in-flight"):
+                pause_trading("test")
+
+    def test_month_restart_never_renews_thirty_day_deadline(self):
+        self.use_month()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            deadline = 1000 + 30 * 24 * 3600
+            self.assertEqual(store.data["deadline"], deadline)
+            self.assertEqual(store.data["risk_settings"]["entry_risk_fraction"], "0.01")
+            store.lock.close()
+            for now in (1000 + 86400, deadline - 1, deadline):
+                store = Store(Path(tmp), now)
+                self.assertEqual(store.data["deadline"], deadline)
+                self.assertEqual(store.data["started_at"], 1000)
+                self.assertEqual(store.data["profile"], "month")
+                self.assertEqual(store.data["account"], "paper_month")
+                store.lock.close()
+            store = Store(Path(tmp), deadline)
+            self.addCleanup(store.lock.close)
+
+            def completed(journal):
+                self.assertEqual(journal.data["phase"], "cleanup")
+                self.assertEqual(journal.data["reason"], "month_deadline")
+                journal.data["phase"] = "done"
+                return True
+
+            with patch(__name__ + ".time.time", return_value=deadline), \
+                 patch(__name__ + ".threading.Thread"), \
+                 patch(__name__ + ".cleanup_pass", side_effect=completed), \
+                 patch(__name__ + ".get_json") as get:
+                self.assertEqual(supervise(store), 0)
+                get.assert_not_called()
+            with patch(__name__ + ".pause_trading") as pause:
+                deadline_watchdog(time.monotonic() - 1, threading.Event())
+                pause.assert_called_once_with("month_deadline")
+
+    def test_month_rejects_wrong_profile_account_risk_and_unbound_journals(self):
+        self.use_month()
+        for change in ("profile", "account", "risk_settings", "unbound", "partial"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                if change == "unbound":
+                    for key in ("profile", "account", "risk_settings"):
+                        store.data.pop(key)
+                elif change == "partial":
+                    store.data.pop("risk_settings")
+                elif change == "risk_settings":
+                    store.data["risk_settings"]["entry_risk_fraction"] = "0.02"
+                else:
+                    store.data[change] = "legacy" if change == "profile" else "demo_perp"
+                store.save()
+                store.lock.close()
+                resumed = Store(Path(tmp), 1100)
+                self.assertEqual(resumed.data["phase"], "cleanup")
+                self.assertEqual(resumed.data["reason"], "invalid_persistent_state")
+                self.assertLessEqual(resumed.data["deadline"], 1100)
+                resumed.lock.close()
+
+    def test_unbound_legacy_journal_remains_valid_only_in_legacy_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            for key in ("profile", "account", "risk_settings"):
+                store.data.pop(key)
+            store.save()
+            store.lock.close()
+            resumed = Store(Path(tmp), 1100)
+            self.assertEqual(resumed.data["phase"], "running")
+            self.assertEqual(resumed.data["deadline"], 87400)
+            resumed.lock.close()
+            self.use_month()
+            refused = Store(Path(tmp), 1200)
+            self.assertEqual(refused.data["reason"], "invalid_persistent_state")
+            refused.lock.close()
+
+    def test_month_exact_initial_cash_then_dynamic_cash_without_funding(self):
+        self.use_month()
+        class Observation:
+            is_initial_observation = True
+
+        for balance in ("1000", "9999.99", "10000.01", "10000"):
+            with self.subTest(balance=balance), tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                snapshot = {"balances": {"usdc": balance}, "positions": {}, "books": {}}
+                with patch(__name__ + ".http") as request:
+                    if balance != "10000":
+                        with self.assertRaisesRegex(Unsafe, "exactly 10000"):
+                            monitor(store, Observation(), snapshot, {}, 1001, check_entries=False)
+                        self.assertFalse(store.data["initialized"])
+                    else:
+                        monitor(store, Observation(), snapshot, {}, 1001, check_entries=False)
+                        self.assertTrue(store.data["initialized"])
+                        snapshot["balances"]["usdc"] = "9000"
+                        monitor(store, Observation(), snapshot, {}, 1002, check_entries=False)
+                        self.assertEqual(store.data["equity_metrics"]["equity"], "9000")
+                    request.assert_not_called()
+
+    def test_month_equity_uses_signed_executable_price_never_mock_mark(self):
+        self.use_month()
+        for size, entry, equity, gross in (("10", "195", "10050", "2000"),
+                                           ("-10", "205", "10040", "2010"),
+                                           ("10", "205", "9950", "2000"),
+                                           ("-10", "195", "9940", "2010")):
+            snapshot = {"balances": {"usdc": "10000"}, "positions": {MARKETS[0]: {
+                "size": size, "entry_price": entry, "mark_price": "999999",
+                "unrealized_pnl": "-888888"}}, "books": {MARKETS[0]: self.book()}}
+            with patch(__name__ + ".time.monotonic", return_value=11):
+                self.assertEqual(executable_equity(snapshot, 1001), (D(equity), D(gross)))
+                snapshot["books"][MARKETS[0]]["live_at"] = None
+                with self.assertRaises(DataUnavailable):
+                    executable_equity(snapshot, 1001)
+        with self.assertRaisesRegex(DataUnavailable, "USDC balance"):
+            executable_equity({"balances": {}, "positions": {}}, 1001)
+
+    def test_month_leverage_boundary_and_stops_survive_entry_pause(self):
+        self.use_month()
+        MAINTENANCE_FILE.touch()
+        class Observation:
+            is_initial_observation = False
+
+        for size in ("100", "-100"):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                position = {"size": size, "entry_price": "200"}
+                store.data.update(initialized=True, positions={MARKETS[0]: freeze(position, self.values(), 1000)})
+                snapshot = {"balances": {"usdc": "10000"}, "positions": {MARKETS[0]: position},
+                            "books": {m: self.book() for m in MARKETS}}
+                with patch(__name__ + ".book_prices", return_value=(D(200), D(200))):
+                    # Exactly 2x is permitted; absent trend still keeps fixed protection.
+                    monitor(store, Observation(), snapshot, {}, 1001, check_entries=False)
+                    with self.assertRaisesRegex(DataUnavailable, "operator maintenance"):
+                        monitor(store, Observation(), snapshot, {}, 1001)
+                    snapshot["balances"]["usdc"] = "9999.99"
+                    with self.assertRaisesRegex(ProtectiveExit, "^leverage_limit$"):
+                        monitor(store, Observation(), snapshot, {}, 1002)
+                    self.assertEqual(store.data["phase"], "running")
+                    self.assertEqual(store.data["equity_metrics"]["equity"], "9999.99")
+                # A tiny adverse executable move alone also breaches 2x, before
+                # the much wider fixed stop. Cash need not change to trigger it.
+                snapshot["balances"]["usdc"] = "10000"
+                price = D("199.99") if D(size) > 0 else D("200.01")
+                with patch(__name__ + ".book_prices", return_value=(price, price)):
+                    with self.assertRaisesRegex(ProtectiveExit, "^leverage_limit$"):
+                        monitor(store, Observation(), snapshot, {}, 1002)
+                # Below leverage cap, fixed stop still fires before entry context.
+                position["size"] = ".25" if D(size) > 0 else "-.25"
+                price = D(190) if D(size) > 0 else D(210)
+                with patch(__name__ + ".book_prices", return_value=(price, price)):
+                    with self.assertRaisesRegex(ProtectiveExit, "fixed_stop"):
+                        monitor(store, Observation(), snapshot, {}, 1003)
+
+    def test_month_nonpositive_equity_is_terminal_not_a_protective_exit(self):
+        self.use_month()
+        class Observation:
+            is_initial_observation = False
+
+        for cash in ("0", "-1"):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                store.data["initialized"] = True
+                snapshot = {"balances": {"usdc": cash}, "positions": {}, "books": {}}
+                with self.assertRaisesRegex(Unsafe, "nonpositive_equity") as raised:
+                    monitor(store, Observation(), snapshot, {}, 1001)
+                self.assertNotIsInstance(raised.exception, (ProtectiveExit, DataUnavailable))
+                self.assertEqual(store.data["equity_metrics"]["equity"], cash)
+                with self.assertRaisesRegex(Unsafe, "nonpositive_equity"):
+                    require_entry_readiness(snapshot, {}, 1001)
+        for size, price in (("100", D(100)), ("-100", D(300))):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                position = {"size": size, "entry_price": "200"}
+                store.data.update(initialized=True, positions={MARKETS[0]: freeze(position, self.values(), 1000)})
+                snapshot = {"balances": {"usdc": "10000"}, "positions": {MARKETS[0]: position},
+                            "books": {MARKETS[0]: self.book()}}
+                with patch(__name__ + ".book_prices", return_value=(price, price)):
+                    with self.assertRaisesRegex(Unsafe, "nonpositive_equity") as raised:
+                        monitor(store, Observation(), snapshot, {}, 1001)
+                    self.assertNotIsInstance(raised.exception, ProtectiveExit)
+                    self.assertEqual(D(store.data["equity_metrics"]["equity"]), 0)
+
+    def test_month_peak_drawdown_persist_across_restart(self):
+        self.use_month()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            record_equity(store, D(12000), D(0), 1001)
+            record_equity(store, D(9000), D(0), 1002)
+            store.lock.close()
+            resumed = Store(Path(tmp), 1003)
+            self.addCleanup(resumed.lock.close)
+            metrics = resumed.data["equity_metrics"]
+            self.assertEqual(D(metrics["peak_equity"]), 12000)
+            self.assertEqual(D(metrics["drawdown_usdc"]), 3000)
+            self.assertEqual(D(metrics["drawdown_bps"]), 2500)
+            record_equity(resumed, D(11000), D(0), 1003)
+            self.assertEqual(D(resumed.data["equity_metrics"]["max_drawdown_bps"]), 2500)
+            self.assertEqual(resumed.data["deadline"], 1000 + DURATION)
+
+    def test_month_absolute_cap_single_position_and_unchanged_risk(self):
+        self.use_month()
+        for size in ("100", "-100"):
+            position = {"size": size, "entry_price": "200"}
+            meta = freeze(position, self.values(), 1000)
+            self.assertEqual(meta["risk_bps"], "120")
+            self.assertEqual(meta["r"], "2.4")
+            self.assertEqual(exit_reason(meta, position, D(200), D(200), self.values(),
+                                         1000 + MAX_AGE, 1000 + DURATION), "position_age12h")
+            target = D("204.8") if D(size) > 0 else D("195.2")
+            self.assertEqual(exit_reason(meta, position, target, target, self.values(),
+                                         1001, 1000 + DURATION), "target2R")
+            position["size"] = str(D(size) * D("1.00001"))
+            with self.assertRaisesRegex(Unsafe, "above 20000"):
+                freeze(position, self.values(), 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            snapshot = {"balances": {"usdc": "10000"}, "positions": {
+                MARKETS[0]: {"size": "1"}, MARKETS[1]: {"size": "-1"}}}
+            with self.assertRaisesRegex(Unsafe, "more than one"):
+                monitor(store, None, snapshot, {}, 1001)
+
+    def test_month_leverage_cleanup_resumes_unless_insolvent_or_expired(self):
+        self.use_month()
+        for cash, now, phase, reason in (("9999", 1002, "running", None),
+                                        ("0", 1002, "done", "nonpositive_equity"),
+                                        ("9999", 1000 + DURATION, "done", "month_deadline")):
+            class FlatFeed:
+                def wait(self):
+                    return {"positions": {}, "balances": {"usdc": cash}}
+
+                def close(self):
+                    pass
+
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                store.data.update(phase="closing", reason="leverage_limit", initialized=True)
+                with patch(__name__ + ".Feed", FlatFeed), patch(__name__ + ".pause_trading"), \
+                     patch(__name__ + ".cancel_and_verify"), patch(__name__ + ".time.sleep"), \
+                     patch(__name__ + ".time.time", return_value=now):
+                    self.assertTrue(cleanup_pass(store))
+                self.assertEqual(store.data["phase"], phase)
+                self.assertEqual(store.data["reason"], reason)
+                self.assertEqual(store.data["deadline"], 1000 + DURATION)
+                self.assertEqual(store.data["equity_metrics"]["equity"], cash)
+                if phase == "running":
+                    self.assertEqual(store.data["last_exit_reason"], "leverage_limit")
+
+    def test_context_requires_fresh_schema_and_some_eligible_allowed_market(self):
+        for age in (0, 180000):
+            require_entry_context(1000 + age / 1000)
+        invalid = [[], {}, {**self.context, "schema_version": True},
+                   {**self.context, "schema_version": 2},
+                   {**self.context, "fetched_at_ms": "1000000"},
+                   {**self.context, "fetched_at_ms": True},
+                   {**self.context, "fetched_at_ms": 1000000.0},
+                   {**self.context, "fetched_at_ms": 1001001},
+                   {**self.context, "fetched_at_ms": 820999},
+                   {**self.context, "markets": []},
+                   {**self.context, "markets": {}},
+                   {**self.context, "markets": {"nvda/usdc-perp": {
+                       "status": "ok", "eligible": True}}}]
+        for record in (None, {"status": "error", "eligible": True},
+                       {"status": "ok", "eligible": False},
+                       {"status": "ok", "eligible": 1},
+                       {"status": "ok", "eligible": "true"}):
+            invalid.append({**self.context, "markets": {m: record for m in MARKETS}})
+        for context in invalid:
+            with self.subTest(context=context):
+                CONTEXT_FILE.write_text(json.dumps(context))
+                with self.assertRaises(DataUnavailable):
+                    require_entry_context(1001)
+        for raw in ("broken", "\ufffd"):
+            CONTEXT_FILE.write_text(raw)
+            with self.assertRaises(DataUnavailable):
+                require_entry_context(1001)
+        CONTEXT_FILE.unlink()
+        with self.assertRaises(DataUnavailable):
+            require_entry_context(1001)
+        CONTEXT_FILE.mkdir()  # unreadable as a file also pauses, not terminal cleanup
+        with self.assertRaises(DataUnavailable):
+            require_entry_context(1001)
+
+    def test_any_one_of_six_eligible_markets_allows_entries_despite_news_error(self):
+        for eligible in MARKETS:
+            context = {**self.context, "news": {"status": "error"},
+                       "markets": {m: {"status": "ok", "eligible": m == eligible}
+                                   for m in MARKETS}}
+            CONTEXT_FILE.write_text(json.dumps(context))
+            with patch(__name__ + ".time.time", return_value=1001):
+                publish_permit(True, "test")
+            self.assertTrue(json.loads(PERMIT_FILE.read_text())["allow_entries"])
+
+    def test_maintenance_and_context_pause_preserve_exposure_and_protection(self):
+        class Observation:
+            is_initial_observation = False
+
+        for maintenance in (True, False):
+            with self.subTest(maintenance=maintenance), tempfile.TemporaryDirectory() as tmp:
+                CONTEXT_FILE.write_text(json.dumps(self.context))
+                if maintenance:
+                    MAINTENANCE_FILE.touch()
+                else:
+                    MAINTENANCE_FILE.unlink()
+                    CONTEXT_FILE.unlink()
+                store = Store(Path(tmp), 1000)
+                self.addCleanup(store.lock.close)
+                position = {"size": ".25", "entry_price": "200"}
+                meta = freeze(position, self.values(), 1000)
+                meta["last_size"] = position["size"]
+                store.data.update(initialized=True, positions={MARKETS[0]: meta})
+                original = copy.deepcopy(store.data)
+                snapshot = {"positions": {MARKETS[0]: position}, "balances": {"usdc": "999.50"},
+                            "books": {m: self.book() for m in MARKETS}}
+                with patch(__name__ + ".time.time", return_value=1001), \
+                     patch(__name__ + ".time.monotonic", return_value=11), \
+                     patch(__name__ + ".valid_signal", return_value=self.values()):
+                    with self.assertRaises(DataUnavailable) as paused:
+                        monitor(store, Observation(), snapshot, {}, 1001)
+                    store.pause(str(paused.exception))
+                    publish_permit(False, str(paused.exception))
+                    with self.assertRaises(DataUnavailable):
+                        publish_permit(True, "must not allow entries")
+                    self.assertFalse(json.loads(PERMIT_FILE.read_text())["allow_entries"])
+                    for key in ("started_at", "deadline", "phase", "positions", "pending", "initialized"):
+                        self.assertEqual(store.data[key], original[key])
+                    self.assertEqual(snapshot["balances"], {"usdc": "999.50"})
+                    for now, price, reason in ((1001, 190, "fixed_stop"),
+                                               (1000 + MAX_AGE, 200, "position_age12h")):
+                        with patch(__name__ + ".book_prices", return_value=(D(price), D(price + 1))):
+                            with self.assertRaisesRegex(ProtectiveExit, reason):
+                                monitor(store, Observation(), snapshot, {}, now)
+                store.lock.close()
+                resumed = Store(Path(tmp), 1002)
+                self.addCleanup(resumed.lock.close)
+                self.assertEqual(resumed.data["deadline"], original["deadline"])
+                self.assertEqual(resumed.data["positions"], original["positions"])
+                self.assertEqual(resumed.data["phase"], "running")
+
+    def test_marker_symlink_and_check_failure_cannot_allow_entries(self):
+        MAINTENANCE_FILE.symlink_to(MAINTENANCE_FILE.with_name("absent"))
+        with self.assertRaisesRegex(DataUnavailable, "operator maintenance"):
+            require_entry_context(1001)
+        MAINTENANCE_FILE.unlink()
+        with patch.object(Path, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(DataUnavailable, "cannot be checked"):
+                require_entry_context(1001)
+
+    def test_flat_legacy_state_is_not_renewed_or_reinitialized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            store.data.update(initialized=True, last_dm={"dm_nvda_ready": "1", "dm_tsla_ready": "1"})
+            store.save()
+            original = copy.deepcopy(store.data)
+            store.lock.close()
+            resumed = Store(Path(tmp), 2000)
+            self.addCleanup(resumed.lock.close)
+            self.assertEqual(resumed.data, original)
+
+    def test_every_book_but_only_one_eligible_ready_signal_required(self):
+        class Observation:
+            is_initial_observation = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            store.data["initialized"] = True
+            snapshot = {"positions": {}, "balances": {"usdc": "999.50"},
+                        "books": {m: self.book() for m in MARKETS}}
+            for market in MARKETS:
+                with self.subTest(market=market), patch(__name__ + ".time.monotonic", return_value=11):
+                    stale = copy.deepcopy(snapshot)
+                    stale["books"][market]["live_at"] = None
+                    with patch(__name__ + ".valid_signal", return_value=self.values()):
+                        with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
+                            monitor(store, Observation(), stale, {}, 1001)
+
+                    def signal_for_market(indicators, current, now):
+                        if current == market:
+                            raise DataUnavailable("not ready")
+                        return self.values()
+
+                    with patch(__name__ + ".valid_signal", side_effect=signal_for_market):
+                        if market == MARKETS[0]:
+                            with self.assertRaisesRegex(DataUnavailable, "no ready eligible"):
+                                monitor(store, Observation(), snapshot, {}, 1001)
+                        else:
+                            monitor(store, Observation(), snapshot, {}, 1001)
+
+    def test_reload_waits_for_full_barrier_and_live_exposure_preserves_state(self):
+        active = MARKETS
+        added = (*active, "nvda/usdc-perp")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch(__name__ + ".threading.Thread"), \
+             patch(__name__ + ".time.time", return_value=1001), \
+             patch(__name__ + ".time.monotonic", return_value=11):
+            path = Path(tmp) / "markets.json"
+            path.write_text(json.dumps(added))
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            position = {"size": ".25", "entry_price": "200"}
+            store.data.update(initialized=True, positions={active[0]: freeze(position, self.values(), 1000)},
+                              last_dm={"unchanged": "1"}, pending={active[0]: {"status": "acknowledged"}})
+            store.save()
+            original = copy.deepcopy(store.data)
+            old = Feed()
+            reload = MarketReload()
+            reload.path = path
+            with patch.object(old, "close") as old_close:
+                with self.assertRaisesRegex(DataUnavailable, "snapshot not complete"):
+                    reload.check(store, old)
+                candidate = reload.pending
+                self.assertEqual(candidate.markets, added)
+                self.assertEqual(old.markets, active)
+                for market in active:
+                    candidate.accept({"coin": market, "sequence_number": 1, **self.book()["data"]}, 1001, 11)
+                with self.assertRaisesRegex(Unsafe, "before book subscription barriers"):
+                    candidate.accept({"account": ACCOUNT, "message": []}, 1001, 11)
+                candidate.accept({"coin": added[-1], "sequence_number": 1, **self.book()["data"]}, 1001, 11)
+                candidate.accept({"account": ACCOUNT, "message": {"market": active[0], **position}}, 1001, 11)
+                candidate.accept({"account": ACCOUNT, "message": [{"currency": "usdc", "total": "999.5"}]}, 1001, 11)
+                with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
+                    reload.check(store, old)
+                old_close.assert_not_called()
+                self.assertEqual(MARKETS, active)
+                self.assertEqual(store.data, original)
+                candidate.accept({"coin": active[0], "sequence_number": 2, **self.book()["data"]}, 1001, 11)
+                self.assertIs(reload.check(store, old), candidate)
+                old_close.assert_called_once()
+                self.assertEqual(MARKETS, added)
+                self.assertIsNone(reload.pending)
+                self.assertEqual(store.data, {**original, "markets": list(added)})
+            with patch(__name__ + ".valid_signal", return_value=self.values()):
+                with self.assertRaisesRegex(DataUnavailable, "fresh advancing"):
+                    require_entry_readiness(candidate.snapshot(), {}, 1001)
+            for market in added:
+                candidate.accept({"coin": market, "sequence_number": 3, **self.book()["data"]}, 1001, 11)
+
+            def only_established_ready(indicators, market, now):
+                if market != active[0]:
+                    raise DataUnavailable("warming")
+                return self.values()
+
+            with patch(__name__ + ".valid_signal", side_effect=only_established_ready):
+                require_entry_readiness(candidate.snapshot(), {}, 1001)
+            self.assertEqual(store.data, {**original, "markets": list(added)})
+            candidate.close()
+            # A future position on the added market must survive restart even
+            # when the operator manifest subsequently becomes invalid/removes it.
+            store.data["positions"] = {added[-1]: original["positions"][active[0]]}
+            store.save()
+            saved = copy.deepcopy(store.data)
+            store.lock.close()
+            path.write_text("broken")
+            with patch(__name__ + ".MARKETS", active):
+                resumed = Store(Path(tmp), 1002)
+                self.addCleanup(resumed.lock.close)
+                self.assertEqual(resumed.data, saved)
+                self.assertEqual(MARKETS, added)
+
+    def test_rejected_reload_does_not_reopen_or_change_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            store.data.update(initialized=True, positions={MARKETS[0]: freeze(
+                {"size": ".25", "entry_price": "200"}, self.values(), 1000)})
+            original = copy.deepcopy(store.data)
+            reload = MarketReload()
+            reload.path = Path(tmp) / "markets.json"
+            for raw in ("{", json.dumps(list(MARKETS[:-1])), json.dumps([*MARKETS, MARKETS[0]]),
+                        json.dumps([*MARKETS, "NVDA/usdc-perp"])):
+                reload.path.write_text(raw)
+                with patch(__name__ + ".Feed") as factory:
+                    with self.assertRaisesRegex(DataUnavailable, "markets reload rejected"):
+                        reload.check(store, None)
+                    factory.assert_not_called()
+                self.assertEqual(store.data, original)
+            reload.path.write_text(json.dumps(MARKETS))
+            self.assertIsNone(reload.check(store, None))
+
+    def test_ready_candidate_never_substitutes_for_exposure_signals(self):
+        class Observation:
+            is_initial_observation = False
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch(__name__ + ".time.monotonic", return_value=11):
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            position = {"size": ".25", "entry_price": "200"}
+            store.data.update(initialized=True, positions={MARKETS[1]: freeze(position, self.values(), 1000)})
+            snapshot = {"positions": {MARKETS[1]: position}, "balances": {"usdc": "999.5"},
+                        "books": {m: self.book() for m in MARKETS}}
+
+            def ready(indicators, market, now):
+                if market == MARKETS[1]:
+                    raise DataUnavailable("exposure warming")
+                return self.values()
+
+            with patch(__name__ + ".valid_signal", side_effect=ready):
+                with self.assertRaisesRegex(DataUnavailable, "exposure warming"):
+                    monitor(store, Observation(), snapshot, {}, 1001)
+                snapshot["books"][MARKETS[1]]["data"]["levels"][0][0]["px"] = "190"
+                with self.assertRaisesRegex(ProtectiveExit, "fixed_stop"):
+                    monitor(store, Observation(), snapshot, {}, 1001)
+
+    def test_supervision_protects_before_reading_or_reopening_markets(self):
+        position = {"size": ".25", "entry_price": "210"}
+        snapshot = {"positions": {MARKETS[0]: position}, "balances": {"usdc": "999.5"},
+                    "books": {m: self.book() for m in MARKETS}}
+
+        class FakeFeed:
+            def wait(self):
+                return snapshot
+
+            def snapshot(self):
+                return snapshot
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), 1000)
+            self.addCleanup(store.lock.close)
+            store.data.update(initialized=True, positions={MARKETS[0]: freeze(position, self.values(), 1000)})
+            original = copy.deepcopy(store.data)
+
+            def cleanup(store):
+                self.assertEqual(store.data["phase"], "closing")
+                self.assertIn("fixed_stop", store.data["reason"])
+                self.assertEqual(store.data["positions"], original["positions"])
+                self.assertEqual(store.data["deadline"], original["deadline"])
+                store.data["phase"] = "done"
+                return True
+
+            with patch(__name__ + ".Feed", FakeFeed), \
+                 patch(__name__ + ".time.time", return_value=1001), \
+                 patch(__name__ + ".time.monotonic", return_value=11), \
+                 patch(__name__ + ".threading.Thread"), patch(__name__ + ".POLL", 0), \
+                 patch(__name__ + ".get_json", side_effect=lambda base, path: {} if "indicators" in path else []), \
+                 patch(__name__ + ".cleanup_pass", side_effect=cleanup), \
+                 patch(__name__ + ".read_markets") as read:
+                self.assertEqual(supervise(store), 0)
+                read.assert_not_called()
 
     def test_asymmetric_long_short_boundaries_and_liquidatable_side(self):
         for size, entry, stop, target in [("0.01", "200", "197.6", "204.8"),
@@ -879,13 +1900,14 @@ class GuardTests(unittest.TestCase):
                   "horizon_ms": 14400000, "volatility_bps": 20, "trend": 1,
                   "direction": 0, "stop_bps": 120, "momentum_bps": 0,
                   "trend_gap_bps": 10, "efficiency": ".5", "spread_bps": 1}
-        data = {"dm_nvda_" + k: str(v) for k, v in fields.items()}
+        prefix = "dm_" + MARKETS[0].split("/")[0] + "_"
+        data = {prefix + k: str(v) for k, v in fields.items()}
         self.assertEqual(valid_signal(data, MARKETS[0], 1001)["trend"], 1)
         for key, value in [("ready", "0"), ("version", "1"), ("asof_ms", "0"),
                            ("asof_ms", "2000000"), ("volatility_bps", "NaN"),
                            ("volatility_bps", "-1"), ("trend", "2")]:
             with self.assertRaises(Unsafe):
-                valid_signal({**data, "dm_nvda_" + key: value}, MARKETS[0], 1001)
+                valid_signal({**data, prefix + key: value}, MARKETS[0], 1001)
         with self.assertRaises(Unsafe):
             valid_signal({}, MARKETS[0], 1001)
 
@@ -901,7 +1923,7 @@ class GuardTests(unittest.TestCase):
                              "quantity": "0.01", "cloid": "test", "order_type": {
                                  "Limit": {"price": price, "tif": "reduceOnly"}}})
         with self.assertRaises(Unsafe):
-            close_payload("btc/usdc-perp", {"size": ".01"}, self.book(), 1001, 11, "x")
+            close_payload("nvda/usdc-perp", {"size": ".01"}, self.book(), 1001, 11, "x")
         with self.assertRaises(Unsafe):
             close_payload(MARKETS[0], {"size": "100"}, self.book(), 1001, 11, "x")
         for book in [{**self.book(), "live_at": None}, {**self.book(), "live_at": -20}]:
@@ -922,7 +1944,11 @@ class GuardTests(unittest.TestCase):
             store.lock.close()
 
     def test_no_flat_inference_until_ordered_snapshot_barrier(self):
+        self.assertEqual(MARKETS, ("btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp",
+                                  "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp",
+                                  "intc/usdc-perp", "sndk/usdc-perp"))
         feed = Feed.__new__(Feed)  # offline; no thread or connection
+        feed.markets = MARKETS
         feed.lock = threading.Lock()
         feed.error = None
         feed.positions = {}
@@ -933,6 +1959,9 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(Unsafe):
             feed.snapshot()
         for m in MARKETS:
+            with self.assertRaisesRegex(Unsafe, "before book subscription barriers"):
+                feed.accept({"account": ACCOUNT, "message": []}, 1000, 10)
+            self.assertFalse(feed.complete)
             feed.accept({"coin": m, "sequence_number": 1, **self.book()["data"]}, 1000, 10)
         with self.assertRaises(Unsafe):
             feed.snapshot()
@@ -1120,23 +2149,67 @@ class GuardTests(unittest.TestCase):
     def test_resting_entries_have_persistent_ttl_and_cannot_add_to_exposure(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp), 1000)
-            orders = {MARKETS[0]: [{"id": 7}], MARKETS[1]: []}
-            with self.assertRaisesRegex(Unsafe, "without known age"):
-                observe_orders(store, orders, {}, 1001, True)
-            observe_orders(store, orders, {}, 1001, False)
+            orders = {m: [] for m in MARKETS}
+            orders[MARKETS[0]] = [{"id": 7}]
+            self.assertEqual(observe_orders(store, orders, {}, 1001, True),
+                             "existing resting entry without known age")
+            store.data["orders"] = {}
+            self.assertIsNone(observe_orders(store, orders, {}, 1001, False))
             store.data["last_wall"] = 1001
             store.save()
             store.lock.close()
             store = Store(Path(tmp), 1050)
-            observe_orders(store, orders, {}, 1050, True)
+            self.assertIsNone(observe_orders(store, orders, {}, 1050, True))
             self.assertEqual(store.data["orders"][MARKETS[0] + "|7"], 1001)
-            with self.assertRaisesRegex(Unsafe, "60s TTL"):
-                observe_orders(store, orders, {}, 1061, False)
-            with self.assertRaisesRegex(Unsafe, "alongside exposure"):
-                observe_orders(store, orders, {MARKETS[1]: {"size": "-.2"}}, 1050, False)
+            self.assertIn("60s TTL", observe_orders(store, orders, {}, 1061, False))
+            self.assertIn("alongside exposure",
+                          observe_orders(store, orders, {MARKETS[1]: {"size": "-.2"}}, 1050, False))
             observe_orders(store, {m: [] for m in MARKETS}, {}, 1051, False)
             self.assertEqual(store.data["orders"], {})
             store.lock.close()
+
+    def test_stray_order_beside_exposure_cancels_and_pauses_without_ending(self):
+        # Nov 10: an IOC entry partly filled and the mock rested the remainder.
+        class FakeFeed:
+            is_initial_observation = False
+            error = None
+            def __init__(self):
+                self.last_rx = time.monotonic()
+            def wait(self):
+                pass
+            def snapshot(self):
+                return {"positions": {MARKETS[0]: {"size": "29.141", "entry_price": "180.3"}},
+                        "balances": {"usdc": "10017"}, "books": {}}
+            def close(self):
+                pass
+        calls = []
+        def get(base, path):
+            if path.startswith("/state/indicators"):
+                if calls.count("indicators") == 1:
+                    raise KeyboardInterrupt  # stop after one full poll
+                calls.append("indicators")
+                return {}
+            return [{"id": 7}] if path.startswith(f"/perp/{MARKETS[0].split('/')[0]}/") else []
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp), time.time())
+            self.addCleanup(store.lock.close)
+            with patch(__name__ + ".Feed", FakeFeed), \
+                 patch(__name__ + ".POLL", 0), \
+                 patch(__name__ + ".MarketReload"), \
+                 patch(__name__ + ".threading.Thread"), \
+                 patch(__name__ + ".get_json", side_effect=get), \
+                 patch(__name__ + ".publish_permit"), \
+                 patch(__name__ + ".pause_trading"), \
+                 patch(__name__ + ".monitor", side_effect=lambda *a, **k: calls.append("monitor")), \
+                 patch(__name__ + ".cancel_and_verify",
+                       side_effect=lambda: calls.append("cancel")) as cancel:
+                with self.assertRaises(KeyboardInterrupt):
+                    supervise(store)
+            cancel.assert_called_once_with()
+            self.assertEqual(calls, ["indicators", "monitor", "cancel"])  # protect first
+            self.assertEqual(store.data["phase"], "running")
+            self.assertIsNone(store.data["reason"])
+            self.assertIn("alongside exposure", store.data["paused_reason"])
 
     def test_expired_restart_cleans_up_and_watchdog_only_pauses_trading(self):
         with tempfile.TemporaryDirectory() as tmp:

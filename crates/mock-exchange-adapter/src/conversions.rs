@@ -27,7 +27,7 @@ pub const fn tif_to_mock(tif: &TimeInForce) -> MockTif {
     match tif {
         TimeInForce::PostOnly => MockTif::PostOnly,
         TimeInForce::ReduceOnly => MockTif::ReduceOnly,
-        // IOC is not modelled by this mock.
+        // IOC is not modelled by this mock; the executor cancels the remainder.
         _ => MockTif::Gtc,
     }
 }

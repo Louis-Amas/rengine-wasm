@@ -15,11 +15,14 @@
 //! cargo run -p mock-exchange-bin
 //! ```
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use mock_exchange::{
     exchange::Exchange,
     live_replay::LiveBookSource,
-    types::{ExchangeConfig, Market, MarketType, OrderType, PlaceOrder, Side, TimeInForce},
+    parse_replicated_markets,
+    types::{
+        ExchangeConfig, FeeSchedule, Market, MarketType, OrderType, PlaceOrder, Side, TimeInForce,
+    },
     MockExchange, DEFAULT_ACCOUNT,
 };
 use mock_exchange_adapter::HyperliquidLiveSource;
@@ -27,7 +30,7 @@ use rengine_non_wasm_types::MarketDataRegistry;
 use rengine_types::{Instrument, Mapping, Venue};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::env;
+use std::{collections::HashSet, env, time::Duration};
 use tokio::{
     signal,
     sync::{mpsc, RwLock},
@@ -55,22 +58,46 @@ async fn main() -> Result<()> {
         .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
         .unwrap_or(true);
 
-    let config = env::var("MOCK_PERSIST_PATH")
-        .ok()
-        .map(|path| ExchangeConfig {
-            persistence_path: Some(path),
-            ..Default::default()
-        });
+    // Explicit paper costs, applied on every start rather than silently
+    // reverting a persisted fee schedule to the zero-cost demo default.
+    let fee = |name: &str| -> Result<Decimal> {
+        let value = env::var(name)
+            .unwrap_or_else(|_| "0".into())
+            .parse::<Decimal>()?;
+        ensure!(
+            value >= Decimal::ZERO && value <= Decimal::new(1, 2),
+            "{name} must be a fraction between zero and 0.01"
+        );
+        Ok(value)
+    };
+    let config = Some(ExchangeConfig {
+        persistence_path: env::var("MOCK_PERSIST_PATH").ok(),
+        fees: FeeSchedule {
+            maker: fee("MOCK_MAKER_FEE")?,
+            taker: fee("MOCK_TAKER_FEE")?,
+        },
+        ..Default::default()
+    });
 
     let replicate = env::var("MOCK_REPLICATE_LIVE_EXCHANGE")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty());
 
-    // Optional comma-separated filter of markets to mirror, e.g.
-    // `MOCK_REPLICATE_MARKETS=eth/usdc-perp`. When unset, every market the
-    // adapter knows how to map is mirrored.
-    let replicate_markets = env::var("MOCK_REPLICATE_MARKETS")
+    // The file, when configured, is the authoritative complete desired set
+    // (overrides MOCK_REPLICATE_MARKETS). It must exist and validate at boot.
+    // Replace it atomically with a JSON array of lowercase canonical names,
+    // e.g. ["eth/usdc-perp", "sol/usdc-perp"]. Updates may only add markets.
+    let replicate_markets_file = env::var("MOCK_REPLICATE_MARKETS_FILE").ok();
+    if replicate_markets_file.is_some() {
+        ensure!(
+            replicate.as_deref() == Some("hyperliquid"),
+            "MOCK_REPLICATE_MARKETS_FILE requires MOCK_REPLICATE_LIVE_EXCHANGE=hyperliquid"
+        );
+    }
+    // Without a file, retain the startup-only comma-separated filter and the
+    // default BTC/ETH/SOL + configured HIP-3 set when no filter is supplied.
+    let mut replicate_markets = env::var("MOCK_REPLICATE_MARKETS")
         .ok()
         .map(|v| {
             v.split(',')
@@ -79,6 +106,9 @@ async fn main() -> Result<()> {
                 .collect::<Vec<_>>()
         })
         .filter(|v| !v.is_empty());
+    if let Some(path) = &replicate_markets_file {
+        replicate_markets = Some(read_market_file(path).await?);
+    }
 
     // HIP-3 builder-deployed perp dexes (e.g. `xyz`) to fold into the
     // hyperliquid mapping at startup. Without this, instruments like
@@ -99,6 +129,7 @@ async fn main() -> Result<()> {
         seed,
         ?replicate,
         ?replicate_markets,
+        ?replicate_markets_file,
         ?hip3_dexes,
         "starting mock exchange"
     );
@@ -118,10 +149,88 @@ async fn main() -> Result<()> {
         seed_default_state(&mock.exchange).await;
     }
 
-    signal::ctrl_c().await?;
+    let shutdown = if let Some(path) = &replicate_markets_file {
+        tokio::select! {
+            result = signal::ctrl_c() => result,
+            () = watch_market_file(&mut mock, path, &hip3_dexes) => unreachable!(),
+        }
+    } else {
+        signal::ctrl_c().await
+    };
     info!("ctrl-c received, shutting down");
     mock.stop().await;
+    shutdown?;
     Ok(())
+}
+
+async fn read_market_file(path: &str) -> Result<Vec<String>> {
+    let owned_path = path.to_owned();
+    let json = tokio::task::spawn_blocking(move || std::fs::read_to_string(owned_path))
+        .await?
+        .with_context(|| format!("reading MOCK_REPLICATE_MARKETS_FILE={path}"))?;
+    parse_replicated_markets(&json)
+        .with_context(|| format!("invalid MOCK_REPLICATE_MARKETS_FILE={path}"))
+}
+
+fn market_additions(current: &HashSet<Market>, requested: &[String]) -> Result<Vec<String>> {
+    for market in current {
+        ensure!(
+            requested.contains(&market.to_string()),
+            "cannot remove replicated market {market}: existing exposure must remain priced"
+        );
+    }
+    Ok(requested
+        .iter()
+        .filter(|name| !current.iter().any(|market| market.to_string() == **name))
+        .cloned()
+        .collect())
+}
+
+async fn reload_market_file(
+    mock: &mut MockExchange,
+    path: &str,
+    hip3_dexes: &[String],
+) -> Result<()> {
+    let requested = read_market_file(path).await?;
+    let additions = market_additions(mock.live_markets(), &requested)?;
+    if additions.is_empty() {
+        return Ok(());
+    }
+    // Discovery validates the ENTIRE addition set before any source connects.
+    // Existing feeds keep their original tasks and are never reconnected.
+    let sources = build_live_sources(Some("hyperliquid"), Some(&additions), hip3_dexes).await?;
+    mock.add_sources(sources).await?;
+    info!(
+        ?additions,
+        "added replicated markets without restarting existing feeds"
+    );
+    Ok(())
+}
+
+async fn watch_market_file(mock: &mut MockExchange, path: &str, hip3_dexes: &[String]) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            reload_market_file(mock, path, hip3_dexes),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(
+                path,
+                ?err,
+                "replication update rejected; existing feeds unchanged"
+            ),
+            Err(_) => warn!(
+                path,
+                "replication update timed out; existing feeds unchanged"
+            ),
+        }
+    }
 }
 
 /// Construct the live-book sources implied by `MOCK_REPLICATE_LIVE_EXCHANGE`.
@@ -143,11 +252,9 @@ async fn build_live_sources(
     }
 }
 
-/// Wire a [`HyperliquidLiveSource`] that mirrors hyperliquid's BTC and ETH
-/// perp books onto the same `base/quote-marketType` markets the seed plants
-/// locally. Spot pairs are skipped until their "@N" mapping is wired in.
-/// `market_filter`, when provided, restricts the mirrored set to only those
-/// markets (matched by `Display` form, e.g. `eth/usdc-perp`).
+/// Discover supported perps before constructing any source. Explicit filters
+/// may select any discovered perp; without one preserve BTC/ETH/SOL + HIP-3.
+/// Spot is intentionally not supported by this launcher path.
 async fn build_hyperliquid_source(
     market_filter: Option<&[String]>,
     hip3_dexes: &[String],
@@ -158,89 +265,64 @@ async fn build_hyperliquid_source(
     let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
     let (md, _receivers) = MarketDataRegistry::new();
 
-    // Core hyperliquid perps. HIP-3 builder-deployed markets are added below
-    // once their dex meta has been discovered, because their instrument
-    // names (`dex:COIN`) only become valid keys after that fold.
-    let mut all_markets: Vec<(Instrument, Market)> = vec![
-        (Instrument::from("BTC"), "btc/usdc-perp".parse().unwrap()),
-        (Instrument::from("ETH"), "eth/usdc-perp".parse().unwrap()),
-    ];
-
     let venue = Venue::from("hyperliquid");
-
-    // Build a real mapping when any HIP-3 dex is configured so the live
-    // source can resolve `dex:COIN` instruments. Otherwise the existing
-    // default mapping is fine for core BTC/ETH.
-    let mapping = if hip3_dexes.is_empty() {
-        Mapping::default()
-    } else {
-        let (mapping_inner, _asset_index) =
-            hyperliquid::discover_mapping(venue.clone(), hip3_dexes).await?;
-        // Surface every discovered HIP-3 instrument so the operator can see
-        // what's now mirrorable; pair each one with a `<base>/usdc-perp`
-        // market so mock orders/books slot into the standard naming.
-        if let Some(venue_instruments) = mapping_inner.instrument_mapping().get(&venue) {
-            for (inst, details) in venue_instruments {
-                let inst_str = inst.as_str();
-                let is_hip3 = inst_str.contains(':');
-                if !is_hip3 {
-                    continue;
-                }
-                let market_type_str = match details.market_type {
-                    rengine_types::MarketType::Spot => "spot",
-                    rengine_types::MarketType::Perp => "perp",
-                    // Prediction markets aren't mirrored through this mock path.
-                    rengine_types::MarketType::Prediction => continue,
-                };
-                let market_str = format!(
-                    "{}/{}-{}",
-                    details.base.as_str(),
-                    details.quote.as_str(),
-                    market_type_str
-                );
-                match market_str.parse::<Market>() {
-                    Ok(m) => all_markets.push((inst.clone(), m)),
-                    Err(err) => warn!(
-                        instrument = inst_str,
-                        market_str = %market_str,
-                        ?err,
-                        "skipping HIP-3 instrument with unparsable market"
-                    ),
-                }
+    let (mapping_inner, _asset_index) =
+        hyperliquid::discover_mapping(venue.clone(), hip3_dexes).await?;
+    let mut all_markets: Vec<(Instrument, Market)> = Vec::new();
+    if let Some(instruments) = mapping_inner.instrument_mapping().get(&venue) {
+        for (instrument, details) in instruments {
+            if details.market_type != rengine_types::MarketType::Perp {
+                continue;
             }
+            let market =
+                format!("{}/{}-perp", details.base.as_str(), details.quote.as_str()).parse()?;
+            all_markets.push((instrument.clone(), market));
         }
-        Mapping::new(mapping_inner)
-    };
-
-    let markets = match market_filter {
-        None => all_markets,
-        Some(filter) => {
-            // Compare case-insensitively so operators don't have to remember
-            // whether the canonical form is `brentoil/usdc-perp` or
-            // `BRENTOIL/USDC-perp` — the mock's canonical form is lowercase
-            // (matches what hyperliquid emits), but operators sometimes
-            // type it uppercase by habit.
-            let filter_lc: Vec<String> = filter.iter().map(|f| f.to_lowercase()).collect();
-            let filtered: Vec<_> = all_markets
-                .iter()
-                .filter(|(_, m)| filter_lc.contains(&m.to_string().to_lowercase()))
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                let known: Vec<String> = all_markets.iter().map(|(_, m)| m.to_string()).collect();
-                bail!(
-                    "MOCK_REPLICATE_MARKETS={:?} matched no hyperliquid markets (known: {})",
-                    filter,
-                    known.join(", ")
-                );
-            }
-            filtered
-        }
-    };
+    }
+    let defaults: Vec<String> = all_markets
+        .iter()
+        .filter(|(inst, _)| {
+            matches!(inst.as_str(), "BTC" | "ETH" | "SOL") || inst.as_str().contains(':')
+        })
+        .map(|(_, market)| market.to_string())
+        .collect();
+    let markets = select_markets(&all_markets, market_filter.unwrap_or(&defaults))?;
+    let mapping = Mapping::new(mapping_inner);
 
     Ok(Box::new(HyperliquidLiveSource::new(
         venue, markets, changes_tx, mapping, md,
     )))
+}
+
+fn select_markets(
+    all: &[(Instrument, Market)],
+    filter: &[String],
+) -> Result<Vec<(Instrument, Market)>> {
+    ensure!(
+        !filter.is_empty(),
+        "replicated market set must not be empty"
+    );
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for name in filter {
+        // Retain legacy env-filter case insensitivity; JSON files are stricter.
+        let name = name.to_lowercase();
+        ensure!(
+            seen.insert(name.clone()),
+            "duplicate replicated market: {name}"
+        );
+        let matches: Vec<_> = all
+            .iter()
+            .filter(|(_, market)| market.to_string() == name)
+            .collect();
+        ensure!(
+            matches.len() == 1,
+            "replicated market {name} must match exactly one discovered perp (matched {})",
+            matches.len()
+        );
+        selected.push(matches[0].clone());
+    }
+    Ok(selected)
 }
 
 /// Trader account pre-funded with spot-side assets (quote + bases). Used by
@@ -322,5 +404,86 @@ async fn seed_default_state(exchange: &RwLock<Exchange>) {
                 warn!(?err, ?market, ?side, ?price, "seed order failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discovered() -> Vec<(Instrument, Market)> {
+        vec![
+            (Instrument::from("BTC"), "btc/usdc-perp".parse().unwrap()),
+            (Instrument::from("SOL"), "sol/usdc-perp".parse().unwrap()),
+        ]
+    }
+
+    #[test]
+    fn discovery_requires_every_requested_symbol_not_a_partial_match() {
+        let all = discovered();
+        assert_eq!(
+            select_markets(&all, &["sol/usdc-perp".into()]).unwrap(),
+            vec![all[1].clone()]
+        );
+        assert!(
+            select_markets(&all, &["sol/usdc-perp".into(), "unknown/usdc-perp".into()]).is_err()
+        );
+        assert!(select_markets(&all, &["btc/usdc-spot".into()]).is_err());
+        assert!(select_markets(&all, &[]).is_err());
+        assert!(select_markets(&all, &["sol/usdc-perp".into(), "SOL/USDC-PERP".into()]).is_err());
+        let mut ambiguous = all.clone();
+        ambiguous.push((Instrument::from("xyz:SOL"), all[1].1.clone()));
+        assert!(select_markets(&ambiguous, &["sol/usdc-perp".into()]).is_err());
+    }
+
+    #[test]
+    fn manifest_updates_are_additive_and_order_independent() {
+        let current = HashSet::from(["btc/usdc-perp".parse().unwrap()]);
+        let desired = parse_replicated_markets(r#"["sol/usdc-perp", "btc/usdc-perp"]"#).unwrap();
+        assert_eq!(
+            market_additions(&current, &desired).unwrap(),
+            vec!["sol/usdc-perp"]
+        );
+        assert!(market_additions(&current, &["sol/usdc-perp".into()]).is_err());
+        assert!(market_additions(&current, &["btc/usdc-perp".into()])
+            .unwrap()
+            .is_empty());
+        let both = discovered().into_iter().map(|(_, market)| market).collect();
+        assert!(market_additions(&both, &desired).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_reload_rejects_removal_malformed_and_missing_without_touching_feeds() -> Result<()>
+    {
+        let path = env::temp_dir().join(format!("mock-market-file-{}.json", std::process::id()));
+        let path = path.to_str().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let market = "btc/usdc-perp".parse()?;
+        let mut mock = MockExchange::new_with_live_feeds(
+            0,
+            0,
+            None,
+            vec![mock_exchange::live_replay::LiveBookFeed::new(market, rx)],
+        )
+        .await?;
+        for json in [
+            r#"["sol/usdc-perp"]"#,
+            "[",
+            "[]",
+            r#"["btc/usdc-perp","btc/usdc-perp"]"#,
+        ] {
+            std::fs::write(path, json)?;
+            assert!(reload_market_file(&mut mock, path, &[]).await.is_err());
+            assert_eq!(mock.live_markets().len(), 1);
+            assert!(!tx.is_closed());
+        }
+        // An unchanged set must be a no-op, including no discovery/network call.
+        std::fs::write(path, r#"["btc/usdc-perp"]"#)?;
+        reload_market_file(&mut mock, path, &[]).await?;
+        std::fs::remove_file(path)?;
+        assert!(reload_market_file(&mut mock, path, &[]).await.is_err());
+        assert!(!tx.is_closed());
+        mock.stop().await;
+        Ok(())
     }
 }

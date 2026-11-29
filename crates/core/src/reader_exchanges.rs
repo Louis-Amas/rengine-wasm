@@ -87,7 +87,7 @@ impl Exchanges {
             .push(handle);
     }
 
-    pub(crate) async fn register_public_exchange<E>(
+    pub(crate) fn register_public_exchange<E>(
         &mut self,
         venue: Venue,
         reader: Arc<E>,

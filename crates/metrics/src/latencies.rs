@@ -27,6 +27,9 @@ pub enum LatencyId {
     CrankLoop,
     StrategiesExecution,
     TransformersExecution,
+    AgentSnapshotCopyPortfolio,
+    AgentSnapshotCopyOrder,
+    AgentSnapshotCopyWake,
 }
 
 #[derive(Debug)]

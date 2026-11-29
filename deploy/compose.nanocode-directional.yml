@@ -1,7 +1,19 @@
 # Layer after base + codex overlays. This does not activate WASM automatically.
 services:
+  mock-exchange:
+    # The mock persists balances on its Ctrl-C shutdown path.
+    stop_signal: SIGINT
+    stop_grace_period: 60s
+    environment:
+      MOCK_REPLICATE_MARKETS: btc/usdc-perp,eth/usdc-perp,sol/usdc-perp,tsla/usdc-perp,googl/usdc-perp,amzn/usdc-perp,intc/usdc-perp,sndk/usdc-perp
+      MOCK_REPLICATE_MARKETS_FILE: /runtime-config/markets.json
+      # Existing persisted demo balance is retained, never topped up on restart.
+      MOCK_SEED: "false"
+    volumes:
+      - ../config/runtime:/runtime-config:ro
   trader:
     environment:
-      RENGINE_AGENT_CONFIG: /config/agent.directional-sim.toml
+      RENGINE_AGENT_CONFIG: /runtime-config/agent.directional-sim.toml
     volumes:
-      - ../config/agent.directional-sim.toml:/config/agent.directional-sim.toml:ro
+      # Mount the directory so atomic file replacement is visible in-container.
+      - ../config/runtime:/runtime-config:ro

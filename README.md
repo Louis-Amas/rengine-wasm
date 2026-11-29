@@ -271,14 +271,38 @@ discovers credentials from another session. The configured prompt runs in a fres
 session immediately at startup. After each decision, `interval_secs` is the fallback
 deadline (default 600 seconds); model-set price/indicator conditions or an earlier
 timer can wake the next decision sooner. It is **not invoked on every market tick**.
-Decisions never overlap. Model I/O runs in a separate Tokio task, not inside `Engine::crank`.
-Snapshot data is copied under a short state read lock and serialized after releasing
-it; busy state returns a retryable tool error instead of waiting on the crank's
-write lock. This is not a hard-real-time guarantee: copying state still briefly
-shares a lock, ordinary WASM execution remains inline in the crank, and the existing
-mock executor awaits its HTTP order requests during execution handling. Responses
+Decisions never overlap. The agent has its own OS thread and Tokio runtime, not
+just another task on the crank's executor. It receives no live state handle:
+a bounded request/reply channel asks the crank for an owned, account/market-scoped
+snapshot. The crank copies and replies synchronously without waiting on the agent;
+busy state, a full queue or a 250ms reply timeout returns a retryable tool error.
+This is not a whole-State clone: wake polls copy only watched top quotes and exact
+indicator values; order checks copy one market's depth/spec, scoped balances and
+required indicators. Decision snapshots include scoped positions/orders, top quotes
+and the indicator catalogue, but never strategy storage, EVM state or history.
+Views move through the channel and into serialization without another deep copy;
+sharing `Arc<RwLock<State>>` would reintroduce the live-lock dependency.
+Serialization, model/file I/O and agent bookkeeping locks stay on the agent side.
+Orders still return through the execution queue and existing admission gates.
+Mock market reload discovery, persistence and connection preparation also run off
+the crank; only the prepared reader installation returns to it. This is not a
+globally lock-free or hard-real-time engine: snapshot copying costs crank time,
+HTTP/MCP still access shared state, WASM execution remains inline, and legacy
+execution/configuration paths can still await I/O. Responses
 and action receipts are logged through tracing; model requests and decision time
 are bounded. `max_model_requests` includes retries and compaction requests.
+
+Snapshot copy cost uses the existing latency registry and ClickHouse `latency`
+table: `agent_snapshot_copy_portfolio`, `agent_snapshot_copy_order`, and
+`agent_snapshot_copy_wake`. Each records only view construction on the crank,
+excluding queue wait, AI work, JSON serialization and reply delivery. Requests
+skipped because state is busy or the caller has already cancelled do not count.
+The normal background metrics drainer exports count/min/max/total in microseconds;
+no per-copy logging or database I/O is added. Mean copy time is `sum(total_us) /
+sum(count)`; `sum(total_us)` shows accumulated crank time spent copying over the
+selected reporting period. Sub-microsecond samples round down to zero, and no
+percentiles are available from these aggregates. Metrics appear only after this
+binary is deployed and snapshots are requested, with ClickHouse metrics enabled.
 
 For trade.xyz/HIP-3, use rengine's existing Hyperliquid reader with
 `hip3_dexes = ["xyz"]` and subscribe to the desired native symbols (for example
@@ -408,8 +432,9 @@ timer. For example (illustrative thresholds, not a trading recommendation):
   disable/extend the fallback or change host risk limits. `initial_delay_secs`
   (default zero) can warm up indicators without AI calls after each startup.
 - The agent's idle loop samples at `wake_poll_ms` (default 250, allowed 50–60000),
-  reading only watched keys with a nonblocking state lock. No provider call is made
-  while waiting. Busy state skips a sample; the timer still works. Missing keys,
+  requesting only watched quotes/indicator values, not an account or full-state
+  snapshot. No provider call is made while waiting. Unavailable replies skip a sample; the timer and
+  cancellation still work even without a reply from the crank. Missing keys,
   invalid books and stale/future-dated price books do not satisfy conditions.
   Indicators have **no native age metadata**: the agent must check producer freshness.
 - These are sampled **level conditions**, not exact crossing/touch notifications.
@@ -425,8 +450,8 @@ not flatten exposure or cancel orders.
 
 ### Bounded one-day intraday paper trial
 
-`config/agent.directional-sim.toml` and `deploy/compose.nanocode-directional.yml`
-select the version-2 NVDA/TSLA experiment. Its reviewed indicator source is
+`config/runtime/agent.directional-sim.toml` and `deploy/compose.nanocode-directional.yml`
+select the version-2 public-data paper portfolio. Its reviewed indicator source is
 `config/strategies/directional_momentum.rs`: 49 five-minute observations, 30-minute
 momentum, 1h/4h trend means, efficiency and volatility. Missing buckets/restarts
 require a fresh four-hour warmup. Both long and short are allowed; neutral momentum
@@ -455,6 +480,50 @@ this is not a guaranteed fill or host-failure kill switch. Run its offline tests
 and verify the mock supports its snapshot/reduce-only contracts before deploying.
 Its `--verify` mode reads private mock positions/orders and stored trial state.
 The guard does not start trader or fund the account; deployment is operator-owned.
+
+#### Reload without discarding warm indicators
+
+The agent rereads its operator TOML **before the next decision**, never during a
+turn. It also checks every two seconds while paused or in startup warmup. Only
+prompt edits and instrument additions (up to 16 distinct instruments) are accepted;
+credentials, model, account, limits, timers, permits and budget paths stay fixed.
+Invalid edits retain the last good configuration and log a rejection. Reload does
+not wake the agent, restart its initial delay, refund submitted notional, forget
+request IDs, or reset the persistent decision budget. Existing wake plans and
+position handoff notes are retained. Use atomic replacement inside `config/runtime/`;
+Compose mounts the directory, not individual files.
+
+Each `directional_SYMBOL` WASM instance owns one market's 49-sample window, configured
+with `market = "symbol"`. **Do not redeploy or update the config of an existing
+instance to add a market**: those operations reset its guest state. The sandbox
+sync command refuses to replace an existing instance, including one with different
+source/config. Changing indicator mathematics still requires a separately reviewed
+migration and fresh warmup; ClickHouse's last output is not a rolling-state checkpoint.
+
+Market additions are operator-controlled, not model-controlled:
+
+1. Create `/var/lib/rengine-paper-trial/maintenance` on the sandbox. Verify the
+   supervisor revoked its permit/health, requests drained, and private positions/orders.
+2. Atomically append canonical instruments to `config/runtime/markets.json`, keeping
+   existing entries. Mock replication polls `MOCK_REPLICATE_MARKETS_FILE`; collector
+   and supervisor poll `RENGINE_MARKETS_FILE`. They preserve established feeds,
+   caches, deadline and risk journals. Invalid edits pause entries, not the engine.
+3. Once mock discovery exposes the additions, run `python3 -B scripts/sync_directional_markets.py`
+   on xp15 to inspect the plan; add `--apply` to update the trader's public subscriptions
+   and create **only missing** per-market instances. A short public-reader reconnect
+   is possible, but the engine and existing WASM instances stay alive. Repeat runs
+   are no-ops. This script is restricted to the existing fake-money sandbox endpoint.
+4. Add the same instruments to the agent TOML, then verify advancing books, context,
+   private barriers, per-market indicators, unchanged budgets/deadline and reload logs.
+   Remove the maintenance marker only after those checks.
+
+New markets warm independently. At least one eligible, ready market is required
+for the portfolio permit; all subscribed books must still be fresh. The trial's
+`require_directional_readiness` tool gate prevents entries into cold/stale/version-
+incompatible markets independently of the prompt. Reduce-only exits do not require
+indicator readiness. Removals are deliberately rejected, preserving observation
+and exit coverage. The one-time migration from the bundled indicator needs a
+controlled bootstrap; ordinary later additions do not restart the trader or mock.
 
 The trial requires `trading_permit_file` in the shared artifacts volume: an
 expiring 30-second permit blocks AI decisions and new agent entries if the guard

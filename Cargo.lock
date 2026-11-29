@@ -7163,6 +7163,7 @@ dependencies = [
  "nanocode-backend-claude",
  "nanocode-backend-codex",
  "parking_lot",
+ "rengine-non-wasm-types",
  "rengine-types",
  "reqwest 0.12.28",
  "rust_decimal",
@@ -7355,6 +7356,7 @@ dependencies = [
 name = "rengine-non-wasm-types"
 version = "0.0.1"
 dependencies = [
+ "rengine-metrics",
  "rengine-types",
  "rust_decimal",
  "tokio",

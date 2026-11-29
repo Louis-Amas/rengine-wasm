@@ -1,0 +1,145 @@
+# Standalone fake-money stack for the Claude-subscription trader, separate from
+# the rengine-nanocode month run (own mock, accounts, ClickHouse and volumes).
+#   export NANOCODE_BIND_ADDRESS=100.68.92.109
+#   docker compose --env-file /dev/null -f deploy/compose.claude.yml up -d --build
+# Credentials: ../claude-auth/.credentials.json (mode 600) holding a
+# `claude setup-token` token, or sign in once (interactive; writes
+# ../claude-auth/claude.json, never printed):
+#   docker compose --env-file /dev/null -f deploy/compose.claude.yml run --rm --no-deps -it trader /usr/local/bin/trader claude-login
+# CLAUDE_AGENT_PROFILE selects a file in config/claude (default agent.claude.toml).
+name: rengine-claude
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-rengine-build: &rengine-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    RUST_VERSION: "1.99"
+    TRADER_FEATURES: "trader/nanocode"
+    CARGO_BUILD_JOBS: "4"
+
+services:
+  mock-exchange:
+    image: rengine-nanocode:claude
+    build: *rengine-build
+    command: ["/usr/local/bin/mock-exchange"]
+    logging: *logging
+    cpus: 1.0
+    mem_limit: 1g
+    # The mock persists balances on its Ctrl-C shutdown path.
+    stop_signal: SIGINT
+    stop_grace_period: 60s
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9120:9000"
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9121:9001"
+    environment:
+      RUST_LOG: info
+      MOCK_HTTP_PORT: "9000"
+      MOCK_WS_PORT: "9001"
+      # Accounts are funded once by the operator, never topped up on restart.
+      MOCK_SEED: "false"
+      MOCK_MAKER_FEE: "0.001"
+      MOCK_TAKER_FEE: "0.001"
+      MOCK_REPLICATE_LIVE_EXCHANGE: hyperliquid
+      MOCK_REPLICATE_MARKETS: btc/usdc-perp,eth/usdc-perp,sol/usdc-perp,tsla/usdc-perp,googl/usdc-perp,amzn/usdc-perp,intc/usdc-perp,sndk/usdc-perp,nvda/usdc-perp
+      MOCK_REPLICATE_MARKETS_FILE: /runtime-config/markets.json
+      MOCK_REPLICATE_HIP3_DEXES: xyz
+      MOCK_PERSIST_PATH: /data/mock-exchange.json
+    volumes:
+      - mock_exchange_data:/data
+      - ../config/claude:/runtime-config:ro
+    restart: unless-stopped
+
+  trader:
+    image: rengine-nanocode:claude
+    command: ["/usr/local/bin/trader"]
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9123:8080"
+    environment:
+      RUST_LOG: info
+      RENGINE_CONFIG: /config/nanocode-claude.toml
+      RENGINE_AGENT_CONFIG: /runtime-config/${CLAUDE_AGENT_PROFILE:-agent.claude.toml}
+      # Claude subscription credentials only; never an API key.
+      ANTHROPIC_API_KEY: null
+      NANOCODE_HOME: /claude-auth
+      # Fallback: a Claude Code .credentials.json (e.g. a `claude setup-token` token).
+      CLAUDE_CONFIG_DIR: /claude-auth
+      HOME: /tmp/nanocode-home
+    volumes:
+      - ../config/nanocode-claude.toml:/config/nanocode-claude.toml:ro
+      # Mount the directory so atomic config replacement is visible in-container.
+      - ../config/claude:/runtime-config:ro
+      # Writable: token refresh uses a lock file and atomic rename.
+      - ../claude-auth:/claude-auth
+      - trader_db:/db
+      - agent_artifacts:/agent-artifacts
+    depends_on:
+      mock-exchange:
+        condition: service_started
+      wasm-builder:
+        condition: service_started
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  wasm-builder:
+    image: rengine-nanocode-wasm-builder:local
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9126:3001"
+    environment:
+      WASM_BUILDER_DEPS_DIR: /deps
+      WASM_BUILDER_TARGET_DIR: /cache/target
+      WASM_BUILDER_ADDR: 0.0.0.0:3001
+      CARGO_BUILD_JOBS: "4"
+      RUST_LOG: wasm_builder=info
+    volumes:
+      - wasm-cache:/cache
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    logging: *logging
+    cpus: 2.0
+    mem_limit: 3g
+    ports:
+      - "${NANOCODE_BIND_ADDRESS:-127.0.0.1}:9127:8123"
+    environment:
+      CLICKHOUSE_DB: rengine
+      CLICKHOUSE_USER: user
+      # Disposable sandbox database credentials, not production secrets.
+      CLICKHOUSE_PASSWORD: password
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./docker/clickhouse/config.d/system-logs.xml:/etc/clickhouse-server/config.d/system-logs.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+networks:
+  default: {}
+
+volumes:
+  mock_exchange_data:
+  trader_db:
+  agent_artifacts:
+  wasm-cache:
+  clickhouse_data:

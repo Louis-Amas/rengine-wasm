@@ -87,8 +87,13 @@ impl Exchange {
     ) -> Result<(Self, EventReceiver)> {
         let file =
             fs::read_to_string(&path).map_err(|err| anyhow!("couldn't read file {err:?}"))?;
-        let state: ExchangeState =
+        let mut state: ExchangeState =
             serde_json::from_str(&file).map_err(|err| anyhow!("couldn't deserialize {err:?}"))?;
+        state.engine.restore_indexes();
+        state
+            .orders_to_account
+            .retain(|id, _| state.engine.get_market_from_order_id(*id).is_some());
+        state.orders_to_account.shrink_to_fit();
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
@@ -361,8 +366,17 @@ impl Exchange {
                 .or_default();
 
             match (market.market_type, order.side, &order.order_type) {
-                (_, Side::Buy, OrderType::Limit { price, .. })
-                | (MarketType::Perp, Side::Sell, OrderType::Limit { price, .. }) => {
+                // Perps are margined: the leverage gate below sizes them, as
+                // for market orders, instead of requiring the full notional.
+                (MarketType::Perp, _, _) => {
+                    account
+                        .balances
+                        .get(&market.quote)
+                        .copied()
+                        .unwrap_or_default()
+                        > Decimal::ZERO
+                }
+                (_, Side::Buy, OrderType::Limit { price, .. }) => {
                     let cost = price * order.quantity;
                     account
                         .balances
@@ -371,8 +385,7 @@ impl Exchange {
                         .unwrap_or_default()
                         >= cost
                 }
-                (_, Side::Buy, OrderType::Market | OrderType::ReduceOnlyMarket)
-                | (MarketType::Perp, Side::Sell, OrderType::Market | OrderType::ReduceOnlyMarket) => {
+                (_, Side::Buy, OrderType::Market | OrderType::ReduceOnlyMarket) => {
                     account
                         .balances
                         .get(&market.quote)
@@ -713,7 +726,19 @@ impl Exchange {
                 self.apply_perp_trade_to_account(&seller_id, trade, market, false, seller_is_taker);
             }
         }
+        let incoming_id = order.id;
         self.update_open_orders(account_id, order, market, trades);
+        // Ownership is needed for every fill in this batch, but not after a
+        // terminal fill. Account fill history remains the historical record.
+        for id in std::iter::once(incoming_id).chain(
+            trades
+                .iter()
+                .flat_map(|trade| [trade.buy_id, trade.sell_id]),
+        ) {
+            if self.state.engine.get_market_from_order_id(id).is_none() {
+                self.state.orders_to_account.remove(&id);
+            }
+        }
         Ok(())
     }
 
@@ -1566,5 +1591,50 @@ mod tests {
 
         assert_eq!(position.size, dec!(100));
         assert_eq!(position.entry_price, dec!(3001));
+    }
+
+    #[tokio::test]
+    async fn perp_limit_entries_are_margined_by_leverage_not_full_notional() {
+        let (mut exchange, _rx) = Exchange::new(Default::default());
+        let market: Market = "eth/usdc-perp".parse().unwrap();
+        exchange.set_balance(
+            DEFAULT_ACCOUNT.to_string(),
+            "usdc".into(),
+            Decimal::MAX / Decimal::TWO,
+        );
+        for (side, price) in [(Side::Buy, dec!(2999)), (Side::Sell, dec!(3001))] {
+            exchange
+                .execute_order(
+                    &market,
+                    PlaceOrder {
+                        account: DEFAULT_ACCOUNT.to_string(),
+                        side,
+                        order_type: OrderType::Limit {
+                            price,
+                            tif: TimeInForce::PostOnly,
+                        },
+                        quantity: dec!(1000),
+                        cloid: None,
+                    },
+                )
+                .unwrap();
+        }
+        exchange.set_balance("user1".to_string(), "usdc".into(), dec!(10000));
+        let sell = |quantity| PlaceOrder {
+            account: "user1".to_string(),
+            side: Side::Sell,
+            order_type: OrderType::Limit {
+                price: dec!(2999),
+                tif: TimeInForce::Gtc,
+            },
+            quantity,
+            cloid: None,
+        };
+        // ~1.5x equity: more than the cash balance, well inside 20x.
+        exchange.execute_order(&market, sell(dec!(5))).unwrap();
+        let position = &exchange.state.accounts["user1"].positions[&market];
+        assert_eq!(position.size, dec!(-5));
+        // Beyond the market's leverage cap is still rejected.
+        assert!(exchange.execute_order(&market, sell(dec!(70))).is_err());
     }
 }

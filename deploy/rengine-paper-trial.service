@@ -1,7 +1,7 @@
 # Install only on xp15; this unit never starts the trader or resets fake funds.
 # Preserve /var/lib/rengine-paper-trial across restarts, redeployments and reboots.
 [Unit]
-Description=Fixed NVDA/TSLA fake-money 24h protective supervisor
+Description=Eight-market BTC/ETH/SOL/TSLA/GOOGL/AMZN/INTC/SNDK paper portfolio 24h protective supervisor
 After=network-online.target docker.service tailscaled.service
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -10,6 +10,7 @@ StartLimitIntervalSec=0
 Type=simple
 User=root
 WorkingDirectory=/opt/rengine-nanocode-sandbox
+Environment=RENGINE_MARKETS_FILE=/opt/rengine-nanocode-sandbox/config/runtime/markets.json
 StateDirectory=rengine-paper-trial
 StateDirectoryMode=0700
 UMask=0077

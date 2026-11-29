@@ -1,18 +1,24 @@
 use crate::{
     components::{self, BuildComponent},
+    history,
     tools::{PlaceOrder, TradingTools},
     wake::{wait_for_wake, WakePlan},
-    Config, Provider,
+    Config, Effort, Provider,
 };
 use anyhow::{bail, Context, Result};
-use nanocode_backend_claude::{transport::layer, Claude, ClaudeClient, ToolDefinition};
+use nanocode_agent_core::Thinking;
+use nanocode_backend_claude::{
+    subscription::{ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionStatus},
+    transport::layer,
+    Claude, ClaudeClient, ToolDefinition,
+};
 use nanocode_backend_codex::{
     client::{auth::load_chatgpt_auth, OpenAiAuth},
     tools::{embedded::HostFuture, FunctionHandler, FunctionTool, ToolContext, ToolExposure},
     OpenAi, Tools,
 };
-use parking_lot::RwLock;
-use rengine_types::{ExecutionRequest, State};
+use rengine_non_wasm_types::snapshots::SnapshotClient;
+use rengine_types::ExecutionRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -27,8 +33,7 @@ use std::{
 use tokio::{
     fs,
     io::AsyncWriteExt,
-    sync::mpsc::UnboundedSender,
-    task::JoinHandle,
+    sync::{mpsc::UnboundedSender, oneshot},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -128,12 +133,16 @@ fn definitions(tools: &TradingTools) -> Vec<(&'static str, &'static str, Value)>
                 },"required":["name","component_type","source"],"additionalProperties":false})),
         ]);
     }
+    if tools.config.history.is_some() {
+        definitions.push(("market_history", "Read bounded historical quote-mid bars or indicator change events for an allowed market. Not live execution prices. Respect original observation times, missing coverage and gaps. No SQL; at most 8 calls per decision.", history::schema()));
+    }
     definitions
 }
 
 struct ToolHandler {
     tools: Arc<TradingTools>,
     stop: CancellationToken,
+    history_remaining: AtomicU32,
 }
 
 impl ToolHandler {
@@ -142,7 +151,34 @@ impl ToolHandler {
             return Err("decision cancelled".into());
         }
         let result: Result<_> = match name {
-            "snapshot" => self.tools.snapshot(),
+            "snapshot" => self.tools.snapshot().await,
+            "market_history" => {
+                if self
+                    .history_remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_err()
+                {
+                    return Err("history call budget exhausted for this decision".into());
+                }
+                match serde_json::from_value::<history::Input>(input) {
+                    Ok(input) => {
+                        history::read(
+                            self.tools
+                                .config
+                                .history
+                                .as_ref()
+                                .expect("registered only when enabled"),
+                            &self.tools.config.instruments,
+                            input,
+                            &self.stop,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
             "schedule_next" => serde_json::from_value::<WakePlan>(input)
                 .map_err(Into::into)
                 .and_then(|plan| self.tools.schedule_next(plan)),
@@ -162,15 +198,18 @@ impl ToolHandler {
                 }
                 Err(error) => Err(error.into()),
             },
-            "place_limit_order" => serde_json::from_value::<PlaceOrder>(input)
-                .map_err(Into::into)
-                .and_then(|order| self.tools.place(order)),
+            "place_limit_order" => match serde_json::from_value::<PlaceOrder>(input) {
+                Ok(order) => self.tools.place(order).await,
+                Err(error) => Err(error.into()),
+            },
             "cancel_order" => serde_json::from_value::<CancelOrder>(input)
                 .map_err(Into::into)
                 .and_then(|order| self.tools.cancel(&order.client_order_id)),
             _ => unreachable!(),
         };
-        if name != "snapshot" {
+        if name == "market_history" {
+            tracing::info!(success = result.is_ok(), error = ?result.as_ref().err().map(ToString::to_string), "embedded agent history read");
+        } else if name != "snapshot" {
             tracing::info!(tool = name, result = ?result, "embedded agent action");
         }
         result.map_err(|error| error.to_string())
@@ -193,12 +232,22 @@ fn build_agent(
     tools: Arc<TradingTools>,
     stop: CancellationToken,
 ) -> Result<nanocode_agent_core::Agent> {
-    let mut builder = Claude::builder(client, tools.config.model.as_str())
-        .system(SYSTEM)
-        .max_tokens(2048);
+    let mut builder = Claude::builder(client, tools.config.model.as_str()).system(SYSTEM);
+    builder = match tools.config.effort {
+        None => builder.max_tokens(2048),
+        // Thinking tokens count against max_tokens.
+        Some(effort) => builder
+            .thinking(match effort {
+                Effort::Low => Thinking::Low,
+                Effort::Medium => Thinking::Medium,
+                Effort::High => Thinking::High,
+            })?
+            .max_tokens(16_000),
+    };
     let handler = Arc::new(ToolHandler {
         tools: tools.clone(),
         stop,
+        history_remaining: AtomicU32::new(8),
     });
     for (name, description, schema) in definitions(&tools) {
         let handler = handler.clone();
@@ -207,7 +256,9 @@ fn build_agent(
                 name: name.into(),
                 description: description.into(),
                 input_schema: schema,
-                strict: Some(true),
+                // Claude strict mode rejects maxItems/maxLength/pattern/minimum;
+                // the host validates every tool input itself.
+                strict: None,
                 defer_loading: false,
             },
             move |input| {
@@ -234,6 +285,7 @@ fn build_codex_agent(
     let handler = Arc::new(ToolHandler {
         tools: tools.clone(),
         stop,
+        history_remaining: AtomicU32::new(8),
     });
     // No workspace, shell or web tools. The SDK retains sandboxed exec/wait;
     // our tools are direct-only, not callable through the JavaScript runtime.
@@ -325,16 +377,24 @@ async fn run_decision(
     outcome
 }
 
-/// Start the agent in the trader process. Credentials are for the LLM only;
-/// exchange signing stays inside rengine's existing executors.
+/// Start the agent on its own OS thread and Tokio runtime. Credentials are for
+/// the LLM only; exchange signing stays inside rengine's existing executors.
+/// The returned receiver signals worker completion, not an abortable task.
 pub fn spawn(
     config: Config,
-    state: Arc<RwLock<State>>,
+    snapshots: SnapshotClient,
     requests: UnboundedSender<ExecutionRequest>,
     shutdown: CancellationToken,
-) -> Result<JoinHandle<()>> {
+) -> Result<oneshot::Receiver<()>> {
     config.validate()?;
+    let mut login = None;
     let client = match config.provider {
+        // The client re-reads the shared store per request, so a sign-in or
+        // refresh by another process is picked up without restarting.
+        Provider::ClaudeSubscription => {
+            login = Some(ClaudeSubscription::home().context("Claude subscription store")?);
+            ClaudeClient::default().into()
+        }
         Provider::Claude => {
             let key = env::var("ANTHROPIC_API_KEY")
                 .context("embedded agent requires ANTHROPIC_API_KEY")?;
@@ -353,8 +413,83 @@ pub fn spawn(
             config.codex_auth_file.as_ref().expect("validated"),
         )?),
     };
-    let tools = Arc::new(TradingTools::new(config, state, requests));
-    Ok(tokio::spawn(run_loop(client, tools, shutdown)))
+    let tools = Arc::new(TradingTools::new(config, snapshots, requests));
+    spawn_worker(async move {
+        if let Some(login) = login {
+            if !wait_for_claude_login(&login, &shutdown).await {
+                return;
+            }
+        }
+        run_loop(client, tools, shutdown).await;
+    })
+}
+
+/// Never spend decision budget before a subscription credential exists: a
+/// `trader claude-login` sign-in, else a Claude Code `.credentials.json` in
+/// `$CLAUDE_CONFIG_DIR` (for example a `claude setup-token` token), the
+/// client's fallback order.
+async fn wait_for_claude_login(login: &ClaudeSubscription, shutdown: &CancellationToken) -> bool {
+    let claude_code = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join(".credentials.json"));
+    let mut warned = false;
+    loop {
+        match login.status().await {
+            Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => {
+                tracing::info!("embedded agent Claude subscription signed in");
+                return true;
+            }
+            _ if claude_code.as_ref().is_some_and(|path| path.is_file()) => {
+                tracing::info!("embedded agent using Claude Code subscription credentials");
+                return true;
+            }
+            status if !warned => {
+                tracing::warn!(?status, "embedded agent waiting for Claude sign-in: run `trader claude-login`");
+                warned = true;
+            }
+            _ => {}
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = sleep(Duration::from_secs(30)) => {},
+        }
+    }
+}
+
+/// Interactive manual (code#state) Claude subscription sign-in for
+/// `$NANOCODE_HOME/claude.json`. Prints no tokens.
+pub async fn claude_login() -> Result<()> {
+    let subscription = ClaudeSubscription::home().context("Claude subscription store")?;
+    let login = subscription.begin_login(ClaudeLoginMode::Manual).await?;
+    eprintln!(
+        "Open this URL in a browser signed in to the Claude account to use:\n\n{}\n\n\
+         Paste the whole code Claude shows, including the part after #, then press Enter:",
+        login.authorization_url
+    );
+    let code = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    })
+    .await??;
+    let status = subscription.complete_login(code.trim()).await?;
+    eprintln!("Claude subscription: {}", serde_json::to_string(&status)?);
+    Ok(())
+}
+
+/// Even synchronous agent work must not occupy a crank executor thread.
+fn spawn_worker(
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<oneshot::Receiver<()>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (done, completion) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("rengine-agent".into())
+        .spawn(move || {
+            runtime.block_on(work);
+            let _ = done.send(());
+        })?;
+    Ok(completion)
 }
 
 // Reserve BEFORE provider I/O, including failed decisions. Atomic replacement and
@@ -397,23 +532,60 @@ async fn reserve_decision(config: &Config) -> Result<bool> {
     Ok(true)
 }
 
-async fn run_loop(client: Client, tools: Arc<TradingTools>, shutdown: CancellationToken) {
+// Called only outside decisions. A rejected edit leaves the last good config
+// active and cannot refund budgets, rearm a wake, or grant trading permissions.
+async fn reload_config(tools: &mut Arc<TradingTools>, last_error: &mut Option<String>) {
+    let Some(path) = &tools.config.source_path else {
+        return;
+    };
+    let result = async {
+        let bytes = fs::read(path).await?;
+        anyhow::ensure!(bytes.len() <= 131_072, "agent config exceeds 128KiB");
+        let mut config: Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        config.source_path = Some(path.clone());
+        if config == tools.config {
+            return Ok(None);
+        }
+        tools.reconfigure(config).map(Some)
+    }
+    .await;
+    match result {
+        Ok(next) => {
+            if let Some(next) = next {
+                tracing::info!(instruments = ?next.config.instruments,
+                    "embedded agent config reloaded; accounting and wake state preserved");
+                *tools = Arc::new(next);
+            }
+            if last_error.take().is_some() {
+                tracing::info!("embedded agent config reload recovered");
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            if last_error.as_ref() != Some(&message) {
+                tracing::warn!(error = %message, "embedded agent config reload rejected; retaining last good config");
+                *last_error = Some(message);
+            }
+        }
+    }
+}
+
+async fn run_loop(client: Client, mut tools: Arc<TradingTools>, shutdown: CancellationToken) {
     tracing::info!(
         delay_secs = tools.config.initial_delay_secs,
         "embedded agent indicator warmup wait"
     );
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => return,
-        () = sleep(Duration::from_secs(tools.config.initial_delay_secs)) => {},
-    }
+    let warmup_until =
+        tokio::time::Instant::now() + Duration::from_secs(tools.config.initial_delay_secs);
+    let mut reload_error = None;
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        reload_config(&mut tools, &mut reload_error).await;
         // A market/guard outage pauses AI, not the engine. Poll without spending
         // provider calls; recheck the lease on every entry tool invocation too.
-        if !tools.entries_permitted() {
+        if tokio::time::Instant::now() < warmup_until || !tools.entries_permitted() {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,

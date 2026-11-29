@@ -101,26 +101,7 @@ async fn run_duckdb_actor(
         [],
     );
 
-    conn.execute(
-        r#"
-        CREATE TABLE IF NOT EXISTS trade (
-            received_at   TIMESTAMP    NOT NULL,
-            emitted_at    TIMESTAMP    NOT NULL,
-            order_id      BIGINT       NOT NULL,
-            trade_id      BIGINT       NOT NULL UNIQUE,
-            account       TEXT         NOT NULL,
-            base          TEXT         NOT NULL,
-            quote         TEXT         NOT NULL,
-            side          TEXT         NOT NULL,
-            market_type   TEXT         NOT NULL,
-            price         DECIMAL(28,18) NOT NULL,
-            size          DECIMAL(28,18) NOT NULL,
-            fee           DECIMAL(28,18) NOT NULL,
-            fee_symbol    TEXT         NOT NULL
-        );
-        "#,
-        [],
-    )?;
+    trades::initialize(&mut conn)?;
 
     conn.execute(
         r#"
@@ -422,6 +403,213 @@ mod tests {
     use rengine_interfaces::db::{MarketSelectionRepository, StrategyRepository};
     use rengine_types::{db::StrategyDb, MarketType, Side};
     use rust_decimal_macros::dec;
+
+    fn trade_fixture(account: &str, trade_id: i64) -> TradeDb {
+        TradeDb {
+            received_at: "2026-01-02T03:04:05.123456Z".parse().unwrap(),
+            emitted_at: "2026-01-02T03:04:04.654321Z".parse().unwrap(),
+            order_id: 9007199254740993,
+            trade_id,
+            account: account.into(),
+            base: "BTC".into(),
+            quote: "USD".into(),
+            side: "bid".into(),
+            market_type: "spot".into(),
+            price: dec!(123.45),
+            size: dec!(0.2),
+            fee: dec!(0.000000000000000123),
+            fee_symbol: "BTC".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_scope_native_id_and_exposures_to_account() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let buyer = TradeDb {
+            fee: Decimal::ZERO,
+            ..trade_fixture("hyperliquid|spot|buyer", 0)
+        };
+        let seller = TradeDb {
+            account: "hyperliquid|spot|seller".into(),
+            side: "ask".into(),
+            ..buyer.clone()
+        };
+
+        db.record_trades(vec![buyer.clone(), seller.clone()])
+            .await
+            .unwrap();
+        for (trade, base, quote) in [
+            (buyer, dec!(0.2), dec!(-24.69)),
+            (seller, dec!(-0.2), dec!(24.69)),
+        ] {
+            let account: Account = trade.account.parse().unwrap();
+            assert_eq!(db.list_trades(account.clone()).await.unwrap(), vec![trade]);
+            let exposures = db.load_exposures(account.clone()).await.unwrap();
+            assert_eq!(exposures.len(), 1);
+            assert_eq!(exposures[0].account, account);
+            assert_eq!(exposures[0].base_exposure, base);
+            assert_eq!(exposures[0].quote_exposure, quote);
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_reject_same_account_duplicates_and_roll_back_batch() {
+        let db = DuckDb::new(":memory:").await.unwrap();
+        let original = trade_fixture("hyperliquid|spot|buyer", 0);
+        db.record_trades(vec![original.clone()]).await.unwrap();
+        // Neither identical redelivery nor a conflicting payload is ignored.
+        for duplicate in [
+            original.clone(),
+            TradeDb {
+                price: dec!(999),
+                ..original.clone()
+            },
+        ] {
+            let new_trade = TradeDb {
+                trade_id: 1,
+                ..original.clone()
+            };
+            assert!(db.record_trades(vec![new_trade, duplicate]).await.is_err());
+            assert_eq!(
+                db.list_trades(original.account.parse().unwrap())
+                    .await
+                    .unwrap(),
+                vec![original.clone()]
+            );
+        }
+    }
+
+    const LEGACY_TRADES_SQL: &str = r#"
+        CREATE TABLE trade (
+            received_at TIMESTAMP NOT NULL,
+            emitted_at TIMESTAMP NOT NULL,
+            order_id BIGINT NOT NULL,
+            trade_id BIGINT NOT NULL UNIQUE,
+            account TEXT NOT NULL,
+            base TEXT NOT NULL,
+            quote TEXT NOT NULL,
+            side TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            price DECIMAL(28,18) NOT NULL,
+            size DECIMAL(28,18) NOT NULL,
+            fee DECIMAL(28,18) NOT NULL,
+            fee_symbol TEXT NOT NULL
+        );
+        INSERT INTO trade VALUES
+            ('2026-01-02 03:04:05.123456', '2026-01-02 03:04:04.654321',
+             9007199254740993, 0, 'hyperliquid|spot|buyer', 'BTC', 'USD', 'bid',
+             'spot', 123.45, 0.2, 0.000000000000000123, 'BTC'),
+            ('2026-01-03 03:04:05.123457', '2026-01-03 03:04:04.000001',
+             -7, 9223372036854775807, 'hyperliquid|perp|seller', 'ETH', 'EUR', 'ask',
+             'perp', 9876543210.123456789012345678, 0.987654321098765432,
+             -0.000000000000000001, 'EUR');
+    "#;
+
+    fn trade_test_path(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "rengine-db-{name}-{}-{nonce}.duckdb",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn trades_migrate_legacy_file_preserving_every_column_and_reopen() {
+        let path = trade_test_path("migration");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(LEGACY_TRADES_SQL).unwrap();
+        }
+        let first = trade_fixture("hyperliquid|spot|buyer", 0);
+        let second = TradeDb {
+            received_at: "2026-01-03T03:04:05.123457Z".parse().unwrap(),
+            emitted_at: "2026-01-03T03:04:04.000001Z".parse().unwrap(),
+            order_id: -7,
+            trade_id: i64::MAX,
+            account: "hyperliquid|perp|seller".into(),
+            base: "ETH".into(),
+            quote: "EUR".into(),
+            side: "ask".into(),
+            market_type: "perp".into(),
+            price: dec!(9876543210.123456789012345678),
+            size: dec!(0.987654321098765432),
+            fee: dec!(-0.000000000000000001),
+            fee_symbol: "EUR".into(),
+        };
+        let counterparty = TradeDb {
+            account: "hyperliquid|spot|counterparty".into(),
+            side: "ask".into(),
+            ..first.clone()
+        };
+        for reopen in 0..3 {
+            let db = DuckDb::new(path.to_str().unwrap()).await.unwrap();
+            for expected in [&first, &second] {
+                assert_eq!(
+                    db.list_trades(expected.account.parse().unwrap())
+                        .await
+                        .unwrap(),
+                    vec![expected.clone()]
+                );
+            }
+            if reopen == 0 {
+                db.record_trades(vec![counterparty.clone()]).await.unwrap();
+            }
+            assert_eq!(
+                db.list_trades(counterparty.account.parse().unwrap())
+                    .await
+                    .unwrap(),
+                vec![counterparty.clone()]
+            );
+            assert!(db.record_trades(vec![first.clone()]).await.is_err());
+            // Wait for the actor to release its connection before reopening.
+            drop(db.tx);
+            db.handle.await.unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trades_failed_migration_restores_legacy_table() {
+        let path = trade_test_path("rollback");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(LEGACY_TRADES_SQL).unwrap();
+            // An unknown column must fail the copy, not silently discard data.
+            conn.execute_batch("ALTER TABLE trade ADD COLUMN extra TEXT DEFAULT 'keep me';")
+                .unwrap();
+        }
+        assert!(DuckDb::new(path.to_str().unwrap()).await.is_err());
+        {
+            let conn = Connection::open(&path).unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM trade WHERE extra = 'keep me'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 2);
+            let legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM duckdb_constraints()
+                 WHERE table_name = 'trade' AND constraint_type = 'UNIQUE'
+                   AND constraint_column_names = ['trade_id'])",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(legacy);
+            let leftovers: i64 = conn.query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'trade_legacy_global_id'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(leftovers, 0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn market_selection_roundtrip_and_replace() {
