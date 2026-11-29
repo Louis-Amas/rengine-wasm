@@ -27,6 +27,7 @@ prediction-markets.workspace = true
 evm.workspace = true
 evm-types.workspace = true
 
+arc-swap.workspace = true
 anyhow.workspace = true
 alloy.workspace = true
 chrono.workspace = true

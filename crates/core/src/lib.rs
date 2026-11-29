@@ -1,6 +1,7 @@
 pub(crate) mod engine;
 pub mod events;
 pub(crate) mod execution_exchanges;
+pub mod reactive;
 pub(crate) mod reader_exchanges;
 pub(crate) mod schedule;
 mod strategies;
@@ -13,7 +14,13 @@ pub use crate::{
     engine::{Engine, EvmReaders},
     events::{LiveEvent, LiveEventTx},
     execution_exchanges::{
-        ExecutionError, ExecutionExchanges, ExecutionMode, LiveMode, MixedMode, PaperMode,
+        AccountDispatchHandle, ExecutionError, ExecutionExchanges, ExecutionMode, LiveMode,
+        MixedMode, PaperMode,
+    },
+    reactive::{
+        AccountSlot, ActorMetrics, IndicatorSlot, InstrumentIdx, MarketSlot, ReactiveContext,
+        ReactiveEngine, ReactiveStrategy, ReactiveSub, ReactiveWake, ShardedState,
+        StrategyActorHandle,
     },
     strategies::{StrategiesHandler, StrategyInfo},
     transformers::{TransformerInfo, TransformersHandler},

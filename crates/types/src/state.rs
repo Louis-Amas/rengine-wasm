@@ -144,6 +144,109 @@ impl fmt::Display for PermitDenied {
 
 impl std::error::Error for PermitDenied {}
 
+#[derive(Clone, Debug)]
+pub struct AccountHealthTracker {
+    account: Account,
+    services: HashMap<String, ServiceHealth>,
+    revision: u64,
+}
+
+impl AccountHealthTracker {
+    pub fn new(account: Account) -> Self {
+        Self {
+            account,
+            services: HashMap::new(),
+            revision: 0,
+        }
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn services(&self) -> &HashMap<String, ServiceHealth> {
+        &self.services
+    }
+
+    pub fn set_service_health(
+        &mut self,
+        service: String,
+        report: ServiceHealth,
+        now_ms: u64,
+    ) -> u64 {
+        let previous = self.services.insert(service, report.clone());
+        for health in previous.iter().chain(std::iter::once(&report)) {
+            if !health.permits_trading(now_ms) {
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
+        self.revision
+    }
+
+    pub fn blocking_service(&self, now_ms: u64) -> Option<&str> {
+        self.services.iter().find_map(|(name, health)| {
+            (!health.permits_trading(now_ms)).then_some(name.as_str())
+        })
+    }
+
+    pub fn mint_entry_permit(
+        &self,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<EntryPermit, PermitDenied> {
+        if self.revision != expected_revision {
+            return Err(PermitDenied::StaleHealthRevision {
+                account: self.account.clone(),
+                expected: expected_revision,
+                actual: self.revision,
+            });
+        }
+        if let Some(service) = self.blocking_service(now_ms) {
+            return Err(PermitDenied::BlockedByService {
+                account: self.account.clone(),
+                service: service.to_owned(),
+            });
+        }
+        Ok(EntryPermit {
+            account: self.account.clone(),
+            health_revision: self.revision,
+            _sealed: (),
+        })
+    }
+
+    pub fn mint_order_permit(
+        &self,
+        actions: &OrderActions,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<OrderPermit, PermitDenied> {
+        match actions {
+            OrderActions::BulkCancel((account, ..)) => {
+                Ok(OrderPermit::ReduceOnly(State::mint_reduce_only_permit(account)))
+            }
+            OrderActions::BulkPost((account, orders, _)) => {
+                if !orders.is_empty()
+                    && orders
+                        .iter()
+                        .all(|(_, info)| info.tif == TimeInForce::ReduceOnly)
+                {
+                    Ok(OrderPermit::ReduceOnly(State::mint_reduce_only_permit(account)))
+                } else {
+                    self.mint_entry_permit(expected_revision, now_ms)
+                        .map(OrderPermit::Entry)
+                }
+            }
+            OrderActions::BulkModify(..) => self
+                .mint_entry_permit(expected_revision, now_ms)
+                .map(OrderPermit::Entry),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]

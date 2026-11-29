@@ -90,6 +90,239 @@ struct AccountActor {
     tx: mpsc::Sender<AccountCmd>,
 }
 
+#[derive(Clone)]
+pub struct AccountDispatchHandle {
+    account: Account,
+    mappings: Mapping,
+    tx: mpsc::Sender<AccountCmd>,
+}
+
+impl AccountDispatchHandle {
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    pub async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(AccountCmd::Flush(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    pub fn submit_entry(
+        &self,
+        permit: EntryPermit,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+    ) -> Result<(), ExecutionError> {
+        if permit.account() != &self.account {
+            return Err(ExecutionError::PermitAccountMismatch {
+                permit: permit.account().clone(),
+                target: self.account.clone(),
+            });
+        }
+        drop(permit);
+        self.send_posts(orders)
+    }
+
+    pub fn submit_reduce_only(
+        &self,
+        permit: ReduceOnlyPermit,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+    ) -> Result<(), ExecutionError> {
+        if permit.account() != &self.account {
+            return Err(ExecutionError::PermitAccountMismatch {
+                permit: permit.account().clone(),
+                target: self.account.clone(),
+            });
+        }
+        if orders.iter().any(|(_, info)| !info.is_reduce_only()) {
+            return Err(ExecutionError::NotReduceOnly);
+        }
+        drop(permit);
+        self.send_posts(orders)
+    }
+
+    fn send_posts(
+        &self,
+        orders: Vec<(CanonicalInstrument, ValidatedOrderInfo)>,
+    ) -> Result<(), ExecutionError> {
+        if orders.is_empty() {
+            return Ok(());
+        }
+        let mut mapped = Vec::with_capacity(orders.len());
+        for (instrument, order) in orders {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&self.account.venue, &canonical_inst)?;
+            mapped.push((native, order.into_order_info()));
+        }
+        self.tx
+            .try_send(AccountCmd::Post {
+                orders: mapped,
+                _guard: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ExecutionError::MailboxFull(self.account.clone())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    ExecutionError::UnknownAccount(self.account.clone())
+                }
+            })
+    }
+
+    pub fn submit_cancels(
+        &self,
+        permit: ReduceOnlyPermit,
+        cancels: Vec<(CanonicalInstrument, OrderReference)>,
+    ) -> Result<(), ExecutionError> {
+        if permit.account() != &self.account {
+            return Err(ExecutionError::PermitAccountMismatch {
+                permit: permit.account().clone(),
+                target: self.account.clone(),
+            });
+        }
+        drop(permit);
+        if cancels.is_empty() {
+            return Ok(());
+        }
+        let mut mapped = Vec::with_capacity(cancels.len());
+        for (instrument, order_ref) in cancels {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&self.account.venue, &canonical_inst)?;
+            mapped.push((native, order_ref));
+        }
+        self.tx
+            .try_send(AccountCmd::Cancel {
+                cancels: mapped,
+                _guard: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ExecutionError::MailboxFull(self.account.clone())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    ExecutionError::UnknownAccount(self.account.clone())
+                }
+            })
+    }
+
+    pub fn submit_modifies(
+        &self,
+        permit: EntryPermit,
+        modifies: Vec<(CanonicalInstrument, OrderReference, ValidatedOrderInfo)>,
+    ) -> Result<(), ExecutionError> {
+        if permit.account() != &self.account {
+            return Err(ExecutionError::PermitAccountMismatch {
+                permit: permit.account().clone(),
+                target: self.account.clone(),
+            });
+        }
+        drop(permit);
+        if modifies.is_empty() {
+            return Ok(());
+        }
+        let mut mapped = Vec::with_capacity(modifies.len());
+        for (instrument, order_ref, order) in modifies {
+            let canonical_inst = Instrument::from(instrument);
+            let native = self
+                .mappings
+                .reverse_map_instrument(&self.account.venue, &canonical_inst)?;
+            mapped.push((native, order_ref, order.into_order_info()));
+        }
+        self.tx
+            .try_send(AccountCmd::Modify {
+                modifies: mapped,
+                _guard: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ExecutionError::MailboxFull(self.account.clone())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    ExecutionError::UnknownAccount(self.account.clone())
+                }
+            })
+    }
+
+    pub fn dispatch_authorized(
+        &self,
+        permit: OrderPermit,
+        action: OrderActions,
+    ) -> Result<(), ExecutionError> {
+        match action {
+            OrderActions::BulkPost((account, orders, _)) => {
+                if account != self.account || permit.account() != &self.account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
+                }
+                let validated: Vec<(CanonicalInstrument, ValidatedOrderInfo)> = orders
+                    .into_iter()
+                    .map(|(inst, info)| {
+                        Ok((CanonicalInstrument::try_from(inst)?, info.validate()?))
+                    })
+                    .collect::<Result<_, ValidationError>>()?;
+                match permit {
+                    OrderPermit::Entry(p) => self.submit_entry(p, validated),
+                    OrderPermit::ReduceOnly(p) => self.submit_reduce_only(p, validated),
+                }
+            }
+            OrderActions::BulkCancel((account, cancels, _)) => {
+                if account != self.account || permit.account() != &self.account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
+                }
+                let validated: Vec<(CanonicalInstrument, OrderReference)> = cancels
+                    .into_iter()
+                    .map(|(inst, order_ref)| Ok((CanonicalInstrument::try_from(inst)?, order_ref)))
+                    .collect::<Result<_, ValidationError>>()?;
+                let ro = match permit {
+                    OrderPermit::ReduceOnly(p) => p,
+                    OrderPermit::Entry(p) => {
+                        let acc = p.account().clone();
+                        drop(p);
+                        rengine_types::State::mint_reduce_only_permit(&acc)
+                    }
+                };
+                self.submit_cancels(ro, validated)
+            }
+            OrderActions::BulkModify((account, modifies, _)) => {
+                if account != self.account || permit.account() != &self.account {
+                    return Err(ExecutionError::PermitAccountMismatch {
+                        permit: permit.account().clone(),
+                        target: account,
+                    });
+                }
+                let entry = match permit {
+                    OrderPermit::Entry(p) => p,
+                    OrderPermit::ReduceOnly(_) => {
+                        return Err(ExecutionError::InsufficientPermit(account));
+                    }
+                };
+                let validated: Vec<(CanonicalInstrument, OrderReference, ValidatedOrderInfo)> =
+                    modifies
+                        .into_iter()
+                        .map(|(inst, order_ref, info)| {
+                            Ok((
+                                CanonicalInstrument::try_from(inst)?,
+                                order_ref,
+                                info.validate()?,
+                            ))
+                        })
+                        .collect::<Result<_, ValidationError>>()?;
+                self.submit_modifies(entry, validated)
+            }
+        }
+    }
+}
+
 pub struct ExecutionExchanges<M: ExecutionMode = MixedMode> {
     mappings: Mapping,
     clock: Arc<dyn Clock>,
@@ -167,6 +400,15 @@ impl<M: ExecutionMode> ExecutionExchanges<M> {
                 tx,
             },
         );
+    }
+
+    pub fn account_handle(&self, account: &Account) -> Option<AccountDispatchHandle> {
+        let actor = self.actors.get(account)?;
+        Some(AccountDispatchHandle {
+            account: account.clone(),
+            mappings: self.mappings.clone(),
+            tx: actor.tx.clone(),
+        })
     }
 
     pub async fn flush(&self) {

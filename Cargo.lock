@@ -4585,6 +4585,7 @@ version = "0.0.1"
 dependencies = [
  "alloy",
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "binance-perp",
@@ -7300,6 +7301,7 @@ version = "0.0.1"
 dependencies = [
  "alloy",
  "anyhow",
+ "arc-swap",
  "base64 0.22.1",
  "binance-perp",
  "binance-spot",
