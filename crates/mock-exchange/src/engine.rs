@@ -35,18 +35,18 @@ pub struct MatchingEngine {
 }
 
 impl MatchingEngine {
-    /// Fresh engine whose id counters are seeded from wall-clock millis so
-    /// order/trade ids stay monotonic across mock restarts. Without this,
-    /// every restart reissues `trade_id = 1..` and trips the trader
-    /// `DuckDB` `trade_id UNIQUE` constraint on replay.
     pub fn new_seeded() -> Self {
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        Self::new_deterministic(seed)
+    }
+
+    pub fn new_deterministic(initial_id: u64) -> Self {
         Self {
-            next_order_id: seed,
-            next_trade_id: Arc::new(AtomicU64::new(seed)),
+            next_order_id: initial_id,
+            next_trade_id: Arc::new(AtomicU64::new(initial_id)),
             ..Default::default()
         }
     }
@@ -105,14 +105,19 @@ impl MatchingEngine {
         self.orders_to_market.get(&order_id).cloned()
     }
 
-    /// Rebuild live routes and rejoin deserialized per-book counter Arcs.
-    /// Historical fills are untouched; no previously issued ID is reused.
     pub(crate) fn restore_indexes(&mut self) {
         self.orders_to_market = self
             .markets
             .iter()
             .flat_map(|(market, book)| book.order_map.keys().map(move |id| (*id, market.clone())))
             .collect();
+        let max_order_id = self
+            .orders_to_market
+            .keys()
+            .copied()
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+        self.next_order_id = self.next_order_id.max(max_order_id);
         let next = self
             .markets
             .values()
@@ -123,7 +128,14 @@ impl MatchingEngine {
         self.next_trade_id.store(next, Ordering::SeqCst);
         for book in self.markets.values_mut() {
             book.next_trade_id = self.next_trade_id.clone();
+            book.update_last_mid();
         }
+    }
+
+    pub(crate) fn ensure_min_ids(&mut self, min_order_id: u64, min_trade_id: u64) {
+        self.next_order_id = self.next_order_id.max(min_order_id);
+        let next = self.next_trade_id.load(Ordering::SeqCst).max(min_trade_id);
+        self.next_trade_id.store(next, Ordering::SeqCst);
     }
 
     pub fn get_book_data(
@@ -268,10 +280,15 @@ impl MatchingEngine {
     }
 
     pub fn set_funding_rate(&mut self, market: &Market, funding_rate: Decimal) {
-        let Some(book) = self.markets.get_mut(market) else {
-            return;
-        };
+        let book = self
+            .markets
+            .entry(market.clone())
+            .or_insert_with(|| MarketBook::new(self.next_trade_id.clone()));
         book.funding_rate = Some(funding_rate);
+    }
+
+    pub fn funding_rate(&self, market: &Market) -> Option<Decimal> {
+        self.markets.get(market).and_then(|book| book.funding_rate)
     }
 }
 
@@ -279,12 +296,13 @@ impl MatchingEngine {
 pub struct MarketBook {
     bids: BTreeMap<Decimal, VecDeque<EngineOrder>>,
     asks: BTreeMap<Decimal, VecDeque<EngineOrder>>,
-    // /!\ We never remove the orders from here, currently only done when cancelling
     order_map: HashMap<u64, EngineOrder>,
     #[serde(with = "serde_atomic_u64")]
     next_trade_id: Arc<AtomicU64>,
     sequence_number: u64,
     funding_rate: Option<Decimal>,
+    #[serde(default)]
+    last_mid: Option<Decimal>,
 }
 
 impl MarketBook {
@@ -296,6 +314,7 @@ impl MarketBook {
             next_trade_id: trade_id,
             sequence_number: 0,
             funding_rate: Default::default(),
+            last_mid: None,
         }
     }
 
@@ -395,17 +414,19 @@ impl MarketBook {
                 if tif == TimeInForce::PostOnly && would_cross {
                     bail!("PostOnly order would cross {incoming:?}");
                 }
-                trades.extend(self.match_against_book(&mut incoming));
-                if incoming.size > Decimal::ZERO {
+                let trades_executed = self.match_against_book(&mut incoming);
+                let had_trades = !trades_executed.is_empty();
+                trades.extend(trades_executed);
+                let rests = matches!(tif, TimeInForce::Gtc | TimeInForce::PostOnly);
+                if rests && incoming.size > Decimal::ZERO {
                     self.add_to_book(incoming, price);
+                    self.sequence_number += 1;
+                } else if had_trades {
+                    self.sequence_number += 1;
                 }
-                self.sequence_number += 1;
             }
         }
 
-        // Keep `order_map` in sync with the book for resting orders that just got filled.
-        // `order_map` is the authoritative source used by cancels and external reads; without
-        // this reconciliation it would hold stale original sizes after partial fills.
         for trade in &trades {
             let resting_id = match incoming_side {
                 Side::Buy => trade.sell_id,
@@ -418,6 +439,8 @@ impl MarketBook {
                 }
             }
         }
+
+        self.update_last_mid();
 
         Ok(trades)
     }
@@ -552,6 +575,7 @@ impl MarketBook {
                     if queue.is_empty() {
                         book.remove(&price);
                     }
+                    self.update_last_mid();
                     return true;
                 }
             }
@@ -559,11 +583,21 @@ impl MarketBook {
         false
     }
 
-    pub fn get_mid_price(&self) -> Option<Decimal> {
-        let best_ask = self.asks.iter().next().map(|(price, _)| *price)?;
-        let best_bid = self.bids.iter().next_back().map(|(price, _)| *price)?;
+    fn update_last_mid(&mut self) {
+        if let (Some((best_bid, _)), Some((best_ask, _))) =
+            (self.bids.iter().next_back(), self.asks.iter().next())
+        {
+            self.last_mid = Some((*best_bid + *best_ask) / Decimal::TWO);
+        }
+    }
 
-        Some((best_bid + best_ask) / Decimal::TWO)
+    pub fn get_mid_price(&self) -> Option<Decimal> {
+        if let (Some((best_bid, _)), Some((best_ask, _))) =
+            (self.bids.iter().next_back(), self.asks.iter().next())
+        {
+            return Some((*best_bid + *best_ask) / Decimal::TWO);
+        }
+        self.last_mid
     }
 }
 

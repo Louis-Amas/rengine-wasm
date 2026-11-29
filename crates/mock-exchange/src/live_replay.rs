@@ -117,6 +117,14 @@ pub async fn run_live_replay(
             LiveBookEvent::Snapshot { bids, asks } => {
                 let bids = bids.into_iter().take(max_depth).collect::<Vec<_>>();
                 let asks = asks.into_iter().take(max_depth).collect::<Vec<_>>();
+                let valid_two_sided = bids
+                    .first()
+                    .zip(asks.first())
+                    .is_some_and(|(b, a)| b.price > Decimal::ZERO && b.price < a.price);
+                if !valid_two_sided {
+                    warn!(%market, bids = bids.len(), asks = asks.len(), "ignoring crossed or incomplete live snapshot");
+                    continue;
+                }
                 if let Err(err) = exchange.resync_live_market(&market, &bids, &asks) {
                     error!(%market, ?err, "failed to apply live snapshot");
                 }

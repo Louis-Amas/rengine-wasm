@@ -8,6 +8,7 @@ pub mod http;
 pub mod live_replay;
 #[macro_use]
 pub mod macros;
+pub mod synthetic;
 pub mod types;
 pub mod utils;
 pub mod ws;
@@ -80,9 +81,6 @@ impl Drop for PendingSources {
     }
 }
 
-/// Periodic task that drives [`Exchange::check_liquidations`]. Runs until the
-/// `JoinHandle` is aborted (which happens on `MockExchange::stop`). Logs and
-/// continues on sweep errors so a single bad tick doesn't stop the loop.
 async fn periodic_liquidation_task(
     exchange: Arc<RwLock<Exchange>>,
     interval: Duration,
@@ -90,8 +88,6 @@ async fn periodic_liquidation_task(
     use tokio::time::{interval as tokio_interval, MissedTickBehavior};
     let mut ticker = tokio_interval(interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // First tick fires immediately; skip it so the test harness has a beat
-    // to seed positions before we start checking.
     ticker.tick().await;
     loop {
         ticker.tick().await;
@@ -102,6 +98,25 @@ async fn periodic_liquidation_task(
         if let Err(err) = ex.check_liquidations() {
             warn!(?err, "periodic liquidation sweep failed");
         }
+        ex.emit_position_snapshots();
+    }
+}
+
+async fn periodic_funding_task(
+    exchange: Arc<RwLock<Exchange>>,
+    interval: Duration,
+) -> Result<()> {
+    use tokio::time::{interval as tokio_interval, MissedTickBehavior};
+    let mut ticker = tokio_interval(interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let mut ex = exchange.write().await;
+        if !ex.is_initialized {
+            continue;
+        }
+        ex.settle_funding();
     }
 }
 
@@ -129,11 +144,22 @@ impl MockExchange {
         Self::new_with_live_feeds(http_port, ws_port, config, Vec::new()).await
     }
 
-    /// Same as [`MockExchange::new`] but attaches a set of pre-constructed
-    /// [`LiveBookFeed`]s. The mock owns each replay task and aborts them on
-    /// [`stop`](Self::stop). Use this when you already have the feed channels
-    /// on hand — otherwise prefer [`new_with_sources`](Self::new_with_sources),
-    /// which lets each source decide how to produce them.
+    pub async fn new_deterministic(
+        http_port: u16,
+        ws_port: u16,
+        config: Option<ExchangeConfig>,
+        initial_id: u64,
+    ) -> Result<Self> {
+        Self::boot(
+            http_port,
+            ws_port,
+            config,
+            PendingSources::default(),
+            Some(initial_id),
+        )
+        .await
+    }
+
     pub async fn new_with_live_feeds(
         http_port: u16,
         ws_port: u16,
@@ -148,15 +174,11 @@ impl MockExchange {
                 feeds: live_feeds,
                 handles: Vec::new(),
             },
+            None,
         )
         .await
     }
 
-    /// Preferred entry point for live replay: accepts one or more
-    /// [`LiveBookSource`]s, each of which connects to its venue and produces
-    /// per-market feeds. Background tasks spawned by every source (WS loops,
-    /// reconnect handlers) are held alongside the replay handles and aborted
-    /// on [`stop`](Self::stop).
     pub async fn new_with_sources(
         http_port: u16,
         ws_port: u16,
@@ -164,7 +186,7 @@ impl MockExchange {
         sources: Vec<Box<dyn LiveBookSource>>,
     ) -> Result<Self> {
         let pending = PendingSources::connect(sources).await?;
-        Self::boot(http_port, ws_port, config, pending).await
+        Self::boot(http_port, ws_port, config, pending, None).await
     }
 
     /// Attach only new live markets, without replacing any existing task or
@@ -227,6 +249,7 @@ impl MockExchange {
         ws_port: u16,
         config: Option<ExchangeConfig>,
         mut pending: PendingSources,
+        deterministic_id: Option<u64>,
     ) -> Result<Self> {
         let mut live_markets = HashSet::new();
         for feed in &pending.feeds {
@@ -240,8 +263,15 @@ impl MockExchange {
 
         let (exchange, events_rx) =
             if let Some(path) = config.as_ref().and_then(|c| c.persistence_path.clone()) {
-                Exchange::load_from_file(&path, latency_config.clone())
-                    .unwrap_or_else(|_| Exchange::new(latency_config.clone()))
+                if std::path::Path::new(&path).exists() {
+                    Exchange::load_from_file(&path, latency_config.clone())?
+                } else if let Some(seed_id) = deterministic_id {
+                    Exchange::new_deterministic(latency_config.clone(), seed_id)
+                } else {
+                    Exchange::new(latency_config.clone())
+                }
+            } else if let Some(seed_id) = deterministic_id {
+                Exchange::new_deterministic(latency_config.clone(), seed_id)
             } else {
                 Exchange::new(latency_config.clone())
             };
@@ -264,6 +294,10 @@ impl MockExchange {
             .as_ref()
             .map(|c| c.liquidation_check_interval)
             .unwrap_or_else(|| Duration::from_millis(1000));
+        let funding_settlement_interval = config
+            .as_ref()
+            .map(|c| c.funding_settlement_interval)
+            .unwrap_or_else(|| Duration::from_secs(3600));
 
         // Pre-register every live-feed market in the engine's book
         // registry BEFORE the HTTP server starts serving `/markets`.
@@ -304,17 +338,19 @@ impl MockExchange {
         mock.start(events_rx, http_port, ws_port, latency_config)
             .await;
 
-        // Periodic liquidation sweep — fires `check_liquidations` against
-        // the held `Exchange` lock every `liquidation_check_interval`. Skips
-        // ticks where the exchange hasn't finished booting (HTTP/WS servers
-        // aren't ready). Pinned here (not inside the WS server) so the sweep
-        // runs even on a venue with no traffic — required for the
-        // `periodic_sweep_liquidates_with_no_fills` test.
         let liquidation_handle = tokio::spawn(periodic_liquidation_task(
             exchange.clone(),
             liquidation_check_interval,
         ));
         mock.handles.push(liquidation_handle);
+
+        if !funding_settlement_interval.is_zero() {
+            let funding_handle = tokio::spawn(periodic_funding_task(
+                exchange.clone(),
+                funding_settlement_interval,
+            ));
+            mock.handles.push(funding_handle);
+        }
 
         for feed in pending.feeds.drain(..) {
             let handle = spawn_live_replay(exchange.clone(), feed);

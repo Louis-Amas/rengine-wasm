@@ -40,6 +40,12 @@ pub struct FundingInput {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct OrderResponse {
     pub id: u64,
+    #[serde(default)]
+    pub filled_size: Decimal,
+    #[serde(default)]
+    pub average_price: Decimal,
+    #[serde(default)]
+    pub resting: bool,
 }
 
 #[derive(Serialize)]
@@ -94,15 +100,17 @@ async fn get_orderbook(
     let depth = params.depth.unwrap_or(10);
     let time = Utc::now();
 
-    let exchange = exchange.read().await;
     let market: Market = format!("{base}/{quote}-{market_type}")
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, ""))?;
-    let book = exchange
-        .state
-        .engine
-        .get_book_data(&market, time, depth)
-        .unwrap_or_else(|| BookData::new(market.to_string()));
+    let book = {
+        let exchange = exchange.read().await;
+        exchange
+            .state
+            .engine
+            .get_book_data(&market, time, depth)
+            .unwrap_or_else(|| BookData::new(market.to_string()))
+    };
     latency_config.read().await.wait_http_latency().await;
     Ok(Json(book))
 }
@@ -112,11 +120,13 @@ async fn get_open_orders(
     Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
     Extension(latency_config): Extension<Arc<RwLock<LatencyConfig>>>,
 ) -> Result<Json<Vec<EngineOrder>>, (StatusCode, &'static str)> {
-    let exchange = exchange.read().await;
     let market: Market = format!("{base}/{quote}-{market_type}")
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, ""))?;
-    let orders = exchange.get_open_orders_in_market(&account, &market);
+    let orders = {
+        let exchange = exchange.read().await;
+        exchange.get_open_orders_in_market(&account, &market)
+    };
     latency_config.read().await.wait_http_latency().await;
     Ok(Json(orders))
 }
@@ -136,7 +146,7 @@ async fn put_funding(
     Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
     Json(input): Json<FundingInput>,
 ) -> StatusCode {
-    let exchange = exchange.write().await;
+    let mut exchange = exchange.write().await;
     let Ok(market) = format!("{base}/{quote}-{market_type}").parse() else {
         return StatusCode::BAD_REQUEST;
     };
@@ -155,8 +165,17 @@ async fn post_order(
     let mut exchange = exchange.write().await;
     info!("received action {action:?}");
     let result = match action {
-        OrderAction::Place(place) => match exchange.execute_order(&place.market, place.order) {
-            Ok(id) => (StatusCode::CREATED, Json(OrderResponse { id })).into_response(),
+        OrderAction::Place(place) => match exchange.execute_order_detailed(&place.market, place.order) {
+            Ok(summary) => (
+                StatusCode::CREATED,
+                Json(OrderResponse {
+                    id: summary.id,
+                    filled_size: summary.filled_size,
+                    average_price: summary.average_price,
+                    resting: summary.resting,
+                }),
+            )
+                .into_response(),
             Err(e) => {
                 error!("error when placing order {e:?}");
                 (StatusCode::BAD_REQUEST, e.to_string()).into_response()

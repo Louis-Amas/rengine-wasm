@@ -12,7 +12,7 @@ pub mod live_source;
 
 use crate::conversions::market_type_from_mock;
 pub use adapter::{
-    MockExchangeAdapter, MockExchangeBoundExecutor, MockExchangeExecutor,
+    FeedState, MockExchangeAdapter, MockExchangeBoundExecutor, MockExchangeExecutor,
     MockExchangePrivateReader, MockExchangePublicReader, SubscriptionSpec,
 };
 use anyhow::Result;

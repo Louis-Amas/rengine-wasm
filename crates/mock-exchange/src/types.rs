@@ -34,9 +34,8 @@ impl Side {
 #[serde(rename_all = "camelCase")]
 pub enum TimeInForce {
     Gtc,
+    Ioc,
     PostOnly,
-    /// Mock reduce-only limits must be immediately fully executable; resting
-    /// reduce-only limits are rejected rather than losing their protection.
     ReduceOnly,
 }
 
@@ -264,7 +263,7 @@ impl Position {
         let equity = wallet_balance + upnl;
         let notional = self.size.abs() * mark_price;
 
-        let leverage = if equity.is_zero() {
+        let leverage = if equity <= Decimal::ZERO {
             Decimal::MAX
         } else {
             notional / equity
@@ -518,18 +517,24 @@ pub struct ExchangeConfig {
     /// `MatchingEngine::register_market`.
     #[serde(default)]
     pub risk_overrides: HashMap<Market, MarketRisk>,
-    /// How often the periodic liquidation sweep runs. Defaults to 1s.
-    /// `#[serde(default)]` here keeps existing TOML configs (which don't
-    /// know about this field) working.
     #[serde(
         default = "default_liquidation_check_interval",
         with = "duration_serde"
     )]
     pub liquidation_check_interval: Duration,
+    #[serde(
+        default = "default_funding_settlement_interval",
+        with = "duration_serde"
+    )]
+    pub funding_settlement_interval: Duration,
 }
 
 const fn default_liquidation_check_interval() -> Duration {
     Duration::from_millis(1000)
+}
+
+const fn default_funding_settlement_interval() -> Duration {
+    Duration::from_secs(3600)
 }
 
 impl Default for ExchangeConfig {
@@ -540,6 +545,7 @@ impl Default for ExchangeConfig {
             persistence_path: None,
             risk_overrides: HashMap::new(),
             liquidation_check_interval: default_liquidation_check_interval(),
+            funding_settlement_interval: default_funding_settlement_interval(),
         }
     }
 }

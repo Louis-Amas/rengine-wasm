@@ -9,6 +9,12 @@ use anyhow::{anyhow, Result};
 use rust_decimal::Decimal;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    NotFound,
+}
+
 pub struct ExchangeClient {
     client: reqwest::Client,
     base_url: String,
@@ -97,6 +103,14 @@ impl ExchangeClient {
     }
 
     pub async fn place_order(&self, market: Market, order: PlaceOrder) -> Result<u64> {
+        Ok(self.place_order_detailed(market, order).await?.id)
+    }
+
+    pub async fn place_order_detailed(
+        &self,
+        market: Market,
+        order: PlaceOrder,
+    ) -> Result<OrderResponse> {
         let action = OrderAction::Place(PlaceOrderMarket { market, order });
         let url = format!("{}/", self.base_url);
         let res = self.client.post(url).json(&action).send().await?;
@@ -106,7 +120,7 @@ impl ExchangeClient {
             return Err(anyhow!("place_order failed: {status} {text}"));
         }
         let response: OrderResponse = res.json().await?;
-        Ok(response.id)
+        Ok(response)
     }
 
     pub async fn modify_order(&self, modify: ModifyOrder) -> Result<()> {
@@ -123,6 +137,17 @@ impl ExchangeClient {
     }
 
     pub async fn cancel_order(&self, account: &str, order_id: u64) -> Result<()> {
+        match self.cancel_order_status(account, order_id).await? {
+            CancelOutcome::Cancelled => Ok(()),
+            CancelOutcome::NotFound => Err(anyhow!("cancel_order failed: 404 Not Found")),
+        }
+    }
+
+    pub async fn cancel_order_status(
+        &self,
+        account: &str,
+        order_id: u64,
+    ) -> Result<CancelOutcome> {
         let action = OrderAction::Cancel(CancelOrder {
             account: account.to_string(),
             order_id,
@@ -130,7 +155,9 @@ impl ExchangeClient {
         let url = format!("{}/", self.base_url);
         let res = self.client.post(url).json(&action).send().await?;
         if res.status().is_success() {
-            Ok(())
+            Ok(CancelOutcome::Cancelled)
+        } else if res.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(CancelOutcome::NotFound)
         } else {
             Err(anyhow!("cancel_order failed: {:?}", res.status()))
         }

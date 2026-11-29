@@ -13,12 +13,12 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use mock_exchange::{
-    client::ExchangeClient,
+    client::{CancelOutcome, ExchangeClient},
     types::{
         Balance as MockBalance, BookData as MockBookData, BookLevel as MockBookLevel,
-        MarketType as MockMarketType, ModifyOrder, Order as MockWireOrder,
-        OrderStatus as MockOrderStatus, OrderType as MockOrderType, PlaceOrder,
-        PositionMetrics as MockPositionMetrics, Trade as MockTrade,
+        FundingData as MockFundingData, MarketType as MockMarketType, ModifyOrder,
+        Order as MockWireOrder, OrderStatus as MockOrderStatus, OrderType as MockOrderType,
+        PlaceOrder, PositionMetrics as MockPositionMetrics, Trade as MockTrade,
     },
     ws::AccountMessage,
     PUBLIC_TRADE_ACCOUNT,
@@ -29,58 +29,98 @@ use rengine_types::{
     Account, Action, BalanceKey, BookKey, BulkCancelResult, BulkCancelStatus, BulkModifyResult,
     BulkModifyStatus, BulkPostResult, BulkPostStatus, Decimal, ExecutionResult, Instrument,
     InstrumentDetails, Level, Mapping, MarketSpec, OpenOrder, OrderBook, OrderInfo, OrderReference,
-    OrderType, OrderbookResults, PerpPosition, Symbol, TimeInForce, Timestamp, TimestampedData,
-    TopBookUpdate, Trade, Venue, VenueBookKey,
+    OrderbookResults, PerpPosition, Symbol, Timestamp, TimestampedData, TopBookUpdate, Trade,
+    Venue, VenueBookKey,
 };
 use std::{
     collections::{HashMap, HashSet},
-    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::TcpStream, task::JoinHandle, time::sleep};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Error as TtError, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio::{net::TcpStream, sync::watch, task::JoinHandle, time::sleep};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, warn};
 
 const HANDSHAKE_SETTLE: Duration = Duration::from_millis(50);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Index mapping mock-exchange order ids (u64) to rengine client ids, so
-/// cancel-by-cloid works and the WS pump can dedupe on finish events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedState {
+    Connecting,
+    Connected,
+    Reconnecting,
+}
+
+#[derive(Default)]
+struct OrderRegistryInner {
+    cloid_to_oid: HashMap<String, u64>,
+    oid_to_cloid: HashMap<u64, String>,
+    known_orders: HashMap<BookKey, HashSet<String>>,
+    seen_trades: HashSet<(String, u64)>,
+}
+
 #[derive(Default)]
 struct OrderRegistry {
-    cloid_to_oid: Mutex<HashMap<String, u64>>,
-    oid_to_cloid: Mutex<HashMap<u64, String>>,
-    known_orders: Mutex<HashMap<BookKey, HashSet<String>>>,
-    seen_trades: Mutex<HashSet<(String, u64)>>,
+    inner: Mutex<OrderRegistryInner>,
 }
 
 impl OrderRegistry {
     fn insert(&self, oid: u64, cloid: Option<String>) {
         if let Some(cloid) = cloid {
-            self.cloid_to_oid.lock().unwrap().insert(cloid.clone(), oid);
-            self.oid_to_cloid.lock().unwrap().insert(oid, cloid);
+            let mut inner = self.inner.lock().unwrap();
+            inner.cloid_to_oid.insert(cloid.clone(), oid);
+            inner.oid_to_cloid.insert(oid, cloid);
         }
     }
 
-    fn remove(&self, oid: u64, cloid: &Option<String>) {
-        self.oid_to_cloid.lock().unwrap().remove(&oid);
+    fn insert_open_order(&self, book_key: BookKey, oid: u64, cloid: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
         if let Some(cloid) = cloid {
-            self.cloid_to_oid.lock().unwrap().remove(cloid);
+            inner.cloid_to_oid.insert(cloid.clone(), oid);
+            inner.oid_to_cloid.insert(oid, cloid);
         }
+        inner
+            .known_orders
+            .entry(book_key)
+            .or_default()
+            .insert(oid.to_string());
+    }
+
+    fn remove_open_order(&self, book_key: &BookKey, oid: u64, cloid: &Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(ids) = inner.known_orders.get_mut(book_key) {
+            ids.remove(&oid.to_string());
+        }
+        inner.oid_to_cloid.remove(&oid);
+        if let Some(cloid) = cloid {
+            inner.cloid_to_oid.remove(cloid);
+        }
+    }
+
+    fn clear_orders_for_reconnect(&self) -> Vec<Action> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut removals = Vec::new();
+        for (key, ids) in inner.known_orders.drain() {
+            removals.extend(
+                ids.into_iter()
+                    .map(|id| Action::RemoveOpenOrder(key.clone(), id)),
+            );
+        }
+        inner.cloid_to_oid.clear();
+        inner.oid_to_cloid.clear();
+        removals
+    }
+
+    fn record_trade_if_new(&self, account: String, tid: u64) -> bool {
+        self.inner.lock().unwrap().seen_trades.insert((account, tid))
     }
 
     fn oid_for_cloid(&self, cloid: &str) -> Option<u64> {
-        self.cloid_to_oid.lock().unwrap().get(cloid).copied()
+        self.inner.lock().unwrap().cloid_to_oid.get(cloid).copied()
     }
 }
 
-/// Declares which (account, instrument) pairs should be tracked on the WS stream.
 #[derive(Debug, Clone)]
 pub struct SubscriptionSpec {
     pub account: Account,
@@ -91,16 +131,11 @@ pub struct MockExchangeAdapter {
     pub executor: Arc<MockExchangeExecutor>,
     pub private_reader: Arc<MockExchangePrivateReader>,
     pub public_reader: Arc<MockExchangePublicReader>,
-    /// Background WS pump task.
+    pub feed_state: watch::Receiver<FeedState>,
     pub ws_handle: JoinHandle<()>,
 }
 
 impl MockExchangeAdapter {
-    /// Build the adapter and spawn the background WS listener.
-    ///
-    /// `subscriptions` declares which (account, instrument) pairs should be
-    /// forwarded into `changes_tx` as rengine `Action`s. Typically one account
-    /// with all instruments the strategy cares about.
     pub async fn new(
         http_base_url: String,
         ws_url: String,
@@ -132,18 +167,21 @@ impl MockExchangeAdapter {
             changes_tx: changes_tx.clone(),
         });
 
+        let (feed_tx, feed_state) = watch::channel(FeedState::Connecting);
         let ws_handle = tokio::spawn(run_ws_pump(
             ws_url,
             mapping,
             subscriptions,
             registry,
             changes_tx,
+            feed_tx,
         ));
 
         Ok(Self {
             executor,
             private_reader,
             public_reader,
+            feed_state,
             ws_handle,
         })
     }
@@ -358,226 +396,6 @@ pub struct MockExchangeExecutor {
     changes_tx: ChangesTx,
 }
 
-impl MockExchangeExecutor {
-    const fn default_account(&self) -> Option<Account> {
-        None
-    }
-}
-
-#[async_trait]
-impl ExchangeExecution for MockExchangeExecutor {
-    async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
-        let mut results = Vec::with_capacity(orders.len());
-
-        for (instrument, info) in orders {
-            // We need an account to place an order. For this adapter, the
-            // caller is expected to have configured a default execution account
-            // via `account_id`-scoped client — we pick the one from the first
-            // subscription spec out of band. Real integrations typically hold a
-            // per-account executor instance.
-            let account = match self.default_account() {
-                Some(a) => a,
-                None => {
-                    error!("mock-exchange executor has no bound account");
-                    results.push(BulkPostResult {
-                        instrument,
-                        order: info,
-                        status: BulkPostStatus::Error("no bound account".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            let (details, market) =
-                match resolve_mock_market(&self.mapping, &account.venue, &instrument) {
-                    Ok(x) => x,
-                    Err(err) => {
-                        results.push(BulkPostResult {
-                            instrument,
-                            order: info,
-                            status: BulkPostStatus::Error(err.to_string()),
-                        });
-                        continue;
-                    }
-                };
-
-            let place = PlaceOrder {
-                account: account.account_id.to_string(),
-                side: side_to_mock(info.side),
-                order_type: order_type_to_mock(&info),
-                quantity: info.size,
-                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
-            };
-
-            match self.client.place_order(market, place).await {
-                Ok(oid) => {
-                    cancel_ioc_remainder(&self.client, &account.account_id, oid, &info).await;
-                    let _book_key = BookKey {
-                        account: account.clone(),
-                        instrument: details.key(),
-                    };
-                    self.registry
-                        .insert(oid, info.client_order_id.as_ref().map(|s| s.to_string()));
-                    results.push(BulkPostResult {
-                        instrument,
-                        order: info,
-                        status: BulkPostStatus::Resting {
-                            order_id: oid.to_string(),
-                        },
-                    });
-                }
-                Err(err) => {
-                    results.push(BulkPostResult {
-                        instrument,
-                        order: info,
-                        status: BulkPostStatus::Error(err.to_string()),
-                    });
-                }
-            }
-        }
-
-        send_execution_result(&self.changes_tx, OrderbookResults::BulkPost(results));
-        Ok(())
-    }
-
-    async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
-        let mut results = Vec::with_capacity(cancels.len());
-
-        for (instrument, reference) in cancels {
-            let account = match self.default_account() {
-                Some(a) => a,
-                None => {
-                    results.push(BulkCancelResult {
-                        instrument,
-                        order_id: reference,
-                        status: BulkCancelStatus::Error("no bound account".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            let oid = match resolve_oid(&self.registry, &reference) {
-                Some(o) => o,
-                None => {
-                    results.push(BulkCancelResult {
-                        instrument,
-                        order_id: reference,
-                        status: BulkCancelStatus::Error("unknown order ref".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            match self
-                .client
-                .cancel_order(account.account_id.as_str(), oid)
-                .await
-            {
-                Ok(()) => {
-                    results.push(BulkCancelResult {
-                        instrument,
-                        order_id: reference,
-                        status: BulkCancelStatus::Success,
-                    });
-                }
-                Err(err) => {
-                    results.push(BulkCancelResult {
-                        instrument,
-                        order_id: reference,
-                        status: BulkCancelStatus::Error(err.to_string()),
-                    });
-                }
-            }
-        }
-
-        send_execution_result(&self.changes_tx, OrderbookResults::BulkCancel(results));
-        Ok(())
-    }
-
-    async fn modify_orders(
-        &self,
-        modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
-    ) -> Result<()> {
-        let mut results = Vec::with_capacity(modifies.len());
-
-        for (instrument, reference, info) in modifies {
-            let account = match self.default_account() {
-                Some(a) => a,
-                None => {
-                    results.push(BulkModifyResult {
-                        instrument,
-                        order_id: reference,
-                        order: info,
-                        status: BulkModifyStatus::Error("no bound account".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            let oid = match resolve_oid(&self.registry, &reference) {
-                Some(o) => o,
-                None => {
-                    results.push(BulkModifyResult {
-                        instrument,
-                        order_id: reference,
-                        order: info,
-                        status: BulkModifyStatus::Error("unknown order ref".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            let place = PlaceOrder {
-                account: account.account_id.to_string(),
-                side: side_to_mock(info.side),
-                order_type: order_type_to_mock(&info),
-                quantity: info.size,
-                cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
-            };
-
-            match self
-                .client
-                .modify_order(ModifyOrder {
-                    order_id: oid,
-                    order: place,
-                })
-                .await
-            {
-                // mock_exchange's modify cancels + re-places, so the new order
-                // id comes back through the WS stream as a fresh resting
-                // order. For the sync response we just report success.
-                Ok(()) => {
-                    results.push(BulkModifyResult {
-                        instrument,
-                        order_id: reference,
-                        order: info,
-                        status: BulkModifyStatus::Resting {
-                            order_id: oid.to_string(),
-                        },
-                    });
-                }
-                Err(err) => {
-                    results.push(BulkModifyResult {
-                        instrument,
-                        order_id: reference,
-                        order: info,
-                        status: BulkModifyStatus::Error(err.to_string()),
-                    });
-                }
-            }
-        }
-
-        send_execution_result(&self.changes_tx, OrderbookResults::BulkModify(results));
-        Ok(())
-    }
-
-    fn max_response_duration(&self) -> Duration {
-        Duration::from_millis(200)
-    }
-}
-
-/// Executor specialised to a single rengine account. This is the type strategies
-/// should register with `ExecutionExchanges::register(account, executor)`.
 pub struct MockExchangeBoundExecutor {
     inner: Arc<MockExchangeExecutor>,
     account: Account,
@@ -594,7 +412,7 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
     async fn post_orders(&self, orders: Vec<(Instrument, OrderInfo)>) -> Result<()> {
         let mut results = Vec::with_capacity(orders.len());
         for (instrument, info) in orders {
-            let (details, market) =
+            let (_details, market) =
                 match resolve_mock_market(&self.inner.mapping, &self.account.venue, &instrument) {
                     Ok(x) => x,
                     Err(err) => {
@@ -615,23 +433,27 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
                 cloid: info.client_order_id.as_ref().map(|s| s.to_string()),
             };
 
-            match self.inner.client.place_order(market, place).await {
-                Ok(oid) => {
-                    cancel_ioc_remainder(&self.inner.client, &self.account.account_id, oid, &info)
-                        .await;
-                    let _book_key = BookKey {
-                        account: self.account.clone(),
-                        instrument: details.key(),
+            match self.inner.client.place_order_detailed(market, place).await {
+                Ok(resp) => {
+                    let status = if resp.resting {
+                        self.inner.registry.insert(
+                            resp.id,
+                            info.client_order_id.as_ref().map(|s| s.to_string()),
+                        );
+                        BulkPostStatus::Resting {
+                            order_id: resp.id.to_string(),
+                        }
+                    } else {
+                        BulkPostStatus::Filled {
+                            order_id: resp.id.to_string(),
+                            size: resp.filled_size,
+                            average_price: resp.average_price,
+                        }
                     };
-                    self.inner
-                        .registry
-                        .insert(oid, info.client_order_id.as_ref().map(|s| s.to_string()));
                     results.push(BulkPostResult {
                         instrument,
                         order: info,
-                        status: BulkPostStatus::Resting {
-                            order_id: oid.to_string(),
-                        },
+                        status,
                     });
                 }
                 Err(err) => {
@@ -656,7 +478,7 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
                     results.push(BulkCancelResult {
                         instrument,
                         order_id: reference,
-                        status: BulkCancelStatus::Error("unknown order ref".to_string()),
+                        status: BulkCancelStatus::Gone,
                     });
                     continue;
                 }
@@ -665,14 +487,21 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
             match self
                 .inner
                 .client
-                .cancel_order(self.account.account_id.as_str(), oid)
+                .cancel_order_status(self.account.account_id.as_str(), oid)
                 .await
             {
-                Ok(()) => {
+                Ok(CancelOutcome::Cancelled) => {
                     results.push(BulkCancelResult {
                         instrument,
                         order_id: reference,
                         status: BulkCancelStatus::Success,
+                    });
+                }
+                Ok(CancelOutcome::NotFound) => {
+                    results.push(BulkCancelResult {
+                        instrument,
+                        order_id: reference,
+                        status: BulkCancelStatus::Gone,
                     });
                 }
                 Err(err) => {
@@ -759,30 +588,6 @@ impl ExchangeExecution for MockExchangeBoundExecutor {
     }
 }
 
-/// The mock has no IOC time-in-force: it matches what it can and rests the
-/// rest as GTC. Cancel that remainder straight away so IOC entries never leave
-/// a resting order. A fully filled order is already gone, so a failed cancel
-/// is expected then; the WS stream reports the fills and the removal.
-async fn cancel_ioc_remainder(
-    client: &ExchangeClient,
-    account_id: &str,
-    oid: u64,
-    info: &OrderInfo,
-) {
-    if !matches!(info.tif, TimeInForce::ImmediateOrCancel)
-        || !matches!(info.order_type, OrderType::Limit)
-    {
-        return;
-    }
-    if let Err(err) = client.cancel_order(account_id, oid).await {
-        debug!(
-            oid,
-            ?err,
-            "IOC remainder cancel failed; order already filled or gone"
-        );
-    }
-}
-
 fn resolve_oid(registry: &OrderRegistry, reference: &OrderReference) -> Option<u64> {
     match reference {
         OrderReference::ExternalOrderId(s) => s.as_str().parse::<u64>().ok(),
@@ -800,57 +605,31 @@ fn send_execution_result(changes_tx: &ChangesTx, result: OrderbookResults) {
     send_changes(changes_tx, vec![action]);
 }
 
-//
-// ---------- WS pump ----------
-//
-
-/// Connect to mock-exchange WS with bounded exponential backoff. Returns
-/// the live socket once the handshake succeeds, or `None` if every retry
-/// in the window failed.
-///
-/// Previously a single failed `connect_async` on boot would return early
-/// and never reconnect — the trader stayed silent until manually
-/// restarted. This is the boot-race the mock-exchange + trader compose
-/// stack hit reliably, so wrap it in a retry loop instead.
-/// Walk a `tungstenite::Error`'s chain looking for an `io::ConnectionRefused`
-/// — same idea as `discover_mapping`'s helper, so we only spin on the
-/// "peer isn't listening yet" case and surface every other failure.
-fn ws_err_is_connection_refused(err: &TtError) -> bool {
-    matches!(err, TtError::Io(io_err) if io_err.kind() == io::ErrorKind::ConnectionRefused)
-}
-
-async fn connect_with_backoff(ws_url: &str) -> Option<Ws> {
-    // 8 attempts roughly 0.5 + 1 + 2 + 4 + 8 + 16 + 30 + 30 = ~91s total.
-    // Plenty for a compose stack to come up; bail out before forever.
-    let delays_ms: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
-    for (attempt, delay_ms) in delays_ms.iter().enumerate() {
+async fn connect_forever(ws_url: &str) -> Ws {
+    let mut delay_ms = 200u64;
+    let mut attempt = 0u64;
+    loop {
+        attempt += 1;
         match connect_async(ws_url).await {
             Ok((ws, _)) => {
-                if attempt > 0 {
-                    info!(attempt = attempt + 1, "mock-exchange WS connected");
+                if attempt > 1 {
+                    info!(attempt, "mock-exchange WS connected");
                 }
-                return Some(ws);
+                return ws;
             }
             Err(err) => {
-                // Only retry the peer-not-listening case. Anything else
-                // (DNS, TLS handshake, invalid URL, HTTP upgrade rejected,
-                // …) is a real failure we want to surface fast.
-                if !ws_err_is_connection_refused(&err) {
-                    error!(?err, "mock-exchange WS connect failed (non-retryable)");
-                    return None;
-                }
                 warn!(
-                    attempt = attempt + 1,
+                    attempt,
                     delay_ms,
                     url = %ws_url,
-                    "mock-exchange WS ECONNREFUSED; retrying"
+                    ?err,
+                    "mock-exchange WS connect failed; retrying"
                 );
-                sleep(Duration::from_millis(*delay_ms)).await;
+                sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(15_000);
             }
         }
     }
-    error!("mock-exchange WS connect gave up after retries");
-    None
 }
 
 async fn run_ws_pump(
@@ -859,41 +638,32 @@ async fn run_ws_pump(
     subscriptions: Vec<SubscriptionSpec>,
     registry: Arc<OrderRegistry>,
     changes_tx: ChangesTx,
+    feed_tx: watch::Sender<FeedState>,
 ) {
-    // Recover gaps within this adapter session without replaying old trades
-    // that a restarted Engine already loaded from its persistent database.
     let replay_since_ms = Utc::now().timestamp_millis();
-    // Outer reconnect loop: if the WS drops mid-stream, retry the
-    // initial connect + subscribe rather than going silent.
+    let mut ever_connected = false;
     loop {
-        let Some(mut ws) = connect_with_backoff(&ws_url).await else {
-            return;
-        };
+        let _ = feed_tx.send(if ever_connected {
+            FeedState::Reconnecting
+        } else {
+            FeedState::Connecting
+        });
+        let mut ws = connect_forever(&ws_url).await;
 
-        // Give the server a beat to finish handshake before firing subscriptions.
         sleep(HANDSHAKE_SETTLE).await;
 
-        // Subscriptions replay current orders (including an empty set). Remove
-        // the old connection's view first, otherwise cancelled/filled orders
-        // missed during the outage live forever in Engine state.
-        let mut removals = Vec::new();
-        for (key, ids) in registry.known_orders.lock().unwrap().drain() {
-            removals.extend(
-                ids.into_iter()
-                    .map(|id| Action::RemoveOpenOrder(key.clone(), id)),
-            );
-        }
-        registry.cloid_to_oid.lock().unwrap().clear();
-        registry.oid_to_cloid.lock().unwrap().clear();
+        let removals = registry.clear_orders_for_reconnect();
         if !removals.is_empty() {
             send_changes(&changes_tx, removals);
         }
 
         if let Err(err) = subscribe_all(&mut ws, &mapping, &subscriptions, replay_since_ms).await {
             error!(?err, "mock-exchange WS subscribe failed; reconnecting");
-            sleep(Duration::from_millis(1_000)).await;
+            sleep(Duration::from_millis(500)).await;
             continue;
         }
+        ever_connected = true;
+        let _ = feed_tx.send(FeedState::Connected);
 
         while let Some(msg) = ws.next().await {
             let text = match msg {
@@ -912,11 +682,9 @@ async fn run_ws_pump(
             }
         }
 
-        // Loop body fell out of the message loop (close / error) — back
-        // off briefly before trying to reconnect to avoid hot-spinning
-        // against a still-broken upstream.
+        let _ = feed_tx.send(FeedState::Reconnecting);
         warn!("mock-exchange WS stream closed; reconnecting");
-        sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -999,7 +767,32 @@ fn dispatch_frame(
         handle_book_frame(mapping, subscriptions, changes_tx, book)?;
         return Ok(());
     }
+    if let Ok(funding) = serde_json::from_str::<MockFundingData>(text) {
+        handle_funding_frame(subscriptions, changes_tx, funding)?;
+        return Ok(());
+    }
     Err(anyhow!("unknown frame shape"))
+}
+
+fn handle_funding_frame(
+    subscriptions: &[SubscriptionSpec],
+    changes_tx: &ChangesTx,
+    funding: MockFundingData,
+) -> Result<()> {
+    let mut emitted_venues = HashSet::new();
+    let mut actions = Vec::new();
+    for spec in subscriptions {
+        if emitted_venues.insert(spec.account.venue.clone()) {
+            let key = format!("{}-funding-{}", spec.account.venue, funding.market.base)
+                .as_str()
+                .into();
+            actions.push(Action::SetIndicator(key, funding.funding));
+        }
+    }
+    if !actions.is_empty() {
+        send_changes(changes_tx, actions);
+    }
+    Ok(())
 }
 
 /// Find the rengine `Account` that best matches an incoming WS frame.
@@ -1077,14 +870,7 @@ fn handle_order_frame(
 
     let action = match order.status {
         MockOrderStatus::New | MockOrderStatus::Updated => {
-            registry.insert(order.oid, cloid.clone());
-            registry
-                .known_orders
-                .lock()
-                .unwrap()
-                .entry(book_key.clone())
-                .or_default()
-                .insert(oid.clone());
+            registry.insert_open_order(book_key.clone(), order.oid, cloid.clone());
             let mut info = OrderInfo::new(
                 side_from_mock(order.side),
                 order.price,
@@ -1100,10 +886,7 @@ fn handle_order_frame(
             Action::SetOpenOrder(book_key, oid, open)
         }
         MockOrderStatus::Filled | MockOrderStatus::Cancelled => {
-            if let Some(ids) = registry.known_orders.lock().unwrap().get_mut(&book_key) {
-                ids.remove(&oid);
-            }
-            registry.remove(order.oid, &cloid);
+            registry.remove_open_order(&book_key, order.oid, &cloid);
             Action::RemoveOpenOrder(book_key, oid)
         }
     };
@@ -1134,13 +917,7 @@ fn handle_trade_frame(
     let trade_id = i64::try_from(trade.tid)
         .map_err(|_| anyhow!("mock trade id exceeds signed storage range: {}", trade.tid))?;
 
-    // A reconnect replays account fill history; delivery must be idempotent.
-    if !registry
-        .seen_trades
-        .lock()
-        .unwrap()
-        .insert((msg.account.clone(), trade.tid))
-    {
+    if !registry.record_trade_if_new(msg.account.clone(), trade.tid) {
         return Ok(());
     }
 

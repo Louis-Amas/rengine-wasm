@@ -20,6 +20,7 @@ use mock_exchange::{
     exchange::Exchange,
     live_replay::LiveBookSource,
     parse_replicated_markets,
+    synthetic::{build_synthetic_feeds, SyntheticMarketConfig},
     types::{
         ExchangeConfig, FeeSchedule, Market, MarketType, OrderType, PlaceOrder, Side, TimeInForce,
     },
@@ -54,12 +55,18 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(9001);
-    let seed = env::var("MOCK_SEED")
-        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
-        .unwrap_or(true);
+    let persist_path = env::var("MOCK_PERSIST_PATH").ok();
+    let synthetic_seed: Option<u64> = env::var("MOCK_SYNTHETIC_SEED")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().parse::<u64>())
+        .transpose()
+        .context("invalid MOCK_SYNTHETIC_SEED")?;
+    let synthetic_tick_ms: u64 = env::var("MOCK_SYNTHETIC_TICK_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
 
-    // Explicit paper costs, applied on every start rather than silently
-    // reverting a persisted fee schedule to the zero-cost demo default.
     let fee = |name: &str| -> Result<Decimal> {
         let value = env::var(name)
             .unwrap_or_else(|_| "0".into())
@@ -71,7 +78,7 @@ async fn main() -> Result<()> {
         Ok(value)
     };
     let config = Some(ExchangeConfig {
-        persistence_path: env::var("MOCK_PERSIST_PATH").ok(),
+        persistence_path: persist_path.clone(),
         fees: FeeSchedule {
             maker: fee("MOCK_MAKER_FEE")?,
             taker: fee("MOCK_TAKER_FEE")?,
@@ -83,6 +90,15 @@ async fn main() -> Result<()> {
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty());
+
+    let default_seed = replicate.is_none()
+        && synthetic_seed.is_none()
+        && !persist_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).exists());
+    let seed = env::var("MOCK_SEED")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
+        .unwrap_or(default_seed);
 
     // The file, when configured, is the authoritative complete desired set
     // (overrides MOCK_REPLICATE_MARKETS). It must exist and validate at boot.
@@ -127,40 +143,90 @@ async fn main() -> Result<()> {
         http_port,
         ws_port,
         seed,
+        ?synthetic_seed,
         ?replicate,
         ?replicate_markets,
         ?replicate_markets_file,
         ?hip3_dexes,
         "starting mock exchange"
     );
-    let sources = build_live_sources(
-        replicate.as_deref(),
-        replicate_markets.as_deref(),
-        &hip3_dexes,
-    )
-    .await?;
-    let mut mock = if sources.is_empty() {
-        MockExchange::new(http_port, ws_port, config).await?
+    let mut synthetic_driver = None;
+    let mut mock = if let Some(syn_seed) = synthetic_seed {
+        let (feeds, driver) = build_synthetic_feeds(
+            syn_seed,
+            SyntheticMarketConfig::default_perps(),
+            Duration::from_millis(synthetic_tick_ms.max(10)),
+        );
+        synthetic_driver = Some(driver);
+        MockExchange::new_with_live_feeds(http_port, ws_port, config, feeds).await?
     } else {
-        MockExchange::new_with_sources(http_port, ws_port, config, sources).await?
+        let sources = build_live_sources(
+            replicate.as_deref(),
+            replicate_markets.as_deref(),
+            &hip3_dexes,
+        )
+        .await?;
+        if sources.is_empty() {
+            MockExchange::new(http_port, ws_port, config).await?
+        } else {
+            MockExchange::new_with_sources(http_port, ws_port, config, sources).await?
+        }
     };
 
     if seed {
         seed_default_state(&mock.exchange).await;
     }
 
+    let persist_handle = persist_path.map(|path| {
+        let exchange = mock.exchange.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let guard = exchange.read().await;
+                if let Err(err) = guard.save_to_file(&path) {
+                    warn!(?err, path, "periodic mock exchange save failed");
+                }
+            }
+        })
+    });
+
     let shutdown = if let Some(path) = &replicate_markets_file {
         tokio::select! {
-            result = signal::ctrl_c() => result,
+            result = wait_shutdown_signal() => result,
             () = watch_market_file(&mut mock, path, &hip3_dexes) => unreachable!(),
         }
     } else {
-        signal::ctrl_c().await
+        wait_shutdown_signal().await
     };
-    info!("ctrl-c received, shutting down");
+    info!("shutdown signal received, stopping mock exchange");
+    if let Some(handle) = persist_handle {
+        handle.abort();
+    }
+    if let Some(handle) = synthetic_driver {
+        handle.abort();
+    }
     mock.stop().await;
     shutdown?;
     Ok(())
+}
+
+async fn wait_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        signal::ctrl_c().await
+    }
 }
 
 async fn read_market_file(path: &str) -> Result<Vec<String>> {

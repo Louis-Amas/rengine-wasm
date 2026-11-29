@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File},
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::Path,
     sync::Arc,
 };
@@ -23,6 +23,14 @@ use tracing::{error, info, warn};
 
 const BOOK_LEVEL_DEPTH: usize = 10;
 pub(crate) const DEFAULT_PERP_COLLATERAL: &str = "usdc";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderExecutionSummary {
+    pub id: u64,
+    pub filled_size: Decimal,
+    pub average_price: Decimal,
+    pub resting: bool,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExchangeState {
@@ -40,22 +48,26 @@ pub struct Exchange {
     pub events_tx: EventSender,
     pub latency_events_tx: EventSender,
     pub is_initialized: bool,
-    /// When true, per-order Book events are suppressed so that a multi-step
-    /// replay operation (snapshot resync, depth delta) can emit a single
-    /// consolidated Book event at the end instead of leaking the transient
-    /// empty/partial book states subscribers would otherwise see.
     pub suppress_book_events: bool,
-    /// Re-entrancy guard for liquidation: when `true`, `internal_execute_order`
-    /// skips the post-fill `check_liquidations` call and `pre_trade_check`
-    /// allows the synthetic close to bypass both the balance check and the
-    /// max-leverage gate. Set by `check_liquidations` while it submits the
-    /// forced close orders, cleared at the end of the sweep.
-    pub in_liquidation_sweep: bool,
     pub latency_config: Arc<RwLock<LatencyConfig>>,
 }
 
 impl Exchange {
     pub fn new(latency_config: Arc<RwLock<LatencyConfig>>) -> (Self, EventReceiver) {
+        Self::from_engine(MatchingEngine::new_seeded(), latency_config)
+    }
+
+    pub fn new_deterministic(
+        latency_config: Arc<RwLock<LatencyConfig>>,
+        initial_id: u64,
+    ) -> (Self, EventReceiver) {
+        Self::from_engine(MatchingEngine::new_deterministic(initial_id), latency_config)
+    }
+
+    fn from_engine(
+        engine: MatchingEngine,
+        latency_config: Arc<RwLock<LatencyConfig>>,
+    ) -> (Self, EventReceiver) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (latency_events_tx, latency_events_rx) = mpsc::unbounded_channel();
 
@@ -67,14 +79,13 @@ impl Exchange {
 
         let exchange = Self {
             state: ExchangeState {
-                engine: MatchingEngine::new_seeded(),
+                engine,
                 ..Default::default()
             },
             events_tx,
             latency_events_tx,
             is_initialized: false,
             suppress_book_events: false,
-            in_liquidation_sweep: false,
             latency_config,
         };
 
@@ -90,6 +101,19 @@ impl Exchange {
         let mut state: ExchangeState =
             serde_json::from_str(&file).map_err(|err| anyhow!("couldn't deserialize {err:?}"))?;
         state.engine.restore_indexes();
+        let max_fill_tid = state
+            .accounts
+            .values()
+            .flat_map(|a| a.fills.iter().map(|f| f.tid))
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+        let max_fill_oid = state
+            .accounts
+            .values()
+            .flat_map(|a| a.fills.iter().map(|f| f.oid))
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+        state.engine.ensure_min_ids(max_fill_oid, max_fill_tid);
         state
             .orders_to_account
             .retain(|id, _| state.engine.get_market_from_order_id(*id).is_some());
@@ -113,7 +137,6 @@ impl Exchange {
                 latency_events_tx,
                 is_initialized: false,
                 suppress_book_events: false,
-                in_liquidation_sweep: false,
                 latency_config,
             },
             events_rx,
@@ -121,11 +144,29 @@ impl Exchange {
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let file = File::create(&path).map_err(|err| anyhow!("save to file failed {err:?}"))?;
-        let writer = BufWriter::new(file);
+        let path = path.as_ref();
+        let tmp_path = path.with_extension(format!(
+            "tmp.{}",
+            std::process::id()
+        ));
+        let file = File::create(&tmp_path)
+            .map_err(|err| anyhow!("save to temp file failed {err:?}"))?;
+        let mut writer = BufWriter::new(file);
 
-        serde_json::to_writer_pretty(writer, &self.state)
+        serde_json::to_writer_pretty(&mut writer, &self.state)
             .map_err(|err| anyhow!("couldn't serialize exchange {err:?}"))?;
+        writer
+            .flush()
+            .map_err(|err| anyhow!("couldn't flush exchange temp file {err:?}"))?;
+        let file = writer
+            .into_inner()
+            .map_err(|err| anyhow!("couldn't finalize exchange temp writer {err:?}"))?;
+        file.sync_all()
+            .map_err(|err| anyhow!("couldn't sync exchange temp file {err:?}"))?;
+        drop(file);
+
+        fs::rename(&tmp_path, path)
+            .map_err(|err| anyhow!("couldn't atomically replace exchange file {err:?}"))?;
 
         Ok(())
     }
@@ -265,11 +306,12 @@ impl Exchange {
                 "PostOnly order would cross"
             );
             anyhow::ensure!(
-                tif != TimeInForce::ReduceOnly || remaining.is_zero(),
-                "resting reduce-only limits are unsupported; use a reduce-only market order"
+                tif != TimeInForce::ReduceOnly || remaining < order.quantity,
+                "no executable liquidity for reduce-only limit"
             );
-            // Reserve the limit notional, including the maximum configured fee.
-            cost = price * order.quantity;
+            if matches!(tif, TimeInForce::Gtc | TimeInForce::PostOnly) {
+                cost = price * order.quantity;
+            }
         } else {
             anyhow::ensure!(remaining < order.quantity, "no executable liquidity");
         }
@@ -408,21 +450,16 @@ impl Exchange {
             return false;
         }
 
-        // Leverage gate. Skipped for `DEFAULT_ACCOUNT` (its synthetic
-        // `Decimal::MAX/2` collateral makes the ratio meaningless and it's
-        // the absorbing maker side) and during an in-flight liquidation
-        // sweep (the synthetic close needs to land regardless of margin).
         if market.market_type == MarketType::Perp
             && order.account != DEFAULT_ACCOUNT
             && order.account != PUBLIC_TRADE_ACCOUNT
-            && !self.in_liquidation_sweep
         {
             let risk = self.state.engine.market_risk(market);
             let mid = self.state.engine.get_mid_price(market).unwrap_or_default();
             let account = self.state.accounts.get(&order.account);
-            let (curr_size, entry_price) = account
+            let curr_size = account
                 .and_then(|a| a.positions.get(market))
-                .map(|p| (p.size, p.entry_price))
+                .map(|p| p.size)
                 .unwrap_or_default();
             let delta = if order.side == Side::Buy {
                 order.quantity
@@ -430,12 +467,14 @@ impl Exchange {
                 -order.quantity
             };
             let new_size = curr_size + delta;
-            let prospective_notional = new_size.abs() * mid;
-            let upnl = curr_size * (mid - entry_price);
-            // Perp collateral is the market's quote symbol. We don't pin to a
-            // fixed "usdc" key — tests post with `set_balance("USDC", …)` and
-            // the existing adapter-level tests round-trip the original case
-            // through unchanged.
+            let strictly_reducing = !curr_size.is_zero()
+                && (new_size.is_zero()
+                    || (curr_size.is_sign_positive() == new_size.is_sign_positive()
+                        && new_size.abs() < curr_size.abs()));
+            if strictly_reducing {
+                return true;
+            }
+
             let wallet_balance = account
                 .and_then(|a| {
                     a.balances
@@ -444,8 +483,31 @@ impl Exchange {
                         .or_else(|| a.balances.get(DEFAULT_PERP_COLLATERAL).copied())
                 })
                 .unwrap_or_default();
-            let equity = wallet_balance + upnl;
-            if !equity.is_zero() && prospective_notional / equity > risk.max_leverage {
+
+            let mut total_upnl = Decimal::ZERO;
+            let mut total_prospective_notional = new_size.abs() * mid;
+            if let Some(acc) = account {
+                for (pos_market, pos) in &acc.positions {
+                    if pos.size.is_zero()
+                        || pos_market.market_type != MarketType::Perp
+                        || pos_market.quote != market.quote
+                    {
+                        continue;
+                    }
+                    let pos_mid = self
+                        .state
+                        .engine
+                        .get_mid_price(pos_market)
+                        .unwrap_or(pos.entry_price);
+                    total_upnl += pos.size * (pos_mid - pos.entry_price);
+                    if pos_market != market {
+                        total_prospective_notional += pos.size.abs() * pos_mid;
+                    }
+                }
+            }
+
+            let equity = wallet_balance + total_upnl;
+            if equity <= Decimal::ZERO || total_prospective_notional / equity > risk.max_leverage {
                 return false;
             }
         }
@@ -459,6 +521,17 @@ impl Exchange {
         order: PlaceOrder,
         order_id: Option<u64>,
     ) -> Result<u64> {
+        Ok(self
+            .internal_execute_order_detailed(market, order, order_id)?
+            .id)
+    }
+
+    pub fn internal_execute_order_detailed(
+        &mut self,
+        market: &Market,
+        order: PlaceOrder,
+        order_id: Option<u64>,
+    ) -> Result<OrderExecutionSummary> {
         if order.account != crate::DEFAULT_ACCOUNT {
             info!("execute_order {market} {order:?}");
         }
@@ -475,7 +548,7 @@ impl Exchange {
         market: &Market,
         order: PlaceOrder,
         order_id: Option<u64>,
-    ) -> Result<u64> {
+    ) -> Result<OrderExecutionSummary> {
         let account_id = order.account.clone();
 
         let before_sequence_number = self.state.engine.sequence_number(market);
@@ -489,6 +562,19 @@ impl Exchange {
             order_id,
         )?;
         let id = order.id;
+        let filled_size: Decimal = trades.iter().map(|t| t.quantity).sum();
+        let average_price = if filled_size > Decimal::ZERO {
+            let notional: Decimal = trades.iter().map(|t| t.price * t.quantity).sum();
+            notional / filled_size
+        } else {
+            Decimal::ZERO
+        };
+        let resting = self
+            .state
+            .engine
+            .get_order_from_id_and_market(market, id)
+            .is_some();
+
         self.state
             .orders_to_account
             .insert(order.id, account_id.clone());
@@ -510,27 +596,25 @@ impl Exchange {
             }
         }
 
-        self.refresh_spot_reservations();
+        if market.market_type == MarketType::Spot {
+            self.refresh_spot_reservations();
+        }
         self.emit_balance_events();
 
-        // Post-fill liquidation sweep — every trade may have moved the mid
-        // enough to flip an open position past its liquidation price. The
-        // re-entrancy guard prevents the synthetic close orders submitted
-        // by `check_liquidations` from recursing back into another sweep.
-        if !self.in_liquidation_sweep {
+        if !self.suppress_book_events {
             if let Err(err) = self.check_liquidations() {
                 warn!("liquidation sweep failed {err:?}");
             }
         }
 
-        Ok(id)
+        Ok(OrderExecutionSummary {
+            id,
+            filled_size,
+            average_price,
+            resting,
+        })
     }
 
-    /// Force-execute an order, bypassing both the balance check and the
-    /// max-leverage gate. Used by [`Exchange::check_liquidations`] to submit
-    /// the synthetic market close orders that liquidate underwater positions.
-    /// Callers must set `in_liquidation_sweep = true` around the call so the
-    /// post-fill sweep doesn't recurse and the leverage gate is bypassed.
     fn force_execute_order(&mut self, market: &Market, order: PlaceOrder) -> Result<u64> {
         let account_id = order.account.clone();
 
@@ -570,49 +654,60 @@ impl Exchange {
         Ok(id)
     }
 
-    /// Sweep every account (excluding the synthetic `DEFAULT_ACCOUNT` /
-    /// `PUBLIC_TRADE_ACCOUNT`) for positions whose mid has crossed their
-    /// computed `liquidation_price`. For each candidate, submit a synthetic
-    /// opposite-side market close via [`Exchange::force_execute_order`] and
-    /// emit `ExchangeEvent::Liquidation` after the close.
-    ///
-    /// Candidates are snapshotted first; if liquidating an early candidate
-    /// moves the mid enough to flip a later-OK position into the red, the
-    /// *next* sweep tick catches it (acceptable approximation, see plan §4b).
     pub fn check_liquidations(&mut self) -> Result<()> {
-        // 1. Snapshot candidates.
+        let mut account_ids: Vec<String> = self
+            .state
+            .accounts
+            .keys()
+            .filter(|id| id.as_str() != DEFAULT_ACCOUNT && id.as_str() != PUBLIC_TRADE_ACCOUNT)
+            .cloned()
+            .collect();
+        account_ids.sort();
+
         let mut candidates: Vec<(String, Market, Decimal, Decimal)> = Vec::new();
-        for (account_id, account) in &self.state.accounts {
-            if account_id == DEFAULT_ACCOUNT || account_id == PUBLIC_TRADE_ACCOUNT {
+        for account_id in account_ids {
+            let Some(account) = self.state.accounts.get(&account_id) else {
                 continue;
-            }
+            };
+            let mut per_quote: HashMap<String, Vec<(Market, Decimal, Decimal, Decimal, Decimal)>> =
+                HashMap::new();
             for (market, position) in &account.positions {
-                if position.size.is_zero() {
+                if position.size.is_zero() || market.market_type != MarketType::Perp {
                     continue;
                 }
                 let Some(mid) = self.state.engine.get_mid_price(market) else {
                     continue;
                 };
+                let upnl = position.size * (mid - position.entry_price);
+                let mm = position.mm_rate * position.size.abs() * mid;
+                per_quote.entry(market.quote.clone()).or_default().push((
+                    market.clone(),
+                    position.size,
+                    mid,
+                    upnl,
+                    mm,
+                ));
+            }
+            let mut quotes: Vec<String> = per_quote.keys().cloned().collect();
+            quotes.sort();
+            for quote in quotes {
+                let Some(mut positions) = per_quote.remove(&quote) else {
+                    continue;
+                };
                 let wallet_balance = account
                     .balances
-                    .get(&market.quote)
+                    .get(&quote)
                     .copied()
                     .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
                     .unwrap_or_default();
-                let metrics = position.metrics(mid, wallet_balance);
-                // A non-positive liq means the position is over-collateralised
-                // (the formula yields ≤ 0 when collateral ≥ size·entry), so
-                // there is no realistic mark at which the user blows up.
-                if metrics.liquidation_price <= Decimal::ZERO {
-                    continue;
-                }
-                let triggered = if position.size.is_sign_positive() {
-                    mid <= metrics.liquidation_price
-                } else {
-                    mid >= metrics.liquidation_price
-                };
-                if triggered {
-                    candidates.push((account_id.clone(), market.clone(), position.size, mid));
+                let total_upnl: Decimal = positions.iter().map(|(_, _, _, upnl, _)| *upnl).sum();
+                let total_mm: Decimal = positions.iter().map(|(_, _, _, _, mm)| *mm).sum();
+                let equity = wallet_balance + total_upnl;
+                if equity <= total_mm {
+                    positions.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+                    for (market, size, mid, _, _) in positions {
+                        candidates.push((account_id.clone(), market, size, mid));
+                    }
                 }
             }
         }
@@ -621,16 +716,6 @@ impl Exchange {
             return Ok(());
         }
 
-        // 2. Force-close each candidate. The re-entrancy guard prevents the
-        // post-fill sweep inside `internal_execute_order` from firing — but
-        // we use `force_execute_order` here directly anyway, which also
-        // bypasses the leverage / balance gates. `force_execute_order`
-        // already returns `Err` on its internal failure modes; nothing in
-        // the loop body uses `?`, so the flag is reliably cleared on the
-        // expected error paths. A panic mid-sweep would leak the flag,
-        // but mock-exchange panics are treated as bugs to fix at the
-        // source rather than defensively wrapping every entry point.
-        self.in_liquidation_sweep = true;
         for (account_id, market, size, mid) in candidates {
             let opposite = if size.is_sign_positive() {
                 Side::Sell
@@ -658,13 +743,58 @@ impl Exchange {
                 }
             }
         }
-        self.in_liquidation_sweep = false;
 
         Ok(())
     }
 
+    pub fn emit_position_snapshots(&self) {
+        if !self.is_initialized {
+            return;
+        }
+        let mut account_ids: Vec<&String> = self
+            .state
+            .accounts
+            .keys()
+            .filter(|id| id.as_str() != DEFAULT_ACCOUNT && id.as_str() != PUBLIC_TRADE_ACCOUNT)
+            .collect();
+        account_ids.sort();
+
+        for account_id in account_ids {
+            let Some(account) = self.state.accounts.get(account_id) else {
+                continue;
+            };
+            let mut markets: Vec<&Market> = account.positions.keys().collect();
+            markets.sort_by_key(|m| m.to_string());
+            for market in markets {
+                let position = &account.positions[market];
+                if position.size.is_zero() || market.market_type != MarketType::Perp {
+                    continue;
+                }
+                let Some(mark) = self.state.engine.get_mid_price(market) else {
+                    continue;
+                };
+                let wallet_balance = account
+                    .balances
+                    .get(&market.quote)
+                    .copied()
+                    .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
+                    .unwrap_or_default();
+                let metrics = position.metrics(mark, wallet_balance);
+                self.send_with_latency(ExchangeEvent::Positions(account_id.clone(), metrics));
+            }
+        }
+    }
+
     pub fn execute_order(&mut self, market: &Market, order: PlaceOrder) -> Result<u64> {
         self.internal_execute_order(market, order, None)
+    }
+
+    pub fn execute_order_detailed(
+        &mut self,
+        market: &Market,
+        order: PlaceOrder,
+    ) -> Result<OrderExecutionSummary> {
+        self.internal_execute_order_detailed(market, order, None)
     }
 
     pub fn modify_order(&mut self, modify: ModifyOrder) -> Result<()> {
@@ -971,6 +1101,14 @@ impl Exchange {
         if remaining_quantity <= Decimal::ZERO {
             return;
         }
+        if self
+            .state
+            .engine
+            .get_order_from_id_and_market(market, order.id)
+            .is_none()
+        {
+            return;
+        }
 
         // The taker's order now rests on the book at `remaining_quantity`; downstream
         // consumers need that size, not the pre-trade original.
@@ -1139,14 +1277,88 @@ impl Exchange {
         canceled_something
     }
 
-    pub fn set_funding(&self, market: Market, funding: Decimal) -> Result<()> {
+    pub fn set_funding(&mut self, market: Market, funding: Decimal) -> Result<()> {
         if market.market_type != MarketType::Perp {
             bail!("to set funding market should be perp {market:?}");
         }
 
+        self.state.engine.set_funding_rate(&market, funding);
         self.send_with_latency(ExchangeEvent::FundingRate(market, funding));
 
         Ok(())
+    }
+
+    pub fn settle_funding(&mut self) {
+        let mut account_ids: Vec<String> = self
+            .state
+            .accounts
+            .keys()
+            .filter(|id| id.as_str() != DEFAULT_ACCOUNT && id.as_str() != PUBLIC_TRADE_ACCOUNT)
+            .cloned()
+            .collect();
+        account_ids.sort();
+
+        for account_id in account_ids {
+            let mut payments: Vec<(Market, Decimal, Decimal)> = Vec::new();
+            if let Some(account) = self.state.accounts.get(&account_id) {
+                let mut markets: Vec<Market> = account.positions.keys().cloned().collect();
+                markets.sort_by_key(|m| m.to_string());
+                for market in markets {
+                    if market.market_type != MarketType::Perp {
+                        continue;
+                    }
+                    let pos = &account.positions[&market];
+                    if pos.size.is_zero() {
+                        continue;
+                    }
+                    let Some(rate) = self.state.engine.funding_rate(&market) else {
+                        continue;
+                    };
+                    if rate.is_zero() {
+                        continue;
+                    }
+                    let Some(mark) = self.state.engine.get_mid_price(&market) else {
+                        continue;
+                    };
+                    let payment = -pos.size * mark * rate;
+                    payments.push((market, mark, payment));
+                }
+            }
+            if payments.is_empty() {
+                continue;
+            }
+            self.state.updated_account.insert(account_id.clone());
+            for (market, mark, payment) in payments {
+                let metrics = {
+                    let Some(account) = self.state.accounts.get_mut(&account_id) else {
+                        continue;
+                    };
+                    *account.balances.entry(market.quote.clone()).or_default() += payment;
+                    let wallet = account
+                        .balances
+                        .get(&market.quote)
+                        .copied()
+                        .or_else(|| account.balances.get(DEFAULT_PERP_COLLATERAL).copied())
+                        .unwrap_or_default();
+                    account
+                        .positions
+                        .get(&market)
+                        .map(|p| p.metrics(mark, wallet))
+                };
+                if let Some(metrics) = metrics {
+                    if self.is_initialized {
+                        self.send_with_latency(ExchangeEvent::Positions(
+                            account_id.clone(),
+                            metrics,
+                        ));
+                    }
+                }
+            }
+        }
+        self.emit_balance_events();
+        if let Err(err) = self.check_liquidations() {
+            warn!("post-funding liquidation sweep failed {err:?}");
+        }
     }
 
     /// Broadcast a public-tape trade for `market` to any WS subscribers of
@@ -1375,6 +1587,12 @@ impl Exchange {
                 .get_book_data(market, time, BOOK_LEVEL_DEPTH)
             {
                 self.send_with_latency(ExchangeEvent::Book(book));
+            }
+        }
+
+        if !self.suppress_book_events {
+            if let Err(err) = self.check_liquidations() {
+                warn!("post-replay liquidation sweep failed {err:?}");
             }
         }
 
