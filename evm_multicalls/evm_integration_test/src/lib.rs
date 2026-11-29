@@ -29,7 +29,7 @@ impl MulticallPlugin for TestMulticall {
             account: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
         };
 
-        // MockERC20 address on Anvil (Nonce 1 of default account)
+
         let target = address!("e7f1725E7734CE288F8367e1Bb143E90bb3F0512");
 
         vec![
@@ -55,7 +55,7 @@ impl MulticallPlugin for TestMulticall {
 
         let balance = U256::abi_decode(&first.returnData).map_err(|err| err.to_string())?;
 
-        // Convert balance (wei) to decimal string with 18 decimals
+
         let decimals = U256::from(10u128.pow(18));
         let integer = balance / decimals;
         let remainder = balance % decimals;

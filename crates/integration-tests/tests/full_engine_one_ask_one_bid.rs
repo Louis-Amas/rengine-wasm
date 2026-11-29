@@ -1,13 +1,3 @@
-//! Full end-to-end test: the real rengine `Engine` loads the actual
-//! `one_ask_one_bid_with_spread.cwasm`, driven against a live `MockExchange`
-//! through the rengine adapter. No strategy logic is mirrored in Rust.
-//!
-//! Scenarios:
-//!   1. Initial book is seeded before the engine starts, and the strategy
-//!      posts exactly one ask + one bid at its configured $1000 spread.
-//!   2. The maker then shifts the book by +100 and the strategy cancels its
-//!      old orders and re-posts at the new spread.
-
 use anyhow::Result;
 use integration_tests::{
     hl_eth_usdc_spot_market, hl_spot_account, hl_spot_book_key, hl_spot_instrument,
@@ -114,14 +104,7 @@ async fn full_engine_one_ask_one_bid_posts_both_sides() -> Result<()> {
         );
     }
 
-    // --- Move the book to 3099/3101. Every transition has to stay inside the
-    // post-only window *and* keep the book two-sided: a fresh bid at 3099
-    // would cross the existing ask at 3001, so we shift the ask side first.
-    //
-    // We space the transitions apart because the engine's `execution_exchanges`
-    // has a TTL cache that drops a whole cancel batch when any prior cancel
-    // is still fresh — without the pause, the second wave's cancel for the
-    // stale bid gets silently filtered and never reaches the mock.
+
     let settle = Duration::from_millis(300);
     place_limit!(
         harness.client,
@@ -159,8 +142,7 @@ async fn full_engine_one_ask_one_bid_posts_both_sides() -> Result<()> {
         )
         .await?;
 
-    // Strategy repost: new ask = 4101, new bid = 2099. Both must land; we don't
-    // pin the exact count because cancel acks can briefly lag post acks.
+
     harness
         .wait_for(
             "strategy repriced after book move",
@@ -180,7 +162,7 @@ async fn full_engine_one_ask_one_bid_posts_both_sides() -> Result<()> {
         )
         .await?;
 
-    // The old levels must not resurface on the strategy's account.
+
     {
         let orders = harness.read_open_orders(&book_key);
         let stale_ask = orders

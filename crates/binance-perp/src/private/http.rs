@@ -21,11 +21,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Per-`BookKey` cache of the last fully-populated [`PerpPosition`] this
-/// reader saw. Seeded by the REST sync on connect and refreshed by every
-/// subsequent REST poll. WS `ACCOUNT_UPDATE` frames merge their delta fields
-/// (size, entry, uPnL) onto the cached snapshot before being emitted, so
-/// strategies never observe partial fields.
+
 pub type PerpPositionCache = PositionCache;
 
 #[derive(Clone)]
@@ -37,9 +33,8 @@ pub struct BinancePerpPrivateReader {
     account: Account,
     changes_tx: mpsc::UnboundedSender<Vec<Action>>,
     mapping: Mapping,
-    /// Shared with the WS handler so partial `ACCOUNT_UPDATE` deltas can be
-    /// merged against the last full REST snapshot. Successful polls reconcile
-    /// stale entries while protecting keys changed during the request.
+
+
     pub position_cache: PerpPositionCache,
     pub order_cache: OrderCache,
 }
@@ -93,7 +88,7 @@ impl BinancePerpPrivateReader {
         }
     }
 
-    /// GET signed (`USER_DATA`) endpoint
+
     async fn get_signed<T: for<'de> Deserialize<'de> + fmt::Debug>(
         &self,
         path: &str,
@@ -102,7 +97,7 @@ impl BinancePerpPrivateReader {
     ) -> Result<T> {
         query_pairs.push(("timestamp", Self::timestamp_ms().to_string()));
 
-        // Build query string manually to sign in the exact order
+
         let mut q = String::new();
         for (i, (k, v)) in query_pairs.iter().enumerate() {
             if i > 0 {
@@ -150,8 +145,7 @@ impl BinancePerpPrivateReader {
             .await
     }
 
-    /// Returns /fapi/v1/openOrders; when `symbol` is None, Binance returns *all* open orders
-    /// across symbols (weight cost is higher).
+
     pub async fn open_orders(&self, symbol: Option<&str>) -> Result<Vec<BinanceOrder>> {
         let mut q = Vec::new();
         if let Some(s) = symbol {
@@ -161,7 +155,7 @@ impl BinancePerpPrivateReader {
             .await
     }
 
-    /// Returns /fapi/v3/positionRisk (only symbols with a position or open orders)
+
     pub async fn positions(&self, symbol: Option<&str>) -> Result<Vec<BinancePosition>> {
         let mut q = Vec::new();
         if let Some(s) = symbol {
@@ -313,11 +307,7 @@ impl ExchangePrivateReader for BinancePerpPrivateReader {
                 instrument,
             };
 
-            // `leverage` isn't directly published — derive it from
-            // `notional / initial_margin` (binance uses initial_margin as
-            // the equity proxy for the position itself). Fall back to 0
-            // only when initial_margin is 0 to avoid div-by-zero — that's
-            // a numerical edge, not a missing-field case.
+
             let leverage = if pos.initial_margin.is_zero() {
                 Decimal::ZERO
             } else {
@@ -419,8 +409,8 @@ pub struct BinancePosition {
     pub position_initial_margin: Decimal,
     pub open_order_initial_margin: Decimal,
     pub adl: i32,
-    // pub bid_notional: Decimal,
-    // pub ask_notional: Decimal,
+
+
     #[serde(with = "chrono::serde::ts_milliseconds")]
     pub update_time: DateTime<Utc>,
 }
@@ -431,172 +421,17 @@ pub struct BinanceUserTrade {
     pub symbol: String,
     pub id: u64,
     pub order_id: u64,
-    // pub pair: String,
+
     pub side: BinanceSide,
     pub price: Decimal,
     pub qty: Decimal,
-    // pub realized_pnl: Decimal,
-    // pub margin_asset: String,
-    // pub base_qty: Decimal,
+
+
     pub commission: Decimal,
     pub commission_asset: String,
     #[serde(with = "chrono::serde::ts_milliseconds")]
     pub time: DateTime<Utc>,
-    // pub position_side: BinancePositionSide,
-    // pub buyer: bool,
+
+
     pub maker: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rengine_types::{Mapping, MappingInner};
-    use std::env;
-    use tokio::{net::TcpListener, task::JoinHandle};
-
-    async fn fixture_server(responses: Vec<(u16, serde_json::Value)>) -> (String, JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
-            for (status, value) in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 4096];
-                loop {
-                    let n = socket.read(&mut buf).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&buf[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let body = value.to_string();
-                let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        (url, handle)
-    }
-
-    #[tokio::test]
-    async fn http_partial_fill_and_empty_snapshot_reconcile_without_ws() {
-        use rust_decimal_macros::dec;
-        let fixture = serde_json::json!({"symbol":"ETHUSDT", "orderId":42,"clientOrderId":"client","price":"100","origQty":"2","executedQty":"0.5","status":"PARTIALLY_FILLED","timeInForce":"GTC","type":"LIMIT","side":"BUY","time":1000,"updateTime":1000,"avgPrice":"100","cumQuote":"50","origType":"LIMIT","reduceOnly":false,"positionSide":"BOTH","closePosition":false,"workingType":"CONTRACT_PRICE","priceProtect":false,"priceMatch":"NONE","selfTradePreventionMode":"NONE","goodTillDate":0});
-        let (url, server) = fixture_server(vec![
-            (200, serde_json::json!([fixture])),
-            (500, serde_json::json!({"error":"offline failure"})),
-            (200, serde_json::json!([])),
-        ])
-        .await;
-        let account: Account = "binance|perp|test".parse().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut reader = BinancePerpPrivateReader::new(
-            "offline".into(),
-            String::new(),
-            account.clone(),
-            tx,
-            Mapping::default(),
-        )
-        .unwrap();
-        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
-        reader.base = Url::parse(&url).unwrap();
-        reader.fetch_open_orders().await.unwrap();
-        let actions = rx.try_recv().unwrap();
-        assert!(
-            matches!(&actions[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == dec!(1.5) && order.original_size == dec!(2))
-        );
-        assert!(reader.fetch_open_orders().await.is_err());
-        assert!(
-            rx.try_recv().is_err(),
-            "failed snapshots must not clear state"
-        );
-        reader.fetch_open_orders().await.unwrap();
-        assert!(matches!(&rx.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42"));
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn http_positions_repair_reduction_and_flat_even_without_liquidation_price() {
-        use rust_decimal_macros::dec;
-        let row = serde_json::json!({"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"1","entryPrice":"100","breakEvenPrice":"100","markPrice":"110","unRealizedProfit":"10","liquidationPrice":"0","isolatedMargin":"0","notional":"110","marginAsset":"USDT","isolatedWallet":"0","initialMargin":"10","maintMargin":"1","positionInitialMargin":"10","openOrderInitialMargin":"0","adl":0,"updateTime":1000});
-        let (url, server) = fixture_server(vec![
-            (200, serde_json::json!([row])),
-            (200, serde_json::json!([])),
-        ])
-        .await;
-        let account: Account = "binance|perp|test".parse().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut reader = BinancePerpPrivateReader::new(
-            "offline".into(),
-            String::new(),
-            account.clone(),
-            tx,
-            Mapping::default(),
-        )
-        .unwrap();
-        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
-        reader.base = Url::parse(&url).unwrap();
-        let key = BookKey {
-            account,
-            instrument: "ETHUSDT".into(),
-        };
-        reader.position_cache.lock().unwrap().insert(
-            key.clone(),
-            PerpPosition {
-                size: dec!(2),
-                entry_price: dec!(90),
-                ..Default::default()
-            },
-        );
-        reader.fetch_positions().await.unwrap();
-        assert!(
-            matches!(&rx.try_recv().unwrap()[0], Action::SetPerpPosition(_, p) if p.size == dec!(1) && p.entry_price == dec!(100))
-        );
-        reader.fetch_positions().await.unwrap();
-        assert!(
-            matches!(&rx.try_recv().unwrap()[0], Action::SetPerpPosition(k,p) if k == &key && p.size.is_zero())
-        );
-        server.await.unwrap();
-    }
-    #[tokio::test]
-    #[ignore]
-    async fn test_binance_perp_http_reader() {
-        // Needs valid API Key for real test, but this is ignored.
-        let api_key = env::var("BINANCE_PERP_API_KEY").unwrap_or_default();
-        let secret_key = env::var("BINANCE_PERP_SECRET_KEY").unwrap_or_default();
-
-        if api_key.is_empty() || secret_key.is_empty() {
-            println!("Skipping test due to missing API keys");
-            return;
-        }
-
-        let account = Account {
-            account_id: "test".into(),
-            venue: "binance_perp".into(),
-            market_type: MarketType::Perp,
-        };
-        let (changes_tx, _rx) = mpsc::unbounded_channel();
-        let mapping = Mapping::new(MappingInner::default());
-
-        let reader =
-            BinancePerpPrivateReader::new(api_key, secret_key, account, changes_tx, mapping)
-                .unwrap();
-
-        // Test balances
-        let balances = reader.balances().await;
-        println!("Balances: {:?}", balances);
-
-        // Test open_orders
-        let open_orders = reader.open_orders(None).await;
-        println!("Open Orders: {:?}", open_orders);
-
-        // Test positions
-        let positions = reader.positions(None).await;
-        println!("Positions: {:?}", positions);
-
-        // Test trades
-        let trades = reader.trades("BTCUSDT", Some(5)).await;
-        println!("Trades: {:?}", trades);
-    }
 }

@@ -13,23 +13,19 @@ pub mod decimal_as_i128 {
     use rust_decimal::Decimal;
     use serde::{self, ser::Error as SerdeError, Deserialize, Deserializer, Serializer};
 
-    /// Convert a Decimal to an i128 scaled by 1e18.
-    ///
-    /// Example:
-    ///   1.234567891011121314 → 1234567891011121314
-    ///   -2.5 → -2500000000000000000
+
     pub const fn decimal_to_i128_scaled(dec: &Decimal) -> Result<i128> {
-        // Get the internal integer representation and scale
+
         let scale = dec.scale();
         let mut mantissa = dec.mantissa();
 
-        // Scale difference (Decimal stores up to 28 places)
+
         if scale > 18 {
-            // too precise — rounding down to 18 decimals
+
             let diff = scale - 18;
             mantissa /= 10i128.pow(diff);
         } else if scale < 18 {
-            // need to scale up
+
             let diff = 18 - scale;
             mantissa *= 10i128.pow(diff);
         }
@@ -37,7 +33,7 @@ pub mod decimal_as_i128 {
         Ok(mantissa)
     }
 
-    /// Convert back from i128 → Decimal with 18-decimals scale.
+
     pub fn i128_to_decimal_scaled(val: i128) -> Decimal {
         Decimal::from_i128_with_scale(val, 18)
     }
@@ -59,9 +55,7 @@ pub mod decimal_as_i128 {
     }
 }
 
-/// JSON-encoded source payload `{"files": {...}, "dependencies": [...]}` that
-/// originated a compiled WASM component. Persisted alongside the `.cwasm` so
-/// the UI can reopen, edit, and rebuild a component without re-uploading.
+
 pub type ComponentSource = Option<String>;
 
 #[derive(Clone, Debug)]
@@ -70,8 +64,8 @@ pub struct StrategyDb {
     pub wasm: Vec<u8>,
     pub enabled: bool,
     pub source: ComponentSource,
-    /// TOML blob interpreted by the strategy at init time. Empty string =
-    /// the plugin's `Config::default()`.
+
+
     pub config_toml: String,
 }
 
@@ -81,8 +75,8 @@ pub struct TransformerDb {
     pub wasm: Vec<u8>,
     pub enabled: bool,
     pub source: ComponentSource,
-    /// TOML blob interpreted by the transformer at init time. Empty string =
-    /// the plugin's `Config::default()`.
+
+
     pub config_toml: String,
 }
 
@@ -92,8 +86,8 @@ pub struct MultiCallDb {
     pub venue: String,
     pub wasm: Vec<u8>,
     pub source: ComponentSource,
-    /// TOML blob interpreted by the multicall at init time. Empty string =
-    /// the plugin's `Config::default()`.
+
+
     pub config_toml: String,
 }
 
@@ -104,42 +98,33 @@ pub struct MarketSelectionDb {
     pub market_type: MarketType,
 }
 
-/// Extended, mostly venue-reported metadata about a single market. Persisted
-/// in `DuckDB`'s `market_metadata` table and refreshed by venue readers
-/// (CEX adapters for volume/OI, prediction-market adapters for liquidity/
-/// expiry/resolution source). Meant as the data an external policy (e.g.
-/// an MCP agent) can use to auto-enable/disable markets without having to
-/// reach into each venue's native API.
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketMetadataDb {
     pub venue: Venue,
-    /// Venue-native instrument key (same shape as in `market_selection`).
+
     pub instrument: Instrument,
     pub market_type: MarketType,
-    /// 24h base-volume in the instrument's base unit. `None` if not reported.
+
     pub base_volume_24h: Option<Decimal>,
-    /// 24h quote-volume (usually USD-ish). `None` if not reported.
+
     pub quote_volume_24h: Option<Decimal>,
-    /// Open interest in base units (perp / prediction markets).
+
     pub open_interest: Option<Decimal>,
-    /// Market expiry / resolution time, if any (prediction markets, dated
-    /// futures). `None` for open-ended markets.
+
+
     pub expiry: Option<DateTime<Utc>>,
-    /// Free-form tag describing the source the market resolves against
-    /// (e.g. `"uma"`, `"chainlink-price-feed"`, `"manual"`). `None` for
-    /// CEX markets.
+
+
     pub resolution_source: Option<String>,
-    /// Escape-hatch JSON blob: anything venue-specific that doesn't fit the
-    /// columns above. Agents can inspect it when the typed columns aren't
-    /// enough. Empty string when nothing to store.
+
+
     pub extra_json: String,
-    /// Last time this row was refreshed.
+
     pub updated_at: DateTime<Utc>,
 }
 
-// `Eq` is safe to derive here because all `Option<Decimal>` variants use
-// `rust_decimal`'s bitwise equality, and `DateTime<Utc>` / `String` are
-// structural. We don't rely on approximate equality anywhere.
+
 impl Eq for MarketMetadataDb {}
 
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,9 +145,7 @@ pub struct TopBookDb {
     pub ask_size: Decimal,
 }
 
-/// Full L2 orderbook snapshot persisted to `ClickHouse`. The book itself is
-/// stored as a JSON-encoded `OrderBook` in `book_json` — keeps the schema
-/// simple at the cost of in-DB queryability per level (intended for replay).
+
 #[derive(Clone, Debug, clickhouse::Row, Serialize, Deserialize, PartialEq, Eq)]
 pub struct L2BookDb {
     #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
@@ -366,11 +349,7 @@ pub struct EvmLogsDb {
     pub source: ComponentSource,
 }
 
-/// Persisted row for a dynamically-added EVM reader chain. The reader's
-/// `EvmReaderConfig` is serialized whole into `config_json` so the schema
-/// stays stable as new reader knobs are added; the engine deserializes it
-/// back at boot and overlays it on top of whatever the TOML declared (same
-/// `venue` ⇒ override).
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmReaderDb {
     pub venue: String,
@@ -447,11 +426,7 @@ pub struct Exposure {
     pub latest_emitted_at: Timestamp,
 }
 
-/// Manual deposit / withdrawal that should NOT count as trade-driven exposure.
-///
-/// Loaded at engine startup and subtracted from the seed produced by
-/// `load_exposures`, so strategies see exposure relative to whatever balance
-/// was in the account before the engine took over.
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitialCexBalance {
     pub account: Account,

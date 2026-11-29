@@ -1,5 +1,3 @@
-//! Optional, in-process trading agent. No MCP transport or exchange credentials.
-
 #[cfg(feature = "nanocode")]
 mod components;
 #[cfg(feature = "nanocode")]
@@ -60,23 +58,23 @@ pub enum EntryGate<'a> {
     PermitFile(&'a Path),
 }
 
-/// Operator-owned configuration, separate from the model's tool arguments.
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Set only by the host loader; the model cannot select a reload file.
+
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
     #[serde(default)]
     pub provider: Provider,
     pub model: String,
-    /// Operator-selected Messages API base; defaults to Anthropic.
+
     pub api_base_url: Option<String>,
-    /// Dedicated Codex device-login credential file; writable for token refresh.
+
     pub codex_auth_file: Option<PathBuf>,
-    /// Claude adaptive-thinking effort; unset keeps thinking off.
+
     pub effort: Option<Effort>,
-    /// Build-only access. Compiled code is saved, never automatically activated.
+
     pub component_builder: Option<ComponentBuilderConfig>,
     pub prompt: String,
     pub account: Account,
@@ -84,48 +82,46 @@ pub struct Config {
     #[serde(default)]
     pub allow_trading: bool,
     pub max_order_notional: Decimal,
-    /// Paired, opt-in mock-only single-position limits: 0 < leverage <= 2.
-    /// Entries require flat USDC equity and fresh directional-v2 indicators.
+
+
     pub max_leverage: Option<Decimal>,
-    /// 0 < fraction <= 0.01; entry notional * stop_bps / 10000 <= equity * fraction.
+
     pub max_position_risk_fraction: Option<Decimal>,
-    /// Mock-only discretion over entry direction, never sizing or data safety.
+
     #[serde(default)]
     pub ai_led_entries: bool,
-    /// Fixed read-only query templates; never exposed as arbitrary SQL.
+
     pub history: Option<HistoryConfig>,
-    /// Gross submitted notional, including rejected/cancelled orders. Resets on restart.
-    /// With equity risk limits enabled, verified reduce-only exits bypass this
-    /// budget and max_order_notional, but still increase submitted accounting.
+
+
     pub max_total_notional: Decimal,
     pub max_price_deviation_bps: Decimal,
     pub max_book_age_secs: u64,
-    /// Maximum idle time after a decision, even when the model installs conditions.
+
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
-    /// Minimum idle time; the model cannot create a rapid self-invocation loop.
+
     #[serde(default = "default_min_wake_secs")]
     pub min_wake_secs: u64,
-    /// Sample conditions outside the crank, without waiting for its state lock.
+
     #[serde(default = "default_wake_poll_ms")]
     pub wake_poll_ms: u64,
     pub turn_timeout_secs: u64,
-    /// Includes retries and compaction requests, not just successful responses.
+
     pub max_model_requests: u32,
-    /// Optional finite experiment budget, persisted before contacting the provider.
+
     pub max_decisions: Option<u32>,
     pub decision_budget_file: Option<PathBuf>,
-    /// Optional short-lived supervisor lease. Missing/expired means no AI/new entries.
-    /// Reduce-only exits retain fresh-book/market rules, not equity-mode entry caps.
+
+
     pub trading_permit_file: Option<PathBuf>,
-    /// Operator-collected public market/news snapshot; never model instructions.
-    /// When configured, new entries require fresh, eligible market context and
-    /// a live spread <=5bps with >=5000 USDC on each side within 10bps of mid.
+
+
     pub public_context_file: Option<PathBuf>,
-    /// The directional trial must warm each market independently before entry.
+
     #[serde(default)]
     pub require_directional_readiness: bool,
-    /// Warm up indicators without spending model requests.
+
     #[serde(default)]
     pub initial_delay_secs: u64,
 }
@@ -147,9 +143,8 @@ const fn default_wake_poll_ms() -> u64 {
 pub enum Provider {
     #[default]
     Claude,
-    /// Claude subscription OAuth: a `trader claude-login` sign-in stored in
-    /// `$NANOCODE_HOME/claude.json`, else Claude Code credentials in
-    /// `$CLAUDE_CONFIG_DIR/.credentials.json`. Never an API key.
+
+
     ClaudeSubscription,
     Codex,
 }
@@ -186,8 +181,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Ordinary hot reload cannot change credentials, execution permissions,
-    /// risk limits, timing or persistent experiment budgets.
+
     #[cfg(feature = "nanocode")]
     pub(crate) fn validate_reload(&self, next: &Self) -> Result<()> {
         next.validate()?;

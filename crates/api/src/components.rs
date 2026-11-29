@@ -1,10 +1,3 @@
-//! UI-facing component management: source storage, build-and-deploy, test runs.
-//!
-//! Companion to the low-level `wasm` POST endpoints in `lib.rs` — those accept
-//! a pre-compiled `.cwasm` blob; the routes here accept Rust source, forward
-//! it to the `wasm-builder` service, persist the returned binary _and_ the
-//! source, and return build diagnostics to the caller.
-
 use crate::AppState;
 use alloy::hex;
 use anyhow::Result;
@@ -24,13 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use tracing::info;
 use wasm_runtime::{multicall::MulticallRuntime, Runtime};
 
-/// JSON payload persisted in the `source` column for every component.
-///
-/// Shape is symmetric across all component types so the UI can use a single
-/// Monaco-editor pane regardless of which component is being edited.
-/// `config_toml` is required so a deploy always carries source + cfg + wasm
-/// (wasm is produced by the builder); it's ignored by `multicall`/`evm_logs`
-/// which have no init-config.
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SourcePayload {
     pub files: HashMap<String, String>,
@@ -46,8 +33,8 @@ pub(crate) struct BuildOnlyPayload {
     pub files: HashMap<String, String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
-    /// Inline TOML the component is `init`-ed with for the test run.
-    /// Empty string falls back to `Config::default()`.
+
+
     #[serde(default)]
     pub config_toml: String,
 }
@@ -122,9 +109,6 @@ async fn build_and_decode(
     Ok((wasm, source_json, parsed.build_log))
 }
 
-// ---------------------------------------------------------------------------
-// List endpoints
-// ---------------------------------------------------------------------------
 
 pub(crate) async fn list_strategies(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let items: Vec<StrategyInfo> = state.strategies_handler.list().await;
@@ -182,11 +166,7 @@ pub(crate) async fn list_evm_logs(
     }
 }
 
-/// List the venues that currently have an `EvmReaderHandler` registered,
-/// with their chain metadata so the UI can render the chain list and
-/// pre-fill the edit form (chain id, current RPC + WS urls). The shape stays
-/// backwards-compatible: `venues` is still a `[string]`, with the richer
-/// per-chain objects under `chains`.
+
 pub(crate) async fn list_evm_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let venues = state.evm_readers.venues().await;
     let mut names: Vec<String> = Vec::with_capacity(venues.len());
@@ -208,9 +188,6 @@ pub(crate) async fn list_evm_venues(AxumState(state): AxumState<AppState>) -> im
     )
 }
 
-// ---------------------------------------------------------------------------
-// Build / check / test proxies
-// ---------------------------------------------------------------------------
 
 pub(crate) async fn proxy_build(
     AxumState(state): AxumState<AppState>,
@@ -256,14 +233,7 @@ pub(crate) async fn proxy_check(
     }
 }
 
-/// Build from source and execute once without persisting. Useful for the UI
-/// debug tab — the result includes logs the strategy/transformer emitted so
-/// the author can iterate before deploying.
-/// Synthetic test run for a multicall: instantiate the wasm, init it with
-/// the operator's TOML, and surface the on-chain `Call3` set it would
-/// dispatch on the next block tick. We don't actually hit any RPC — the
-/// goal is just to let the operator iterate on `requests()` + `config()`
-/// in the editor before deploying.
+
 fn multicall_test_run(wasm: &[u8], config_toml: &str) -> Result<serde_json::Value> {
     let state: Arc<RwLock<State>> = Default::default();
     let mut runtime = Runtime::new(state)?;
@@ -365,9 +335,6 @@ pub(crate) async fn test_component(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deploy from source
-// ---------------------------------------------------------------------------
 
 pub(crate) async fn deploy_strategy_source(
     AxumState(state): AxumState<AppState>,
@@ -415,9 +382,7 @@ pub(crate) struct ConfigPayload {
     pub config_toml: String,
 }
 
-/// Hot-swap just the TOML config of a running strategy. Mirrors the
-/// transformer endpoint — re-`init`s the existing wasm instance with the
-/// new TOML and rewrites only the `config_toml` column.
+
 pub(crate) async fn update_strategy_config(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -440,8 +405,7 @@ pub(crate) async fn update_strategy_config(
     }
 }
 
-/// Hot-swap just the TOML config of a running transformer. Separate from
-/// `deploy_*_source` so operators can retune behaviour without a rebuild.
+
 pub(crate) async fn update_transformer_config(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -504,9 +468,7 @@ pub(crate) async fn deploy_transformer_source(
     }
 }
 
-/// Hot-swap just the TOML config of a running multicall. Mirrors the
-/// transformer endpoint — the persisted wasm stays untouched and the
-/// existing instance is re-`init`ed with the new TOML.
+
 pub(crate) async fn update_multicall_config(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,

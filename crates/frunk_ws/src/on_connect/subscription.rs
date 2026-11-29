@@ -12,7 +12,7 @@ pub struct SubscriptionState {
     pub subscriptions: Vec<String>,
 }
 
-// Action to send subscriptions
+
 pub fn send_subscriptions<'a, S, I, J>(ws: &'a mut WsStream, state: &'a mut S) -> BoxFuture<'a, ()>
 where
     S: Selector<SubscriptionState, I> + Selector<ContextState, J> + Send + 'static,

@@ -1,20 +1,3 @@
-//! Integration coverage for the polymarket-facing MCP tools
-//! (`search_polymarket_markets` and `discover_and_enable_polymarket_markets`).
-//!
-//! The MCP tools are thin wrappers over `GammaClient` plus
-//! `prediction_markets::mapping_and_metadata_from_outcomes` and (for
-//! discover-and-enable) `VenueConfigurator::extend_and_enable`. These tests
-//! exercise everything up to the engine mutation step — standing up a real
-//! `VenueConfigurator` requires the full engine (`DuckDB` store, public
-//! readers), which is out of scope for an integration test of the discovery
-//! pipeline.
-//!
-//! Both tests hit the live Polymarket Gamma catalogue. The
-//! `discover_and_enable_polymarket_markets` test is `#[ignore]` because the
-//! tool both discovers AND enables — the enable half mutates engine state
-//! and needs a live engine to be exercised end-to-end. Run it manually with:
-//!   `cargo test -p rengine-mcp --test polymarket_flow -- --ignored`
-
 use polymarket::{config::DEFAULT_GAMMA_BASE_URL, gamma::GammaClient};
 use prediction_markets::mapping_and_metadata_from_outcomes;
 use rengine_types::{db::MarketSelectionDb, MarketType, Venue};
@@ -40,17 +23,7 @@ async fn search_polymarket_markets_live() {
     assert!(outcomes.len() <= 10, "limit not respected");
 }
 
-/// Mirrors `discover_and_enable_polymarket_markets` up to (but not including)
-/// the `VenueConfigurator::extend_and_enable` call: pulls a fresh outcome via
-/// `search_outcomes`, re-fetches it by `condition_id`, and runs the same
-/// mapping conversion the MCP handler uses to produce
-/// `(MappingInner, Vec<MarketMetadataDb>)` + the `MarketSelectionDb` rows
-/// that would be persisted.
-///
-/// `#[ignore]` because the tool both **discovers** (live HTTP) and **enables**
-/// (mutates the running engine). The enable step is exercised by engine-level
-/// tests; here we only verify the discover/transform half is wired up
-/// correctly.
+
 #[tokio::test]
 #[ignore = "hits live Polymarket Gamma API; enable step requires a running engine"]
 async fn discover_and_enable_polymarket_markets_live() {

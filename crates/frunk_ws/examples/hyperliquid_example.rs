@@ -13,8 +13,7 @@ use frunk_ws::{
 use serde_json::json;
 use tracing::info;
 
-// Define the State
-// We just need the basic connection state and logging state for this simple example
+
 pub type WsState =
     HCons<SubscriptionState, HCons<PingState, HCons<LastMsg, HCons<ContextState, HNil>>>>;
 
@@ -43,11 +42,11 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let state = make_state();
 
-    // --- On Connect Handlers ---
+
     let on_connect: Vec<ConnectHandler<WsState>> =
         vec![Box::new(|ws, state| send_subscriptions(ws, state))];
 
-    // --- Handlers (Processing Incoming Messages) ---
+
     let handlers = hlist![
         to_handler(|ws, state, msg| handle_ping_pong(ws, state, msg)),
         to_handler(|ws, state, msg| log_text(ws, state, msg))
@@ -61,7 +60,7 @@ async fn main() -> Result<()> {
         state,
         on_connect,
         handlers,
-        vec![], // No extra input streams for this simple example
+        vec![],
     )
     .await
 }

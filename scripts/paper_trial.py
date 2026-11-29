@@ -165,8 +165,6 @@ class MockRestarted(Unsafe):
 
 
 def require_entry_context(now):
-    # lstat treats even a dangling marker symlink as maintenance. Read failures
-    # fail closed, but are recoverable and never bypass position protection.
     try:
         MAINTENANCE_FILE.lstat()
     except FileNotFoundError:
@@ -322,8 +320,6 @@ class Store:
         else:
             try:
                 self.data = json.loads(self.path.read_text())
-                # Recover the accepted universe BEFORE validating risk journals.
-                # A removed/broken operator file must not erase known protection.
                 stored_markets = self.data.get("markets", list(INSTRUMENTS))
                 market_instruments(stored_markets)
                 if not set(INSTRUMENTS) <= set(stored_markets):
@@ -414,7 +410,6 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def http(base, path, body=None, method=None):
-    # Internal callers only; explicit allowlist prevents future endpoint drift.
     if base not in (HTTP, TRADER_HTTP):
         raise Unsafe("non-mock endpoint refused")
     request = urllib.request.Request(base + path, method=method,
@@ -471,7 +466,6 @@ def docker(*args):
 
 
 def trader_running():
-    # Inspect only labels/state, never container environment (credentials).
     expected = f"{PROJECT} trader"
     labels = docker("inspect", "--format",
                     '{{index .Config.Labels "com.docker.compose.project"}} '
@@ -483,7 +477,6 @@ def trader_running():
 
 
 def mock_generation():
-    # One atomic inspect, restricted to labels/state (never credentials).
     try:
         observed = docker("inspect", "--format",
                           '{{index .Config.Labels "com.docker.compose.project"}} '
@@ -753,8 +746,6 @@ def cleanup_pass(store):
             raise Unsafe(f"unexpected exposure outside allowlist; cannot safely close: {foreign}")
         exposed = [m for m in MARKETS if decimal(positions.get(m, {}).get("size", "0"))]
         if not exposed:
-            # Second independent subscription barrier, after cancellation; never
-            # use trader /state or lack of WS traffic as proof of flatness.
             time.sleep(1)
             verifier = Feed()
             try:
@@ -762,7 +753,6 @@ def cleanup_pass(store):
                 if any(decimal(p["size"]) for p in confirmed["positions"].values()):
                     raise Unsafe("positions changed during flat verification")
                 cancel_and_verify()
-                # Reconfirm the gate and drained dispatches, not container death.
                 pause_trading(store.data["reason"] or "reconciling")
                 resume = store.data["phase"] == "closing" and time.time() < store.data["deadline"]
                 if MONTH:
@@ -794,7 +784,6 @@ def cleanup_pass(store):
                 return True
             finally:
                 verifier.close()
-        # Wait for actual live updates; snapshot book timestamps are synthetic.
         end = time.monotonic() + BOOK_AGE
         while time.monotonic() < end:
             snapshot = feed.snapshot()
@@ -803,7 +792,6 @@ def cleanup_pass(store):
             time.sleep(0.1)
         for market in exposed:
             try:
-                # Always reread the ordered stream, not the initial size.
                 snapshot = feed.snapshot()
                 position = snapshot["positions"][market]
                 if may_submit(store, market, position):
@@ -845,14 +833,14 @@ def record_equity(store, equity, gross, now):
     previous = store.data.get("equity_metrics", {})
     peak = max(D(INITIAL_COLLATERAL), decimal(previous.get("peak_equity", INITIAL_COLLATERAL)), equity)
     drawdown = peak - equity
-    drawdown_bps = drawdown / peak * 10000  # Positive initial collateral anchors peak.
+    drawdown_bps = drawdown / peak * 10000
     store.data["equity_metrics"] = {
         "observed_at": now, "equity": str(equity), "gross_notional": str(gross),
         "peak_equity": str(peak), "drawdown_usdc": str(drawdown),
         "drawdown_bps": str(drawdown_bps),
         "max_drawdown_bps": str(max(decimal(previous.get("max_drawdown_bps", 0)), drawdown_bps))}
     store.data["last_wall"] = now
-    store.save()  # Keep the breach observation even when protection raises below.
+    store.save()
 
 
 def monitor(store, feed, snapshot, indicators, now, check_entries=True):
@@ -969,7 +957,6 @@ class MarketReload:
             log("markets_reload_warming", markets=requested)
         try:
             snapshot = self.pending.snapshot()
-            # No handoff to synthetic snapshot prices for an existing position.
             exposed = {m for m, p in snapshot["positions"].items() if decimal(p["size"])}
             exposed.update(store.data["positions"])
             for market in exposed:
@@ -1009,7 +996,6 @@ def run():
     try:
         return supervise(store)
     except Exception:
-        # The permit/health leases fail closed independently if the guard dies.
         publish_permit(False, "supervisor failure")
         raise
 
@@ -1046,7 +1032,6 @@ def supervise(store):
     last_log = 0
     cleanup_attempt = 0
     try:
-        # A completed guard may recheck flatness, but never opens a new window.
         if s["phase"] == "done":
             s["phase"] = "cleanup"
         while True:
@@ -1290,7 +1275,6 @@ class GuardTests(unittest.TestCase):
             self.addCleanup(resumed.lock.close)
             self.assertEqual(resumed.data["reason"], "mock_restarted_reconciliation_required")
             self.assertTrue(resumed.data["initialized"])
-            # Even restoration of the old observed generation cannot clear the latch.
             with self.assertRaises(MockRestarted):
                 require_mock_generation(resumed)
             with patch(__name__ + ".Feed", FlatFeed), patch(__name__ + ".pause_trading"), \
@@ -1308,8 +1292,6 @@ class GuardTests(unittest.TestCase):
         values["trend"] = D(-1)
         with patch(__name__ + ".AI_LED_ENTRIES", True):
             meta = freeze(position, values, 1000)
-        # Policy survives a later process/config change; legacy positions keep
-        # their original opposite-trend protection.
         self.assertIsNone(exit_reason(meta, position, D(200), D(201), values, 1001, 100000))
         legacy = dict(meta)
         legacy.pop("entry_policy")
@@ -1489,7 +1471,6 @@ class GuardTests(unittest.TestCase):
                 snapshot = {"balances": {"usdc": "10000"}, "positions": {MARKETS[0]: position},
                             "books": {m: self.book() for m in MARKETS}}
                 with patch(__name__ + ".book_prices", return_value=(D(200), D(200))):
-                    # Exactly 2x is permitted; absent trend still keeps fixed protection.
                     monitor(store, Observation(), snapshot, {}, 1001, check_entries=False)
                     with self.assertRaisesRegex(DataUnavailable, "operator maintenance"):
                         monitor(store, Observation(), snapshot, {}, 1001)
@@ -1498,14 +1479,11 @@ class GuardTests(unittest.TestCase):
                         monitor(store, Observation(), snapshot, {}, 1002)
                     self.assertEqual(store.data["phase"], "running")
                     self.assertEqual(store.data["equity_metrics"]["equity"], "9999.99")
-                # A tiny adverse executable move alone also breaches 2x, before
-                # the much wider fixed stop. Cash need not change to trigger it.
                 snapshot["balances"]["usdc"] = "10000"
                 price = D("199.99") if D(size) > 0 else D("200.01")
                 with patch(__name__ + ".book_prices", return_value=(price, price)):
                     with self.assertRaisesRegex(ProtectiveExit, "^leverage_limit$"):
                         monitor(store, Observation(), snapshot, {}, 1002)
-                # Below leverage cap, fixed stop still fires before entry context.
                 position["size"] = ".25" if D(size) > 0 else "-.25"
                 price = D(190) if D(size) > 0 else D(210)
                 with patch(__name__ + ".book_prices", return_value=(price, price)):
@@ -1641,7 +1619,7 @@ class GuardTests(unittest.TestCase):
         CONTEXT_FILE.unlink()
         with self.assertRaises(DataUnavailable):
             require_entry_context(1001)
-        CONTEXT_FILE.mkdir()  # unreadable as a file also pauses, not terminal cleanup
+        CONTEXT_FILE.mkdir()
         with self.assertRaises(DataUnavailable):
             require_entry_context(1001)
 
@@ -1811,8 +1789,6 @@ class GuardTests(unittest.TestCase):
                 require_entry_readiness(candidate.snapshot(), {}, 1001)
             self.assertEqual(store.data, {**original, "markets": list(added)})
             candidate.close()
-            # A future position on the added market must survive restart even
-            # when the operator manifest subsequently becomes invalid/removes it.
             store.data["positions"] = {added[-1]: original["positions"][active[0]]}
             store.save()
             saved = copy.deepcopy(store.data)
@@ -1915,7 +1891,6 @@ class GuardTests(unittest.TestCase):
             m = freeze(p, self.values(), 1000)
             self.assertEqual(m["risk_bps"], "120")
             long = D(size) > 0
-            # The non-executable side can cross a threshold without an exit.
             bid, ask = (D(target) - D(".01"), D(target) + 1) if long else (D(target) - 1, D(target) + D(".01"))
             self.assertIsNone(exit_reason(m, p, bid, ask, self.values(), 1001, 90000))
             for price, reason in [(stop, "fixed_stop"), (target, "target2R")]:
@@ -2024,7 +1999,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(MARKETS, ("btc/usdc-perp", "eth/usdc-perp", "sol/usdc-perp",
                                   "tsla/usdc-perp", "googl/usdc-perp", "amzn/usdc-perp",
                                   "intc/usdc-perp", "sndk/usdc-perp"))
-        feed = Feed.__new__(Feed)  # offline; no thread or connection
+        feed = Feed.__new__(Feed)
         feed.markets = MARKETS
         feed.lock = threading.Lock()
         feed.error = None
@@ -2246,7 +2221,6 @@ class GuardTests(unittest.TestCase):
             store.lock.close()
 
     def test_stray_order_beside_exposure_cancels_and_pauses_without_ending(self):
-        # Nov 10: an IOC entry partly filled and the mock rested the remainder.
         class FakeFeed:
             is_initial_observation = False
             error = None
@@ -2263,7 +2237,7 @@ class GuardTests(unittest.TestCase):
         def get(base, path):
             if path.startswith("/state/indicators"):
                 if calls.count("indicators") == 1:
-                    raise KeyboardInterrupt  # stop after one full poll
+                    raise KeyboardInterrupt
                 calls.append("indicators")
                 return {}
             return [{"id": 7}] if path.startswith(f"/perp/{MARKETS[0].split('/')[0]}/") else []
@@ -2283,7 +2257,7 @@ class GuardTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     supervise(store)
             cancel.assert_called_once_with()
-            self.assertEqual(calls, ["indicators", "monitor", "cancel"])  # protect first
+            self.assertEqual(calls, ["indicators", "monitor", "cancel"])
             self.assertEqual(store.data["phase"], "running")
             self.assertIsNone(store.data["reason"])
             self.assertIn("alongside exposure", store.data["paused_reason"])

@@ -1,5 +1,3 @@
-//! Conversions between mock-exchange's wire types and rengine's domain types.
-
 use anyhow::{anyhow, Result};
 use mock_exchange::types::{
     self as me, Market as MockMarket, OrderType as MockOrderType, Side as MockSide,
@@ -58,8 +56,8 @@ pub const fn market_type_to_mock(mt: MarketType) -> me::MarketType {
     match mt {
         MarketType::Spot => me::MarketType::Spot,
         MarketType::Perp => me::MarketType::Perp,
-        // Mock exchange only models spot+perp; prediction markets never
-        // reach this adapter. Panic rather than silently coercing.
+
+
         MarketType::Prediction => panic!("mock exchange does not support prediction markets"),
     }
 }
@@ -71,10 +69,7 @@ pub const fn market_type_from_mock(mt: me::MarketType) -> MarketType {
     }
 }
 
-/// Build the mock-exchange `Market` for a given rengine `InstrumentDetails`.
-/// Symbol case is preserved so that `InstrumentDetails::key()` round-trips
-/// through `Market::to_string()` back to the rengine key — the adapter's WS
-/// pump relies on this for reverse-mapping incoming coin strings.
+
 pub fn mock_market_from_details(details: &InstrumentDetails) -> MockMarket {
     MockMarket {
         base: details.base.as_str().to_string(),
@@ -83,7 +78,7 @@ pub fn mock_market_from_details(details: &InstrumentDetails) -> MockMarket {
     }
 }
 
-/// Resolve a rengine venue+instrument pair into a mock-exchange market.
+
 pub fn resolve_mock_market(
     mapping: &Mapping,
     venue: &Venue,

@@ -1,12 +1,3 @@
-//! WASM-safe serde adapters. Kept dependency-light (humantime + serde only)
-//! so this crate can be pulled into WASM cdylib strategies/transformers and
-//! into `rengine-types`, which can't depend on `rengine-utils` due to a
-//! workspace cycle through `rengine-metrics`.
-
-/// Humantime serde adapter for `std::time::Duration`.
-///
-/// Use as `#[serde(with = "rengine_serde_utils::duration_serde")]` on a
-/// `Duration` field. TOML/JSON sees strings like `"2s"`, `"500ms"`, `"1m30s"`.
 pub mod duration_serde {
     use serde::{de::Error as DeError, Deserialize, Deserializer, Serializer};
     use std::time::Duration;
@@ -28,11 +19,7 @@ pub mod duration_serde {
     }
 }
 
-/// Humantime serde adapter for `Option<Duration>`.
-///
-/// Use as `#[serde(default, with = "rengine_serde_utils::option_duration_serde")]`
-/// on an `Option<Duration>` field. Missing/null deserialize to `None`; present
-/// strings are parsed via humantime.
+
 pub mod option_duration_serde {
     use serde::{de::Error as DeError, Deserialize, Deserializer, Serializer};
     use std::time::Duration;

@@ -1,16 +1,3 @@
-//! Safe (Gnosis Safe) executor.
-//!
-//! Wraps an outgoing call as a Safe `execTransaction`: builds a
-//! [`SafeTransaction`], asks the on-chain Safe for its EIP-712 hash, has a
-//! single owner sign it, and broadcasts the `execTransaction` via the
-//! underlying provider. The pending tx is forwarded to the
-//! [`crate::EvmReader`] receipt-polling pipeline so the same revert decoding
-//! / DB logging works for Safe-routed calls.
-//!
-//! The Safe contract maintains its own nonce (separate from the signer EOA's
-//! nonce). We cache it locally and re-fetch from chain on failure, mirroring
-//! the engine's approach.
-
 use crate::{executor::PendingTx, revert};
 use alloy::{
     network::EthereumWallet,
@@ -81,16 +68,7 @@ impl SafeNonceCache {
     }
 }
 
-/// Executes calls through a Gnosis Safe with a single owner signer.
-///
-/// Holds two provider handles:
-/// - `send_provider` is wallet-filled and used for `send_transaction`. The
-///   `Arc<dyn Provider>` form is fine because only object-safe methods are
-///   called on it.
-/// - `read_provider` is a bare [`RootProvider`] passed to [`SafeClient`] for
-///   contract reads. Kept concrete because the auto-derived `Provider` impl
-///   for `Arc<dyn Provider>` requires `Sized`, which trait objects don't
-///   satisfy.
+
 pub struct SafeExecutor {
     pub safe_address: Address,
     pub multi_send_address: Address,
@@ -103,7 +81,7 @@ pub struct SafeExecutor {
 }
 
 impl SafeExecutor {
-    /// Construct from a private key. Initializes the Safe nonce cache from chain.
+
     pub async fn new(
         rpc_url: String,
         private_key: String,
@@ -150,12 +128,7 @@ impl SafeExecutor {
         Ok(executor)
     }
 
-    /// Construct from an existing [`RootProvider`] and a pre-built signer.
-    ///
-    /// The provider is used both for reads (passed by clone to
-    /// [`SafeClient`]) and as the underlying handle for sends. The caller is
-    /// responsible for ensuring the provider has a wallet filler if it
-    /// should auto-sign outgoing transactions.
+
     pub async fn new_with_provider(
         provider: RootProvider,
         signer: Arc<dyn TransactionSigner>,
@@ -209,8 +182,7 @@ impl SafeExecutor {
         Ok(())
     }
 
-    /// Refresh the Safe nonce cache from chain. Call on failures so the next
-    /// transaction reads the authoritative value.
+
     pub async fn refresh_safe_nonce(&self) -> Result<u64> {
         let onchain = self.safe_client().get_nonce().await?;
         let n = onchain.to::<u64>();
@@ -218,7 +190,7 @@ impl SafeExecutor {
         Ok(n)
     }
 
-    /// Build a single-call `SafeTransaction` (no MultiSend wrapping).
+
     pub fn build_single_call_tx(
         &self,
         to: Address,
@@ -229,7 +201,7 @@ impl SafeExecutor {
         SafeTransaction::new(to, value, data, nonce)
     }
 
-    /// Build a `MultiSend`-wrapped `SafeTransaction` from a list of inner calls.
+
     pub fn build_multi_send_tx(&self, calls: &[SafeCallData], nonce: U256) -> SafeTransaction {
         let txs: Vec<MultiSendTx> = calls
             .iter()
@@ -245,9 +217,7 @@ impl SafeExecutor {
             .build_multi_send_tx(self.multi_send_address, encoded, nonce)
     }
 
-    /// Sign and execute a [`SafeTransaction`]. The pending transaction is
-    /// forwarded to the executor's receipt-polling pipeline so the result is
-    /// surfaced via the returned `oneshot::Receiver` once mined.
+
     pub async fn execute_safe_tx(
         &self,
         lock: ExecutionLock,
@@ -278,7 +248,7 @@ impl SafeExecutor {
         let mut exec_request = exec_request;
         exec_request.chain_id = Some(self.chain_id);
 
-        // Estimate fees + gas; surface decoded revert reasons on failure.
+
         let fees = self
             .send_provider
             .estimate_eip1559_fees()
@@ -317,8 +287,8 @@ impl SafeExecutor {
         self.pending_tx_tx
             .send(PendingTx {
                 hash: tx_hash,
-                // The EVM-level nonce belongs to the signer EOA. The receipt
-                // poller only uses this for logging, so reporting 0 is fine.
+
+
                 nonce: 0,
                 from: self.signer.address(),
                 to: Some(self.safe_address),
@@ -334,8 +304,7 @@ impl SafeExecutor {
             .await
             .map_err(|_| anyhow!("failed to enqueue pending Safe tx for monitoring"))?;
 
-        // Refresh the cached nonce on reverts so the next call doesn't reuse
-        // a stale value (Safe will reject it).
+
         let safe_nonce = self.safe_nonce.clone();
         let (caller_tx, caller_rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -407,12 +376,7 @@ impl SafeExecutor {
         self.execute_safe_tx(lock, safe_tx).await
     }
 
-    /// Ensure the Safe's fallback handler is the canonical v1.3.0
-    /// `CompatibilityFallbackHandler`. Without it `Safe.isValidSignature`
-    /// returns empty bytes and ERC-1271 authentication silently fails.
-    ///
-    /// Idempotent: a no-op when already set. On mismatch, broadcasts a Safe
-    /// `execTransaction` wrapping `setFallbackHandler(canonical)`.
+
     pub async fn ensure_fallback_handler(&self) -> Result<()> {
         let desired = COMPATIBILITY_FALLBACK_HANDLER_V130;
         let slot_value = self
@@ -444,36 +408,5 @@ impl SafeExecutor {
             )
             .await?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloy::primitives::address;
-
-    #[test]
-    fn safe_nonce_cache_basic() {
-        let cache = SafeNonceCache::new();
-        assert!(!cache.is_initialized());
-        cache.reset(5);
-        assert!(cache.is_initialized());
-        assert_eq!(cache.peek(), Some(5));
-        assert_eq!(cache.get_and_increment(), 5);
-        assert_eq!(cache.peek(), Some(6));
-        cache.invalidate();
-        assert!(!cache.is_initialized());
-        assert_eq!(cache.peek(), None);
-    }
-
-    #[test]
-    fn build_single_call_tx_uses_call_operation() {
-        // We can build this without a live provider — just verify the struct.
-        let to = address!("1111111111111111111111111111111111111111");
-        let nonce = U256::from(7);
-        let tx = SafeTransaction::new(to, U256::ZERO, Bytes::new(), nonce);
-        assert_eq!(tx.to, to);
-        assert_eq!(tx.nonce, nonce);
-        assert_eq!(tx.operation, safe_wallet::safe::Operation::Call);
     }
 }

@@ -1,8 +1,3 @@
-//! End-to-end coverage for the new mapping auto-discovery path.
-//!
-//! The live-exchange tests are `#[ignore]`d so regular CI stays offline;
-//! run them with `cargo test --test auto_mapping -- --ignored`.
-
 use anyhow::Result;
 use binance_perp::public::http::HttpClient as BinancePerpHttpClient;
 use binance_spot::public::http::HttpClient as BinanceSpotHttpClient;
@@ -21,9 +16,7 @@ use rust_decimal_macros::dec;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Spin up a mock exchange, seed two markets, and check the adapter's
-/// `discover_mapping` picks them up without any TOML fixture. This is the
-/// core of the "no more hand-written mapping config" promise for tests.
+
 #[tokio::test]
 async fn mock_exchange_adapter_discovers_markets_without_toml() -> Result<()> {
     init_tracing();
@@ -37,8 +30,7 @@ async fn mock_exchange_adapter_discovers_markets_without_toml() -> Result<()> {
     let http_base_url = format!("http://127.0.0.1:{http_port}");
     let client = ExchangeClient::new(http_base_url.clone());
 
-    // Touch two markets by seeding orders — mock-exchange only materialises
-    // a market once it has been referenced.
+
     let eth_usdc_spot = MockMarket {
         base: "eth".into(),
         quote: "usdc".into(),
@@ -104,7 +96,7 @@ async fn mock_exchange_adapter_discovers_markets_without_toml() -> Result<()> {
     Ok(())
 }
 
-/// Hit the real Binance Spot endpoint and assert the defaults look sane.
+
 #[tokio::test]
 #[ignore]
 async fn binance_spot_discover_mapping_live() -> Result<()> {
@@ -120,7 +112,7 @@ async fn binance_spot_discover_mapping_live() -> Result<()> {
     Ok(())
 }
 
-/// Hit the real Binance Perp endpoint.
+
 #[tokio::test]
 #[ignore]
 async fn binance_perp_discover_mapping_live() -> Result<()> {
@@ -137,7 +129,7 @@ async fn binance_perp_discover_mapping_live() -> Result<()> {
     Ok(())
 }
 
-/// Hit Hyperliquid's `meta` + `spotMeta` via the top-level helper.
+
 #[tokio::test]
 #[ignore]
 async fn hyperliquid_discover_mapping_live() -> Result<()> {
@@ -147,7 +139,7 @@ async fn hyperliquid_discover_mapping_live() -> Result<()> {
     let instruments = mapping.instrument_mapping().get(&venue).unwrap();
     assert!(instruments.get(&Instrument::from("BTC")).is_some());
     assert!(instruments.get(&Instrument::from("PURR/USDC")).is_some());
-    // Every instrument name is resolvable to an asset id.
+
     for name in instruments.keys() {
         index
             .resolve(name)

@@ -14,8 +14,8 @@ pub struct BinanceSpotPublicStreamer {
     venue: Venue,
     changes_tx: ChangesTx,
     registry: Arc<TopBookRegistry>,
-    /// One sender per subscribed symbol (uppercase `ETHUSDT`-style key) —
-    /// depth diffs are fanned out to per-market book tracker tasks.
+
+
     depth_routes: HashMap<String, UnboundedSender<DepthUpdate>>,
 }
 
@@ -64,8 +64,7 @@ impl BinanceSpotPublicStreamer {
             instrument: trade.symbol.clone().into(),
         };
 
-        // is_buyer_maker: true means the buyer is the maker, so the trade was a sell (taker sold)
-        // is_buyer_maker: false means the buyer is the taker, so the trade was a buy (taker bought)
+
         let side = if trade.is_buyer_maker {
             Side::Ask
         } else {
@@ -116,7 +115,7 @@ impl BinanceSpotPublicStreamer {
                     }
                 }
                 BinanceSpotPublicMessage::SubscriptionResponse(_) => {
-                    // Ignore subscription response
+
                 }
             }
         }

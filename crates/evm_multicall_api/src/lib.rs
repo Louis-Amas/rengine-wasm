@@ -34,9 +34,7 @@ pub fn get_open_orders(key: &str) -> Result<HashMap<String, OrderInfo>, String> 
     borsh::from_slice(&value).map_err(|err| err.to_string())
 }
 
-/// Multicall-side mirror of [`strategy_api::get_perp_position`]. Returns
-/// `PerpPosition::default()` when the strategy has no open position on the
-/// requested book.
+
 pub fn get_perp_position(key: &str) -> Result<PerpPosition, String> {
     match bindings::perp_positions(key) {
         Ok(value) => borsh::from_slice(&value).map_err(|err| err.to_string()),
@@ -54,7 +52,7 @@ pub fn trace(args: Arguments) {
     bindings::trace(&args.to_string());
 }
 
-// Now define a macro to use like printf!
+
 #[macro_export]
 macro_rules! trace {
     ($($arg:tt)*) => {
@@ -63,8 +61,8 @@ macro_rules! trace {
 }
 
 pub trait MulticallPlugin {
-    /// Per-instance configuration parsed from the TOML blob the host passes
-    /// to `init`. Use `()` for parameterless multicalls.
+
+
     type Config: serde::de::DeserializeOwned + Default + Clone + 'static;
     type State: borsh::BorshSerialize + borsh::BorshDeserialize + Default;
 
@@ -80,9 +78,7 @@ pub trait MulticallPlugin {
     ) -> Result<(Self::State, Vec<Action>), String>;
 }
 
-/// Parse TOML config for a multicall plugin. A comment-only or whitespace-only
-/// TOML yields `Config::default()` — matching the strategy/transformer parse
-/// behavior so operators can seed multicalls with commented-out templates.
+
 pub fn parse_config<C: serde::de::DeserializeOwned + Default>(
     config_toml: &str,
 ) -> Result<C, String> {

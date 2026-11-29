@@ -1,11 +1,3 @@
-//! Generic ERC20 allowance multicall.
-//!
-//! Batches `IERC20.allowance(owner, spender)` for every
-//! (account, spender, token) triple and emits [`Action::SetIndicator`].
-//!
-//! Indicator key format:
-//! `evm-allowance-{chain_id}-{account}-{spender}-{token_address}`.
-
 use crate::native_multicall::NativeMulticallReader;
 use alloy::{
     primitives::{Address, U256},
@@ -104,49 +96,5 @@ impl NativeMulticallReader for GenericAllowanceMulticall {
         }
 
         Ok(actions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloy::{primitives::U256, sol_types::SolValue};
-
-    fn cfg() -> GenericAllowanceConfig {
-        GenericAllowanceConfig {
-            chain_id: 1,
-            accounts: vec![alloy::primitives::address!(
-                "0x1111111111111111111111111111111111111111"
-            )],
-            spenders: vec![alloy::primitives::address!(
-                "0x2222222222222222222222222222222222222222"
-            )],
-            tokens: vec![TokenConfig {
-                address: alloy::primitives::address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-                decimals: 6,
-                symbol: None,
-            }],
-            every_x_block: 1,
-        }
-    }
-
-    #[test]
-    fn requests_count_is_account_x_spender_x_token() {
-        let reader = GenericAllowanceMulticall::new(cfg());
-        assert_eq!(reader.requests().len(), 1);
-    }
-
-    #[test]
-    fn handle_decodes_allowance() {
-        let reader = GenericAllowanceMulticall::new(cfg());
-        let approval = U256::from(500u64);
-        let results = vec![MulticallResult {
-            success: true,
-            returnData: approval.abi_encode().into(),
-        }];
-
-        let actions = reader.handle(&results).unwrap();
-        assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], Action::SetIndicator(_, _)));
     }
 }

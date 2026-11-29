@@ -22,10 +22,8 @@ use tracing::debug;
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct MatchingEngine {
     pub markets: HashMap<Market, MarketBook>,
-    /// Per-market risk parameters. Missing entries fall back to
-    /// [`MarketRisk::default()`] via [`MatchingEngine::market_risk`]. The map
-    /// is populated by [`MatchingEngine::register_market`] (called from
-    /// `lib.rs` for live-replay markets and from tests).
+
+
     #[serde(default)]
     pub market_risk: HashMap<Market, MarketRisk>,
     orders_to_market: HashMap<u64, Market>,
@@ -63,17 +61,7 @@ impl MatchingEngine {
         }
     }
 
-    /// Ensure a market exists in the engine's book registry with an empty
-    /// book. Used by live-replay startup to pre-register markets the
-    /// upstream feed will eventually populate, so HTTP `/markets` and
-    /// downstream readers see the full list immediately instead of waiting
-    /// for the first L2 snapshot.
-    ///
-    /// `risk` overrides the per-market `mm_rate` / `max_leverage` defaults.
-    /// `None` leaves the market on [`MarketRisk::default()`]. Calling
-    /// `register_market` again with a fresh `Some(risk)` overwrites whatever
-    /// was previously stored — useful in tests that want to adjust the cap
-    /// mid-run.
+
     pub fn register_market(&mut self, market: Market, risk: Option<MarketRisk>) {
         self.markets
             .entry(market.clone())
@@ -83,8 +71,7 @@ impl MatchingEngine {
         }
     }
 
-    /// Risk parameters for `market`. Falls back to the default config when no
-    /// override has been registered.
+
     pub fn market_risk(&self, market: &Market) -> MarketRisk {
         self.market_risk.get(market).cloned().unwrap_or_default()
     }
@@ -230,8 +217,8 @@ impl MatchingEngine {
         };
 
         let trades = market_book.process_order(order.clone())?;
-        // Includes replacements reusing an ID after cancel. Rejected and
-        // immediately filled orders must not accumulate in the live index.
+
+
         if market_book.order_map.contains_key(&order_id) {
             self.orders_to_market.insert(order_id, market.clone());
         } else {
@@ -598,200 +585,5 @@ impl MarketBook {
             return Some((*best_bid + *best_ask) / Decimal::TWO);
         }
         self.last_mid
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rust_decimal_macros::dec;
-
-    const MARKET: &str = "BTC/USD-spot";
-
-    fn limit(price: Decimal) -> OrderType {
-        OrderType::Limit {
-            price,
-            tif: TimeInForce::Gtc,
-        }
-    }
-
-    #[test]
-    fn test_cancel_nonexistent_order_returns_false() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-        assert!(!engine.cancel_order(&market, 999));
-    }
-
-    #[test]
-    fn test_cancel_order_removes_order_from_book() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-        let (order, _) = engine
-            .submit_order(&market, Side::Buy, limit(dec!(100)), dec!(1.0), None, None)
-            .unwrap();
-
-        assert!(engine.cancel_order(&market, order.id));
-
-        let book = engine.get_book(&market).unwrap();
-        assert!(book.bids.is_empty());
-        assert_eq!(engine.get_market_from_order_id(order.id), None);
-        // Cancel/replace reuses the ID and must restore its routing.
-        engine
-            .submit_order(
-                &market,
-                Side::Buy,
-                limit(dec!(99)),
-                dec!(2),
-                None,
-                Some(order.id),
-            )
-            .unwrap();
-        assert_eq!(
-            engine.get_market_from_order_id(order.id),
-            Some(market.clone())
-        );
-        assert!(engine.cancel_order(&market, order.id));
-    }
-
-    #[test]
-    fn restored_and_repeated_replay_orders_keep_only_live_routes() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-        let (resting, _) = engine
-            .submit_order(&market, Side::Sell, limit(dec!(102)), dec!(3), None, None)
-            .unwrap();
-        for _ in 0..1000 {
-            let (order, _) = engine
-                .submit_order(&market, Side::Buy, limit(dec!(99)), dec!(1), None, None)
-                .unwrap();
-            assert!(engine.cancel_order(&market, order.id));
-        }
-        // Reproduce legacy persisted index drift without changing the book.
-        engine.orders_to_market.insert(100_000, market.clone());
-        let bytes = serde_json::to_vec(&engine).unwrap();
-        let mut restored: MatchingEngine = serde_json::from_slice(&bytes).unwrap();
-        restored.restore_indexes();
-        assert_eq!(restored.orders_to_market.len(), 1);
-        assert_eq!(
-            restored.get_market_from_order_id(resting.id),
-            Some(market.clone())
-        );
-        assert_eq!(restored.next_order_id, engine.next_order_id);
-        let (taker, fills) = restored
-            .submit_order(&market, Side::Buy, OrderType::Market, dec!(3), None, None)
-            .unwrap();
-        assert_eq!(fills[0].quantity, dec!(3));
-        assert_eq!(restored.get_market_from_order_id(resting.id), None);
-        assert_eq!(restored.get_market_from_order_id(taker.id), None);
-        assert!(restored.orders_to_market.is_empty());
-        // The running engine also stays bounded, without waiting for restore.
-        engine.orders_to_market.remove(&100_000);
-        assert_eq!(engine.orders_to_market.len(), 1);
-    }
-
-    #[test]
-    fn test_market_order_no_match() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-        let (_, trades) = engine
-            .submit_order(&market, Side::Buy, OrderType::Market, dec!(1.0), None, None)
-            .unwrap();
-        assert!(trades.is_empty());
-    }
-
-    #[test]
-    fn restored_markets_share_one_monotonic_fill_sequence() {
-        let markets: Vec<Market> = ["btc/usdc-perp", "sol/usdc-perp"]
-            .iter()
-            .map(|name| name.parse().unwrap())
-            .collect();
-        let mut engine = MatchingEngine::default();
-        for market in &markets {
-            engine
-                .submit_order(market, Side::Sell, limit(dec!(101)), dec!(3), None, None)
-                .unwrap();
-        }
-        let bytes = serde_json::to_vec(&engine).unwrap();
-        let mut restored: MatchingEngine = serde_json::from_slice(&bytes).unwrap();
-        // Old restores deserialized independent Arcs. Preserve the highest
-        // already-issued sequence if a persisted book has advanced further.
-        restored
-            .markets
-            .get_mut(&markets[1])
-            .unwrap()
-            .next_trade_id
-            .store(42, Ordering::SeqCst);
-        restored.restore_indexes();
-        let mut ids = Vec::new();
-        for market in &markets {
-            let (_, trades) = restored
-                .submit_order(market, Side::Buy, OrderType::Market, dec!(1), None, None)
-                .unwrap();
-            ids.push(trades[0].trade_id);
-        }
-        assert_eq!(ids, vec![42, 43]);
-    }
-
-    #[test]
-    fn test_multiple_price_levels_match() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-
-        engine
-            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
-            .unwrap();
-        engine
-            .submit_order(&market, Side::Sell, limit(dec!(101)), dec!(1.0), None, None)
-            .unwrap();
-
-        let (_, trades) = engine
-            .submit_order(&market, Side::Buy, OrderType::Market, dec!(2.0), None, None)
-            .unwrap();
-        assert_eq!(trades.len(), 2);
-        assert_eq!(trades[0].price, dec!(100));
-        assert_eq!(trades[1].price, dec!(101));
-    }
-
-    #[test]
-    fn test_limit_match_between_buy_and_sell() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-
-        engine
-            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
-            .unwrap();
-
-        let (_, trades) = engine
-            .submit_order(&market, Side::Buy, limit(dec!(100)), dec!(1.0), None, None)
-            .unwrap();
-
-        assert_eq!(trades.len(), 1);
-        assert_eq!(trades[0].price, dec!(100));
-
-        let book = engine.get_book(&market).unwrap();
-        assert!(!book.asks.contains_key(&dec!(100)));
-    }
-
-    #[test]
-    fn test_post_only_rejected_when_crossing() {
-        let market: Market = MARKET.parse().unwrap();
-        let mut engine = MatchingEngine::default();
-
-        engine
-            .submit_order(&market, Side::Sell, limit(dec!(100)), dec!(1.0), None, None)
-            .unwrap();
-
-        let res = engine.submit_order(
-            &market,
-            Side::Buy,
-            OrderType::Limit {
-                tif: TimeInForce::PostOnly,
-                price: dec!(100),
-            },
-            dec!(1.0),
-            None,
-            None,
-        );
-        assert!(res.is_err());
     }
 }

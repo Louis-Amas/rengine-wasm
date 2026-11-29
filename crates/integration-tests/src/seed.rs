@@ -1,6 +1,3 @@
-//! Small seeding helpers built on the `place_limit!` macro so test call-sites
-//! stay compact.
-
 use anyhow::Result;
 use mock_exchange::{client::ExchangeClient, place_limit, types::Market as MockMarket};
 use rust_decimal::Decimal;
@@ -8,8 +5,7 @@ use rust_decimal_macros::dec;
 
 pub const MAKER: &str = "maker";
 
-/// Fund the `maker` and post a 1-lot buy at `bid` and a 1-lot sell at `ask`.
-/// Returns `(bid_id, ask_id)` so tests can cancel them individually later.
+
 pub async fn seed_two_sided_book(
     client: &ExchangeClient,
     market: MockMarket,

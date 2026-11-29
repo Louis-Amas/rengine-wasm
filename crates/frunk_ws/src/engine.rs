@@ -67,7 +67,7 @@ where
             info!("[{}] Connected {url} ✅", ctx.context);
         }
 
-        // Run on_connect handlers
+
         for connect_handler in &on_connect {
             connect_handler(&mut stream, &mut state).await;
         }

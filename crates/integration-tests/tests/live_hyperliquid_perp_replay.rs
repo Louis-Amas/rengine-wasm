@@ -1,17 +1,3 @@
-//! Mirror Hyperliquid's live perp ETH book into the in-process mock via
-//! [`HyperliquidLiveSource`], the production-grade path: the adapter runs
-//! rengine's own [`HyperLiquidPublic`](hyperliquid::public::HyperLiquidPublic)
-//! reader in depth-enabled mode and forwards each frame through the
-//! [`LiveBookSource`](mock_exchange::live_replay::LiveBookSource) trait into
-//! [`MockExchange`].
-//!
-//! `#[ignore]`d because it hits the live Hyperliquid API. Run with:
-//!
-//! ```sh
-//! cargo test -p integration-tests --test live_hyperliquid_perp_replay \
-//!     -- --ignored --nocapture
-//! ```
-
 use anyhow::Result;
 use integration_tests::init_tracing;
 use mock_exchange::{
@@ -41,9 +27,7 @@ async fn live_hyperliquid_perp_eth_replays_into_mock() -> Result<()> {
     let http_port = get_available_port();
     let ws_port = get_available_port();
 
-    // `HyperLiquidPublic` still wants a rengine Action channel and a
-    // market-data registry even when we only care about full depth.
-    // Drain them to keep the tasks alive.
+
     let (changes_tx, _changes_rx) = mpsc::unbounded_channel();
     let (md, _receivers) = MarketDataRegistry::new();
 
@@ -63,7 +47,7 @@ async fn live_hyperliquid_perp_eth_replays_into_mock() -> Result<()> {
     )
     .await?;
 
-    // Wait up to 20s for the first snapshot to land.
+
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut top_bid = Decimal::ZERO;
     let mut top_ask = Decimal::ZERO;
@@ -101,7 +85,7 @@ async fn live_hyperliquid_perp_eth_replays_into_mock() -> Result<()> {
     );
     info!(%top_bid, %top_ask, sequence_number, "mock mirrored live Hyperliquid ETH perp book");
 
-    // Watch for book to advance — confirms multiple frames flowed end-to-end.
+
     let advance_deadline = Instant::now() + Duration::from_secs(20);
     let mut advanced = false;
     while Instant::now() < advance_deadline {

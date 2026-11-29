@@ -1,12 +1,3 @@
-// Client for the rust-agentic web backend (`agentic-web`, default :9500).
-// If `NEXT_PUBLIC_AGENTIC_URL` is set at build time, the browser calls that
-// absolute URL directly (agentic-web has permissive CORS). Otherwise it
-// falls back to the `/agentic/*` Next.js rewrite in next.config.mjs.
-//
-// Event shape mirrors `agentic_core::agent_loop::AgentEvent` — an externally-
-// tagged serde enum. Every variant arrives as either `"VariantName"` or
-// `{"VariantName": payload}` on the SSE stream.
-
 export type AgentEvent =
   | { kind: "AssistantText"; text: string }
   | {
@@ -39,7 +30,7 @@ export type AgentEvent =
   | { kind: "TurnComplete" }
   | { kind: "Error"; error: string };
 
-/** Normalize the externally-tagged wire shape into a discriminated union. */
+
 function normalize(raw: unknown): AgentEvent | null {
   if (typeof raw === "string") {
     return { kind: raw } as AgentEvent;
@@ -85,11 +76,7 @@ export async function killSession(id: string): Promise<void> {
   await fetch(`${BASE}/sessions/${id}/kill`, { method: "POST" });
 }
 
-/**
- * Send a message and stream events. Returns a function that cancels the
- * in-flight request (does NOT kill the server-side session — call `killSession`
- * for that).
- */
+
 export function sendMessage(
   sessionId: string,
   message: string,
@@ -122,9 +109,7 @@ export function sendMessage(
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        // SSE frames are separated by blank lines. Inside a frame, lines are
-        // `event: <name>` / `data: <payload>`. We accept framing at the
-        // line level since each of our events is one line of data.
+
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
@@ -138,7 +123,7 @@ export function sendMessage(
               const ev = normalize(JSON.parse(data));
               if (ev) onEvent(ev);
             } catch {
-              /* skip malformed */
+
             }
           }
         }

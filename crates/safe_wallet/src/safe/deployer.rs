@@ -1,5 +1,3 @@
-//! Safe deployer — used for tests and one-off Safe creation.
-
 use crate::contracts::{v130, Safe, SafeProxyFactory};
 #[cfg(feature = "testing")]
 use crate::{SAFE_L2_SINGLETON_V130, SAFE_PROXY_FACTORY_V130, SAFE_SINGLETON_V130};
@@ -59,7 +57,7 @@ where
         self.deploy_contract(bytecode).await
     }
 
-    /// Deploy a Safe v1.5.0 proxy.
+
     pub async fn create_safe(
         &self,
         factory_address: Address,
@@ -93,7 +91,7 @@ where
             .await
             .context("failed to get createProxyWithNonce receipt")?;
 
-        // v1.5.0 `ProxyCreation` has the proxy address as an indexed topic.
+
         let event_sig = keccak256("ProxyCreation(address,address)");
         let logs = receipt.logs();
         for log in logs {
@@ -120,9 +118,6 @@ where
             .await
     }
 
-    // ------------------------------------------------------------------
-    // v1.3.0 variants (widely supported by Safe UI)
-    // ------------------------------------------------------------------
 
     pub async fn create_safe_v130(
         &self,
@@ -163,9 +158,7 @@ where
         .await
     }
 
-    /// Full control over salt, gas price, and gas limit. Reuse the same
-    /// `salt + singleton + owners + threshold` across chains to land on the
-    /// same CREATE2 address everywhere.
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_safe_v130_with_options(
         &self,
@@ -209,8 +202,7 @@ where
             .await
             .context("failed to get createProxyWithNonce receipt")?;
 
-        // v1.3.0's `ProxyCreation` puts the proxy address in the data field,
-        // not an indexed topic.
+
         let event_sig = keccak256("ProxyCreation(address,address)");
         let logs = receipt.logs();
         for log in logs {
@@ -255,13 +247,7 @@ fn timestamp_salt() -> U256 {
     )
 }
 
-// ============================================================================
-// Standalone calldata encoders
-// ============================================================================
 
-/// Encode `createProxyWithNonce` calldata for Safe v1.3.0 without sending.
-/// Useful when the submission goes through a different executor (e.g. a
-/// queued execution pipeline).
 pub fn encode_create_safe_v130(
     factory_address: Address,
     singleton_address: Address,
@@ -293,16 +279,12 @@ pub fn encode_create_safe_v130(
     Ok((factory_address, calldata))
 }
 
-// ============================================================================
-// Testing helpers
-// ============================================================================
 
 #[cfg(feature = "testing")]
 const DEFAULT_ANVIL_PRIVATE_KEY: &str =
     "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-/// Spin up a Safe v1.5.0 against an Anvil node, owned by `owner` with threshold 1.
-/// Funds the resulting Safe with 10 ETH.
+
 #[cfg(feature = "testing")]
 pub async fn create_test_safe(rpc_url: &str, chain_id: u32, owner: Address) -> Result<Address> {
     let deploy_signer: PrivateKeySigner = DEFAULT_ANVIL_PRIVATE_KEY
@@ -327,7 +309,7 @@ pub async fn create_test_safe(rpc_url: &str, chain_id: u32, owner: Address) -> R
     Ok(safe_address)
 }
 
-/// Spin up a Safe v1.3.0 (use this when matching production Safes that haven't migrated).
+
 #[cfg(feature = "testing")]
 pub async fn create_test_safe_v130(
     rpc_url: &str,

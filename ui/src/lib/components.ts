@@ -1,10 +1,3 @@
-// WASM component management — shapes shared between the editor page, the
-// listing page, and the proxy API routes.
-//
-// `source` on disk is always a JSON blob `{files: {...}, dependencies: [...]}`
-// persisted in the DuckDB `source` column. `null` means the component was
-// registered by uploading raw .cwasm bytes (no source available to reopen).
-
 export type ComponentType =
   | "strategy"
   | "transformer"
@@ -20,9 +13,8 @@ export interface StrategyInfo {
   id: string;
   enabled: boolean;
   source: string | null;
-  /// TOML config the plugin was last initialised with. Empty string when
-  /// the operator has never set one. Surfaced in the editor as a
-  /// `config.toml` tab that hot-reloads without rebuilding the wasm.
+
+
   config_toml?: string;
 }
 
@@ -30,9 +22,8 @@ export interface TransformerInfo {
   id: string;
   enabled: boolean;
   source: string | null;
-  /// TOML config the plugin was last initialised with. Empty string when the
-  /// operator has never set one. Surfaced in the editor as a `config.toml`
-  /// tab so it can be hot-reloaded without rebuilding the wasm.
+
+
   config_toml?: string;
 }
 
@@ -40,9 +31,8 @@ export interface MultiCallInfo {
   id: string;
   venue: string;
   source: string | null;
-  /// TOML config the multicall was last `init`-ed with. Empty string when the
-  /// operator hasn't set one yet. Surfaced in the editor as a `config.toml`
-  /// tab so it can be hot-reloaded without rebuilding the wasm.
+
+
   config_toml?: string;
 }
 
@@ -133,11 +123,7 @@ impl_guest_from_plugin!(MyStrategy, "my_strategy");
 export!(MyStrategy with_types_in strategy_api::bindings);
 `;
 
-// Mirrors the shape of the \`market_features\` / \`market_features_ema\`
-// transformers: TOML-driven market list, per-market state, trade-flow
-// subscription, and indicator emission via \`SetIndicator\`. Uses only deps
-// available to UI-deployed components (no \`rengine-macros\` — its
-// \`ToIndicators\` derive isn't whitelisted by wasm-builder).
+
 const TRANSFORMER_TEMPLATE = `//! Transformer starter — subscribes to trade flow for every configured
 //! market and emits a cumulative volume indicator \`my_{market_id}_volume\`.
 //!
@@ -302,9 +288,8 @@ export function templateFor(type: ComponentType): ComponentSource {
         return EVM_LOGS_TEMPLATE;
     }
   })();
-  // `borsh`, `rust_decimal`, `rust_decimal_macros`, and `anyhow` are
-  // auto-wired by the wasm-builder for strategy/transformer; only extras the
-  // template actually imports need listing here.
+
+
   const dependencies = type === "transformer" ? ["serde"] : [];
   return { files: { "src/lib.rs": src }, dependencies };
 }

@@ -1,9 +1,3 @@
-//! Rengine-side adapter over a running `mock-exchange`.
-//!
-//! The adapter takes rengine's `Account` + `Mapping` + `ChangesTx`, converts
-//! rengine domain calls into mock-exchange HTTP requests, and streams mock-exchange
-//! WebSocket events back out as rengine `Action`s on the shared changes channel.
-
 use crate::conversions::{
     market_type_from_mock, mock_market_from_details, order_type_to_mock, resolve_mock_market,
     side_from_mock, side_to_mock, tif_from_mock,
@@ -191,9 +185,6 @@ impl MockExchangeAdapter {
     }
 }
 
-//
-// ---------- Public reader ----------
-//
 
 pub struct MockExchangePublicReader {
     client: ExchangeClient,
@@ -240,16 +231,14 @@ impl PublicExchangeReader for MockExchangePublicReader {
     }
 
     async fn fetch_funding(&self) -> Result<()> {
-        // Mock exchange has no funding endpoint to read — pushed funding rates
-        // come via the WS stream, not HTTP pull.
+
+
         Ok(())
     }
 
     async fn fetch_market_specs(&self) -> Result<()> {
-        // Mock doesn't publish tick sizes over the wire. Emit a sensible
-        // default spec per subscribed instrument so `State::market_specs`
-        // isn't empty — strategies rounding through `MarketSpec` would
-        // otherwise silently skip mock markets.
+
+
         let mut actions = Vec::new();
         let venues = self.venues();
         for (venue, sub) in venues.iter().zip(self.subscriptions.iter()) {
@@ -301,9 +290,6 @@ fn top_book_from_mock(book: &MockBookData) -> TopBookUpdate {
     TopBookUpdate { top_bid, top_ask }
 }
 
-//
-// ---------- Private reader ----------
-//
 
 pub struct MockExchangePrivateReader {
     client: ExchangeClient,
@@ -368,26 +354,22 @@ impl ExchangePrivateReader for MockExchangePrivateReader {
     }
 
     async fn fetch_balances(&self) -> Result<Vec<(BalanceKey, Decimal)>> {
-        // The mock HTTP surface doesn't expose a "get all balances for account"
-        // endpoint — balances are pushed on the WS stream. Return empty so the
-        // standard `sync_state` flow is a no-op for balances.
+
+
         Ok(Vec::new())
     }
 
     async fn fetch_trades(&self) -> Result<Vec<(BookKey, Trade)>> {
-        // Same rationale — trades are delivered on the WS stream in real time.
+
         Ok(Vec::new())
     }
 
     async fn fetch_positions(&self) -> Result<()> {
-        // Perp positions are only reported on the WS stream; no HTTP endpoint.
+
         Ok(())
     }
 }
 
-//
-// ---------- Executor ----------
-//
 
 pub struct MockExchangeExecutor {
     client: ExchangeClient,
@@ -716,11 +698,8 @@ async fn subscribe_all(
             }
         }
     }
-    // Always subscribe to the public-tape sentinel so we receive
-    // mock-exchange's mirrored trade flow regardless of account scope.
-    // The frame dispatcher routes these into `Action::SetTradeFlow` rather
-    // than `Action::RecordTrades` so they don't get attributed to any
-    // real account.
+
+
     send_sub(ws, "trades", "accountId", PUBLIC_TRADE_ACCOUNT).await?;
     Ok(())
 }
@@ -742,7 +721,7 @@ fn dispatch_frame(
     changes_tx: &ChangesTx,
     text: &str,
 ) -> Result<()> {
-    // Try parsing as each known shape, from most specific to least.
+
     if let Ok(msg) = serde_json::from_str::<AccountMessage<MockWireOrder>>(text) {
         handle_order_frame(mapping, subscriptions, registry, changes_tx, msg)?;
         return Ok(());
@@ -795,9 +774,7 @@ fn handle_funding_frame(
     Ok(())
 }
 
-/// Find the rengine `Account` that best matches an incoming WS frame.
-/// `market_type` disambiguates between Spot/Perp accounts that share an
-/// `account_id` string on the mock side.
+
 fn lookup_account<'a>(
     subscriptions: &'a [SubscriptionSpec],
     account_id: &str,
@@ -816,8 +793,7 @@ fn lookup_account<'a>(
         .find_map(|s| (s.account.account_id.as_str() == account_id).then_some(&s.account))
 }
 
-/// Every subscription whose `account_id` matches, regardless of `market_type`.
-/// Used for events (like balances) that the mock delivers per `account_id` only.
+
 fn lookup_accounts_for_id<'a>(
     subscriptions: &'a [SubscriptionSpec],
     account_id: &str,
@@ -833,9 +809,8 @@ fn instrument_from_coin(
     venue: &Venue,
     coin: &str,
 ) -> Option<(InstrumentDetails, Instrument)> {
-    // The mock's `coin` string is exactly the shape produced by
-    // `InstrumentDetails::key()` — "base/quote-market_type" — so we reverse-map
-    // back to the venue's native instrument key.
+
+
     let key: Instrument = coin.into();
     let instrument = mapping.reverse_map_instrument(venue, &key).ok()?;
     let details = mapping.map_instrument(venue, &instrument).ok()?;
@@ -850,7 +825,7 @@ fn handle_order_frame(
     msg: AccountMessage<MockWireOrder>,
 ) -> Result<()> {
     let order = msg.message;
-    // Parse the coin string to recover the market_type so we route to the right account.
+
     let market_type = order
         .coin
         .rsplit_once('-')
@@ -912,8 +887,8 @@ fn handle_trade_frame(
         .ok_or_else(|| anyhow!("unknown account in trade frame: {}", msg.account))?;
     let (details, _) = instrument_from_coin(mapping, &account.venue, &trade.coin)
         .ok_or_else(|| anyhow!("couldn't map coin {}", trade.coin))?;
-    // Preserve exchange identity across adapter recreation and replay ordering.
-    // A session-local counter collides with fills already persisted by the trader.
+
+
     let trade_id = i64::try_from(trade.tid)
         .map_err(|_| anyhow!("mock trade id exceeds signed storage range: {}", trade.tid))?;
 
@@ -946,11 +921,7 @@ fn handle_trade_frame(
     Ok(())
 }
 
-/// Handle a public-tape trade frame — the mock broadcasts these via the
-/// `PUBLIC_TRADE_ACCOUNT` sentinel with no real account attribution. We
-/// turn each one into a single-element `Action::SetTradeFlow` per
-/// matching subscription so transformers' `get_trade_flow()` host import
-/// sees real flow on the mock the same way it does on prod.
+
 fn handle_public_trade_frame(
     mapping: &Mapping,
     subscriptions: &[SubscriptionSpec],
@@ -958,16 +929,15 @@ fn handle_public_trade_frame(
     msg: AccountMessage<MockTrade>,
 ) -> Result<()> {
     let trade = msg.message;
-    // Map the mock-side coin (`base/quote-market_type`) back to a venue
-    // instrument. We forward the tape on every venue that has the same
-    // instrument subscribed — typically a single one in the brent case.
+
+
     let mut emitted = false;
     for spec in subscriptions {
         let venue = spec.account.venue.clone();
         let Some((details, instrument)) = instrument_from_coin(mapping, &venue, &trade.coin) else {
             continue;
         };
-        // Skip if this venue/account didn't list this instrument.
+
         if !spec
             .instruments
             .iter()
@@ -994,8 +964,8 @@ fn handle_public_trade_frame(
         emitted = true;
     }
     if !emitted {
-        // Silent: a public-tape frame for an instrument we don't subscribe
-        // to is fine.
+
+
     }
     Ok(())
 }
@@ -1005,8 +975,8 @@ fn handle_balance_frame(
     changes_tx: &ChangesTx,
     msg: AccountMessage<Vec<MockBalance>>,
 ) -> Result<()> {
-    // Balances in the mock are keyed only by account_id, not market type —
-    // fan out to every rengine account registered under that account_id.
+
+
     let accounts = lookup_accounts_for_id(subscriptions, &msg.account);
     if accounts.is_empty() {
         return Err(anyhow!("unknown account in balance frame: {}", msg.account));
@@ -1051,8 +1021,7 @@ fn handle_position_frame(
         market_type,
     };
 
-    // Reverse-map must succeed for the book_key to line up with the rest of
-    // rengine state — skip if the strategy hasn't mapped this instrument.
+
     if mapping
         .reverse_map_instrument(&account.venue, &details.key())
         .is_err()
@@ -1065,9 +1034,7 @@ fn handle_position_frame(
         instrument: details.key(),
     };
 
-    // `MockPositionMetrics` already carries every field the strategy-visible
-    // `PerpPosition` needs — direct copy. `mark_price` is the mid the mock
-    // computed the metrics against; `upnl` is signed.
+
     let perp_position = PerpPosition {
         size: position.size,
         entry_price: position.entry_price,
@@ -1089,8 +1056,8 @@ fn handle_book_frame(
     changes_tx: &ChangesTx,
     book: MockBookData,
 ) -> Result<()> {
-    // Book frames don't carry an account — fan out against every subscription
-    // whose venue has this coin mapped.
+
+
     let top = top_book_from_mock(&book);
     let depth = orderbook_from_mock(&book);
     let mut actions = Vec::new();

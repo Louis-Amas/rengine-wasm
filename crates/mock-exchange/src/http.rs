@@ -54,9 +54,7 @@ struct AccountSummary {
     balances: Vec<Balance>,
 }
 
-/// Every account with at least one non-zero total balance. Zero-total accounts
-/// are suppressed so clients (e.g. the mock UI dropdown) don't surface stale
-/// funding shells.
+
 async fn list_accounts(
     Extension(exchange): Extension<Arc<RwLock<Exchange>>>,
 ) -> Json<Vec<AccountSummary>> {
@@ -204,8 +202,7 @@ async fn post_order(
         }
     };
 
-    // Response latency must not hold the matching lock: another request can
-    // legitimately fill/cancel an order while this response is in flight.
+
     drop(exchange);
     latency_config.read().await.wait_http_latency().await;
 

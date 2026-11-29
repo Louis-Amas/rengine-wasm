@@ -25,22 +25,19 @@ interface Props {
   venue?: string;
   initialSource: ComponentSource;
   initialEnabled?: boolean;
-  /// When false, we don't offer the "Test (compile+run once)" button — the
-  /// backend only supports test runs for strategy/transformer.
+
+
   testable: boolean;
   deployPath: string;
-  /// Initial TOML config the plugin was last initialised with. Empty string
-  /// means the operator hasn't set one yet. Only shown for transformer for
-  /// now since that's the only hot-reload endpoint we expose.
+
+
   initialConfigToml?: string;
-  /// POST endpoint that hot-swaps `config_toml` without rebuilding. When
-  /// absent, the `config.toml` tab and its save button are hidden.
+
+
   configPath?: string;
 }
 
-/// Pseudo-filename under which the operator edits the plugin's TOML config
-/// in the editor. It never ships to the builder — it's routed to
-/// `configPath` instead.
+
 const CONFIG_TAB = "config.toml";
 
 export default function ComponentEditor({
@@ -70,8 +67,8 @@ export default function ComponentEditor({
 
   const fileList = useMemo(() => {
     const names = Object.keys(files).sort();
-    // Always pin the config tab to the end for transformers that support
-    // hot-reload — it's not a real file and doesn't get sent to the builder.
+
+
     return configPath ? [...names, CONFIG_TAB] : names;
   }, [files, configPath]);
 
@@ -352,9 +349,8 @@ function LiveEventFeed({
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    // EventSource automatically reconnects on drop, which is fine for our
-    // case — the engine treats the broadcast as fan-out, so missed frames
-    // are acceptable.
+
+
     const es = new EventSource("/api/events/stream");
     es.onmessage = (msg) => {
       try {
@@ -369,11 +365,11 @@ function LiveEventFeed({
         if (parsed.id !== filterId) return;
         setEvents((prev) => [...prev.slice(-199), parsed]);
       } catch {
-        // ignore
+
       }
     };
     es.onerror = () => {
-      // Keep the feed rendered; browser retries.
+
     };
     return () => es.close();
   }, [filterId, filterType]);

@@ -1,9 +1,3 @@
-//! Polymarket CLOB private adapter: signs + posts orders on behalf of a
-//! single rengine [`Account`]. Implements both [`ExchangePrivateReader`]
-//! (balances/trades/positions) and [`ExchangeExecution`] (post/cancel/
-//! modify) so the engine's executor pipeline can treat it like any other
-//! venue.
-
 use crate::{
     config::{
         PolymarketPrivateConfig, DEFAULT_CLOB_BASE_URL, DEFAULT_GAMMA_BASE_URL, POLYGON_CHAIN_ID,
@@ -34,9 +28,7 @@ use std::{
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-/// Owning struct returned by `PolymarketPrivate::new`. Mirrors the shape
-/// `HyperLiquidPrivate` and the other venue privates return so the engine
-/// can wire it into `register_private_exchange` + `register_execution`.
+
 pub struct PolymarketPrivate {
     pub http: Arc<PolymarketPrivateHttp>,
     pub exchange: Arc<PolymarketExecutor>,
@@ -87,9 +79,7 @@ impl PolymarketPrivate {
     }
 }
 
-/// Everything the private + executor halves both need. Kept behind an
-/// `Arc` so we can hand one to `PolymarketPrivateHttp` (reader loop) and
-/// another to `PolymarketExecutor` (execution pipeline).
+
 pub struct PolymarketSession {
     pub account: Account,
     signer: PrivateKeySigner,
@@ -97,14 +87,12 @@ pub struct PolymarketSession {
     chain_id: u64,
     clob_base_url: String,
     client: reqwest::Client,
-    /// Used to convert canonical rengine instruments into the CLOB
-    /// `token_id` on each `post_orders`. Lazily populated the same way
-    /// the public adapter caches it.
+
+
     mappings: Mapping,
     gamma: GammaClient,
-    /// `(instrument, side) -> next nonce`. Polymarket's CLOB expects a
-    /// monotonically increasing nonce per outcome-token. We bump locally
-    /// and let the server reject stale attempts.
+
+
     nonces: RwLock<HashMap<(Instrument, u8), u64>>,
     max_response_duration: Duration,
 }
@@ -119,9 +107,8 @@ impl PolymarketSession {
     }
 
     async fn resolve_token_id(&self, instrument: &Instrument) -> Result<U256> {
-        // Pull from Gamma on demand. We don't cache here because the reader
-        // side already refreshes its token index on a schedule; this keeps
-        // the executor's dependency graph simple.
+
+
         let outcomes = self.gamma.discover_outcomes(500).await?;
         let hit = outcomes
             .iter()
@@ -146,8 +133,8 @@ impl PolymarketSession {
 }
 
 pub struct PolymarketPrivateHttp {
-    // Kept so future fetch_* impls can reach the signer + client without
-    // breaking the public constructor signature.
+
+
     #[allow(dead_code)]
     session: Arc<PolymarketSession>,
 }
@@ -155,11 +142,8 @@ pub struct PolymarketPrivateHttp {
 #[async_trait]
 impl ExchangePrivateReader for PolymarketPrivateHttp {
     async fn fetch_open_orders(&self) -> Result<()> {
-        // TODO: GET /open-orders once we wire HMAC-based API-key auth. The
-        // signed-order flow doesn't require an API key for submission, but
-        // the REST endpoints that return private state do. We leave this
-        // as a no-op so the trader can run in "signed-orders-only" mode
-        // without panicking.
+
+
         Ok(())
     }
 
@@ -249,9 +233,8 @@ impl ExchangeExecution for PolymarketExecutor {
     }
 
     async fn cancel_orders(&self, cancels: Vec<(Instrument, OrderReference)>) -> Result<()> {
-        // CLOB cancel takes `{orderID: "..."}` and is authenticated via the
-        // signer. Wire-shape is shaped so the caller hands in the CLOB
-        // order hash as the `OrderReference`; we pass that through.
+
+
         for (instrument, reference) in cancels {
             let url = self.session.clob_url("order");
             let order_id = match &reference {
@@ -274,9 +257,8 @@ impl ExchangeExecution for PolymarketExecutor {
                 Err(err) => warn!(%instrument, ?err, "polymarket: cancel failed"),
             }
         }
-        // The instrument/mappings fields aren't used here but we want to
-        // keep the private adapter reachable from the reader side, so
-        // ensure the field isn't dead-code.
+
+
         let _ = &self.session.mappings;
         Ok(())
     }
@@ -285,9 +267,8 @@ impl ExchangeExecution for PolymarketExecutor {
         &self,
         modifies: Vec<(Instrument, OrderReference, OrderInfo)>,
     ) -> Result<()> {
-        // CLOB doesn't support atomic modify — best-effort is "cancel +
-        // repost". We emit both actions sequentially; partial failures are
-        // logged but don't abort the batch.
+
+
         let cancels: Vec<_> = modifies
             .iter()
             .map(|(i, r, _)| (i.clone(), r.clone()))

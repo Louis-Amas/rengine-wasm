@@ -54,14 +54,7 @@ impl HyperLiquidPublicReader {
         Ok(())
     }
 
-    /// Fetch open interest from the `metaAndAssetCtxs` endpoint for canonical
-    /// perps and each configured HIP-3 dex, and publish it as an indicator
-    /// keyed `{venue}-open_interest-{symbol}`.
-    ///
-    /// One request per dex (canonical + each HIP-3) returns all assets at
-    /// once, so we filter down to `self.markets` afterwards. HIP-3 asset
-    /// names in config are in `dex:coin` form; the response reports the same
-    /// qualified form in `entry.name`.
+
     pub(crate) async fn fetch_open_interest(&self) -> Result<()> {
         let perp_symbols: HashSet<Symbol> = self
             .markets
@@ -113,7 +106,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
     async fn fetch_market_specs(&self) -> Result<()> {
         let mut actions = Vec::new();
 
-        // Fetch perp market specs
+
         match self.client.all_perp_market_specs().await {
             Ok(specs) => {
                 for (symbol, mut spec) in specs {
@@ -131,7 +124,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             Err(err) => error!("couldn't fetch perp market specs {err:?}"),
         }
 
-        // Fetch HIP-3 builder-deployed perp specs for each configured dex.
+
         for dex in &self.hip3_dexes {
             match self.client.hip3_market_specs(dex).await {
                 Ok(specs) => {
@@ -151,7 +144,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             }
         }
 
-        // Fetch spot market specs
+
         match self.client.all_spot_market_specs().await {
             Ok(specs) => {
                 for (symbol, mut spec) in specs {
@@ -225,13 +218,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
         let now = Utc::now();
         let mut out: Vec<MarketMetadataDb> = Vec::new();
 
-        // Perp: one request per dex (canonical + each HIP-3) returns the
-        // full universe. Hyperliquid reports quote notional (`dayNtlVlm`),
-        // open interest (in base units), mark/oracle/mid/prev prices,
-        // current funding and a two-element `impactPxs` array estimating
-        // execution prices for a standard-sized trade. We derive base
-        // volume from `dayNtlVlm / markPx`. Impact prices are kept in
-        // `extra_json` for agents that want a depth-quality proxy.
+
         let mut dexes: Vec<Option<&str>> = vec![None];
         dexes.extend(self.hip3_dexes.iter().map(|d| Some(d.as_str())));
         for dex in dexes {
@@ -242,12 +229,8 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                         let base_volume =
                             (ctx.mark_px > Decimal::ZERO).then(|| ctx.day_ntl_vlm / ctx.mark_px);
                         let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
-                        // Hyperliquid reports `openInterest` in base
-                        // units (contracts). To keep the column
-                        // comparable to the 24h USD volume next to it we
-                        // publish the notional form (base × mark). The
-                        // raw base-unit figure stays in `extra_json` for
-                        // anything that wants it.
+
+
                         let open_interest_usd =
                             (ctx.mark_px > Decimal::ZERO).then(|| ctx.open_interest * ctx.mark_px);
                         let extra = serde_json::json!({
@@ -281,9 +264,7 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
             }
         }
 
-        // Spot: no open interest or funding; we do get `circulating_supply`
-        // which lets us publish a USD market cap alongside the usual
-        // price/volume fields.
+
         match self.client.spot_meta_and_asset_ctxs().await {
             Ok(meta_and_ctxs) => {
                 let (meta, ctxs) = (meta_and_ctxs.0, meta_and_ctxs.1);
@@ -294,8 +275,8 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
                         && ctx.mark_px > Decimal::ZERO)
                         .then(|| ctx.circulating_supply * ctx.mark_px);
                     let change_pct = pct_change(ctx.prev_day_px, ctx.mark_px);
-                    // Market cap lives in `extra_json` only — it's not
-                    // a liquidity/depth figure.
+
+
                     let extra = serde_json::json!({
                         "mark_px": ctx.mark_px,
                         "mid_px": ctx.mid_px,
@@ -357,18 +338,14 @@ impl PublicExchangeReader for HyperLiquidPublicReader {
 
         send_changes(&self.changes_tx, actions);
 
-        // Piggyback on the funding poll interval to refresh open interest —
-        // OI is a slow-moving market-wide indicator, no need for a separate
-        // polling knob.
+
         let _ = self.fetch_open_interest().await;
 
         Ok(())
     }
 }
 
-/// Simple 24h price change in percent: `(mark - prev) / prev * 100`.
-/// `None` when `prev` is zero/negative so we don't explode on new
-/// listings.
+
 fn pct_change(
     prev: rust_decimal::Decimal,
     mark: rust_decimal::Decimal,

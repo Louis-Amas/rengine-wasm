@@ -1,25 +1,3 @@
-//! **Exposure Band** — keep spot exposure of `base` on a single market within
-//! `[lower_bound, upper_bound]`. When the exposure leaves the band, the
-//! strategy posts a single cross-the-book order to pull it back to `target`
-//! (defaults to the midpoint of the band); inside the band it cancels any
-//! leftover orders and stays quiet.
-//!
-//! The order is a `GoodUntilCancelled` taker, so the mock / venue matching
-//! engine fills it on receipt — the exposure update feeds back on the next
-//! tick, which is why the trigger is `SetTopBook` (fires on every book edit
-//! *and* every fill that reprints the book).
-//!
-//! # Example config
-//!
-//! ```toml
-//! account     = "hyperliquid|spot|hotwallet"
-//! instrument  = "eth/usdc-spot"
-//! base        = "eth"
-//! lower_bound = "0.5"
-//! upper_bound = "1.5"
-//! # target omitted -> midpoint of the band = 1.0
-//! ```
-
 use anyhow::Result;
 use rengine_types::{
     Account, BookKey, ExecutionRequest, Instrument, Order, StateUpdateKey, StrategyConfiguration,
@@ -43,25 +21,25 @@ pub struct State;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// Canonical rengine account — `venue|market_type|account_id`.
+
     pub account: String,
-    /// Instrument key on that venue — e.g. `eth/usdc-spot`.
+
     pub instrument: String,
-    /// Base asset symbol (used to build the spot-exposure lookup key).
+
     #[serde(default)]
     pub base: String,
-    /// If exposure drops below this many base units, the strategy buys.
+
     #[serde(default)]
     pub lower_bound: Decimal,
-    /// If exposure rises above this many base units, the strategy sells.
+
     #[serde(default)]
     pub upper_bound: Decimal,
-    /// Exposure to restore when the band is breached. Defaults to the midpoint
-    /// of `(lower_bound, upper_bound)`.
+
+
     #[serde(default)]
     pub target: Option<Decimal>,
-    /// Rebalance orders smaller than this many base units are dropped as
-    /// dust — otherwise we'd churn at every micro-drift across the boundary.
+
+
     #[serde(default = "default_dust_base")]
     pub dust_base: Decimal,
 }
@@ -127,10 +105,7 @@ impl Plugin for ExposureBand {
             account.venue, account.market_type, account.account_id, config.base,
         );
 
-        // Propagate a read error (e.g. a misconfigured exposure key) instead of
-        // silently treating it as flat — a swallowed error reads 0 forever and
-        // drives a repeated taker buy toward `target`. A genuinely flat key
-        // returns Ok(0) from the host.
+
         let exposure = get_spot_exposure(&exposure_key)?;
         let target = config
             .target

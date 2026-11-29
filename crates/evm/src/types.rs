@@ -29,7 +29,7 @@ where
         .ok_or_else(|| serde::de::Error::custom("invalid timestamp"))
 }
 
-/// Simplified subscription result for `newHeads`
+
 #[derive(Deserialize, Debug, Clone)]
 #[allow(dead_code)]
 pub struct NewHead {

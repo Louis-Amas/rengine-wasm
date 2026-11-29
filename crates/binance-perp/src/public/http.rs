@@ -87,8 +87,7 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
-    /// Current open interest (base-asset units) for a single perp symbol.
-    /// Binance has no batched endpoint — one HTTP round-trip per symbol.
+
     pub async fn open_interest(&self, symbol: &str) -> Result<BinanceOpenInterest> {
         let url = format!("{}/fapi/v1/openInterest", self.base_url);
         self.client
@@ -113,11 +112,7 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
-    /// Discover the default instrument + token mapping for Binance Perp.
-    ///
-    /// Every TRADING perpetual from `/fapi/v1/exchangeInfo` becomes an
-    /// [`InstrumentDetails`] keyed by its native symbol (e.g. `ETHUSDT`)
-    /// with lowercased base/quote + uppercase→lowercase token aliases.
+
     pub async fn discover_mapping(&self, venue: Venue) -> Result<MappingInner> {
         let info = self.exchange_info().await?;
         let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
@@ -205,17 +200,14 @@ pub struct BinancePerpPublicReader {
     pub venue: Venue,
     pub changes_tx: ChangesTx,
     pub mapping: Mapping,
-    /// Native instrument keys (e.g. `BTCUSDT`) whose open interest we poll.
-    /// `None` means "every mapped perp on this venue" — matches the WS
-    /// subscription-filter semantics in `BinancePerpPublicConfig::markets`.
+
+
     pub markets: Option<Vec<Instrument>>,
 }
 
 impl BinancePerpPublicReader {
-    /// Poll `/fapi/v1/openInterest` per configured symbol and publish the
-    /// result as `{venue}-open_interest-{symbol}` indicators. One request
-    /// per symbol — Binance has no batched endpoint here — so keep the
-    /// market list tight.
+
+
     pub async fn fetch_open_interest(&self) -> Result<()> {
         let symbols: Vec<Instrument> = match &self.markets {
             Some(list) => list.clone(),
@@ -268,8 +260,8 @@ impl PublicExchangeReader for BinancePerpPublicReader {
     }
 
     async fn fetch_funding(&self) -> Result<()> {
-        // OI is a slow-moving per-market indicator — reuse the funding poll
-        // cadence (5 min default) instead of adding a separate knob.
+
+
         let _ = self.fetch_open_interest().await;
         Ok(())
     }

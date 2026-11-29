@@ -42,9 +42,7 @@ export function MarketSelector({
     [byVenue, venue],
   );
 
-  // A venue is "prediction" when every streamed instrument has prediction
-  // metadata. Mixed venues (unlikely in practice) fall back to the plain
-  // instrument list so non-prediction markets don't get swallowed.
+
   const predictionMode = useMemo(() => {
     if (instruments.size === 0 || outcomes.size === 0) return false;
     for (const i of instruments) if (!outcomes.has(i)) return false;

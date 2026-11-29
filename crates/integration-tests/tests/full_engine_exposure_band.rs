@@ -1,11 +1,3 @@
-//! Full end-to-end test for the `exposure_band` strategy. The real `Engine`
-//! loads `exposure_band.cwasm` and drives it against a live `MockExchange`.
-//!
-//! The strategy reads `spot_exposures[account|base]`; to seed a non-zero
-//! starting exposure we go through the `initial_cex_balance` override, which
-//! is applied by `load_account_exposure` at engine startup and survives an
-//! otherwise-empty trade history.
-
 use anyhow::Result;
 use integration_tests::{
     hl_eth_usdc_spot_market, hl_spot_account, hl_spot_book_key, hl_spot_instrument,
@@ -41,9 +33,7 @@ fn strategy_config() -> String {
     .to_string()
 }
 
-/// Seed a starting exposure by flipping the sign on `initial_cex_balance`: the
-/// loader does `trades - initial`, so a negative override with zero trade
-/// history becomes a positive seeded exposure.
+
 async fn seed_eth_exposure(db_path: &str, amount: Decimal) -> Result<()> {
     use rengine_db::DuckDb;
     use rengine_interfaces::db::TradesRepository;
@@ -64,13 +54,12 @@ async fn exposure_band_buys_when_below_lower() -> Result<()> {
         .to_string_lossy()
         .into_owned();
 
-    // Start below the band: 0.2 ETH — strategy should pull exposure up to
-    // `target` (1.0) by buying 0.8 ETH against the maker's ask.
+
     seed_eth_exposure(&db_path, dec!(0.2)).await?;
 
     let pre = PreEngineHarness::boot(integration_tests::eth_usdc_mapping_inner()).await?;
 
-    // Maker posts a deep ask so the rebalance fills in one shot.
+
     let (_bid, ask_id) = seed_two_sided_book(
         &pre.client,
         hl_eth_usdc_spot_market(),
@@ -114,7 +103,7 @@ async fn exposure_band_buys_when_below_lower() -> Result<()> {
 
     let eth_key = eth_balance_key();
 
-    // Rebalance pulls exposure up to the target (1.0 = 0.2 seed + 0.8 bought).
+
     harness
         .wait_for(
             "exposure rebalanced to target",
@@ -123,7 +112,7 @@ async fn exposure_band_buys_when_below_lower() -> Result<()> {
         )
         .await?;
 
-    // Stable inside the band: nothing else posts.
+
     sleep(Duration::from_millis(500)).await;
     assert!(
         harness.read_open_orders(&hl_spot_book_key()).is_empty(),
@@ -153,13 +142,12 @@ async fn exposure_band_sells_when_above_upper() -> Result<()> {
         .to_string_lossy()
         .into_owned();
 
-    // Start above the band: 2.0 ETH — strategy should sell 1.0 ETH to pull
-    // exposure back to `target` (1.0).
+
     seed_eth_exposure(&db_path, dec!(2.0)).await?;
 
     let pre = PreEngineHarness::boot(integration_tests::eth_usdc_mapping_inner()).await?;
 
-    // Maker posts a deep bid so the rebalance fills in one shot.
+
     let (bid_id, _ask) = seed_two_sided_book(
         &pre.client,
         hl_eth_usdc_spot_market(),
@@ -232,7 +220,7 @@ async fn exposure_band_stays_quiet_inside_band() -> Result<()> {
         .to_string_lossy()
         .into_owned();
 
-    // Exposure already at target — strategy should emit nothing.
+
     seed_eth_exposure(&db_path, TARGET).await?;
 
     let pre = PreEngineHarness::boot(integration_tests::eth_usdc_mapping_inner()).await?;
@@ -267,7 +255,7 @@ async fn exposure_band_stays_quiet_inside_band() -> Result<()> {
         })
         .await?;
 
-    // Give the strategy a generous window to (not) trade.
+
     sleep(Duration::from_secs(1)).await;
 
     let eth_key = eth_balance_key();

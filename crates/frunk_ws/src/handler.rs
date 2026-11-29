@@ -31,8 +31,7 @@ where
     }
 }
 
-/// Helper function to guide type inference for closures implementing WsHandler.
-/// This ensures the closure satisfies the higher-ranked lifetime bounds (HRTB).
+
 pub fn to_handler<F, S>(f: F) -> F
 where
     F: for<'a> Fn(

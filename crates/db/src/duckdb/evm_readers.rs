@@ -2,7 +2,7 @@ use anyhow::Result;
 use duckdb::{params, Connection};
 use rengine_types::{db::EvmReaderDb, Venue};
 
-/// Insert or replace a dynamically-added EVM reader, keyed by venue.
+
 pub(super) fn upsert(conn: &Connection, reader: EvmReaderDb) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO evm_reader (venue, config_json) VALUES (?1, ?2);",

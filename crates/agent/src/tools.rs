@@ -333,7 +333,7 @@ impl TradingTools {
                 )
             })
             .collect();
-        // Move the already-scoped view into JSON; do not clone it a second time.
+
         let balances = state.balances;
         let mut indicators = state.indicators;
         if self.config.require_directional_readiness {
@@ -386,9 +386,8 @@ impl TradingTools {
             "max_order_notional": self.config.max_order_notional,
             "max_total_notional": self.config.max_total_notional,
         });
-        // NanoCode caps tool output at ~48KB. Bound the pretty-printed form too,
-        // retaining account/risk data and source provenance rather than letting
-        // the backend silently cut the middle out of the portfolio.
+
+
         while serde_json::to_string_pretty(&snapshot)?.len() > 40_000 {
             let sources = snapshot["public_context"]["sources"]
                 .as_object_mut()
@@ -762,7 +761,7 @@ impl TradingTools {
                 ExecutionType::Unmanaged,
             ))))
             .context("engine execution channel is closed")?;
-        // Never refund the budget: queue acceptance is not cancellation confirmation.
+
         Ok(json!({"status": "queued", "client_order_id": client_order_id}))
     }
 }

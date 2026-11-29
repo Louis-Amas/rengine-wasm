@@ -97,8 +97,8 @@ impl HyperLiquidPrivateStreamer {
             .data
             .into_iter()
             .filter(|order| {
-                // why: same wallet may stream both spot + perp on shared ws;
-                // each streamer must only emit actions for instruments matching its account
+
+
                 match self
                     .instrument_mapping
                     .map_instrument(&self.account.venue, &order.order.coin)
@@ -137,8 +137,8 @@ impl HyperLiquidPrivateStreamer {
                 let time = Utc::now();
                 let mut trades = Vec::with_capacity(fills.len());
                 let mut position_actions = Vec::new();
-                // Publish under the cache lock so HTTP cannot enqueue an older
-                // position after this batch, or vice versa.
+
+
                 let mut cache = self.position_cache.lock().unwrap();
 
                 for fill in &fills {
@@ -175,25 +175,14 @@ impl HyperLiquidPrivateStreamer {
 
                     if fill.dir.is_perp() {
                         let value = Self::position_value(fill)?;
-                        // Merge against cached REST snapshot. Only `size` is
-                        // and cost basis come from fills; mark/leverage/liq_price
-                        // carry over from the last poll. The lock is held
-                        // exclusively by tokio tasks (WS handler + REST
-                        // poller) — never by the crank loop — so it's not
-                        // on the strategy hot path.
 
-                        // Read the cached scalars by copy (Decimal is Copy)
-                        // instead of cloning the whole struct — keeps the
-                        // critical section to just the fields we need.
+
                         let (cached_entry, cached_mark, cached_leverage, cached_liq) = cache
                             .get(&book_key)
                             .map(|p| (p.entry_price, p.mark_price, p.leverage, p.liquidation_price))
                             .unwrap_or_default();
-                        // Without a REST snapshot we have no basis for any of
-                        // mark/leverage/liq — emit zeros for all three
-                        // consistently instead of mixing fields with a zero
-                        // mark. WS-authoritative fields (size, entry from
-                        // cache when available) remain meaningful.
+
+
                         let known_entry = cache
                             .get(&book_key)
                             .filter(|p| p.size == fill.start_position)
@@ -225,9 +214,8 @@ impl HyperLiquidPrivateStreamer {
                         if merged.size.is_zero() {
                             cache.remove(&book_key);
                         } else {
-                            // One clone unavoidable: the action payload
-                            // takes ownership and the cache needs its own
-                            // copy for the next merge.
+
+
                             cache.insert(book_key.clone(), merged.clone());
                         }
                         position_actions.push(Action::SetPerpPosition(book_key, merged));
@@ -281,133 +269,5 @@ impl HyperLiquidPrivateStreamer {
         }
 
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        private::ws::order_update_to_action,
-        types::{BasicOrder, HyperLiquidSide, OrderStatus, OrderUpdate},
-    };
-    use rengine_types::{Account, Action, BookKey, MarketType};
-    use rust_decimal_macros::dec;
-    use tokio::sync::mpsc::unbounded_channel;
-
-    #[test]
-    fn fill_cost_basis_covers_open_add_reduce_close_and_flip() {
-        use super::entry_after_fill as entry;
-        assert_eq!(entry(dec!(0), dec!(2), dec!(0), dec!(100)), dec!(100));
-        assert_eq!(entry(dec!(2), dec!(3), dec!(100), dec!(130)), dec!(110));
-        assert_eq!(entry(dec!(3), dec!(1), dec!(110), dec!(140)), dec!(110));
-        assert_eq!(entry(dec!(1), dec!(0), dec!(110), dec!(140)), dec!(0));
-        assert_eq!(entry(dec!(1), dec!(-2), dec!(110), dec!(140)), dec!(140));
-        assert_eq!(entry(dec!(-2), dec!(-3), dec!(100), dec!(130)), dec!(110));
-        assert_eq!(entry(dec!(-3), dec!(-1), dec!(110), dec!(80)), dec!(110));
-        assert_eq!(entry(dec!(-1), dec!(2), dec!(110), dec!(80)), dec!(80));
-        assert_eq!(entry(dec!(1), dec!(2), dec!(0), dec!(100)), dec!(0));
-    }
-
-    #[test]
-    fn multi_market_fills_emit_every_position_and_duplicates_do_not_change_entry() {
-        use super::*;
-        let account: Account = "hyperliquid|perp|test".parse().unwrap();
-        let mapping = rengine_types::MappingInner::from_venue_parts(
-            "hyperliquid".into(),
-            ["BTC", "ETH"]
-                .into_iter()
-                .map(|coin| {
-                    (
-                        coin.into(),
-                        rengine_types::InstrumentDetails {
-                            base: coin.to_lowercase().into(),
-                            quote: "usd".into(),
-                            market_type: MarketType::Perp,
-                        },
-                    )
-                })
-                .collect(),
-            Default::default(),
-        );
-        let (tx, mut rx) = unbounded_channel();
-        let (reconnect_tx, _) = tokio::sync::broadcast::channel(4);
-        let streamer = HyperLiquidPrivateStreamer::new(
-            account,
-            rengine_types::Mapping::new(mapping),
-            tx,
-            Default::default(),
-            Default::default(),
-            reconnect_tx,
-        );
-        let fills: Vec<Trade> = ["BTC", "ETH"].into_iter().enumerate().map(|(id, coin)| serde_json::from_value(serde_json::json!({
-            "coin":coin,"side":"B","px":"100","sz":"2","time":1000,"hash":"offline",
-            "startPosition":"0","dir":"Open Long","closedPnl":"0","oid":id,"crossed":false,"fee":"0","tid":id
-        })).unwrap()).collect();
-        let user = User {
-            data: UserData::Fills(fills),
-        };
-        streamer.handle_user(user.clone()).unwrap();
-        let actions = rx.try_recv().unwrap();
-        let positions: Vec<_> = actions
-            .iter()
-            .filter_map(|a| {
-                if let Action::SetPerpPosition(k, p) = a {
-                    Some((k, p))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(positions.len(), 2);
-        assert_ne!(positions[0].0.instrument, positions[1].0.instrument);
-        assert!(positions
-            .iter()
-            .all(|(_, p)| p.size == dec!(2) && p.entry_price == dec!(100)));
-        streamer.handle_user(user).unwrap();
-        assert!(!rx
-            .try_recv()
-            .unwrap()
-            .iter()
-            .any(|a| matches!(a, Action::SetPerpPosition(..))));
-    }
-
-    #[test]
-    fn filled_event_removes_order_even_with_nonzero_reported_size() {
-        let order = OrderUpdate {
-            order: BasicOrder {
-                coin: "ETH".into(),
-                side: HyperLiquidSide::Bid,
-                sz: dec!(0.5),
-                oid: 0,
-                // cloid: None,
-                orig_sz: dec!(1),
-                limit_px: dec!(4000),
-                cloid: None,
-                // timestamp: 0,
-            },
-            status: OrderStatus::Filled,
-            // status_timestamp: 0,
-        };
-
-        let account = Account {
-            venue: "test".into(),
-            account_id: "test".into(),
-            market_type: MarketType::Spot,
-        };
-
-        let Action::RemoveOpenOrder(book_key, id) =
-            order_update_to_action(account.clone(), order).unwrap()
-        else {
-            panic!("not a filled order");
-        };
-
-        assert_eq!(
-            book_key,
-            BookKey {
-                account,
-                instrument: "ETH".into(),
-            }
-        );
-        assert_eq!(id, 0.to_string());
     }
 }

@@ -8,14 +8,11 @@ interface Props {
   context?: { venue?: string; instrument?: string };
 }
 
-/**
- * Floating "ask agent" button + right-side slide-in drawer. Mounted once at
- * the page level so the chat session survives route-level re-renders.
- */
+
 export function AgenticChatDrawer({ context }: Props) {
   const [open, setOpen] = useState(false);
 
-  // Cmd/Ctrl-K to toggle.
+
   useEffect(() => {
     function handler(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -52,7 +49,7 @@ export function AgenticChatDrawer({ context }: Props) {
           open ? "translate-x-0" : "translate-x-full",
         )}
       >
-        {/* Mount chat only once opened to avoid creating an unused session. */}
+        {}
         {open && (
           <div className="flex-1">
             <AgenticChat context={context} onClose={() => setOpen(false)} />

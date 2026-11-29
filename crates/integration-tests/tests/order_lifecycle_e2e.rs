@@ -1,12 +1,3 @@
-//! Order lifecycle contract through the real executor, HTTP, WS, and Engine.
-//!
-//! Run: cargo test -p integration-tests --test order_lifecycle_e2e
-//! No WASM artifacts, credentials, or external exchange are needed. Both market
-//! types run the same scenario. Order submission uses ExchangeExecution (also
-//! implemented by real venues); funding and deterministic counterparty fills
-//! are isolated mock fixtures. A live venue will need its own observation and
-//! fill driver, account/instrument sizing, and explicit opt-in.
-
 #[path = "support/lifecycle_edges.rs"]
 mod lifecycle_edges;
 #[path = "support/lifecycle_ws.rs"]
@@ -68,8 +59,7 @@ fn mock_side(side: Side) -> MockSide {
     }
 }
 
-/// Require agreement between raw WS, HTTP, and the state strategies read.
-/// Do not HTTP-sync Engine state first: that would hide broken WS handling.
+
 async fn assert_resting(
     harness: &EngineHarness,
     ws: &mut LifecycleWs,
@@ -238,8 +228,7 @@ async fn assert_holdings(
     Ok(())
 }
 
-/// The counterparty is deliberately a separate, funded mock account. The
-/// trader's post-only order is observed resting before any fill is induced.
+
 async fn fill_maker(
     harness: &EngineHarness,
     market: &TestMarket,
@@ -284,8 +273,7 @@ async fn scenario(
         "expected seeded mid of 3000"
     );
 
-    // Exercise both sides far from mid, change both price AND quantity, then
-    // cancel. Every stage must agree across HTTP, raw WS, and Engine state.
+
     for (side, initial_price, modified_price, cloid) in [
         (Side::Bid, dec!(2000), dec!(2100), "lifecycle-far-bid"),
         (Side::Ask, dec!(4000), dec!(3900), "lifecycle-far-ask"),
@@ -310,7 +298,7 @@ async fn scenario(
                 modified.clone(),
             )])
             .await?;
-        // Do not assume modification preserves IDs on every venue.
+
         let modified_oid =
             assert_resting(harness, &mut ws, market, &modified, OrderStatus::New).await?;
         if side == Side::Bid {
@@ -342,8 +330,7 @@ async fn scenario(
         );
     }
 
-    // Buy as maker, then sell as maker to close. Partial fills must keep the
-    // residual order; full fills must remove it. Perps must return to flat.
+
     for (side, price, cloid) in [
         (Side::Bid, dec!(2999.5), "lifecycle-maker-buy"),
         (Side::Ask, dec!(3000.5), "lifecycle-maker-sell"),
@@ -412,7 +399,7 @@ async fn scenario(
         "missing or duplicate fills: {:?}",
         ws.state.trades
     );
-    // A fresh subscriber must not resurrect cancelled or filled orders.
+
     let mut fresh = LifecycleWs::connect(&harness.ws_url, MOCK_TRADER).await?;
     ensure!(
         fresh.state.open_orders.is_empty(),
@@ -496,8 +483,8 @@ async fn run_case(market: TestMarket, case: lifecycle_edges::Case) -> Result<()>
     .catch_unwind()
     .await
     .unwrap_or_else(|_| Err(anyhow::anyhow!("scenario panicked")));
-    // Dedicated local accounts: cancel their remaining test orders and flatten
-    // exposure even after a failed assertion or panic. Never cancel other accounts.
+
+
     gate.set_paused(false).await?;
     let cleanup = lifecycle_edges::cleanup(&harness, &market, &direct_ws).await;
     harness.adapter.ws_handle.abort();

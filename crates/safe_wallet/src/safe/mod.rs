@@ -1,5 +1,3 @@
-//! Gnosis Safe primitives: typed transactions, on-chain client, deployer.
-
 mod client;
 mod deployer;
 mod types;

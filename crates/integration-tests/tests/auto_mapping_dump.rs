@@ -1,7 +1,3 @@
-//! Companion to `auto_mapping.rs` — these tests dump what the live
-//! exchanges return so reviewers can eyeball discovery output. Always
-//! `#[ignore]`d because they hit the network.
-
 use anyhow::Result;
 use integration_tests::init_tracing;
 use rengine_types::{Symbol, Venue};

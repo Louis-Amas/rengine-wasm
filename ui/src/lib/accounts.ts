@@ -1,9 +1,3 @@
-// Derive the list of "known" accounts (venue|market_type|account_id) from the
-// live state snapshot. The backend doesn't currently expose a dedicated
-// `/accounts` endpoint — every account it has seen shows up as a key prefix in
-// `balances`, `positions`, `spot_exposures`, or `open_orders`, so we harvest
-// those instead of adding a new endpoint.
-
 import type { RengineState } from "./types";
 
 export interface AccountKey {
@@ -22,7 +16,7 @@ export function collectAccounts(state: RengineState | undefined): AccountKey[] {
 
   const harvest = (key: string) => {
     const parts = key.split("|");
-    if (parts.length < 4) return; // balances/exposures have at least 4 parts
+    if (parts.length < 4) return;
     const [venue, marketType, accountId] = parts;
     const id = `${venue}|${marketType}|${accountId}`;
     if (!seen.has(id)) {
@@ -40,9 +34,7 @@ export function collectAccounts(state: RengineState | undefined): AccountKey[] {
   );
 }
 
-// Symbols already owned by this account — handy as the default set in the
-// override dialog so operators don't have to hand-type ticker strings they've
-// already been trading.
+
 export function collectSymbolsForAccount(
   state: RengineState | undefined,
   account: AccountKey,

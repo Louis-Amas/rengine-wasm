@@ -17,7 +17,7 @@ impl Plugin for EmaVolume {
 
     fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
-        // Run every 10 seconds
+
         keys.insert(StateUpdateKey::Timer {
             interval: Duration::from_secs(10),
         });
@@ -31,26 +31,23 @@ impl Plugin for EmaVolume {
         _config: &Self::Config,
         _state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
-        // Get trades since last execution
+
         let instrument_key: VenueBookKey = INSTRUMENT.parse().unwrap();
         let all_trades = get_trade_flow().unwrap_or_default();
         let trades = all_trades.get(&instrument_key).cloned().unwrap_or_default();
 
         let current_volume: Decimal = trades.iter().map(|t| t.size).sum();
 
-        // Get previous EMA value (if exists)
+
         let prev_ema = get_indicator("eth_ema_volume").unwrap_or(current_volume);
 
-        // Calculate new EMA
-        // EMA = Volume(t) * k + EMA(y) * (1 – k)
-        // k = 2 / (N + 1)
-        // For N = 10, k = 2 / 11 ~= 0.1818
+
         let n = dec!(10);
         let k = dec!(2) / (n + dec!(1));
 
         let new_ema = current_volume * k + prev_ema * (dec!(1) - k);
 
-        // Emit SetIndicator request
+
         Ok(vec![ExecutionRequest::SetIndicator(
             "eth_ema_volume".into(),
             new_ema,

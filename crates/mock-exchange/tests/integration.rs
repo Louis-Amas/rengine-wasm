@@ -1,5 +1,3 @@
-//! End-to-end integration tests against a running `MockExchange` via its HTTP and WS APIs.
-
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use mock_exchange::{
@@ -31,13 +29,13 @@ async fn start() -> Result<(MockExchange, ExchangeClient, Ws)> {
     let ws_port = get_available_port();
     let exchange = MockExchange::new(http_port, ws_port, Some(ExchangeConfig::default())).await?;
 
-    // Servers need a moment to bind
+
     sleep(Duration::from_millis(100)).await;
 
     let client = ExchangeClient::new(format!("http://127.0.0.1:{http_port}"));
     let (ws, _) = connect_async(format!("ws://127.0.0.1:{ws_port}")).await?;
 
-    // Give the WS handler time to mark the exchange as initialized
+
     sleep(Duration::from_millis(50)).await;
 
     Ok((exchange, client, ws))
@@ -149,7 +147,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     let maker = "maker";
     let taker = "taker";
 
-    // WS subscriptions for both sides
+
     subscribe(&mut ws, "l2Book", "coin", &market.to_string()).await?;
     subscribe(&mut ws, "openOrders", "accountId", maker).await?;
     subscribe(&mut ws, "openOrders", "accountId", taker).await?;
@@ -158,20 +156,20 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     subscribe(&mut ws, "balances", "accountId", maker).await?;
     subscribe(&mut ws, "balances", "accountId", taker).await?;
 
-    // Initial L2Book snapshot on subscribe (empty)
+
     expect_book(&mut ws, &market.to_string(), 0).await?;
-    // Snapshots for empty balances
+
     expect_balance_event(&mut ws, maker, &[]).await?;
     expect_balance_event(&mut ws, taker, &[]).await?;
 
-    // Fund accounts via HTTP
+
     client.set_balance("btc", maker, dec!(2)).await?;
     client.set_balance("usd", taker, dec!(60_000)).await?;
 
     expect_balance_event(&mut ws, maker, &[("btc", dec!(2), dec!(0))]).await?;
     expect_balance_event(&mut ws, taker, &[("usd", dec!(60_000), dec!(0))]).await?;
 
-    // Maker places a limit sell 1 BTC @ 30_000
+
     let maker_oid = client
         .place_order(
             market.clone(),
@@ -199,15 +197,15 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     )
     .await?;
     expect_book(&mut ws, &market.to_string(), 1).await?;
-    // Locked BTC
+
     expect_balance_event(&mut ws, maker, &[("btc", dec!(2), dec!(1))]).await?;
 
-    // Confirm via HTTP get_open_orders
+
     let open = client.get_open_orders(&market, maker).await?;
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, maker_oid);
 
-    // Taker market-buys 0.4 BTC
+
     let taker_oid = client
         .place_order(
             market.clone(),
@@ -221,8 +219,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
         )
         .await?;
 
-    // Per trade, events are emitted buyer-first then seller-first: the taker's
-    // Filled + Trade, then the maker's Updated + Trade (partial fill: 1 -> 0.6).
+
     expect_open_order(
         &mut ws,
         taker,
@@ -247,7 +244,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     expect_trade(&mut ws, maker, Side::Sell, dec!(30_000), dec!(0.4)).await?;
     expect_book(&mut ws, &market.to_string(), 2).await?;
 
-    // Spot balance updates: maker got USD, taker got BTC
+
     expect_balance_event(
         &mut ws,
         maker,
@@ -264,7 +261,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
     )
     .await?;
 
-    // Cancel maker's remaining order
+
     client.cancel_order(maker, maker_oid).await?;
 
     expect_open_order(
@@ -277,7 +274,7 @@ async fn spot_place_fill_trade_and_cancel_via_http_and_ws() -> Result<()> {
         OrderStatus::Cancelled,
     )
     .await?;
-    // Cancel frees the locked 0.6 BTC back into the available balance.
+
     expect_balance_event(
         &mut ws,
         maker,
@@ -331,7 +328,7 @@ async fn spot_modify_order_changes_price() -> Result<()> {
     )
     .await?;
 
-    // Modify to a higher price
+
     client
         .modify_order(ModifyOrder {
             order_id: oid,
@@ -348,7 +345,7 @@ async fn spot_modify_order_changes_price() -> Result<()> {
         })
         .await?;
 
-    // Modify emits a Cancelled event for the old + a New event for the replacement
+
     expect_open_order(
         &mut ws,
         account,
@@ -381,9 +378,7 @@ async fn spot_modify_order_changes_price() -> Result<()> {
     Ok(())
 }
 
-/// Helper: subscribe and drive a 10x long position against a maker book seeded
-/// at mid 3000. Returns (mock, client, ws) with the trader holding +1 @ ~3001
-/// and the maker quoting both sides.
+
 async fn open_10x_long(
     maker: &str,
     trader: &str,
@@ -427,7 +422,7 @@ async fn open_10x_long(
         )
         .await?;
 
-    // Tight collateral (300 USDC) opens 1 @ ~3001 ≈ 10x notional / equity.
+
     client.set_balance("usdc", trader, dec!(300)).await?;
     client
         .place_order(
@@ -444,8 +439,7 @@ async fn open_10x_long(
     Ok((mock, client, ws))
 }
 
-/// Drain WS messages until a `PositionMetrics` with `size == 0` arrives or
-/// `timeout` elapses. Returns the final metrics.
+
 async fn wait_for_flat_position(ws: &mut Ws, _trader: &str) -> Result<PositionMetrics> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
@@ -468,11 +462,7 @@ async fn wait_for_flat_position(ws: &mut Ws, _trader: &str) -> Result<PositionMe
     }
 }
 
-/// Asserts the liquidation sweep force-closes an underwater short and
-/// emits `ExchangeEvent::Liquidation`. We open a short, then mid moves
-/// above its liquidation price (mock's formula yields liq > mid for a
-/// short whose wallet has been topped up beyond the notional), and the
-/// sweep submits a synthetic buy to cover.
+
 #[tokio::test]
 async fn liquidation_triggers_on_mid_move() -> Result<()> {
     use mock_exchange::types::Position;
@@ -484,7 +474,7 @@ async fn liquidation_triggers_on_mid_move() -> Result<()> {
     subscribe(&mut ws, "positions", "accountId", trader).await?;
     subscribe(&mut ws, "trades", "accountId", trader).await?;
 
-    // Seed the book with both sides at mid 3000.
+
     client
         .set_balance("usdc", maker, dec!(1_000_000_000))
         .await?;
@@ -519,13 +509,7 @@ async fn liquidation_triggers_on_mid_move() -> Result<()> {
         )
         .await?;
 
-    // Force an underwater long on the trader. Liq formula:
-    //   liq = (size·entry − wallet) / (size·(1 − mm))
-    // For size=1, entry=4000, wallet=1000:
-    //   liq = (4000 − 1000) / 0.98 ≈ 3061
-    // Mid is seeded at 3000 (between maker bid 2999 and ask 3001), and
-    // 3000 ≤ 3061, so the sweep's `mid <= liq` long-trigger fires. Equity
-    // at mid: 1000 + (3000−4000)·1 = 0, i.e. the trader is exactly wiped.
+
     {
         let mut ex = mock.exchange.write().await;
         ex.set_balance(trader.to_string(), "usdc".into(), dec!(1_000));
@@ -538,10 +522,10 @@ async fn liquidation_triggers_on_mid_move() -> Result<()> {
         pos.entry_price = dec!(4_000);
     }
 
-    // Sweep period is 1s. Wait up to 4s for the post-sweep flat-position event.
+
     let _flat = wait_for_flat_position(&mut ws, trader).await?;
 
-    // Confirm the position is gone from the engine's state.
+
     {
         let ex = mock.exchange.read().await;
         let position = ex
@@ -566,7 +550,7 @@ async fn max_leverage_rejects_oversized_order() -> Result<()> {
     let maker = "mm";
     let trader = "trader";
 
-    // Tighten the cap for this market to 5x.
+
     {
         let mut ex = mock.exchange.write().await;
         ex.state.engine.register_market(
@@ -612,7 +596,7 @@ async fn max_leverage_rejects_oversized_order() -> Result<()> {
         )
         .await?;
 
-    // 300 USDC of equity vs 10 contracts at ~3000 ≈ 100x notional / equity.
+
     client.set_balance("usdc", trader, dec!(300)).await?;
     let result = client
         .place_order(
@@ -642,19 +626,17 @@ async fn position_metrics_carries_full_fields() -> Result<()> {
     let trader = "trader";
     let (mut mock, _client, mut ws) = open_10x_long(maker, trader, &market).await?;
 
-    // First event is the positions snapshot for the newly opened long.
+
     let text = next_text(&mut ws).await?;
     let msg: AccountMessage<PositionMetrics> = serde_json::from_str(&text)?;
     let metrics = msg.message;
     assert_eq!(metrics.size, dec!(1));
     assert_eq!(metrics.entry_price, dec!(3_001));
-    // mark_price is the mid the metrics were computed against — both sides
-    // are seeded so mid is 3000.
+
+
     assert_eq!(metrics.mark_price, dec!(3_000));
-    // 10x long with 300 USDC collateral at entry 3001, mm = 0.02:
-    //   liq = (size·entry − collateral) / (size·(1 − mm))
-    //       = (1·3001 − 300) / 0.98 = 2701 / 0.98 ≈ 2756.12
-    // Must be positive and strictly below entry for a healthy long.
+
+
     assert!(metrics.liquidation_price > Decimal::ZERO);
     assert!(metrics.liquidation_price < metrics.entry_price);
     let expected_liq = (metrics.size * metrics.entry_price - dec!(300)) / dec!(0.98);
@@ -680,7 +662,7 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
     subscribe(&mut ws, "trades", "accountId", trader).await?;
     subscribe(&mut ws, "fundingRate", "market", &market.to_string()).await?;
 
-    // Maker funds and posts both sides of the book
+
     client
         .set_balance("usdc", maker, dec!(1_000_000_000))
         .await?;
@@ -715,7 +697,7 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
         )
         .await?;
 
-    // Trader takes the ask
+
     client.set_balance("usdc", trader, dec!(30_000)).await?;
     client
         .place_order(
@@ -730,12 +712,12 @@ async fn perp_position_opens_and_funding_broadcasts() -> Result<()> {
         )
         .await?;
 
-    // Expect position event for trader: long 10 @ 3001
+
     expect_position(&mut ws, trader, dec!(10), dec!(3_001)).await?;
-    // Then the trade fill on the trader's side
+
     expect_trade(&mut ws, trader, Side::Buy, dec!(3_001), dec!(10)).await?;
 
-    // Push a funding rate — any subscriber should receive it
+
     client.set_funding(&market, dec!(0.0001)).await?;
     let text = next_text(&mut ws).await?;
     let funding: FundingData = serde_json::from_str(&text)?;

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use frunk::{HCons, HNil, hlist};
-// Import from the library (assuming package name is 'rust_ws')
+
 use frunk_ws::engine::{bind_stream, run_ws_loop};
 use frunk_ws::{
     handlers::{
@@ -15,7 +15,7 @@ use tokio::{sync::broadcast, time::sleep};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::info;
 
-// Define WsState here in main
+
 pub type WsState = HCons<LastMsg, HCons<Heartbeat, HCons<ContextState, HNil>>>;
 
 fn make_state() -> WsState {
@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let state = make_state();
 
-    // Stream A: Broadcast Channel
+
     let (tx, rx) = broadcast::channel(16);
-    // Simulate external events
+
     tokio::spawn(async move {
         let mut i = 0;
 
@@ -44,16 +44,16 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Wrap broadcast rx in a standard Stream wrapper
-    let broadcast_stream =
-        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|r| async { r.ok() }); // Convert Result<String> to String
 
-    // Stream B: Interval (Heartbeat)
+    let broadcast_stream =
+        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|r| async { r.ok() });
+
+
     let heartbeat_stream =
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(5)));
 
     let stream1 = bind_stream(broadcast_stream, |ws, state: &mut WsState, msg: String| {
-        let last: &mut LastMsg = state.get_mut(); // Frunk getter
+        let last: &mut LastMsg = state.get_mut();
         info!("📢 Broadcast: {msg} (Last WS msg: {:?})", last.last_msg);
         async move {
             let _ = ws.send(Message::Text(msg)).await;
@@ -63,14 +63,14 @@ async fn main() -> Result<()> {
     });
 
     let stream2 = bind_stream(heartbeat_stream, |_, state: &mut WsState, _instant| {
-        let hb: &mut Heartbeat = state.get_mut(); // Frunk getter
+        let hb: &mut Heartbeat = state.get_mut();
         info!("❤️ Heartbeat tick (Last pong: {:?})", hb.last_pong);
         async { HandlerOutcome::Continue }.boxed()
     });
 
     let handlers = hlist![
-        update_pong, // Generic handler
-        log_text     // Generic handler
+        update_pong,
+        log_text
     ];
 
     run_ws_loop(

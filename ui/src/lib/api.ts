@@ -1,6 +1,3 @@
-// Helpers used by both server-side API routes (which proxy to the rengine HTTP
-// API) and client components (which only talk to `/api/*`).
-
 export const API_BASE =
   process.env.RENGINE_API_URL ?? "http://localhost:8080";
 
@@ -20,7 +17,7 @@ export async function proxy(
 
   const contentType =
     upstream.headers.get("content-type") ?? "application/json";
-  // 204/205/304 MUST have a null body per the Fetch spec.
+
   const bodyless =
     upstream.status === 204 ||
     upstream.status === 205 ||

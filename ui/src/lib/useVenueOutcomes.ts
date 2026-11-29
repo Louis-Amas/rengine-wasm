@@ -2,10 +2,7 @@ import { useEffect, useState } from "react";
 import { outcomeFromMetadata } from "./predictionMarkets";
 import type { MarketMetadata, OutcomeInfo } from "./predictionMarkets";
 
-/// Fetch `market_metadata` for `venue` and return a lookup from instrument
-/// key to the parsed prediction-outcome shape. Empty map for non-prediction
-/// venues (the endpoint returns spec rows without `extra_json.side`, which
-/// `outcomeFromMetadata` filters out).
+
 export function useVenueOutcomes(venue: string): Map<string, OutcomeInfo> {
   const [map, setMap] = useState<Map<string, OutcomeInfo>>(() => new Map());
 

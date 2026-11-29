@@ -244,8 +244,6 @@ def yahoo(data, symbol, fetched_at):
 
 
 def calendar(data, fetched_at):
-    # The BEA feed currently uses UTC DTSTARTs. Fail explicitly if that changes;
-    # never guess a local timezone or mistake DTSTAMP for the scheduled release.
     unfolded = re.sub(r"\r?\n[ \t]", "", data.decode("utf-8-sig"))
     events = []
     all_starts = []
@@ -409,7 +407,6 @@ def collect(news_cache=None, instruments=None):
             sources[name] = {**cached, "cached": True, "cache_age_ms": age}
         else:
             pending.append(name)
-    # At most twenty primary requests and three fallbacks; each subprocess <=15s.
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         futures = {executor.submit(read_source, name): name for name in pending}
         for future in concurrent.futures.as_completed(futures):
@@ -440,7 +437,6 @@ def collect(news_cache=None, instruments=None):
             source, _ = future.result()
             previous_items = cache.get(name, {}).get("items", [])
             for item in source.get("items", []):
-                # Retain local first observation across TTL refreshes, not just polls.
                 previous = next((old for old in previous_items if old["source_url"] == item["source_url"]
                                  or (old["title"], old["publisher"]) == (item["title"], item["publisher"])), None)
                 if previous is not None and previous["first_seen_at_ms"] <= item["first_seen_at_ms"]:
@@ -475,7 +471,6 @@ def collect(news_cache=None, instruments=None):
 
 
 def publish(result, output=None):
-    # Bound the consumer artifact without altering cached dates or observations.
     result = json.loads(json.dumps(result, allow_nan=False))
     while True:
         encoded = json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n"
@@ -493,13 +488,11 @@ def publish(result, output=None):
     target = Path(output)
     temporary = None
     try:
-        # Same directory/volume is essential: mount the whole directory, not the file.
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
                                          prefix=f".{target.name}.", delete=False) as handle:
             temporary = handle.name
             handle.write(encoded)
             handle.flush()
-            # Public observations, readable by a separate UID on a read-only mount.
             os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
         os.replace(temporary, target)

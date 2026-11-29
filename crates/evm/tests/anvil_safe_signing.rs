@@ -1,18 +1,3 @@
-//! Anvil integration tests for `SafeExecutor` end-to-end.
-//!
-//! These tests fork an L2 mainnet so the canonical Safe v1.5.0 contracts
-//! (`SafeSingleton`, `SafeProxyFactory`, `MultiSendCallOnly`,
-//! `CompatibilityFallbackHandler`) are present. Without a fork the canonical
-//! addresses are empty and `SafeProxyFactory` would revert.
-//!
-//! Set `RPC_ENDPOINT_BASE` (or any other public RPC URL for a Safe-deployed
-//! chain) to enable; tests are skipped otherwise so `cargo test` stays green
-//! in CI without network credentials.
-//!
-//! ```bash
-//! RPC_ENDPOINT_BASE=https://mainnet.base.org cargo test -p evm --test anvil_safe_signing
-//! ```
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -66,9 +51,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         .wallet(EthereumWallet::from(owner_signer))
         .connect_http(anvil.endpoint().parse().unwrap());
 
-    // Make sure the deployer has enough native to push the Safe deployment
-    // through. `Anvil::fork` keeps the forked block's gas price, which can be
-    // higher than the default `Anvil::new` configuration.
+
     provider
         .anvil_set_balance(owner_addr, U256::from(10_000_000_000_000_000_000u128))
         .await
@@ -78,11 +61,11 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         .await
         .expect("Safe deployment failed — fork RPC likely missing canonical Safe contracts");
 
-    // Token + multicall: deployed locally so the test is deterministic.
+
     let token = deploy_erc20_mock(&provider).await.unwrap();
     let multicall_address = deploy_multicall3(&provider).await.unwrap();
 
-    // Give the Safe some tokens so it can approve a spender for itself.
+
     let mint_amount = U256::from(1_000_000u64);
     let _ = provider
         .send_transaction(
@@ -164,7 +147,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
     .await
     .expect("failed to construct SafeExecutor");
 
-    // Make the Safe approve `spender` for some of its own balance.
+
     let spender = Address::from([0x42; 20]);
     let amount = U256::from(500u64);
     let approve_call = ERC20Mock::approveCall { spender, amount };
@@ -181,7 +164,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
         .await
         .expect("safe execTransaction submission failed");
 
-    // The receipt poller should emit a labeled EndExecution.
+
     let (seen_label, chain_id, block_number) =
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -203,7 +186,7 @@ async fn safe_executor_executes_erc20_approve_through_safe() {
     assert_eq!(chain_id, BASE_CHAIN_ID);
     assert!(block_number > 0);
 
-    // Confirm the Safe really did approve the spender on-chain.
+
     let allowance_call = ERC20Mock::allowanceCall {
         owner: safe_address,
         spender,

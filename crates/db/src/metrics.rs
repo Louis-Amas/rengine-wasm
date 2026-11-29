@@ -12,9 +12,7 @@ use tokio::{
 };
 use tracing::error;
 
-/// Periodically read local metrics counters and ship them straight to
-/// `ClickHouse`. No local queue — if the sink is unreachable, the tick is
-/// dropped and we move on.
+
 pub(crate) fn spawn_metrics_drainer(sink: Arc<ClickHouseSink>, period: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = interval(period);

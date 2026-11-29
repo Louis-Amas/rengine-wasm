@@ -1,4 +1,3 @@
-//! One-shot, sampled wake plans. No model calls or lock waits in the crank.
 use crate::{tools::TradingTools, Config};
 use anyhow::{ensure, Result};
 use rengine_non_wasm_types::snapshots::Snapshot;
@@ -12,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WakePlan {
-    /// Any condition may wake the next decision. Empty means timer only.
+
     pub conditions: Vec<Condition>,
     pub after_secs: Option<u64>,
     pub note: String,

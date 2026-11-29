@@ -88,8 +88,7 @@ pub struct SubscriptionResponse {
     pub id: u64,
 }
 
-/// Aggregate trade stream data
-/// Stream Name: <symbol>@aggTrade
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceAggTrade {

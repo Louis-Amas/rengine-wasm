@@ -1,6 +1,3 @@
-//! Two-phase harness: boot the mock exchange first so tests can seed state
-//! before the engine's crank loop starts consuming events.
-
 use anyhow::{anyhow, Context, Result};
 use mock_exchange::{
     client::ExchangeClient, exchange::Exchange as MockExchangeCore,
@@ -32,9 +29,7 @@ use tokio::{
     time::{self, sleep},
 };
 
-/// Declarative strategy load. `config_toml` is passed verbatim to the plugin's
-/// `init()` — empty means "use `Config::default()`", which on config-driven
-/// strategies leaves the plugin inert.
+
 pub struct StrategySpec {
     pub id: &'static str,
     pub wasm_name: &'static str,
@@ -74,10 +69,7 @@ fn load_strategy_wasm(name: &str) -> Result<Vec<u8>> {
     })
 }
 
-/// Stage 1: exchange is up, client is ready, but the engine hasn't started yet.
-/// Use this to seed initial state (maker orders, balances, etc.) before the
-/// strategy sees its first tick — otherwise the empty book snapshot races
-/// ahead and poisons the executor's TTL cache with bad posts.
+
 pub struct PreEngineHarness {
     pub client: ExchangeClient,
     pub http_base_url: String,
@@ -88,7 +80,7 @@ pub struct PreEngineHarness {
 }
 
 impl PreEngineHarness {
-    /// Boot with a caller-supplied mapping.
+
     pub async fn boot(mapping_inner: MappingInner) -> Result<Self> {
         Self::boot_with_config(mapping_inner, MockExchangeConfig::default()).await
     }
@@ -118,10 +110,7 @@ impl PreEngineHarness {
         })
     }
 
-    /// Stage 2: construct the engine, wire the adapter, load strategies, start
-    /// the crank loop. Any seeding done on `self.client` between boot and this
-    /// call is already reflected in the mock's state when the adapter
-    /// subscribes, so the initial WS snapshot carries the seeded values.
+
     pub async fn start_engine(
         self,
         subscriptions: Vec<SubscriptionSpec>,
@@ -131,11 +120,7 @@ impl PreEngineHarness {
             .await
     }
 
-    /// Same as [`start_engine`](Self::start_engine) but pushes
-    /// `initial_actions` onto the engine's changes channel before the adapter
-    /// subscribes to the mock. Useful when a strategy reads indicators /
-    /// exposures that aren't populated by any WS frame (e.g. funding rates)
-    /// and has to see them before its first book tick.
+
     pub async fn start_engine_with(
         self,
         subscriptions: Vec<SubscriptionSpec>,
@@ -146,11 +131,7 @@ impl PreEngineHarness {
             .await
     }
 
-    /// Same as [`start_engine_with`](Self::start_engine_with) but lets the
-    /// caller pin a `DuckDB` file path. Pass `Some(path)` when the test needs
-    /// state to survive an engine restart (e.g. verifying that persisted
-    /// trades + `initial_cex_balance` overrides are picked up on the next
-    /// boot). `None` keeps the default in-memory db.
+
     pub async fn start_engine_with_db(
         self,
         subscriptions: Vec<SubscriptionSpec>,
@@ -165,11 +146,8 @@ impl PreEngineHarness {
         if let Some(path) = duck_db_path {
             config.db.duck_db_path = path;
         }
-        // Advertise every subscribed account as a `Mock` exchange in the
-        // config so `setup_exchanges` triggers `load_account_exposure` for
-        // them at startup (that's where the `initial_cex_balance` override is
-        // applied). We do NOT add a matching `ReaderExchangeConfig::Mock`
-        // entry — the adapter + reader are wired manually below.
+
+
         for spec in &subscriptions {
             config
                 .exchanges
@@ -186,9 +164,7 @@ impl PreEngineHarness {
         let duckdb = engine.duckdb();
         let trades_repo = engine.trades_repo();
 
-        // Seed the changes channel *before* the adapter subscribes, so the
-        // first batch the engine processes has our initial_actions ahead of
-        // any WS-delivered book snapshots. FIFO guarantees ordering.
+
         if !initial_actions.is_empty() {
             changes_tx
                 .send(initial_actions)
@@ -227,8 +203,7 @@ impl PreEngineHarness {
                 .with_context(|| format!("loading strategy {}", spec.id))?;
         }
 
-        // Let the WS pump finish its handshake + subscriptions before the
-        // engine starts cranking, so initial snapshot frames aren't missed.
+
         sleep(Duration::from_millis(200)).await;
 
         let strategies_handler = engine.strategies_handler.clone();
@@ -263,8 +238,7 @@ impl PreEngineHarness {
     }
 }
 
-/// Stage 2: in-process `MockExchange` + live rengine Engine + loaded WASM
-/// strategies, wired on the engine's real changes channel.
+
 pub struct EngineHarness {
     pub client: ExchangeClient,
     pub http_base_url: String,
@@ -275,17 +249,16 @@ pub struct EngineHarness {
     pub adapter: Arc<MockExchangeAdapter>,
     pub changes_tx: ChangesTx,
     pub duckdb: Arc<DuckDb>,
-    /// Trait-object alias of `duckdb` so tests can hand it directly to
-    /// components (e.g. `McpState`) that require `Arc<dyn TradesRepository>`.
+
+
     pub trades_repo: Arc<dyn TradesRepository>,
     pub strategies_handler: StrategiesHandler,
     pub transformers_handler: TransformersHandler,
     pub evm_readers: EvmReaders,
     pub venue_configurator: VenueConfigurator,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
-    /// Clone of the engine's live-event broadcast sender. Shared so tests can
-    /// wire the same channel into the MCP server (which fills its recent-events
-    /// ring from here).
+
+
     pub events_tx: broadcast::Sender<LiveEvent>,
 
     exchange: MockExchange,
@@ -294,17 +267,13 @@ pub struct EngineHarness {
 }
 
 impl EngineHarness {
-    /// Build a per-account bound executor sharing the adapter's order registry.
-    /// Tests that want to drive the executor directly (ad-hoc post/cancel
-    /// calls not coming from a strategy) use this.
+
+
     pub fn bound_executor(&self, account: Account) -> MockExchangeBoundExecutor {
         MockExchangeBoundExecutor::new(self.adapter.executor.clone(), account)
     }
 
-    /// Shared handle to the underlying mock-exchange instance. Tests that
-    /// need to bypass the adapter (e.g. directly write into `state.accounts`
-    /// to seed a synthetic position, or call `register_market` to override
-    /// the per-market risk config at runtime) use this.
+
     pub fn adapter_exchange_handle(&self) -> Arc<TokioRwLock<MockExchangeCore>> {
         self.exchange.exchange.clone()
     }
@@ -322,8 +291,7 @@ impl EngineHarness {
             .unwrap_or_default()
     }
 
-    /// Block until `predicate(state)` returns true, polling every 50ms. Fails
-    /// with the label if `timeout` elapses first.
+
     pub async fn wait_for<F>(&self, label: &str, timeout: Duration, mut predicate: F) -> Result<()>
     where
         F: FnMut(&State) -> bool,

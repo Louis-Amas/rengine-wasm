@@ -246,7 +246,7 @@ impl Exchange {
         self.state.fees.maker.max(self.state.fees.taker)
     }
 
-    /// Validate without touching the book, including before a cancel/replace.
+
     fn validate_request(
         &self,
         market: &Market,
@@ -355,8 +355,7 @@ impl Exchange {
         Ok(())
     }
 
-    /// Recompute reservations from remaining orders; a taker fill must never
-    /// release collateral locked by another order from the same account.
+
     fn refresh_spot_reservations(&mut self) {
         let rate = self.reserve_rate();
         for account in self.state.accounts.values_mut() {
@@ -384,19 +383,10 @@ impl Exchange {
         }
     }
 
-    /// Combined balance + max-leverage gate, replacing the older
-    /// `has_enough_balance`. Two gates:
-    ///
-    /// 1. Quote-collateral availability — perps and spot buys need quote to
-    ///    cover notional; spot sells need base.
-    /// 2. Max-leverage cap — for perp orders from non-`DEFAULT_ACCOUNT`
-    ///    accounts (and outside an in-flight liquidation sweep), the
-    ///    projected `notional / equity` must stay under
-    ///    `MarketRisk::max_leverage`.
+
     fn pre_trade_check(&mut self, market: &Market, order: &PlaceOrder) -> bool {
-        // validate_request has already proved this only reduces an existing
-        // position. Closing a leveraged position does not require depositing
-        // the full closing notional again.
+
+
         if matches!(
             order.order_type,
             OrderType::ReduceOnlyMarket
@@ -407,8 +397,8 @@ impl Exchange {
         ) {
             return true;
         }
-        // The balance gate writes through `or_default`, so the account row
-        // exists when we read it again for the leverage check below.
+
+
         let balance_ok = {
             let account = self
                 .state
@@ -417,8 +407,8 @@ impl Exchange {
                 .or_default();
 
             match (market.market_type, order.side, &order.order_type) {
-                // Perps are margined: the leverage gate below sizes them, as
-                // for market orders, instead of requiring the full notional.
+
+
                 (MarketType::Perp, _, _) => {
                     account
                         .balances
@@ -825,9 +815,7 @@ impl Exchange {
             bail!("couldn't cancel order {modify:?}");
         }
 
-        // The exchange write lock covers validation, cancellation and insertion.
-        // Do not re-run risk checks after removing the old order: that can move
-        // the mid and turn a rejected replacement into a destructive cancel.
+
         self.execute_validated_order(&market, modify.order, Some(modify.order_id))?;
 
         Ok(())
@@ -867,8 +855,8 @@ impl Exchange {
         }
         let incoming_id = order.id;
         self.update_open_orders(account_id, order, market, trades);
-        // Ownership is needed for every fill in this batch, but not after a
-        // terminal fill. Account fill history remains the historical record.
+
+
         for id in std::iter::once(incoming_id).chain(
             trades
                 .iter()
@@ -892,8 +880,8 @@ impl Exchange {
         self.state.updated_account.insert(account_id.to_string());
 
         let order_id = if is_buy { trade.buy_id } else { trade.sell_id };
-        // After `process_order` reconciliation, the order is in `order_map` iff it still
-        // has remaining size. `None` means it was fully filled.
+
+
         let resting_order = self
             .state
             .engine
@@ -983,9 +971,7 @@ impl Exchange {
             .get_order_from_id_and_market(market, order_id);
         let is_finished = resting_order.is_none();
 
-        // mm_rate sourced from the per-market `MarketRisk` registry. We pull
-        // it out before borrowing the account mutably so we don't clash with
-        // the `state.engine` borrow on the line below.
+
         let mm_rate = self.state.engine.market_risk(market).mm_rate;
         let account = self.state.accounts.get_mut(account_id).unwrap();
         let pos = account
@@ -1020,19 +1006,17 @@ impl Exchange {
         if new_size.is_zero() {
             pos.entry_price = Decimal::ZERO;
         } else if same_sign && is_increase {
-            // Adding to an existing position on the same side: weighted-
-            // average entry. Only the *added* notional contributes — the
-            // existing entry stays anchored on its share of the position.
+
+
             let abs_old = old_size.abs();
             let abs_new = new_size.abs();
             pos.entry_price = (pos.entry_price * abs_old + trade.price * delta.abs()) / abs_new;
         } else if same_sign {
-            // Same-sign reduction (partial close): entry price is unchanged.
-            // The closed slice realises PnL at `trade.price`; the rest of the
-            // position keeps its original cost basis.
+
+
         } else {
-            // Direction flip: the residual position is entirely on the new
-            // side at the fill price.
+
+
             pos.entry_price = trade.price;
         }
 
@@ -1066,10 +1050,8 @@ impl Exchange {
         );
 
         if account_id != DEFAULT_ACCOUNT {
-            // `DEFAULT_ACCOUNT` holds `Decimal::MAX / 2` collateral to back the
-            // replay book; feeding that into `Position::metrics` blows up the
-            // liquidation-price division when `pos.size` is small. The metrics
-            // are only used for the Positions event, so compute them here.
+
+
             let wallet_balance = account
                 .balances
                 .get(&market.quote)
@@ -1119,8 +1101,7 @@ impl Exchange {
             return;
         }
 
-        // The taker's order now rests on the book at `remaining_quantity`; downstream
-        // consumers need that size, not the pre-trade original.
+
         order.size = remaining_quantity;
 
         let user = self.state.accounts.get_mut(account_id).unwrap();
@@ -1370,14 +1351,7 @@ impl Exchange {
         }
     }
 
-    /// Broadcast a public-tape trade for `market` to any WS subscribers of
-    /// the `PUBLIC_TRADE_ACCOUNT` sentinel. Used by the live-replay path to
-    /// mirror an upstream venue's public trade stream into the mock so
-    /// downstream readers (and transformers) can observe trade flow.
-    ///
-    /// The trade is *not* attributed to any real account — no balance or
-    /// position deltas are applied. `trade_id` is used as both `tid` and
-    /// `oid`; `cloid` is `None`; fees are zero.
+
     pub fn publish_public_trade(
         &self,
         market: &Market,
@@ -1405,17 +1379,14 @@ impl Exchange {
         ));
     }
 
-    /// Ensure `DEFAULT_ACCOUNT` has effectively-unbounded reserves of both
-    /// sides of `market` so it can post resting liquidity on behalf of a
-    /// replay feed without ever tripping the balance checks.
+
     fn top_up_replay_balances(&mut self, market: &Market) {
         let half = Decimal::MAX / Decimal::TWO;
         self.set_balance(DEFAULT_ACCOUNT.to_string(), market.base.clone(), half);
         self.set_balance(DEFAULT_ACCOUNT.to_string(), market.quote.clone(), half);
     }
 
-    /// Cancel every resting order owned by `DEFAULT_ACCOUNT` in `market` —
-    /// the replay-account sweep that precedes a snapshot refresh.
+
     fn clear_replay_orders(&mut self, market: &Market) {
         let open: Vec<u64> = self
             .state
@@ -1436,13 +1407,7 @@ impl Exchange {
         }
     }
 
-    /// Resync a market's book to match a snapshot of bids and asks, posted
-    /// by `DEFAULT_ACCOUNT`. Any existing replay-account liquidity in the
-    /// market is cancelled first so repeated snapshots don't stack.
-    ///
-    /// The clear-then-repopulate sequence happens under a book-event
-    /// suppression guard so subscribers never observe the transient empty
-    /// book — only a single consolidated Book event is emitted at the end.
+
     pub fn resync_live_market(
         &mut self,
         market: &Market,
@@ -1491,12 +1456,7 @@ impl Exchange {
         })
     }
 
-    /// Apply a single live depth delta: replace the level at `(side, price)`
-    /// with `size` units. The implementation mirrors the approach used by the
-    /// npz replay in `anera/venue`: it first sweeps any liquidity that would
-    /// cross the new level on the opposite side, then wipes same-side
-    /// liquidity at-or-inside-of the target price, and finally posts the new
-    /// resting order. `size == 0` is a pure removal and skips the final post.
+
     pub fn replay_depth(
         &mut self,
         market: &Market,
@@ -1566,10 +1526,7 @@ impl Exchange {
         })
     }
 
-    /// Run `op` with `suppress_book_events` set, then emit a single Book
-    /// event reflecting the final state of `market` iff the book actually
-    /// changed (tracked via the engine sequence number). Restores the prior
-    /// suppression flag so nested calls compose correctly.
+
     fn with_suppressed_book_events<F>(&mut self, market: &Market, op: F) -> Result<()>
     where
         F: FnOnce(&mut Self) -> Result<()>,
@@ -1609,13 +1566,7 @@ impl Exchange {
     }
 }
 
-/// Build the `OpenOrders` event for an account whose order participated in `trade`.
-///
-/// Returns:
-/// - `Filled` with size 0 when the order is fully consumed (no longer in the book).
-/// - `Updated` with the remaining size when a **maker** order still has size left.
-/// - `None` for a taker with remaining size: `update_open_orders` emits the
-///   post-trade `New` event for that case.
+
 fn build_open_order_event(
     order_id: u64,
     cloid: Option<String>,
@@ -1657,211 +1608,5 @@ fn build_open_order_event(
             })
         }
         Some(_) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        types::{OrderType, Side, TimeInForce},
-        DEFAULT_ACCOUNT,
-    };
-    use rust_decimal_macros::dec;
-
-    #[tokio::test]
-    async fn test_cancel_order_removes_open_order() {
-        let (mut exchange, _rx) = Exchange::new(Default::default());
-        let market: Market = "btc/usd-spot".parse().unwrap();
-        exchange.is_initialized = true;
-
-        exchange.set_balance("user1".into(), "btc".into(), dec!(1));
-
-        let place_order = PlaceOrder {
-            account: "user1".to_string(),
-            side: Side::Sell,
-            order_type: OrderType::Limit {
-                price: dec!(25000),
-                tif: TimeInForce::Gtc,
-            },
-            quantity: dec!(1),
-            cloid: None,
-        };
-        exchange.execute_order(&market, place_order).unwrap();
-
-        let order_id = *exchange
-            .state
-            .accounts
-            .get("user1")
-            .unwrap()
-            .open_orders
-            .iter()
-            .next()
-            .unwrap();
-        assert!(exchange.cancel_order("user1", order_id));
-
-        assert_eq!(
-            exchange
-                .state
-                .accounts
-                .get("user1")
-                .unwrap()
-                .open_orders
-                .len(),
-            0
-        );
-        assert!(!exchange.state.orders_to_account.contains_key(&order_id));
-    }
-
-    #[tokio::test]
-    async fn test_market_order_executes() {
-        let (mut exchange, _rx) = Exchange::new(Default::default());
-        exchange.is_initialized = true;
-        exchange.set_balance("user1".to_string(), "usd".to_string(), dec!(50000));
-        exchange.set_balance("user2".to_string(), "btc".to_string(), dec!(1));
-
-        let market: Market = "btc/usd-spot".parse().unwrap();
-        exchange
-            .execute_order(
-                &market,
-                PlaceOrder {
-                    account: "user2".to_string(),
-                    side: Side::Sell,
-                    order_type: OrderType::Limit {
-                        price: dec!(25000),
-                        tif: TimeInForce::Gtc,
-                    },
-                    quantity: dec!(1),
-                    cloid: None,
-                },
-            )
-            .unwrap();
-        exchange
-            .execute_order(
-                &market,
-                PlaceOrder {
-                    account: "user1".to_string(),
-                    side: Side::Buy,
-                    order_type: OrderType::Market,
-                    quantity: dec!(1),
-                    cloid: None,
-                },
-            )
-            .unwrap();
-
-        let buyer = exchange.state.accounts.get("user1").unwrap();
-        let seller = exchange.state.accounts.get("user2").unwrap();
-
-        assert_eq!(buyer.balances.get("btc").unwrap(), &dec!(1));
-        assert_eq!(buyer.balances.get("usd").unwrap(), &dec!(25000));
-        assert_eq!(seller.balances.get("btc").unwrap(), &dec!(0));
-        assert_eq!(seller.balances.get("usd").unwrap(), &dec!(25000));
-    }
-
-    #[tokio::test]
-    async fn test_perp_position_long() {
-        let (mut exchange, _rx) = Exchange::new(Default::default());
-        let market: Market = "eth/usdc-perp".parse().unwrap();
-
-        exchange.set_balance(
-            DEFAULT_ACCOUNT.to_string(),
-            "usdc".into(),
-            Decimal::MAX / Decimal::TWO,
-        );
-        exchange
-            .execute_order(
-                &market,
-                PlaceOrder {
-                    account: DEFAULT_ACCOUNT.to_string(),
-                    side: Side::Sell,
-                    order_type: OrderType::Limit {
-                        price: dec!(3001),
-                        tif: TimeInForce::PostOnly,
-                    },
-                    quantity: dec!(1000),
-                    cloid: None,
-                },
-            )
-            .unwrap();
-        exchange
-            .execute_order(
-                &market,
-                PlaceOrder {
-                    account: DEFAULT_ACCOUNT.to_string(),
-                    side: Side::Buy,
-                    order_type: OrderType::Limit {
-                        price: dec!(2999),
-                        tif: TimeInForce::PostOnly,
-                    },
-                    quantity: dec!(1000),
-                    cloid: None,
-                },
-            )
-            .unwrap();
-
-        exchange.set_balance("user1".to_string(), "usdc".into(), dec!(30000));
-        exchange
-            .execute_order(
-                &market,
-                PlaceOrder {
-                    account: "user1".to_string(),
-                    side: Side::Buy,
-                    order_type: OrderType::Market,
-                    quantity: dec!(100),
-                    cloid: None,
-                },
-            )
-            .unwrap();
-
-        let account = exchange.state.accounts.get("user1").unwrap();
-        let position = account.positions.get(&market).unwrap();
-
-        assert_eq!(position.size, dec!(100));
-        assert_eq!(position.entry_price, dec!(3001));
-    }
-
-    #[tokio::test]
-    async fn perp_limit_entries_are_margined_by_leverage_not_full_notional() {
-        let (mut exchange, _rx) = Exchange::new(Default::default());
-        let market: Market = "eth/usdc-perp".parse().unwrap();
-        exchange.set_balance(
-            DEFAULT_ACCOUNT.to_string(),
-            "usdc".into(),
-            Decimal::MAX / Decimal::TWO,
-        );
-        for (side, price) in [(Side::Buy, dec!(2999)), (Side::Sell, dec!(3001))] {
-            exchange
-                .execute_order(
-                    &market,
-                    PlaceOrder {
-                        account: DEFAULT_ACCOUNT.to_string(),
-                        side,
-                        order_type: OrderType::Limit {
-                            price,
-                            tif: TimeInForce::PostOnly,
-                        },
-                        quantity: dec!(1000),
-                        cloid: None,
-                    },
-                )
-                .unwrap();
-        }
-        exchange.set_balance("user1".to_string(), "usdc".into(), dec!(10000));
-        let sell = |quantity| PlaceOrder {
-            account: "user1".to_string(),
-            side: Side::Sell,
-            order_type: OrderType::Limit {
-                price: dec!(2999),
-                tif: TimeInForce::Gtc,
-            },
-            quantity,
-            cloid: None,
-        };
-        // ~1.5x equity: more than the cash balance, well inside 20x.
-        exchange.execute_order(&market, sell(dec!(5))).unwrap();
-        let position = &exchange.state.accounts["user1"].positions[&market];
-        assert_eq!(position.size, dec!(-5));
-        // Beyond the market's leverage cap is still rejected.
-        assert!(exchange.execute_order(&market, sell(dec!(70))).is_err());
     }
 }

@@ -63,7 +63,7 @@ impl<T> BinanceWsRequest<T> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinancePerpCreateOrderReq {
-    // Fields must be in alphabetical order for signature calculation
+
     pub api_key: SmolStr,
     pub new_client_order_id: SmolStr,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,7 +152,7 @@ impl BinancePerpCreateOrderReq {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinancePerpCancelOrderReq {
-    // Fields must be in alphabetical order for signature calculation
+
     pub api_key: SmolStr,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id: Option<i64>,
@@ -265,8 +265,7 @@ impl BinanceIncomingMsg {
     }
 }
 
-/// Native futures amendment retains the existing order's time-in-force and
-/// client ID. Quantity is the new total, including already executed quantity.
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinancePerpModifyOrderReq {

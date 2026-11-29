@@ -9,9 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-/// Abort the whole process on any thread's panic — a panicking tokio worker
-/// must take the trader down with it instead of silently leaving the rest of
-/// the app to run in a half-broken state.
+
 fn install_panic_abort_hook() {
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -33,11 +31,11 @@ async fn main() -> Result<()> {
         EnvFilter::new("info,wasmtime=warn,cranelift=warn,cranelift_codegen=warn")
     });
 
-    // Enable file, line number, and include the instrumented "function" field
+
     let fmt_layer = fmt::Layer::default()
-        .with_file(true) // show source file
-        .with_line_number(true) // show source line
-        .with_target(false); // disable module path if you like
+        .with_file(true)
+        .with_line_number(true)
+        .with_target(false);
 
     tracing_subscriber::registry()
         .with(filter_layer)
@@ -129,7 +127,7 @@ async fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
-    // Spawn signal handling task
+
     let signal_agent_ct = agent_ct.clone();
     tokio::spawn(async move {
         let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
@@ -139,7 +137,6 @@ async fn main() -> Result<()> {
         let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
             .expect("Failed to register SIGHUP handler");
 
-        // Note: SIGSTOP cannot be caught or handled, so we don't include it
 
         tokio::select! {
             _ = sigint.recv() => {
@@ -158,7 +155,7 @@ async fn main() -> Result<()> {
         signal_agent_ct.cancel();
     });
 
-    // Run the engine with shutdown flag
+
     if let Err(err) = engine.crank(shutdown_rx).await {
         error!(?err);
     }
@@ -183,18 +180,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Seed the built-in `market_features` / `market_features_ema` /
-/// `momentum_regime` / `price_tape` / `ta_classic` transformers on first boot. Both the compiled `.cwasm` and the on-disk Rust source are
-/// embedded at compile time so the UI editor can open the real code for
-/// inspection (instead of falling back to the generic transformer template).
-///
-/// Each row is also seeded with a commented-out TOML config the operator can
-/// uncomment to pick markets. A comment-only TOML parses to defaults (every
-/// `Config` field uses `#[serde(default)]`), so seeded transformers stay
-/// inert until edited.
-///
-/// Rows that already exist are left alone — operator-tuned `enabled` and
-/// `config_toml` state must survive process restarts.
+
 async fn seed_builtin_transformers(handler: &TransformersHandler) {
     const MARKET_FEATURES_WASM: &[u8] =
         include_bytes!("../../../transformers-wasm/market_features.cwasm");
@@ -303,8 +289,8 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
         if existing.contains(&id) {
             continue;
         }
-        // Shape must match `SourcePayload` in `crates/api/src/components.rs`
-        // so the UI editor's `decodeSource` sees a populated `files` map.
+
+
         let source = serde_json::json!({
             "files": { "src/lib.rs": src },
             "dependencies": ["serde"],
@@ -319,11 +305,7 @@ async fn seed_builtin_transformers(handler: &TransformersHandler) {
     }
 }
 
-/// Seed the built-in strategies on first boot, mirroring
-/// [`seed_builtin_transformers`]. Every strategy is inserted **disabled** with a
-/// commented-out TOML template so operators can review and enable it from the
-/// UI without a rebuild. Existing rows are left alone so operator-tuned state
-/// survives restarts.
+
 async fn seed_builtin_strategies(handler: &StrategiesHandler) {
     const FARB_WASM: &[u8] = include_bytes!("../../../strategies-wasm/farb.cwasm");
     const ONE_ASK_ONE_BID_WASM: &[u8] =
@@ -338,10 +320,7 @@ async fn seed_builtin_strategies(handler: &StrategiesHandler) {
     const TWAP_SRC: &str = include_str!("../../../strategies/twap/src/lib.rs");
     const EXPOSURE_BAND_SRC: &str = include_str!("../../../strategies/exposure_band/src/lib.rs");
 
-    // Seed configs are intentionally empty — see the plugin source in the UI
-    // editor for the field list. A non-empty comment-only TOML is rejected by
-    // older `strategy_api::parse_config` (serde sees "missing field"), and an
-    // empty string always short-circuits to `Config::default()`.
+
     const EMPTY_CONFIG: &str = "";
 
     let builtins = [

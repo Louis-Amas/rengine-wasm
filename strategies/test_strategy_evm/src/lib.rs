@@ -29,7 +29,7 @@ impl Plugin for MyPlugin {
             account_id: "test".into(),
         };
 
-        // Create an approve call
+
         let approve_call = ERC20Mock::approveCall {
             spender: alloy::primitives::Address::from([0x01; 20]),
             amount: alloy::primitives::U256::from(1000),

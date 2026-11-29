@@ -1,20 +1,3 @@
-//! Boot the engine against live Hyperliquid + Binance Spot + Binance Perp
-//! and verify that the new L2 orderbook pipeline populates
-//! `state.orderbooks` for each market under the standard
-//! `venue|instrument` key.
-//!
-//! Always `#[ignore]`d because it hits the live venues. Run with:
-//!
-//! ```sh
-//! cargo test -p integration-tests --test live_l2_orderbook -- --ignored --nocapture
-//! ```
-//!
-//! Markets exercised (matching the user's spec):
-//!   * hyperliquid | ueth/usdc-spot   (`@151` UETH/USDC spot)
-//!   * hyperliquid | eth/usd-perp     (`ETH` perp)
-//!   * binance-spot | eth/usdt-spot   (`ETHUSDT` spot)
-//!   * binance-perp | eth/usdt-perp   (`ETHUSDT` perp)
-
 use anyhow::Result;
 use integration_tests::init_tracing;
 use rengine_config::Config;
@@ -62,7 +45,7 @@ fn key(venue: &str, instrument: &str) -> VenueBookKey {
     }
 }
 
-/// Poll `state.orderbooks` until `key` has a populated book or we time out.
+
 async fn wait_for_book(
     state: &parking_lot::RwLock<rengine_types::State>,
     key: &VenueBookKey,
@@ -104,7 +87,7 @@ async fn live_l2_orderbook_three_venues() -> Result<()> {
 
     let mut failed: Vec<String> = Vec::new();
     for k in &markets {
-        // Binance needs REST snapshot + diff alignment — give it up to 30s.
+
         match wait_for_book(&state, k, Duration::from_secs(30)).await {
             Some(book) => {
                 info!(%k, bids = book.bids.len(), asks = book.asks.len(), seq = book.sequence, "orderbook populated");
@@ -120,7 +103,7 @@ async fn live_l2_orderbook_three_venues() -> Result<()> {
                     top_ask.price,
                     top_bid.price
                 );
-                // Induced price for a trivial size should land between top bid and top ask.
+
                 let buy = book
                     .induced_price(Side::Bid, top_ask.size.min(Decimal::from(1)))
                     .expect("induced buy available");

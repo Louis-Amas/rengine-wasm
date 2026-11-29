@@ -1,9 +1,3 @@
-//! Concrete [`LiveBookSource`] implementations for real venues.
-//!
-//! Each source wraps an existing rengine public reader — no parallel WS
-//! stack — and converts its full-depth output into
-//! [`LiveBookEvent::Snapshot`] frames that the mock exchange mirrors onto
-//! its internal book.
 use anyhow::Result;
 use async_trait::async_trait;
 use hyperliquid::{
@@ -20,12 +14,7 @@ use std::collections::HashMap;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{info, warn};
 
-/// Replay hyperliquid L2 books into the mock exchange.
-///
-/// Each `markets` entry is the native hyperliquid coin (e.g. `"ETH"` for
-/// the perp, `"@151"` for the UETH/USDC spot pair) paired with the mock
-/// [`Market`] the book should land in. Unknown markets that appear on the
-/// wire are ignored.
+
 pub struct HyperliquidLiveSource {
     pub venue: Venue,
     pub markets: Vec<(Instrument, Market)>,
@@ -88,10 +77,8 @@ impl LiveBookSource for HyperliquidLiveSource {
         }
 
         let (depth_tx, depth_rx) = mpsc::unbounded_channel::<BookDepthUpdate>();
-        // We don't share an Action channel with any caller — `HyperLiquidPublic`
-        // wants somewhere to push `Action::SetTradeFlow` etc. We grab those
-        // ourselves so we can fan trade events into the per-market `LiveBookEvent`
-        // streams. Buffer is generous because trade bursts arrive in HL chunks.
+
+
         let (internal_changes_tx, internal_changes_rx) = mpsc::unbounded_channel::<Vec<Action>>();
 
         let config = HyperLiquidPublicConfig {
@@ -120,10 +107,7 @@ impl LiveBookSource for HyperliquidLiveSource {
     }
 }
 
-/// Drain `Action::SetTradeFlow` items and forward each contained
-/// [`PublicTrade`] to the matching market's `LiveBookEvent::Trade` channel.
-/// Other action variants are dropped — the mock only cares about trade flow
-/// at this layer.
+
 async fn route_trade_actions(
     mut rx: mpsc::UnboundedReceiver<Vec<Action>>,
     senders: HashMap<VenueBookKey, mpsc::UnboundedSender<LiveBookEvent>>,
@@ -137,10 +121,8 @@ async fn route_trade_actions(
                 continue;
             };
             for trade in trades.data {
-                // rengine_types::Side uses orderbook semantics (Bid/Ask).
-                // The taker side of a public trade matches the side the
-                // aggressor lifted: a `Bid` trade was a buy (lifted the ask),
-                // an `Ask` trade was a sell (hit the bid).
+
+
                 let side = match trade.side {
                     rengine_types::Side::Bid => MockSide::Buy,
                     rengine_types::Side::Ask => MockSide::Sell,
@@ -163,8 +145,7 @@ async fn route_trade_actions(
     Ok(())
 }
 
-/// Fan out `BookDepthUpdate` frames to the per-market channels built in
-/// [`HyperliquidLiveSource::connect`].
+
 async fn route_depth_updates(
     mut rx: mpsc::UnboundedReceiver<BookDepthUpdate>,
     senders: HashMap<VenueBookKey, mpsc::UnboundedSender<LiveBookEvent>>,

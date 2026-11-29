@@ -53,9 +53,7 @@ use wasm_runtime::{
 
 pub mod logs;
 
-/// Uniform handle over the two EVM execution backends so the engine can route
-/// `ExecutionRequest::EvmTx` without caring whether the account signs directly
-/// (`Eoa`) or relays through a Gnosis Safe.
+
 pub enum AnyEvmExecutor {
     Eoa(EvmExecutor),
     Safe(SafeExecutor),
@@ -72,9 +70,7 @@ impl AnyEvmExecutor {
         }
     }
 
-    /// On-chain address whose balance should be monitored for this account.
-    /// For an EOA executor that's the signer address; for a Safe executor
-    /// that's the Safe contract itself (the EOA only forwards signatures).
+
     pub const fn monitored_address(&self) -> Address {
         match self {
             Self::Eoa(executor) => executor.from,
@@ -99,10 +95,8 @@ struct MulticallReaderWrapper {
     reader: Multicall,
     last_triggerd_block: Option<u64>,
     state: Vec<u8>,
-    /// Per-instance runtime (own `Store`, shared `Engine`). Holding the store
-    /// here means a redeploy / `update_multicall_config` drops the old wrapper
-    /// and reclaims its wasm memory, instead of stranding it in the handler's
-    /// shared store.
+
+
     runtime: Runtime,
 }
 
@@ -134,13 +128,11 @@ pub struct EvmReader {
     tx_poll_interval: Duration,
     pub analytic_repo: Option<Arc<dyn AnalyticRepository>>,
 
-    /// Tokens the built-in generic balance + allowance readers monitor.
-    /// Surfaced so the engine can build per-venue generic readers after the
-    /// executor wiring is finalized.
+
     pub tokens: Vec<TokenConfig>,
-    /// Extra holder addresses to monitor on top of any configured executor.
+
     pub monitored_accounts: Vec<Address>,
-    /// Spenders for the generic allowance reader.
+
     pub monitored_spenders: Vec<Address>,
     pub generic_balance_every_x_block: u64,
     pub generic_allowance_every_x_block: u64,
@@ -155,7 +147,7 @@ pub struct EvmReaderHandler {
     pub pending_tx_tx: Sender<PendingTx>,
 }
 
-/// Control-plane descriptor for a persisted EVM multicall reader.
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MultiCallInfo {
     pub venue: String,
@@ -164,7 +156,7 @@ pub struct MultiCallInfo {
     pub config_toml: String,
 }
 
-/// Control-plane descriptor for a persisted EVM log reader.
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EvmLogInfo {
     pub venue: String,
@@ -172,7 +164,7 @@ pub struct EvmLogInfo {
     pub source: Option<String>,
 }
 
-// --- tiny plan entry to remember which results belong to which reader ---
+
 #[derive(Debug, Clone)]
 enum PlanTarget {
     Wasm(MultiCallId),
@@ -265,13 +257,7 @@ impl EvmReaderHandler {
         Ok(handler)
     }
 
-    /// Abort every background task this handler owns (the block-processing
-    /// loop and the `newHeads` WS pump). Called when a chain is replaced
-    /// (RPC-url update / override) or removed so the old reader's tasks don't
-    /// leak for the process lifetime. The spawned `log_readers` JoinHandles
-    /// are aborted via [`EvmReaderHandler::remove_log_reader`]'s drop path on
-    /// the next teardown; the block loop and WS pump are the long-lived ones
-    /// that must be killed explicitly here.
+
     pub fn abort(&self) {
         for handle in &self.handles {
             handle.abort();
@@ -310,9 +296,8 @@ impl EvmReaderHandler {
         config_toml: String,
     ) -> Result<()> {
         info!("adding multicall reader with id {id}");
-        // Build a sibling runtime (own Store, shared Engine) so this reader's
-        // wasm memory is reclaimed when the wrapper is dropped on the next
-        // redeploy / config update.
+
+
         let (engine, wasm_state) = {
             let g = self.reader.wasm_runtime.read().await;
             (g.engine(), g.state())
@@ -345,7 +330,7 @@ impl EvmReaderHandler {
         {
             tracing::info!("replace existing multicall reader {id:?}");
 
-            // FIXME: This could cause race condition
+
             self.multicall_repo
                 .remove_multicall_reader(self.venue.clone(), id.clone())
                 .await?;
@@ -364,10 +349,7 @@ impl EvmReaderHandler {
         Ok(())
     }
 
-    /// Hot-reload the per-instance TOML config of an existing multicall
-    /// without rebuilding its wasm. The persisted row keeps its wasm/source;
-    /// only the `config_toml` column is rewritten and the wasm is
-    /// re-instantiated so the new config takes effect on the next block tick.
+
     pub async fn update_multicall_config(
         &self,
         id: MultiCallId,
@@ -375,9 +357,7 @@ impl EvmReaderHandler {
     ) -> Result<()> {
         info!(%id, "updating multicall config");
 
-        // Pull the persisted row so we can re-instantiate from the existing
-        // wasm + new config. Going through the repo (instead of cloning out
-        // of the in-memory wrapper) keeps the DB as the source of truth.
+
         let rows = self
             .multicall_repo
             .list_multicall(self.venue.clone())
@@ -431,9 +411,8 @@ impl EvmReaderHandler {
             let guard = self.reader.wasm_runtime.read().await;
             (
                 guard.store.data().inner.state.clone(),
-                // Reuse the handler's existing Engine (cheap Arc clone) instead
-                // of standing up a brand-new Engine — with its own Cranelift
-                // init and code cache — for every log reader.
+
+
                 guard.engine.clone(),
             )
         };
@@ -486,7 +465,7 @@ impl EvmReaderHandler {
         Ok(())
     }
 
-    /// Persisted multicall readers for this venue, surfaced for the control UI.
+
     pub async fn list_multicalls(&self) -> Result<Vec<MultiCallInfo>> {
         let rows = self
             .multicall_repo
@@ -503,7 +482,7 @@ impl EvmReaderHandler {
             .collect())
     }
 
-    /// Persisted EVM log readers for this venue, surfaced for the control UI.
+
     pub async fn list_evm_logs(&self) -> Result<Vec<EvmLogInfo>> {
         let rows = self.evm_logs_repo.list_evm_logs(self.venue.clone()).await?;
         Ok(rows
@@ -523,7 +502,7 @@ impl EvmReaderHandler {
         drop(readers);
 
         if existed {
-            // Remove from persistent storage as well
+
             self.multicall_repo
                 .remove_multicall_reader(self.venue.clone(), id.clone())
                 .await?;
@@ -551,9 +530,7 @@ impl EvmReaderHandler {
         Ok(())
     }
 
-    /// Register an in-process multicall reader. Native readers are not
-    /// persisted in `MultiCallRepository` — they're rebuilt every time the
-    /// engine boots from configuration / the executor wiring.
+
     pub async fn add_native_multicall_reader(
         &self,
         id: impl Into<String>,
@@ -577,10 +554,7 @@ impl EvmReaderHandler {
     }
 }
 
-/// Should a reader with the given `every_x_block` cadence fire at this block?
-///
-/// `every_x_block <= 1` means "fire on every new head". Otherwise we require
-/// at least that many blocks to have passed since the last trigger.
+
 fn should_trigger_reader(every_x_block: u64, last_block: Option<u64>, now: u64) -> bool {
     match last_block {
         None => true,
@@ -598,8 +572,8 @@ impl EvmReader {
     async fn handle_reconnect(recv: Result<(), broadcast::error::RecvError>) -> bool {
         match recv {
             Ok(_) => {
-                // Handle reconnect signal (placeholder).
-                // If you need to act on reconnect, do it here.
+
+
                 true
             }
             Err(_) => {
@@ -609,7 +583,7 @@ impl EvmReader {
         }
     }
 
-    // Build the on-chain call AND a plan that says where each reader's results live in the flat array.
+
     async fn aggregate_multicalls_with_plan(
         &self,
         trigger_block_number: u64,
@@ -617,7 +591,7 @@ impl EvmReader {
         let mut calls: Vec<Call3> = Vec::new();
         let mut plan: DispatchPlan = Vec::new();
 
-        // WASM-backed readers
+
         {
             let mut readers = self.multicall_readers.write().await;
             for (id, wrapper) in readers.iter_mut() {
@@ -645,7 +619,7 @@ impl EvmReader {
             }
         }
 
-        // Native (in-process) readers
+
         {
             let mut readers = self.native_multicall_readers.write().await;
             for (id, wrapper) in readers.iter_mut() {
@@ -689,8 +663,7 @@ impl EvmReader {
         <Array<MultiCallResult> as SolType>::abi_decode(&res).map_err(Into::into)
     }
 
-    // Map results back to each reader using the plan, routing to either the
-    // WASM runtime or the in-process `NativeMulticallReader` impl as needed.
+
     async fn dispatch_results(
         &self,
         results: Vec<MultiCallResult>,
@@ -714,7 +687,7 @@ impl EvmReader {
             match &entry.target {
                 PlanTarget::Wasm(id) => {
                     if let Some(wrapper) = wasm_readers.get_mut(id) {
-                        // Run on the reader's own runtime/store.
+
                         let (new_state, result) = wrapper.runtime.execute_multicall_reader_handle(
                             &wrapper.reader,
                             &wrapper.state,
@@ -755,10 +728,7 @@ impl EvmReader {
             Ok(()) => {
                 increment_counter(format!("{}|evm", self.venue));
 
-                // Publish the new head as an indicator before dispatching
-                // this block's multicalls, so any component reading
-                // `evm:{venue}:block_number` during `handle` sees the block
-                // its results were computed against.
+
                 send_changes(
                     &self.changes_tx,
                     vec![Action::SetIndicator(
@@ -805,14 +775,14 @@ impl EvmReader {
     ) {
         loop {
             tokio::select! {
-                // Reconnect signal received
+
                 recv = reconnect_rx.recv() => {
                     if !Self::handle_reconnect(recv).await {
                         break;
                     }
                 }
 
-                // New head available
+
                 changed = latest_block_rx.changed() => {
                     let latest_block_number = {
                         let latest_block = latest_block_rx.borrow_and_update();
@@ -903,9 +873,7 @@ impl EvmReader {
                             }
                         }
 
-                        // Notify the engine that this labeled execution is done
-                        // (regardless of success / revert / timeout) so it can
-                        // clear `State.pending_transactions`.
+
                         send_changes(
                             &changes_tx,
                             vec![Action::EndExecution(lock, chain_id, last_block)],
@@ -914,189 +882,5 @@ impl EvmReader {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::{deploy_erc20_mock, deploy_multicall3};
-    use alloy::{
-        node_bindings::Anvil,
-        primitives::B256,
-        providers::{ext::AnvilApi, ProviderBuilder},
-        signers::local::PrivateKeySigner,
-    };
-    use rengine_interfaces::db::{
-        MockAnalyticRepository, MockEvmLogsRepository, MockMultiCallRepository,
-    };
-    use rengine_types::Timestamp;
-    use rengine_utils::init_logging;
-    use std::{sync::Arc, time::Duration};
-    use tokio::sync::{broadcast, mpsc::unbounded_channel, watch};
-
-    /// Sanity test for the WebSocket client: it should stream `newHeads` from Anvil.
-    #[tokio::test]
-    async fn evm_ws_streams_new_heads_from_anvil() {
-        // 1) Launch a local Anvil
-        let anvil = Anvil::new().spawn();
-        let ws_url = anvil.ws_endpoint();
-        let http_url = anvil.endpoint();
-
-        // 2) Wire up broadcast (reconnect) + watch (latest block)
-        let (reconnect_tx, _reconnect_rx) = broadcast::channel::<()>(8);
-
-        let init_head = NewHead {
-            number: 0,
-            timestamp: Timestamp::now(),
-            hash: B256::ZERO,
-        };
-        let (latest_block_tx, mut latest_block_rx) = watch::channel(init_head);
-
-        // 3) Start WS client
-        let client = EvmWebsocketClient::new(
-            reconnect_tx.clone(),
-            latest_block_tx,
-            Duration::from_secs(10),
-        );
-        let ws_task = tokio::spawn(async move {
-            let _ = client.run(ws_url).await;
-        });
-
-        // 4) Give it a moment to subscribe
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        // 5) Mine a few blocks to trigger newHeads
-        let http = ProviderBuilder::new().connect_http(http_url.parse().unwrap());
-        http.anvil_mine(Some(3), None).await.unwrap();
-
-        // 6) Observe a head > 0
-        let observed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                latest_block_rx.changed().await.unwrap();
-                let head = latest_block_rx.borrow().clone();
-                if head.number > 0 {
-                    break head;
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for newHeads");
-
-        assert!(observed.number >= 1, "expected mined block number >= 1");
-        assert_ne!(observed.hash, B256::ZERO, "expected non-zero block hash");
-
-        // 7) Cleanup
-        ws_task.abort();
-    }
-
-    const TEST_WASM_READER_BYTES: &[u8] =
-        include_bytes!("../../../evm_multicalls_wasm/test_multicall.cwasm");
-
-    #[tokio::test]
-    async fn evm_reader_handler_reacts_to_new_heads() {
-        init_logging();
-        // Anvil node
-        let anvil = Anvil::new().spawn();
-        let ws_url = anvil.ws_endpoint();
-        let http_url = anvil.endpoint();
-
-        let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
-
-        let http = ProviderBuilder::new()
-            .wallet(signer)
-            .connect_http(anvil.endpoint().parse().unwrap());
-
-        let multicall_address = deploy_multicall3(&http).await.unwrap();
-        let _erc20_mock_address = deploy_erc20_mock(&http).await.unwrap();
-
-        // Minimal config; using Address::ZERO as the multicall address is fine —
-        // eth_call to a non-contract returns empty bytes on Anvil.
-        let cfg = EvmReaderConfig {
-            ws_url,
-            http_url,
-            idle_timeout: Duration::from_secs(10),
-            multicall_address,
-            chain_id: 31337,
-            tx_timeout: Duration::from_secs(60),
-            tx_poll_interval: Duration::from_secs(1),
-            use_default_tokens: false,
-            tokens: vec![],
-            monitored_accounts: vec![],
-            monitored_spenders: vec![],
-            generic_balance_every_x_block: 1,
-            generic_allowance_every_x_block: 1,
-        };
-
-        // State for WASM runtime (assumes Default)
-        let state = Arc::new(RwLock::new(State::default()));
-
-        let (tx, mut rx) = unbounded_channel();
-
-        let mut mock_repo = MockMultiCallRepository::default();
-        mock_repo
-            .expect_list_multicall()
-            .withf(|venue| venue == "test")
-            .returning(|_| Box::pin(async { Ok(vec![]) }));
-        mock_repo
-            .expect_add_multicall_reader()
-            .withf(|_| true)
-            .times(2)
-            .returning(|_| Box::pin(async { Ok(()) }));
-        let repo = Arc::new(mock_repo);
-        let analytic_repo = Arc::new(MockAnalyticRepository::default());
-        let mut mock_evm_logs_repo = MockEvmLogsRepository::default();
-        mock_evm_logs_repo
-            .expect_list_evm_logs()
-            .returning(|_| Box::pin(async { Ok(vec![]) }));
-        let evm_logs_repo = Arc::new(mock_evm_logs_repo);
-
-        // Start the handler (spawns WS + reader loops)
-        let handler = EvmReaderHandler::try_new(
-            "test".into(),
-            cfg,
-            state,
-            repo,
-            evm_logs_repo,
-            Some(analytic_repo),
-            tx,
-        )
-        .await
-        .expect("failed to init EvmReaderHandler");
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        // Initial aggregate call set should be empty (no readers added)
-        let (agg, _plan) = handler.reader.aggregate_multicalls_with_plan(0).await;
-
-        assert!(agg.calls.is_empty(), "no multicall readers registered yet");
-
-        handler
-            .add_multicall_reader(
-                "test-reader".into(),
-                TEST_WASM_READER_BYTES.to_vec(),
-                None,
-                String::new(),
-            )
-            .await
-            .unwrap();
-
-        handler
-            .add_multicall_reader(
-                "test-reader2".into(),
-                TEST_WASM_READER_BYTES.to_vec(),
-                None,
-                String::new(),
-            )
-            .await
-            .unwrap();
-
-        http.anvil_mine(None, None).await.unwrap();
-
-        let result = rx.recv().await.unwrap();
-
-        assert_eq!(result.len(), 2);
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

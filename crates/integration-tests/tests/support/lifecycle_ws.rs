@@ -1,7 +1,3 @@
-//! Independent consumer of the exchange's public wire protocol. In particular,
-//! a terminal order event must actually arrive; an initially empty map cannot
-//! satisfy a filled/cancelled assertion.
-
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use mock_exchange::{
@@ -62,8 +58,8 @@ impl LifecycleWs {
             account: account.to_owned(),
             state: ObservedState::default(),
         };
-        // The balance snapshot acts as a subscription barrier: the server
-        // processes all preceding subscriptions on this connection first.
+
+
         for channel in ["openOrders", "trades", "positions", "balances"] {
             observer
                 .socket

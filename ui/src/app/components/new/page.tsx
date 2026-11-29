@@ -41,8 +41,8 @@ export default function NewComponentPage() {
       type === "strategy" || type === "transformer"
         ? `/components/${type}/${encoded}`
         : `/components/${type}/${encodeURIComponent(venue)}/${encoded}`;
-    // Dynamic path strings aren't known to `typedRoutes`; assignment via
-    // location.href sidesteps the generated type without losing behaviour.
+
+
     window.location.href = target;
   };
 

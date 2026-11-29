@@ -1,21 +1,3 @@
-//! L2 order book tracker for Binance Spot.
-//!
-//! Binance publishes `<symbol>@depth@100ms` diffs on the WebSocket. Each
-//! diff carries a monotonic window `[U, u]` of update ids. To build a
-//! consistent local book we follow the official protocol:
-//!
-//!   1. Subscribe to the diff stream and buffer every event.
-//!   2. Fetch a REST depth snapshot with its own `lastUpdateId = S`.
-//!   3. Drop buffered events with `u <= S`.
-//!   4. The first applied diff must satisfy `U <= S + 1 <= u`; if not, the
-//!      snapshot is stale and we retry.
-//!   5. Each subsequent diff must satisfy `U == prev_u + 1`. A gap means
-//!      we lost messages and must re-snapshot.
-//!
-//! On every applied diff the tracker materialises a trimmed [`OrderBook`]
-//! (top `max_depth` levels, best-first) and publishes it through the
-//! [`L2DepthRegistry`] watch channel.
-
 use crate::public::{http::HttpClient, types::DepthUpdate};
 use anyhow::Result;
 use chrono::Utc;
@@ -33,17 +15,13 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-/// REST snapshot depth. 1000 is the max Binance allows without a weight
-/// penalty large enough to matter for the handful of markets we track.
+
 const SNAPSHOT_LIMIT: u32 = 1000;
 
-/// How long to let diffs accumulate before the first snapshot attempt —
-/// ensures at least one diff is in the buffer so we can satisfy the
-/// `U <= S + 1 <= u` continuity check.
+
 const INITIAL_BUFFER_WAIT: Duration = Duration::from_secs(2);
 
-/// Book state for one market. Bids/asks are stored as `BTreeMap<price, size>`
-/// so we can efficiently find the N best levels on each update.
+
 #[derive(Default)]
 struct BookState {
     bids: BTreeMap<Decimal, Decimal>,
@@ -98,11 +76,7 @@ impl BookState {
     }
 }
 
-/// Drive the book tracker for one market until the incoming stream ends.
-///
-/// `symbol_on_wire` is the uppercase native Binance symbol (`"ETHUSDT"`) —
-/// used for the REST snapshot and for filtering stream events. `venue_key`
-/// is what the engine sees and is what the [`L2DepthRegistry`] keys on.
+
 pub async fn run_book_tracker(
     http: HttpClient,
     symbol_on_wire: String,
@@ -114,9 +88,8 @@ pub async fn run_book_tracker(
     let sender = l2_registry.get_sender(venue_key.clone());
 
     loop {
-        // Buffer a short window of diffs so the first snapshot has
-        // something to line up against. Without this we'd race the
-        // snapshot against the first diff.
+
+
         let mut buffer: VecDeque<DepthUpdate> = VecDeque::new();
         let buffer_deadline = TokioInstant::now() + INITIAL_BUFFER_WAIT;
         while TokioInstant::now() < buffer_deadline {
@@ -138,7 +111,7 @@ pub async fn run_book_tracker(
         };
         let s = snapshot.last_update_id;
 
-        // Seed state from the REST snapshot.
+
         let mut state = BookState {
             last_update_id: s,
             ..Default::default()
@@ -154,11 +127,7 @@ pub async fn run_book_tracker(
             }
         }
 
-        // Skip diffs entirely older than the snapshot, pulling from the
-        // buffer first and then from the live channel. The WS stream often
-        // trails the REST snapshot by a handful of updates, so the bridging
-        // diff may still be queued behind stale ones. Spot rule is
-        // `U <= S + 1 <= u`, so anything with `u <= s` is stale.
+
         let first = loop {
             let candidate = match buffer.pop_front() {
                 Some(d) => d,
@@ -211,9 +180,9 @@ pub async fn run_book_tracker(
 }
 
 enum PumpOutcome {
-    /// Upstream diff channel closed — shut the tracker down cleanly.
+
     Closed,
-    /// Lost a diff in the sequence — caller should re-snapshot.
+
     Gap,
 }
 
@@ -226,7 +195,7 @@ async fn pump_diffs(
     sequence: &mut u64,
     symbol_on_wire: &str,
 ) -> PumpOutcome {
-    // Drain any remaining buffered diffs before consuming fresh ones.
+
     loop {
         let diff = match buffer.pop_front() {
             Some(d) => d,
@@ -254,8 +223,8 @@ async fn pump_diffs(
         state.last_update_id = diff.last_update_id;
         *sequence += 1;
         if sender.send(state.snapshot(max_depth, *sequence)).is_err() {
-            // No more subscribers — not fatal, but log and keep pumping so
-            // state stays fresh for future subscribers.
+
+
             debug!(%symbol_on_wire, "no L2 subscribers, continuing to maintain state");
         }
     }

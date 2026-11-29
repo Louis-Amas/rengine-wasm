@@ -1,5 +1,3 @@
-//! Transaction signers — abstraction over local keys and Safe-wrapped owners.
-
 mod local;
 mod safe;
 pub mod traits;

@@ -12,10 +12,7 @@ use rengine_interfaces::db::AnalyticRepository;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-/// Aggregates the `DuckDb` actor (used for local persistence — strategies,
-/// transformers, trades, market metadata, …) and an optional `ClickHouse`
-/// sink that records (top books, trades, indicators, …) are flushed to
-/// through a buffering offload sink.
+
 pub struct Db {
     pub duckdb: Arc<DuckDb>,
     clickhouse: Option<Arc<ClickHouseSink>>,
@@ -32,9 +29,8 @@ impl Db {
             if let Some(ch_cfg) = config.clickhouse {
                 let sink = Arc::new(ClickHouseSink::try_new(&ch_cfg).await?);
                 let metrics_handle = spawn_metrics_drainer(sink.clone(), ch_cfg.metrics_interval);
-                // Analytic records go through the offload sink: buffered and
-                // flushed once per `offload_interval` rather than committing a
-                // ClickHouse part on every crank cycle.
+
+
                 let (offload, offload_handle) =
                     OffloadSink::new(sink.clone(), ch_cfg.offload_interval);
                 let analytic: Arc<dyn AnalyticRepository> = Arc::new(offload);
@@ -57,13 +53,12 @@ impl Db {
         })
     }
 
-    /// `ClickHouse` sink if configured, for direct access (e.g. in tests).
+
     pub const fn clickhouse(&self) -> Option<&Arc<ClickHouseSink>> {
         self.clickhouse.as_ref()
     }
 
-    /// Returns an analytic sink if `ClickHouse` is configured. Records are
-    /// buffered by the offload sink and flushed on `offload_interval`.
+
     pub fn analytic_repo(&self) -> Option<Arc<dyn AnalyticRepository>> {
         self.analytic.clone()
     }

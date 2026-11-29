@@ -1,14 +1,3 @@
-//! Full end-to-end test: the real rengine `Engine` loads `farb.cwasm` and
-//! drives it against a live `MockExchange`. The `farb` strategy is a funding-
-//! rate arbitrage bot that reads the eth/usdc spot *and* perp top books plus
-//! a `hyperliquid-funding-eth` indicator. When the funding rate is positive
-//! and above its 0.0000115 threshold, it targets +0.0044 ETH spot exposure
-//! (long) and -0.0044 ETH perp position (short).
-//!
-//! The funding rate isn't published on any WS frame in the mock, so we inject
-//! it via `Action::SetIndicator` before the engine's crank starts — the
-//! harness's `start_engine_with` surfaces that hook.
-
 use anyhow::Result;
 use integration_tests::{
     hl_eth_usdc_perp_market, hl_eth_usdc_spot_market, hl_perp_account, hl_perp_book_key,
@@ -26,8 +15,7 @@ use tokio::time::sleep;
 
 const FUNDING_INDICATOR_KEY: &str = "hyperliquid-funding-eth";
 
-/// Seeds of the two initial books, used both to prime the mock and to
-/// re-inject `SetTopBook` actions that trigger farb without changing prices.
+
 const SPOT_BID: Decimal = dec!(3000);
 const SPOT_ASK: Decimal = dec!(3002);
 const PERP_BID: Decimal = dec!(2999);
@@ -36,9 +24,8 @@ const PERP_ASK: Decimal = dec!(3001);
 struct SeedIds {
     spot_bid: u64,
     spot_ask: u64,
-    // Perp seeds are captured for symmetry but currently unused — shifting the
-    // perp book is blocked by farb's own post-only perp ask sitting at the
-    // current top_ask.
+
+
     #[allow(dead_code)]
     perp_bid: u64,
     #[allow(dead_code)]
@@ -109,10 +96,7 @@ async fn start_with_farb(funding_rate: Decimal) -> Result<(EngineHarness, SeedId
     ))
 }
 
-/// Move the spot book from (`SPOT_BID`, `SPOT_ASK`) to (`new_bid`, `new_ask`) on
-/// the mock while keeping it two-sided at every step. Strategies' post-only
-/// orders reject on cross, so new levels go in *before* we retire the old
-/// ones. Pauses between cancel waves let the engine's TTL cancel-cache drain.
+
 async fn shift_book_on_mock(
     client: &ExchangeClient,
     market: Market,
@@ -133,12 +117,11 @@ async fn shift_book_on_mock(
 #[tokio::test]
 async fn full_engine_farb_goes_long_spot_short_perp_on_positive_funding() -> Result<()> {
     init_tracing();
-    // Funding rate well above the 0.0000115 threshold → target long spot,
-    // short perp at `clip_size_base` (0.0044).
+
+
     let (harness, _) = start_with_farb(dec!(0.001)).await?;
 
-    // Both books have to arrive in state before the strategy's first run can
-    // succeed (it calls get_book on each).
+
     let spot_key = hl_spot_venue_book_key();
     let perp_key = hl_perp_venue_book_key();
     harness
@@ -157,8 +140,7 @@ async fn full_engine_farb_goes_long_spot_short_perp_on_positive_funding() -> Res
         })
         .await?;
 
-    // Strategy posts one bid on spot at the current top_bid and one ask on
-    // perp at the current top_ask — size 0.0044 on each side.
+
     let spot_book_key = hl_spot_book_key();
     harness
         .wait_for("spot long bid posted", Duration::from_secs(5), |state| {
@@ -196,8 +178,8 @@ async fn full_engine_farb_goes_long_spot_short_perp_on_positive_funding() -> Res
 #[tokio::test]
 async fn full_engine_farb_stays_flat_when_funding_below_threshold() -> Result<()> {
     init_tracing();
-    // Below the 0.0000115 threshold → target exposure is zero and current
-    // exposure is already zero, so farb should do nothing.
+
+
     let (harness, _) = start_with_farb(dec!(0.00001)).await?;
 
     let spot_key = hl_spot_venue_book_key();
@@ -208,8 +190,7 @@ async fn full_engine_farb_stays_flat_when_funding_below_threshold() -> Result<()
         })
         .await?;
 
-    // Give the strategy a generous window to (not) post. Any order on either
-    // side fails the test.
+
     sleep(Duration::from_millis(500)).await;
 
     let spot_orders = harness.read_open_orders(&hl_spot_book_key());
@@ -227,14 +208,13 @@ async fn full_engine_farb_stays_flat_when_funding_below_threshold() -> Result<()
     Ok(())
 }
 
-/// Re-firing the `SetTopBook` trigger with unchanged prices must not open a
-/// second position — reconcile has to see current == target and stay quiet.
+
 #[tokio::test]
 async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -> Result<()> {
     init_tracing();
     let (harness, _) = start_with_farb(dec!(0.001)).await?;
 
-    // Wait for the initial open on both sides.
+
     let spot_book_key = hl_spot_book_key();
     let perp_book_key = hl_perp_book_key();
     harness
@@ -253,7 +233,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
         })
         .await?;
 
-    // Snapshot the exact order IDs so we can prove they survive the re-tick.
+
     let spot_ids_before: HashSet<String> = harness
         .read_open_orders(&spot_book_key)
         .keys()
@@ -265,8 +245,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
         .cloned()
         .collect();
 
-    // Fire SetTopBook at the same prices — strategy runs again, reconciles
-    // against its existing orders, finds them matching, does nothing.
+
     let same_spot = TopBookUpdate {
         top_bid: rengine_types::Level {
             price: SPOT_BID,
@@ -295,7 +274,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
         ])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-    // Give the engine plenty of time to (not) react.
+
     sleep(Duration::from_millis(600)).await;
 
     let spot_ids_after: HashSet<String> = harness
@@ -322,15 +301,7 @@ async fn full_engine_farb_does_not_duplicate_when_retriggered_with_same_book() -
     Ok(())
 }
 
-/// When the spot book moves, the strategy must cancel its stale spot bid and
-/// re-post at the new `top_bid` — not leave duplicates. The perp leg is
-/// unchanged by this scenario so its order must stay put.
-///
-/// We shift only the spot book here: shifting perp the same way is tricky
-/// because farb's own post-only perp ask sits *at* the current `top_ask`, so
-/// any maker book-move that crosses through that price gets rejected by the
-/// mock. The idempotent-retick test already covers the "no duplicate" angle
-/// for perp, and this one covers the full cancel-and-repost path on spot.
+
 #[tokio::test]
 async fn full_engine_farb_reprices_on_book_move() -> Result<()> {
     init_tracing();
@@ -366,7 +337,7 @@ async fn full_engine_farb_reprices_on_book_move() -> Result<()> {
         )
         .await?;
 
-    // Snapshot the perp order — it should be untouched by the spot move.
+
     let perp_ids_before: HashSet<String> = harness
         .read_open_orders(&perp_book_key)
         .keys()
@@ -399,8 +370,7 @@ async fn full_engine_farb_reprices_on_book_move() -> Result<()> {
         )
         .await?;
 
-    // Strategy should have exactly one spot bid, at the new top_bid — the
-    // stale bid at SPOT_BID must be gone, and there shouldn't be a duplicate.
+
     harness
         .wait_for(
             "farb repriced spot, still exactly one order",
@@ -421,7 +391,7 @@ async fn full_engine_farb_reprices_on_book_move() -> Result<()> {
         )
         .await?;
 
-    // Perp is unaffected: same order IDs as before the spot move.
+
     let perp_ids_after: HashSet<String> = harness
         .read_open_orders(&perp_book_key)
         .keys()

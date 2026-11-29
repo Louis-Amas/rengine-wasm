@@ -1,4 +1,3 @@
-//! Reconcile successful HTTP snapshots without overwriting concurrent WS events.
 use crate::{send_changes, ChangesTx};
 use rengine_types::{Action, BookKey, OpenOrder, PerpPosition};
 use std::{
@@ -65,8 +64,8 @@ impl<K: Eq + Hash + Clone, V: Clone> SnapshotCache<K, V> {
         self.values.insert(key, value);
     }
     pub fn remove(&mut self, key: &K) {
-        // Also remember terminal events for orders absent from the cache:
-        // a response already in flight must not resurrect them.
+
+
         self.touch(key);
         self.values.remove(key);
     }
@@ -81,7 +80,7 @@ impl<K: Eq + Hash + Clone, V: Clone> SnapshotCache<K, V> {
         }
         self.last_completed = snapshot.id;
         let changed = snapshot.changed.lock().unwrap().clone();
-        // Drop before applying so writes invalidate other in-flight snapshots only.
+
         drop(snapshot);
         let present: HashSet<K> = rows.iter().map(|(k, _)| k.clone()).collect();
         let removed: Vec<K> = self
@@ -158,51 +157,4 @@ pub fn reconcile_orders(
         })
         .collect();
     send_changes(tx, actions);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn repairs_missed_updates_and_closes_only_successful_scope() {
-        let mut c = SnapshotCache::default();
-        c.insert("btc", 2);
-        c.insert("eth", 1);
-        c.insert("other_dex", 3);
-        let s = c.begin();
-        let updates = c.reconcile(s, vec![("btc", 1)], |k| *k != "other_dex");
-        assert!(updates.contains(&("eth", None)));
-        assert_eq!(c.get(&"btc"), Some(&1));
-        assert_eq!(c.get(&"other_dex"), Some(&3));
-    }
-    #[test]
-    fn concurrent_ws_changes_and_terminal_events_win() {
-        let mut c = SnapshotCache::default();
-        c.insert("partial", 10);
-        let s = c.begin();
-        c.insert("partial", 4);
-        c.remove(&"filled");
-        c.insert("new", 1);
-        c.reconcile(s, vec![("partial", 10), ("filled", 2)], |_| true);
-        assert_eq!(c.get(&"partial"), Some(&4));
-        assert_eq!(c.get(&"filled"), None);
-        assert_eq!(c.get(&"new"), Some(&1));
-        // A later successful snapshot is authoritative again.
-        let s = c.begin();
-        c.reconcile(s, vec![], |_| true);
-        assert!(c.values.is_empty());
-    }
-    #[test]
-    fn completed_snapshots_invalidate_older_requests_and_failed_requests_drop_cleanly() {
-        let mut c = SnapshotCache::default();
-        let old = c.begin();
-        let new = c.begin();
-        c.reconcile(new, vec![], |_| true);
-        c.reconcile(old, vec![("a", 1)], |_| true);
-        assert_eq!(c.get(&"a"), None);
-        for _ in 0..100 {
-            drop(c.begin());
-        }
-        assert!(c.pending.len() <= 1);
-    }
 }

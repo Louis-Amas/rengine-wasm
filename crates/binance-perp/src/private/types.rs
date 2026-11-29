@@ -107,10 +107,10 @@ pub enum BinanceOrderStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceTimeInForce {
-    Gtc, // Good Till Cancelled
-    Ioc, // Immediate Or Cancel
-    Fok, // Fill Or Kill
-    Gtx, // Good Till Crossing (Post-only)
+    Gtc,
+    Ioc,
+    Fok,
+    Gtx,
 }
 
 impl From<BinanceTimeInForce> for TimeInForce {

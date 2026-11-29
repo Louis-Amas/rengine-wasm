@@ -1,9 +1,3 @@
-//! End-to-end test for `ExchangeExecution::modify_orders` against `mock_exchange`.
-//!
-//! Posts a resting limit order, then issues a modify with a different price
-//! and size, and asserts the engine's `State` reflects the new order (the
-//! mock's modify semantics are cancel + re-place, so the ID changes).
-
 use anyhow::Result;
 use integration_tests::{
     init_tracing, mock_account, mock_btc_usd_spot_book_key, mock_btc_usd_spot_instrument,
@@ -33,7 +27,7 @@ async fn modify_orders_replaces_resting_order_in_state() -> Result<()> {
 
     let executor = harness.bound_executor(mock_account(MarketType::Spot));
 
-    // 1. Post the initial resting order.
+
     let initial = OrderInfo::new(
         Side::Ask,
         dec!(30_000),
@@ -64,9 +58,7 @@ async fn modify_orders_replaces_resting_order_in_state() -> Result<()> {
         .next()
         .expect("resting order in state");
 
-    // 2. Modify it — new price and size. Mock's modify is cancel + re-place,
-    //    so we expect the old id to disappear and a new resting order at the
-    //    new price/size to appear.
+
     let modified = OrderInfo::new(
         Side::Ask,
         dec!(31_000),
@@ -87,9 +79,8 @@ async fn modify_orders_replaces_resting_order_in_state() -> Result<()> {
                 Some(o) => o,
                 None => return false,
             };
-            // mock_exchange's modify is cancel + re-place, and the new order
-            // may re-use the original id. Either way we expect exactly one
-            // resting order at the new price/size on the ask side.
+
+
             orders.len() == 1
                 && orders
                     .values()
@@ -97,7 +88,7 @@ async fn modify_orders_replaces_resting_order_in_state() -> Result<()> {
         })
         .await?;
 
-    // Sanity: the old price/size is no longer present.
+
     let post = harness.read_open_orders(&book_key);
     assert_eq!(post.len(), 1);
     let (_id, info) = post.into_iter().next().unwrap();

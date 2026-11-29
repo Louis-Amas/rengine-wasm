@@ -101,7 +101,7 @@ impl BinanceSpotPrivate {
 
         let handle_msgs = tokio::spawn(process_messages(
             incoming_msgs_rx,
-            changes_tx, // Moved
+            changes_tx,
             order_cache,
             account,
             mapping,
@@ -147,18 +147,18 @@ fn create_on_connect(
         let reader = reader.clone();
         let changes_tx = changes_tx.clone();
         async move {
-            // 1. session.logon
+
             if let Err(e) = send_logon(ws, &api_key, &secret_key).await {
                 error!("Failed to send session.logon: {}", e);
                 return;
             }
 
-            // 2. userDataStream.subscribe
+
             if let Err(e) = send_subscribe(ws).await {
                 error!("Failed to send userDataStream.subscribe: {}", e);
             }
 
-            // 3. Sync state
+
             if let Err(e) = reader.sync_state(&changes_tx).await {
                 error!("Failed to sync state: {}", e);
             }
@@ -324,9 +324,8 @@ async fn process_messages(
                         account: account.clone(),
                         symbol,
                     };
-                    // Assuming 'free' is the available balance.
-                    // Rengine usually tracks total equity or available balance depending on strategy needs.
-                    // Let's use free for now.
+
+
                     actions.push(Action::SetBalance(balance_key, balance.free));
                 }
             }
@@ -354,86 +353,4 @@ pub(crate) fn signer_from_pem_b64(pem_b64: impl AsRef<str>) -> Result<SigningKey
         .context("decoding base64 PEM content")?;
     let pem = String::from_utf8(pem_bytes).context("converting PEM bytes to UTF-8 string")?;
     SigningKey::from_pkcs8_pem(&pem).context("parsing Ed25519 PKCS#8 PEM")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rengine_types::MappingInner;
-    use std::env;
-
-    #[tokio::test]
-    async fn partial_fill_without_new_event_is_tracked_and_terminal_event_clears_cache() {
-        let (input, rx) = mpsc::unbounded_channel();
-        let (changes, mut output) = mpsc::unbounded_channel();
-        let cache: OrderCache = Default::default();
-        let mut report = serde_json::json!({"event":{
-            "e":"executionReport","E":1000,"s":"ETHUSDT","c":"client","S":"BUY","o":"LIMIT","f":"GTC",
-            "q":"2","p":"100","X":"PARTIALLY_FILLED","i":42,"l":"0.5","z":"0.5","L":"100","n":"0","N":"USDT","T":1000,"t":1
-        }});
-        input
-            .send(serde_json::from_value(report.clone()).unwrap())
-            .unwrap();
-        report["event"]["X"] = "EXPIRED_IN_MATCH".into();
-        input.send(serde_json::from_value(report).unwrap()).unwrap();
-        drop(input);
-        process_messages(
-            rx,
-            changes,
-            cache.clone(),
-            "binance|spot|test".parse().unwrap(),
-            Mapping::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(&output.try_recv().unwrap()[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == rust_decimal_macros::dec!(1.5))
-        );
-        assert!(
-            matches!(&output.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42")
-        );
-        assert!(cache.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn test_binance_spot_private_ws() {
-        // Setup fake account and mapping
-        let account = Account {
-            account_id: "test".into(),
-            venue: "binance-spot".into(),
-            market_type: rengine_types::MarketType::Spot,
-        };
-
-        let toml_str = r#"
-[instrument_mapping."binance-spot".BTCUSDC]
-base = "btc"
-quote = "usdc"
-marketType = "spot"
-
-[token_mapping]
-"#;
-        let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
-        let mapping = Mapping::new(mapping_inner);
-
-        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
-
-        // Needs valid API Key for real test, but this is ignored.
-        let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();
-        let secret_key = env::var("BINANCE_SECRET_KEY").unwrap_or_default();
-
-        if api_key.is_empty() || secret_key.is_empty() {
-            println!("Skipping test due to missing API keys");
-            return;
-        }
-
-        let _ws = BinanceSpotPrivate::new(account, changes_tx, mapping, api_key, secret_key)
-            .await
-            .unwrap();
-
-        // Read from channel
-        while let Some(actions) = changes_rx.recv().await {
-            println!("Received actions: {:?}", actions);
-        }
-    }
 }

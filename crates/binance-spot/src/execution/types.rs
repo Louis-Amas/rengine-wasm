@@ -329,8 +329,7 @@ pub enum ExtraData {
     Modify(Instrument, OrderReference, OrderInfo),
 }
 
-/// Spot price/size changes use cancel-replace. A successful cancel followed
-/// by a rejected replacement is a partial failure, not an unchanged order.
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceModifyOrderReq {

@@ -39,8 +39,8 @@ export default function ChainsPage() {
   );
 
   const [form, setForm] = useState({ ...EMPTY_FORM });
-  // When editing an existing chain the venue name is locked (it's the
-  // override key); a blank `editing` means we're adding a new chain.
+
+
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(
@@ -152,7 +152,7 @@ export default function ChainsPage() {
         </p>
       </header>
 
-      {/* existing chains */}
+      {}
       <section className="flex flex-col gap-2">
         <h2 className="text-xs uppercase tracking-wide text-ink-muted">
           configured chains
@@ -214,7 +214,7 @@ export default function ChainsPage() {
         )}
       </section>
 
-      {/* add / edit form */}
+      {}
       <section className="flex flex-col gap-3 rounded-md border border-edge bg-bg-elevated p-4">
         <h2 className="text-xs uppercase tracking-wide text-ink-muted">
           {editing ? `edit chain: ${editing}` : "add chain"}

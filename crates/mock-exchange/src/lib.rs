@@ -1,6 +1,3 @@
-//! In-process mock exchange supporting spot and perp markets, with HTTP and
-//! WebSocket APIs suitable for integration tests.
-
 pub mod client;
 pub mod engine;
 pub mod exchange;
@@ -29,9 +26,7 @@ use tracing::{error, info, warn};
 use types::{EventReceiver, ExchangeConfig, LatencyConfig, Market};
 use ws::WsServer;
 
-/// Parse an operator's complete desired replication set. Unlike `Market`'s
-/// permissive parser, this requires nonempty, unique, lowercase canonical names.
-/// Venue discovery must still validate that every name is actually supported.
+
 pub fn parse_replicated_markets(json: &str) -> Result<Vec<String>> {
     let names: Vec<String> = serde_json::from_str(json)?;
     ensure!(!names.is_empty(), "replicated market set must not be empty");
@@ -53,8 +48,7 @@ pub fn parse_replicated_markets(json: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Pending source tasks must never detach if connection/validation fails or
-/// the caller cancels an attachment future while it awaits another source.
+
 #[derive(Default)]
 struct PendingSources {
     feeds: Vec<LiveBookFeed>,
@@ -122,11 +116,7 @@ async fn periodic_funding_task(
 
 pub const DEFAULT_ACCOUNT: &str = "mock_exchange_default_account";
 
-/// Sentinel account name used by [`Exchange::publish_public_trade`] to
-/// broadcast a public trade-tape event over the existing
-/// `ExchangeEvent::Trades` channel without affecting any real account's
-/// balance / position state. WS subscribers that want the public tape
-/// subscribe to this account's trades stream.
+
 pub const PUBLIC_TRADE_ACCOUNT: &str = "__public_trade_tape__";
 
 pub struct MockExchange {
@@ -189,10 +179,7 @@ impl MockExchange {
         Self::boot(http_port, ws_port, config, pending, None).await
     }
 
-    /// Attach only new live markets, without replacing any existing task or
-    /// account. The entire batch is connected and validated before any market
-    /// is registered. On failure/cancellation all returned source handles are
-    /// aborted. Sources are responsible for tasks not yet returned by connect.
+
     pub async fn add_sources(&mut self, sources: Vec<Box<dyn LiveBookSource>>) -> Result<()> {
         ensure!(!self.stopped, "mock exchange is stopped");
         ensure!(!sources.is_empty(), "source additions must not be empty");
@@ -200,8 +187,7 @@ impl MockExchange {
         self.attach_live_feeds(pending).await
     }
 
-    /// Channel-based counterpart of [`Self::add_sources`]. Duplicate markets
-    /// (including already attached feeds) reject the entire batch.
+
     pub async fn add_live_feeds(&mut self, feeds: Vec<LiveBookFeed>) -> Result<()> {
         self.attach_live_feeds(PendingSources {
             feeds,
@@ -229,8 +215,8 @@ impl MockExchange {
             );
         }
         let mut exchange = self.exchange.write().await;
-        // No fallible operation or await after registration starts: cancellation
-        // cannot leave a partially attached batch or detach pending tasks.
+
+
         for feed in pending.feeds.drain(..) {
             exchange
                 .state
@@ -299,17 +285,7 @@ impl MockExchange {
             .map(|c| c.funding_settlement_interval)
             .unwrap_or_else(|| Duration::from_secs(3600));
 
-        // Pre-register every live-feed market in the engine's book
-        // registry BEFORE the HTTP server starts serving `/markets`.
-        // Otherwise downstream readers (e.g. rengine trader) race the
-        // first L2 snapshot arrival from upstream and end up with a
-        // mapping that's missing whatever market hadn't ticked yet.
-        // Empty books are fine — subsequent snapshot events populate
-        // them via the live-replay loop.
-        //
-        // Risk overrides from the config also flow in here — markets not
-        // listed inherit `MarketRisk::default()`. Doing this before the WS
-        // server starts keeps the risk gate consistent from tick zero.
+
         {
             let mut ex = exchange.write().await;
             for feed in &pending.feeds {

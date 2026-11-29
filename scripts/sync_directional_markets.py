@@ -77,7 +77,6 @@ def main():
     args = parser.parse_args()
     markets = read_markets(MARKETS_FILE, tuple(INSTRUMENTS))
     source = (ROOT / "config/strategies/directional_momentum.rs").read_text()
-    # Local operator serialization; no lock or mutations for a read-only plan.
     lock = None
     if args.apply:
         lock = (STATE_DIR / "hot-reload.lock").open("w")

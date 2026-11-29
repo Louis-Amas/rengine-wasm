@@ -10,10 +10,7 @@ use rengine_types::{db::MarketMetadataDb, Instrument, MarketType, Venue};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
-// DECIMAL(28, 2): 26 digits before the decimal, 2 after. That's enough
-// for multi-trillion market caps and billions-of-tokens base volumes —
-// we don't need 18 decimals for aggregate stats. Values are rounded to
-// 2dp on the way in so the column never rejects a well-formed amount.
+
 pub(super) const CREATE_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS market_metadata (
         venue             TEXT           NOT NULL,
@@ -30,9 +27,7 @@ pub(super) const CREATE_SQL: &str = r#"
     );
 "#;
 
-/// Round to the column scale (2dp) and stringify. `DuckDB` parses the TEXT
-/// into `DECIMAL(28, 2)`; anything deeper than 2 decimals would be
-/// rejected with a narrow-scale conversion error.
+
 fn decimal_as_text(d: Option<Decimal>) -> Option<String> {
     d.map(|v| v.round_dp(2).to_string())
 }
@@ -42,15 +37,8 @@ fn timestamp_as_text(t: Option<DateTime<Utc>>) -> Option<String> {
 }
 
 pub(super) fn upsert(conn: &mut Connection, rows: Vec<MarketMetadataDb>) -> Result<()> {
-    // Collapse duplicate primary keys within the batch, keeping the last
-    // occurrence (freshest data). A caller can legitimately hand us repeats —
-    // e.g. the polymarket Gamma reader paginates a `volume24hr`-ordered list
-    // whose ordering drifts between page fetches, so the same market can land
-    // on two pages. The delete-then-insert loop below runs in ONE transaction,
-    // and DuckDB rejects deleting then re-inserting the same key inside a
-    // single transaction ("Duplicate key violates primary key constraint"),
-    // which would abort the whole upsert and persist nothing. Deduping first
-    // keeps each `(venue, instrument)` to a single insert.
+
+
     let rows: Vec<MarketMetadataDb> = {
         let mut by_key: HashMap<(Venue, Instrument), MarketMetadataDb> =
             HashMap::with_capacity(rows.len());
@@ -62,9 +50,7 @@ pub(super) fn upsert(conn: &mut Connection, rows: Vec<MarketMetadataDb>) -> Resu
 
     let tx = conn.transaction()?;
 
-    // DuckDB's upsert: delete-then-insert keeps the handler symmetric with
-    // market_selection and avoids relying on `ON CONFLICT` column-list
-    // dialect quirks.
+
     for row in &rows {
         tx.execute(
             "DELETE FROM market_metadata WHERE venue = ?1 AND instrument = ?2;",
@@ -133,9 +119,8 @@ pub(super) fn purge(conn: &mut Connection, venue: Venue, keep: Vec<Instrument>) 
             params![venue.as_str()],
         )?;
     } else {
-        // Build an IN-list rather than running one delete per kept row —
-        // instrument lists stay short (dozens to low thousands) so a single
-        // parametrised NOT IN is easier to reason about.
+
+
         let placeholders: Vec<String> = (0..keep.len()).map(|i| format!("?{}", i + 2)).collect();
         let sql = format!(
             "DELETE FROM market_metadata WHERE venue = ?1 AND instrument NOT IN ({});",
@@ -196,4 +181,3 @@ fn map_row(row: &duckdb::Row<'_>) -> duckdb::Result<MarketMetadataDb> {
         updated_at,
     })
 }
-

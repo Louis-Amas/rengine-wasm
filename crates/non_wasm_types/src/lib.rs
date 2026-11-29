@@ -14,20 +14,13 @@ use tokio::sync::{
 };
 use tracing::error;
 
-/// Channel carrying engine `Action` batches from connectors/executors into the
-/// crank. It is **unbounded** on purpose: it multiplexes high-rate telemetry
-/// with must-not-lose private state (fills → `RecordTrades`, open-order
-/// add/remove, perp positions, `EndExecution` which clears the strategy
-/// pending-gate). A bounded `try_send` would, under a crank stall, silently
-/// drop those and leave exposures/gates permanently diverged until restart.
-/// FIFO ordering is preserved; the crank drains in batches, so steady-state
-/// depth stays shallow.
+
 pub type ChangesTx = UnboundedSender<Vec<Action>>;
 pub type ChangesRx = UnboundedReceiver<Vec<Action>>;
 
 pub fn send_changes(tx: &ChangesTx, actions: Vec<Action>) {
-    // `send` on an unbounded channel only fails if the receiver (the crank) is
-    // gone, i.e. during shutdown — nothing actionable, so just record it.
+
+
     if tx.send(actions).is_err() {
         error!("couldn't send actions: crank receiver dropped");
     }
@@ -76,20 +69,10 @@ impl TopBookRegistry {
     }
 }
 
-/// Default number of price levels retained per side when publishing
-/// [`OrderBook`] snapshots through [`L2DepthRegistry`]. Connectors may keep
-/// deeper internal state but only this many levels are emitted to the
-/// engine / strategies.
+
 pub const DEFAULT_L2_MAX_DEPTH: usize = 20;
 
-/// Watch-channel registry of L2 order books per [`VenueBookKey`], mirroring
-/// [`TopBookRegistry`]. Connectors publish trimmed [`OrderBook`] snapshots
-/// (best-first, `max_depth` levels per side); the engine subscribes via
-/// `register_rx` and fans updates into its crank loop.
-///
-/// The registry itself does not buffer history — watch channels drop stale
-/// values on slow readers, which is the desired behaviour for a fast-path
-/// market data bus (strategies always see the latest book state).
+
 pub struct L2DepthRegistry {
     senders: Mutex<HashMap<VenueBookKey, watch::Sender<OrderBook>>>,
     register_tx: UnboundedSender<(VenueBookKey, watch::Receiver<OrderBook>)>,
@@ -137,38 +120,28 @@ impl L2DepthRegistry {
         }
     }
 
-    /// Fetch the latest orderbook for `key` if the publisher has produced
-    /// at least one. Returns `None` if nothing has been registered yet.
+
     pub fn snapshot(&self, key: &VenueBookKey) -> Option<OrderBook> {
         let senders = self.senders.lock().unwrap();
         senders.get(key).map(|tx| tx.borrow().clone())
     }
 }
 
-/// Bundle of the two market-data registries connectors publish into.
-///
-/// Top-of-book and L2 depth are deliberately kept as separate watch
-/// channels because their cadences diverge at the venue — Binance's
-/// `@bookTicker` stream fires faster than `@depth@100ms`, and the
-/// top-of-book payload is ~16× smaller. Bundling them here is a
-/// signature-cleanup, not a semantic merge.
-///
-/// Cheap to clone — both fields are `Arc`s.
+
 #[derive(Clone)]
 pub struct MarketDataRegistry {
     pub top: Arc<TopBookRegistry>,
     pub l2: Arc<L2DepthRegistry>,
 }
 
-/// The consumer side of [`MarketDataRegistry`]. The engine owns these
-/// receivers and feeds them into its crank-loop `StreamMap`s.
+
 pub struct MarketDataReceivers {
     pub top_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
     pub l2_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<OrderBook>)>,
 }
 
 impl MarketDataRegistry {
-    /// Build both registries with the [`L2DepthRegistry`] default depth.
+
     pub fn new() -> (Self, MarketDataReceivers) {
         Self::with_max_depth(DEFAULT_L2_MAX_DEPTH)
     }

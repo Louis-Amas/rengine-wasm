@@ -1,21 +1,3 @@
-//! **One-Ask-One-Bid with Spread** — maintain a single resting ask and bid on
-//! one market, each offset from the top-of-book by a configurable spread.
-//!
-//! Driven by a TOML config whose shape is [`Config`]. The `account` field is a
-//! canonical rengine account string (`venue|market_type|account_id`) and
-//! `instrument` is the instrument key on that venue. The strategy derives the
-//! [`VenueBookKey`] it subscribes to and the [`BookKey`] it posts orders
-//! against from those two values.
-//!
-//! # Example config
-//!
-//! ```toml
-//! account = "mock-exchange|spot|demo_spot"
-//! instrument = "BTC/USDC-spot"
-//! usd_size = "20"
-//! spread_in_usd = "1000"
-//! ```
-
 use anyhow::Result;
 use rengine_types::{
     Account, BookKey, ExecutionRequest, Instrument, Order, StateUpdateKey, StrategyConfiguration,
@@ -37,18 +19,17 @@ struct OneAskOneBidWithSpread;
 #[derive(Default)]
 pub struct State;
 
-/// Runtime configuration. `account` and `instrument` together locate the book
-/// the strategy quotes on; `usd_size` and `spread_in_usd` shape each quote.
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// Canonical rengine account — `venue|market_type|account_id`.
+
     pub account: String,
-    /// Instrument key on that venue — e.g. `BTC/USDC-spot`.
+
     pub instrument: String,
-    /// Notional size per side, quoted in the instrument's quote currency.
+
     #[serde(default = "default_usd_size")]
     pub usd_size: Decimal,
-    /// Offset (in quote units) from top-of-book for each side.
+
     #[serde(default = "default_spread")]
     pub spread_in_usd: Decimal,
 }

@@ -1,11 +1,3 @@
-//! Mapping fixtures for integration tests.
-//!
-//! The adapter emits `InstrumentDetails::key()` ("base/quote-mt") as the
-//! instrument on incoming frames, and the engine then re-maps that through
-//! `map_instrument`. Fixtures below build the mapping *programmatically*
-//! rather than through TOML — mirroring what real exchange auto-discovery
-//! does — so they double as reference implementations.
-
 use rengine_types::{Instrument, InstrumentDetails, MappingInner, MarketType, Symbol, Venue};
 use std::collections::HashMap;
 
@@ -30,8 +22,7 @@ fn single_venue(venue: &str, entries: Vec<(&str, &str, &str, MarketType)>) -> Ma
     inner
 }
 
-/// Default mapping used by strategy tests: venue `hyperliquid`, eth/usdc spot
-/// and perp markets. The strategies hard-code this venue + pair.
+
 pub fn eth_usdc_mapping_inner() -> MappingInner {
     single_venue(
         "hyperliquid",
@@ -42,8 +33,7 @@ pub fn eth_usdc_mapping_inner() -> MappingInner {
     )
 }
 
-/// Adapter-level tests use a generic `mock` venue with BTC-USD spot and
-/// ETH-USDC perp — unrelated to any strategy's hard-coded venue name.
+
 pub fn mock_mapping_inner() -> MappingInner {
     single_venue(
         "mock",

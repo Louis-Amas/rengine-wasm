@@ -1,5 +1,3 @@
-//! Local private-key signer.
-
 use super::traits::TransactionSigner;
 use alloy::{
     primitives::{Address, Bytes, FixedBytes},
@@ -8,7 +6,7 @@ use alloy::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-/// Wraps alloy's `PrivateKeySigner` and adapts it to [`TransactionSigner`].
+
 pub struct LocalSigner {
     signer: PrivateKeySigner,
     address: Address,
@@ -43,7 +41,7 @@ impl TransactionSigner for LocalSigner {
             .await
             .context("failed to sign hash with local signer")?;
 
-        // Encode as legacy `r || s || v` (v in {27, 28}).
+
         let mut bytes = Vec::with_capacity(65);
         bytes.extend_from_slice(signature.r().to_be_bytes::<32>().as_slice());
         bytes.extend_from_slice(signature.s().to_be_bytes::<32>().as_slice());

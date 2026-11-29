@@ -105,7 +105,7 @@ function FlatList({ type }: { type: "strategy" | "transformer" }) {
         enabled: item.enabled,
         hasSource: item.source !== null,
         onToggle: async (next: boolean) => {
-          // Optimistic flip; SWR rolls back if the PUT fails.
+
           const optimistic = items.map((it) =>
             it.id === item.id ? { ...it, enabled: next } : it,
           );
@@ -190,12 +190,12 @@ interface Row {
   id: string;
   href: string;
   hasSource: boolean;
-  /// Present for strategies/transformers; absent for multicall/evm_logs which
-  /// have no toggle endpoint.
+
+
   enabled?: boolean;
   onToggle?: (next: boolean) => Promise<void>;
-  /// Badge label for evm-scoped rows; absent for strategies/transformers
-  /// where the enable state already occupies the badge slot.
+
+
   venue?: string;
 }
 

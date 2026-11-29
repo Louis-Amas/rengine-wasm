@@ -16,7 +16,7 @@ async fn native_fill_identity_survives_adapter_recreation_and_reordered_replay()
         for reverse in [false, true] {
             let (socket, _) = listener.accept().await?;
             let mut ws = accept_async(socket).await?;
-            // This final subscription is a barrier after both accounts.
+
             while let Some(frame) = ws.next().await {
                 let message: serde_json::Value = serde_json::from_str(frame?.to_text()?)?;
                 if message["subscription"]["accountId"] == "__public_trade_tape__" {
@@ -26,9 +26,9 @@ async fn native_fill_identity_survives_adapter_recreation_and_reordered_replay()
             let mut fills = vec![
                 ("alice", native_id, "bid", "0.5"),
                 ("bob", native_id, "ask", "0.5"),
-                ("alice", native_id, "bid", "0.5"), // Duplicate delivery.
+                ("alice", native_id, "bid", "0.5"),
                 ("alice", native_id + 73, "bid", "0.25"),
-                ("alice", u64::MAX, "bid", "0.125"), // Must not wrap negative.
+                ("alice", u64::MAX, "bid", "0.125"),
                 ("alice", i64::MAX as u64, "bid", "0.0625"),
             ];
             if reverse {
@@ -66,7 +66,7 @@ async fn native_fill_identity_survives_adapter_recreation_and_reordered_replay()
     for _ in 0..2 {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let adapter = MockExchangeAdapter::new(
-            "http://127.0.0.1:1".into(), // No HTTP is used by the private WS pump.
+            "http://127.0.0.1:1".into(),
             url.clone(),
             mapping.clone(),
             tx,

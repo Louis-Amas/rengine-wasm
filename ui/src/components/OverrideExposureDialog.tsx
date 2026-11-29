@@ -11,9 +11,7 @@ import {
 import type { RengineState } from "@/lib/types";
 import { AccountSelect } from "./AccountSelect";
 
-// Explains why this dialog exists — `initial_cex_balance` overrides are
-// subtracted from trade-derived exposure at engine startup, so they represent
-// "I moved these funds manually, don't treat them as a trade."
+
 const HELP =
   "Records a manual deposit / withdrawal. At engine boot the amount is subtracted from the trade-derived exposure so strategies see exposure relative to whatever was already in the account.";
 
@@ -45,8 +43,7 @@ export function OverrideExposureDialog({
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
-  // Reset form on open, honoring any prefill the caller passed (e.g. clicked
-  // "edit" on an existing override row).
+
   useEffect(() => {
     if (!open) return;
     setError(null);
@@ -109,8 +106,8 @@ export function OverrideExposureDialog({
       const payload = (await r.json()) as { note?: string };
       setNote(payload.note ?? "saved");
       onSaved?.();
-      // Leave the modal open briefly so the operator sees the confirmation,
-      // then close. Short enough to feel snappy, long enough to read.
+
+
       setTimeout(() => onClose(), 700);
     } catch (e) {
       setError((e as Error).message);

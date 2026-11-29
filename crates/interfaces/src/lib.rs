@@ -29,14 +29,8 @@ pub trait PublicExchangeReader {
     async fn fetch_book(&self) -> Result<()>;
     async fn fetch_funding(&self) -> Result<()>;
     async fn fetch_market_specs(&self) -> Result<()>;
-    /// Return per-instrument metadata the engine can persist into the
-    /// `market_metadata` table: volumes, liquidity, open interest, expiry,
-    /// resolution source, plus any venue-specific escape-hatch JSON blob.
-    ///
-    /// Default implementation returns an empty vec: existing venue adapters
-    /// don't have to fill this in until they opt in. Prediction-market
-    /// adapters and the CEX adapters that want to feed an auto
-    /// enable/disable policy should override.
+
+
     async fn fetch_market_metadata(&self) -> Result<Vec<MarketMetadataDb>> {
         Ok(Vec::new())
     }
@@ -107,26 +101,26 @@ pub mod test_utils {
         time::Duration,
     };
 
-    /// A mock exchange that records calls and captures orders/cancels.
+
     pub struct MockExchange {
-        /// Flags so you can assert these fns ran.
+
         pub fetch_open_orders_called: AtomicBool,
         pub fetch_book_called: AtomicBool,
         pub fetch_positions_called: AtomicBool,
 
-        /// Captured inputs to `post_orders` / `cancel_orders` / `modify_orders`.
+
         pub posted_orders: Mutex<Vec<(Instrument, OrderInfo)>>,
         pub cancelled_orders: Mutex<Vec<(Instrument, OrderReference)>>,
         pub modified_orders: Mutex<Vec<(Instrument, OrderReference, OrderInfo)>>,
 
-        /// What `instrument_mapping()` returns
+
         pub mapping: Mapping,
-        /// What `max_response_duration()` returns
+
         pub max_duration: Duration,
     }
 
     impl MockExchange {
-        /// Create a new mock with the given mapping & max‐duration.
+
         pub const fn new(mapping: Mapping, max_duration: Duration) -> Self {
             Self {
                 fetch_open_orders_called: AtomicBool::new(false),

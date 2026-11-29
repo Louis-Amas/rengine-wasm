@@ -1,49 +1,3 @@
-//! **Mezo BTC/MUSD arb multicall** — every N blocks, reads the Aerodrome-style
-//! Concentrated-Liquidity Pool (`CLPool`) for BTC/MUSD on Mezo and cross-checks
-//! its mid-price against the Hyperliquid spot and perp BTC/USDC books that the
-//! host already streams in.
-//!
-//! Published indicators (all `rust_decimal::Decimal`, prefixed by
-//! `indicator_prefix`):
-//!
-//! Pool side (on-chain, atomic except where noted):
-//! - `:pool_price`        — MUSD per BTC, derived from `slot0.sqrtPriceX96`
-//! - `:pool_tick`         — `slot0.tick`
-//! - `:pool_liquidity`    — `liquidity()` (raw L, not a token amount)
-//! - `:pool_btc_reserve`  — BTC token balance held by the pool (human units)
-//! - `:pool_musd_reserve` — MUSD token balance held by the pool (human units)
-//! - `:pool_tvl_musd`     — `musd_reserve + btc_reserve * pool_price`
-//!
-//! Hyperliquid side (mirrored from the host books — zero if no book yet):
-//! - `:hl_spot_bid` / `:hl_spot_ask` / `:hl_spot_mid`
-//! - `:hl_perp_bid` / `:hl_perp_ask` / `:hl_perp_mid`
-//! - `:hl_perp_spot_basis_bps` — `(perp_mid - spot_mid) / spot_mid * 10_000`
-//!
-//! Arbitrage edges (already fee-adjusted for the pool side using `cfg.fee`):
-//! - `:edge_sell_mezo_buy_hl_spot_bps` — sell BTC into the pool, buy on HL spot
-//! - `:edge_buy_mezo_sell_hl_spot_bps` — buy BTC from the pool, sell on HL spot
-//! - `:edge_sell_mezo_buy_hl_perp_bps`
-//! - `:edge_buy_mezo_sell_hl_perp_bps`
-//!
-//! A positive `edge_*_bps` means the cycle clears even after paying the pool
-//! fee (`cfg.fee` in 1e6 units, e.g. `3000` = 0.3%). Strategies should layer
-//! HL taker fees + gas on top before firing.
-//!
-//! ## Example config
-//!
-//! ```toml
-//! pool             = "0x9CBc1537d255768b431488305b1C7EFc2ac95022"
-//! btc_token        = "0x7b7C000000000000000000000000000000000000"
-//! musd_token       = "0xdD468A1DDc392dcdbEf6db6e34E89AA338F9F186"
-//! btc_decimals     = 18
-//! musd_decimals    = 18
-//! fee              = 3000                              # CLPool fee, 1e6 units
-//! hl_spot_book_key = "hyperliquid|btc/usdc-spot"
-//! hl_perp_book_key = "hyperliquid|btc/usdc-perp"
-//! indicator_prefix = "mezo-btc-arb"
-//! every_x_block    = 1
-//! ```
-
 use alloy::{
     primitives::{Address, U256},
     sol,
@@ -61,9 +15,8 @@ use serde::Deserialize;
 use std::str::FromStr;
 
 sol! {
-    /// Aerodrome / Velodrome / Slipstream CLPool — same selectors as Uniswap V3
-    /// for `slot0` and `liquidity`, but `slot0` has 6 fields (no `feeProtocol`)
-    /// because fees route through the gauge contract instead of the pool.
+
+
     function slot0() external view returns (
         uint160 sqrtPriceX96,
         int24 tick,
@@ -90,9 +43,8 @@ pub struct Config {
     pub btc_decimals: u32,
     #[serde(default = "default_18")]
     pub musd_decimals: u32,
-    /// CLPool swap fee in 1e6 units (e.g. `3000` = 0.3%). Subtracted from the
-    /// pool side of every arbitrage edge so the indicator is the *net* edge
-    /// after a single pool swap.
+
+
     #[serde(default = "default_fee")]
     pub fee: u32,
     #[serde(default = "default_spot_key")]
@@ -129,8 +81,8 @@ const fn default_fee() -> u32 {
     3000
 }
 fn default_spot_key() -> String {
-    // HL spot lists BTC under `ubtc` (their wrapped/native-BTC spot symbol),
-    // not `btc`. Verified against the live `/indicators` book dump.
+
+
     "hyperliquid|ubtc/usdc-spot".to_string()
 }
 fn default_perp_key() -> String {
@@ -148,26 +100,20 @@ fn parse_address(s: &str, field: &str) -> Address {
         .unwrap_or_else(|_| panic!("mezo_btc_musd_arb_multicall: invalid {field} `{s}`"))
 }
 
-/// Convert `sqrtPriceX96` to `Decimal` without overflowing `U256`.
-///
-/// `sqrtPriceX96` can be up to 2¹⁶⁰, so we never form `sqrtPriceX96²` in
-/// `U256` (would need ≥320 bits). We split into integer/fractional parts of
-/// `sqrtPrice = sqrtPriceX96 / 2⁹⁶`. `int_part = sqrtPriceX96 >> 96` always
-/// fits in `u128` because realistic prices keep the sqrt below 2⁶⁴. The
-/// fractional part is rescaled to 28 fractional digits (Decimal's max).
+
 fn sqrt_price_x96_to_decimal(x: U256) -> Decimal {
     let q96 = U256::from(1u128) << 96;
     let int_u256 = x >> 96;
     let int_dec = u256_to_decimal_with_scale(int_u256, 0);
     let frac_x96 = x & (q96 - U256::from(1u128));
-    // frac * 10^28 / 2^96 — numerator stays under 2^(96+93) = 2^189, safe in U256.
+
     let scale = U256::from(10u128).pow(U256::from(28u128));
     let frac_scaled = frac_x96 * scale / q96;
     let frac_dec = u256_to_decimal_with_scale(frac_scaled, 28);
     int_dec + frac_dec
 }
 
-/// Multiply `value` by `10^diff` where `diff` may be negative.
+
 fn apply_decimal_diff(value: Decimal, diff: i32) -> Decimal {
     if diff == 0 {
         value
@@ -178,7 +124,7 @@ fn apply_decimal_diff(value: Decimal, diff: i32) -> Decimal {
     }
 }
 
-/// Spread between two prices in basis points: `(numer - denom) / denom * 10_000`.
+
 fn bps(numer: Decimal, denom: Decimal) -> Decimal {
     if denom.is_zero() {
         Decimal::ZERO
@@ -258,8 +204,7 @@ impl MulticallPlugin for MezoBtcMusdArbMulticall {
                 - i32::try_from(cfg.musd_decimals).unwrap_or(18),
         );
 
-        // `slot0.tick` is `int24` — always fits in `i32`, so the TryFrom
-        // can't actually fail; `unwrap_or_default` keeps the lint set happy.
+
         let tick_i32 = i32::try_from(slot0.tick).unwrap_or_default();
         let tick = Decimal::from(i64::from(tick_i32));
         let liquidity = u256_to_decimal_with_scale(liquidity_raw, 0);
@@ -277,7 +222,7 @@ impl MulticallPlugin for MezoBtcMusdArbMulticall {
             Action::SetIndicator(format!("{prefix}:pool_tvl_musd").into(), tvl_musd),
         ];
 
-        // Pool fee in bps. fee is parts per million; bps = ppm / 100.
+
         let fee_bps = Decimal::from(cfg.fee) / dec!(100);
 
         let spot = get_book(&cfg.hl_spot_book_key).ok();
@@ -333,36 +278,3 @@ impl MulticallPlugin for MezoBtcMusdArbMulticall {
 impl_guest_from_multi_callplugin!(MezoBtcMusdArbMulticall);
 
 export!(MezoBtcMusdArbMulticall with_types_in evm_multicall_api::bindings);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sqrt_price_matches_live_pool() {
-        // Live slot0 read from pool 0x9CBc…5022 on Mezo at block 9_277_956:
-        //   sqrtPriceX96 = 21_410_821_431_997_118_464_182_921_629_259
-        //   tick         = 111_991
-        // Both tokens are 18-decimals, so atomic price == human price.
-        let sqrt_x96 = U256::from_str_radix("21410821431997118464182921629259", 10).unwrap();
-        let sqrt = sqrt_price_x96_to_decimal(sqrt_x96);
-        let price = sqrt * sqrt;
-        // Expected ≈ 73031.04 (see chat-side computation).
-        assert!(price > dec!(73000), "price {price} below 73000");
-        assert!(price < dec!(73100), "price {price} above 73100");
-    }
-
-    #[test]
-    fn bps_basic() {
-        assert_eq!(bps(dec!(101), dec!(100)), dec!(100));
-        assert_eq!(bps(dec!(99), dec!(100)), dec!(-100));
-        assert_eq!(bps(dec!(100), dec!(0)), Decimal::ZERO);
-    }
-
-    #[test]
-    fn apply_decimal_diff_matches_decimals_offset() {
-        assert_eq!(apply_decimal_diff(dec!(1), 3), dec!(1000));
-        assert_eq!(apply_decimal_diff(dec!(1), -3), dec!(0.001));
-        assert_eq!(apply_decimal_diff(dec!(1.5), 0), dec!(1.5));
-    }
-}

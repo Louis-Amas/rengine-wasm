@@ -47,7 +47,7 @@ impl MulticallPlugin for BalanceUsdcArbitrumMulticall {
 
         let balance = U256::abi_decode(&first.returnData).map_err(|err| err.to_string())?;
 
-        // Convert balance (wei) to decimal string with 18 decimals
+
         let decimals = U256::from(10u128.pow(18));
         let integer = balance / decimals;
         let remainder = balance % decimals;

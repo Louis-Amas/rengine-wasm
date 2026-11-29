@@ -17,18 +17,12 @@ use std::{
 };
 use tracing::info;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn json_text(json: serde_json::Value) -> String {
     serde_json::to_string_pretty(&json).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
 }
 
-/// Component source payloads are persisted as serialized JSON strings. Prefer
-/// returning them to callers as structured JSON so clients don't have to
-/// double-decode, but fall back to the raw string if it was stored as
-/// non-JSON (legacy rows, hand-written entries).
+
 fn decode_source(raw: Option<String>) -> serde_json::Value {
     match raw {
         Some(src) => serde_json::from_str::<serde_json::Value>(&src)
@@ -41,21 +35,14 @@ fn parse_market_type(s: &str) -> Result<MarketType, String> {
     MarketType::from_str(s).map_err(|e| format!("invalid market_type: {e}"))
 }
 
-/// Case-insensitive token match for instrument filtering. Splits on `/` and
-/// `-`, matches if any token equals the needle. So `"eth"` matches
-/// `"ETH/USDC-perp"` but not `"WETH/USDC-perp"` (whose tokens are `WETH`,
-/// `USDC`, `perp`).
+
 fn instrument_token_match(instrument: &str, needle: &str) -> bool {
     instrument
         .split(['/', '-'])
         .any(|tok| tok.eq_ignore_ascii_case(needle))
 }
 
-/// Validate that `account` is registered with the engine by checking the
-/// balances snapshot (every registered account has at least one balance
-/// entry). Returns an error listing the known accounts when not found, so
-/// the caller gets a synchronous, actionable message instead of a silent
-/// async failure downstream.
+
 fn ensure_account_registered(
     balances: &HashMap<BalanceKey, Decimal>,
     account: &Account,
@@ -84,10 +71,7 @@ fn decode_wasm(wasm_base64: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("invalid base64: {e}"))
 }
 
-/// Symmetric JSON shape persisted alongside every compiled component. Kept
-/// byte-identical to `SourcePayload` in `crates/api/src/components.rs` so the
-/// UI editor can round-trip whether the component was deployed via HTTP or
-/// MCP.
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct SourcePayload {
     files: HashMap<String, String>,
@@ -104,10 +88,7 @@ struct BuilderResponse {
     build_log: String,
 }
 
-/// Build a component via the wasm-builder sidecar and return the decoded
-/// wasm plus the JSON-encoded source for DB persistence. On build failure
-/// returns the build log as `Err` so the tool can report it without
-/// poisoning MCP's error channel with a stack of context.
+
 async fn build_and_decode(
     state: &McpState,
     component_type: &str,
@@ -154,260 +135,254 @@ async fn build_and_decode(
     Ok((wasm, source_json, parsed.build_log))
 }
 
-// ---------------------------------------------------------------------------
-// Parameter structs
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FilterByVenueInstrument {
-    /// Filter by venue name (case-insensitive exact match, e.g. "hyperliquid").
+
     venue: Option<String>,
-    /// Filter by instrument token (case-insensitive). Matches if the token
-    /// appears as a full `/`- or `-`-delimited segment of the instrument.
-    /// So "eth" matches "ETH/USDC-perp" but not "WETH/USDC-perp".
+
+
     instrument: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DiscoverAndEnableParams {
-    /// Polymarket `condition_ids` (the 0x-prefixed bytes32 from
-    /// `search_polymarket_markets` results) to add to the engine and
-    /// enable for trading. All markets are added on the same call.
+
+
     condition_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PolymarketSearchParams {
-    /// Free-text query against Polymarket event/market titles, e.g. "trump
-    /// 2028", "fed rate cut march", "champions league winner". English /
-    /// natural language is fine.
+
+
     q: String,
-    /// Max outcomes to return. Defaults to 25; capped server-side at 500.
+
     limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FilterByPrefix {
-    /// Filter indicator keys by prefix
+
     prefix: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PlaceOrdersParams {
-    /// Exchange venue (e.g. "hyperliquid")
+
     venue: String,
-    /// Market type: "spot" or "perp"
+
     market_type: String,
-    /// Account identifier
+
     account_id: String,
-    /// JSON array of order objects. Each object: { instrument, side ("Ask"/"Bid"), price (string), size (string), `time_in_force`? ("PostOnly"/"GoodUntilCancelled"/"ImmediateOrCancel"), `order_type`? ("Limit"/"Market"/"Pegged"), `client_order_id`? }
+
     orders_json: String,
-    /// Execution type: "Managed" or "Unmanaged" (default: "Unmanaged")
+
     execution_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CancelOrdersParams {
-    /// Exchange venue
+
     venue: String,
-    /// Market type: "spot" or "perp"
+
     market_type: String,
-    /// Account identifier
+
     account_id: String,
-    /// JSON array of cancellation objects. Each: { instrument, `order_id`, `ref_type`? ("external"/"client") }
+
     cancellations_json: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AddStrategyParams {
-    /// Strategy identifier
+
     id: String,
-    /// Base64-encoded WASM binary
+
     wasm_base64: String,
-    /// Optional TOML config passed to the strategy on init
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AddTransformerParams {
-    /// Transformer identifier
+
     id: String,
-    /// Base64-encoded WASM binary
+
     wasm_base64: String,
-    /// Optional TOML config passed to the transformer on init
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ToggleStrategyParams {
-    /// Strategy identifier
+
     id: String,
-    /// Whether to enable (true) or disable (false)
+
     enabled: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ToggleTransformerParams {
-    /// Transformer identifier
+
     id: String,
-    /// Whether to enable (true) or disable (false)
+
     enabled: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ExecuteStrategyParams {
-    /// Base64-encoded WASM binary
+
     wasm_base64: String,
-    /// Optional TOML config the strategy is `init`-ed with for the run.
-    /// Empty / absent falls back to `Config::default()`.
+
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ExecuteTransformerParams {
-    /// Base64-encoded WASM binary
+
     wasm_base64: String,
-    /// Optional TOML config the transformer is `init`-ed with for the run.
-    /// Empty / absent falls back to `Config::default()`.
+
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct EvmWasmParams {
-    /// EVM venue / chain name (e.g. "arbitrum")
+
     venue: String,
-    /// Reader / processor identifier
+
     id: String,
-    /// Base64-encoded WASM binary
+
     wasm_base64: String,
-    /// Optional TOML configuration consumed by the multicall at init time.
-    /// Empty string falls back to the plugin's `Config::default()`.
+
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct EvmIdParams {
-    /// EVM venue / chain name
+
     venue: String,
-    /// Reader / processor identifier
+
     id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BuildComponentParams {
-    /// Component type: "strategy", "transformer", "multicall", or `evm_logs`
+
     component_type: String,
-    /// Component name (used as the crate name)
+
     name: String,
-    /// Source files as a map of path to content (e.g. `{"src/lib.rs": "use strategy_api::*; ..."}`)
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies to include (e.g. `["serde_json", "alloy"]`)
+
     #[serde(default)]
     dependencies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CheckComponentParams {
-    /// Component type: "strategy", "transformer", "multicall", or `evm_logs`
+
     component_type: String,
-    /// Component name
+
     name: String,
-    /// Source files as a map of path to content
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies
+
     #[serde(default)]
     dependencies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TestComponentParams {
-    /// Component type: "strategy", "transformer" or "multicall"
+
     component_type: String,
-    /// Component name
+
     name: String,
-    /// Source files as a map of path to content
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies
+
     #[serde(default)]
     dependencies: Vec<String>,
-    /// Optional TOML config the component is `init`-ed with for the test
-    /// run. Empty / absent falls back to `Config::default()`.
+
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DeployStrategySourceParams {
-    /// Strategy identifier
+
     id: String,
-    /// Source files as a map of path to content
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies
+
     #[serde(default)]
     dependencies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DeployTransformerSourceParams {
-    /// Transformer identifier
+
     id: String,
-    /// Source files as a map of path to content
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies
+
     #[serde(default)]
     dependencies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct UpdateTransformerConfigParams {
-    /// Transformer identifier
+
     id: String,
-    /// Raw TOML config to hot-swap into the running transformer
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DeployEvmComponentSourceParams {
-    /// EVM venue / chain name
+
     venue: String,
-    /// Component identifier
+
     id: String,
-    /// Source files as a map of path to content
+
     files: HashMap<String, String>,
-    /// Optional whitelisted dependencies
+
     #[serde(default)]
     dependencies: Vec<String>,
-    /// Optional TOML configuration consumed by the multicall/log at init time.
+
     #[serde(default)]
     config_toml: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct VenueInstrumentPair {
-    /// Venue name (e.g. "hyperliquid")
+
     venue: String,
-    /// Instrument (e.g. "eth/usdc-spot")
+
     instrument: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct VenueOnly {
-    /// Venue name (e.g. "hyperliquid", "binance-spot")
+
     venue: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetEnabledMarketsParamsMcp {
-    /// Venue name
+
     venue: String,
-    /// JSON array of `{ "instrument": "...", "market_type": "spot"|"perp" }`.
-    /// Replaces the full enabled-market set for the venue.
+
+
     markets_json: String,
 }
 
@@ -419,29 +394,26 @@ struct MarketInputMcp {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct VenueInstrumentMcp {
-    /// Venue name.
+
     venue: String,
-    /// Either canonical (`base/quote-market_type`) or venue-native form.
-    /// Canonical is translated automatically.
+
+
     instrument: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct IdOnlyParams {
-    /// Component identifier
+
     id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RecentEventsParams {
-    /// Maximum number of events to return (most recent first). Defaults to the
-    /// full buffer if omitted.
+
+
     limit: Option<usize>,
 }
 
-// ---------------------------------------------------------------------------
-// Internal order deserialization
-// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct OrderInput {
@@ -474,18 +446,18 @@ fn default_ref_type() -> String {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AccountOnlyParams {
-    /// Account in canonical `venue|market_type|account_id` form (e.g.
-    /// `binance|spot|hotwallet`).
+
+
     account: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ExposureOverrideUpsertParams {
-    /// Account in canonical `venue|market_type|account_id` form.
+
     account: String,
-    /// Symbol to override (e.g. `BTC`, `USD`).
+
     symbol: String,
-    /// Decimal string — preserves precision that JSON floats would round.
+
     amount: String,
 }
 
@@ -500,15 +472,10 @@ fn parse_account_arg(raw: &str) -> Result<Account, String> {
         .map_err(|err| format!("invalid account `{raw}`: {err}"))
 }
 
-// ---------------------------------------------------------------------------
-// Tool router
-// ---------------------------------------------------------------------------
 
 #[tool_router(server_handler)]
 impl McpState {
-    // =======================================================================
-    // State Reading Tools
-    // =======================================================================
+
 
     #[tool(
         description = "Get a full snapshot of engine state (balances, positions, book, open orders, indicators, market specs, storage). Equivalent of HTTP GET /state."
@@ -707,9 +674,6 @@ impl McpState {
             .map_err(|e| format!("serialization error: {e}"))
     }
 
-    // =======================================================================
-    // Order Tools
-    // =======================================================================
 
     #[tool(
         description = "Place one or more orders on an exchange. The orders_json field is a JSON array string of order objects, each with: instrument (str), side (\"Ask\"/\"Bid\"), price (decimal str — required even for Market orders; pass \"0\" since Market ignores price), size (decimal str), time_in_force? (\"PostOnly\"/\"GoodUntilCancelled\"/\"ImmediateOrCancel\" — ignored by Market), order_type? (\"Limit\" default / \"Market\" / \"Pegged\"), client_order_id? (str)."
@@ -798,9 +762,6 @@ impl McpState {
         Ok(json_text(serde_json::json!({ "status": "submitted" })))
     }
 
-    // =======================================================================
-    // Strategy Management Tools
-    // =======================================================================
 
     #[tool(
         description = "Add a pre-compiled WASM strategy to the engine. It will be enabled immediately. Use `deploy_strategy_source` if you want source-driven deploy that persists the Rust source alongside the binary."
@@ -898,9 +859,6 @@ impl McpState {
         })))
     }
 
-    // =======================================================================
-    // Transformer Management Tools
-    // =======================================================================
 
     #[tool(description = "Add a pre-compiled WASM transformer. It will be enabled immediately.")]
     async fn add_transformer(
@@ -1018,9 +976,6 @@ impl McpState {
         Ok(json_text(serde_json::json!({ "status": "ok" })))
     }
 
-    // =======================================================================
-    // EVM Reader Management Tools
-    // =======================================================================
 
     #[tool(description = "Add an EVM multicall reader to a venue.")]
     async fn add_multicall_reader(
@@ -1271,9 +1226,6 @@ impl McpState {
         })))
     }
 
-    // =======================================================================
-    // WASM Builder Tools
-    // =======================================================================
 
     #[tool(
         description = "Compile a WASM component from Rust source code. Returns base64-encoded WASM binary on success, or build logs on failure. Supported component types: strategy, transformer, multicall, evm_logs. Allowed dependencies: borsh, rust_decimal, rust_decimal_macros, serde, serde_json, anyhow, smol_str, alloy."
@@ -1389,9 +1341,6 @@ impl McpState {
         }
     }
 
-    // =======================================================================
-    // Source-driven deploy (build-then-persist) tools
-    // =======================================================================
 
     #[tool(
         description = "Build a strategy from Rust source and deploy it. Persists both the compiled wasm AND the source JSON (so the UI editor can reopen it). Returns build_log on failure."
@@ -1557,9 +1506,6 @@ impl McpState {
         ))
     }
 
-    // =======================================================================
-    // Venue / Market Selection Tools
-    // =======================================================================
 
     #[tool(
         description = "List configured venues and their reader kind (hyperliquid, binance_spot, binance_perp)."
@@ -1588,9 +1534,7 @@ impl McpState {
     ) -> Result<String, String> {
         let venue: Venue = params.venue.as_str().into();
 
-        // Best-effort metadata join so prediction-market rows carry the
-        // human-readable question/outcome_label. CEX venues won't have these
-        // keys in extra_json and the fields simply come back null.
+
         let meta_by_native: HashMap<Instrument, serde_json::Value> = self
             .venue_configurator
             .market_metadata(venue.clone())
@@ -1801,9 +1745,6 @@ impl McpState {
         Ok(json_text(serde_json::json!({ "refreshed": n })))
     }
 
-    // =======================================================================
-    // Trades / exposures / initial-balance overrides (mirrors HTTP API)
-    // =======================================================================
 
     #[tool(
         description = "List historical trades for an account, newest first. `account` must be in `venue|market_type|account_id` form. Equivalent of HTTP GET /trades."

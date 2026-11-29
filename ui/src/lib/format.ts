@@ -4,8 +4,8 @@ export function fmtNum(
 ): string {
   if (v === undefined || v === null || v === "") return "–";
   const n = typeof v === "number" ? v : Number(v);
-  // Non-numeric input: surface a primitive string as-is (e.g. a label), but
-  // never stringify an object — `String({})` is the "[object Object]" bug.
+
+
   if (!Number.isFinite(n)) return typeof v === "string" ? v : "–";
   if (n === 0) return "0";
   const abs = Math.abs(n);

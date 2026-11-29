@@ -243,7 +243,7 @@ pub(super) async fn scenario(
             if matches!(case, Case::CleanupFailure) {
                 anyhow::bail!("injected scenario failure");
             }
-            // Correlation by client ID must survive a partial fill.
+
             ex.cancel_orders(vec![(
                 m.instrument.clone(),
                 OrderReference::ClientOrderId("partial-cancel".into()),
@@ -264,7 +264,7 @@ pub(super) async fn scenario(
                 dec!(2999.5),
             )
             .await?;
-            // Also release base reservations after a partially filled sell.
+
             let sell = maker_order(Side::Ask, dec!(3000.5), dec!(0.4), "partial-sell");
             ex.post_orders(vec![(m.instrument.clone(), sell.clone())])
                 .await?;
@@ -438,7 +438,7 @@ async fn rejected(
             "wrong reserve rejection"
         );
     }
-    // Modify a valid order and cancel by client ID, exercising registry replacement.
+
     let changed = maker_order(Side::Bid, dec!(2100), dec!(0.5), "keep-original");
     ex.modify_orders(vec![(
         m.instrument.clone(),
@@ -484,7 +484,7 @@ async fn short_reduce(
             "wrong reduce-only rejection"
         );
     }
-    // Resting reduce-only limits are explicitly unsupported, never silently GTC.
+
     let error = h
         .client
         .place_order(
@@ -628,8 +628,8 @@ async fn long_reduce(
     }
     taker(h, ex, ws, m, Side::Ask, dec!(0.4), true, "long-reduce").await?;
     wallet(h, ws, m, dec!(10), dec!(100000.8), dec!(0.6), dec!(3001)).await?;
-    // The supported reduce-only limit path executes fully now, with no residual.
-    // Its notional exceeds collateral: reducing risk must still be allowed.
+
+
     h.client
         .set_balance(&m.market.quote, MOCK_TRADER, dec!(200))
         .await?;
@@ -706,8 +706,8 @@ async fn reconnect(
     })
     .await?;
     persisted(h, m, 2, dec!(0)).await?;
-    // Reconnect again with no new fills. A changed collateral snapshot is a
-    // positive barrier proving the new connection replayed its history.
+
+
     gate.set_paused(true).await?;
     let quote = if m.is_spot() {
         dec!(97001.5)
@@ -724,7 +724,7 @@ async fn reconnect(
     .await?;
     persisted(h, m, 2, dec!(0)).await?;
     h.client.cancel_order(MOCK_TRADER, survive_id).await?;
-    // Raw direct observer also saw the fill/cancel events while Engine was offline.
+
     assert_removed(h, ws, m, survive_id, OrderStatus::Cancelled).await?;
     wallet(h, ws, m, dec!(11), quote, dec!(1), dec!(2999.5)).await?;
     ensure!(ws.state.trades.len() == 2, "unexpected duplicate raw fills");
@@ -856,8 +856,8 @@ pub(super) async fn cleanup(h: &EngineHarness, m: &TestMarket, direct_ws: &str) 
             .unwrap_or_default()
     };
     if !exposure.is_zero() {
-        // Supply cleanup liquidity from a separate disposable account; never
-        // cancel the original liquidity provider's orders.
+
+
         let liquidity = "lifecycle-cleanup-liquidity";
         h.client
             .set_balance(&m.market.quote, liquidity, dec!(1000000))

@@ -1,15 +1,3 @@
-//! End-to-end test of the MCP HTTP server against a live rengine engine +
-//! in-process `mock_exchange`. Exercises every MCP tool that can run without
-//! an external `wasm-builder` sidecar or an on-chain EVM node.
-//!
-//! The test drives the server over the real streamable-HTTP JSON-RPC
-//! transport rather than calling tool methods directly, so it covers:
-//! - the JSON-RPC + SSE transport layer,
-//! - session-id plumbing through `LocalSessionManager`,
-//! - end-to-end argument serialization / response shape of every tool,
-//! - the tool's interaction with the engine state and the DuckDB-backed
-//!   trades / exposures store.
-
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use integration_tests::{
@@ -37,9 +25,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-// ---------------------------------------------------------------------------
-// MCP client: minimal streamable-HTTP JSON-RPC client with SSE parsing.
-// ---------------------------------------------------------------------------
 
 struct McpClient {
     http: Client,
@@ -98,9 +83,7 @@ impl McpClient {
             id_seq: AtomicU64::new(1),
         };
 
-        // Send `notifications/initialized` — required by the protocol before
-        // regular method calls are accepted. Notifications have no id and no
-        // response body (204).
+
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -156,9 +139,7 @@ impl McpClient {
             .ok_or_else(|| anyhow!("{method} response missing result: {message}"))
     }
 
-    /// Call a tool and return the `result` object. On JSON-RPC transport
-    /// error, propagate. On tool-level error (`isError: true`), still return
-    /// the `result` so the caller can assert on the structured error.
+
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         self.request(
             "tools/call",
@@ -167,9 +148,7 @@ impl McpClient {
         .await
     }
 
-    /// Call a tool and extract the first text-content payload parsed as JSON.
-    /// This matches every tool in `rengine-mcp` which always returns exactly
-    /// one text block (wrapped pretty-printed JSON).
+
     async fn call_tool_json(&self, name: &str, arguments: Value) -> Result<Value> {
         let res = self.call_tool(name, arguments).await?;
         if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -190,20 +169,16 @@ impl McpClient {
     }
 }
 
-/// Pull the first JSON object with a `jsonrpc` field out of a response body.
-/// Handles both plain `application/json` bodies and `text/event-stream`
-/// frames (including the priming frame the streamable-HTTP server sends at
-/// stream start, which we just skip).
+
 fn extract_jsonrpc_message(body: &str) -> Option<Value> {
-    // Plain JSON body.
+
     if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
         if v.get("jsonrpc").is_some() {
             return Some(v);
         }
     }
-    // SSE framing: events are separated by blank lines; each event has one or
-    // more `data: ...` lines. Concatenate `data:` lines of each event and try
-    // to parse as JSON; first one that carries a `jsonrpc` field wins.
+
+
     for event in body.split("\n\n") {
         let mut data = String::new();
         for line in event.lines() {
@@ -226,9 +201,6 @@ fn extract_jsonrpc_message(body: &str) -> Option<Value> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Harness wiring.
-// ---------------------------------------------------------------------------
 
 struct McpHarness {
     engine: EngineHarness,
@@ -240,8 +212,8 @@ struct McpHarness {
 impl McpHarness {
     async fn boot() -> Result<Self> {
         let pre = PreEngineHarness::boot(mock_mapping_inner()).await?;
-        // Seed a two-sided maker book so `get_order_book` has something to
-        // return and any subsequent market buy can fill.
+
+
         let _ = seed_two_sided_book(
             &pre.client,
             mock_btc_usd_spot_market(),
@@ -262,7 +234,7 @@ impl McpHarness {
         }];
         let engine = pre.start_engine(subs, &[]).await?;
 
-        // Boot the MCP server against the engine's handlers + events channel.
+
         let mcp_port = get_available_port();
         let addr: SocketAddr = format!("127.0.0.1:{mcp_port}").parse()?;
         let mcp_state = McpState::new(
@@ -273,13 +245,13 @@ impl McpHarness {
             engine.external_requests_tx.clone(),
             engine.venue_configurator.clone(),
             engine.trades_repo.clone(),
-            None, // no wasm-builder sidecar in tests
+            None,
             engine.events_tx.clone(),
         );
         let mcp_ct = CancellationToken::new();
         let mcp_handle = spawn_mcp_server(mcp_state, addr, mcp_ct.clone()).await?;
 
-        // Give axum a moment to start accepting connections.
+
         sleep(Duration::from_millis(100)).await;
 
         let url = format!("http://{addr}/mcp");
@@ -300,9 +272,6 @@ impl McpHarness {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn strategy_wasm_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -338,16 +307,13 @@ fn assert_object(v: &Value, label: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The test.
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
     init_tracing();
     let h = McpHarness::boot().await?;
 
-    // ----- tools/list returns every registered tool. ----------------------
+
     let tools = h.client.request("tools/list", json!({})).await?;
     let tool_names: Vec<String> = tools
         .get("tools")
@@ -399,8 +365,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         );
     }
 
-    // ----- state-reading tools reflect the seeded mock book. --------------
-    // wait until the engine has ingested the initial book snapshot.
+
     h.engine
         .wait_for("seeded book ingested", Duration::from_secs(3), |s| {
             s.book.iter().any(|(k, b)| {
@@ -431,12 +396,12 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
 
     let balances = h.client.call_tool_json("get_balances", json!({})).await?;
     assert_object(&balances, "get_balances")?;
-    // The trader's USD balance is snapshotted from the mock on subscribe.
+
     let usd_key = BalanceKey {
         account: mock_account(MarketType::Spot),
         symbol: Symbol::from("USD"),
     };
-    // Wait for balance snapshot to land in state.
+
     h.engine
         .wait_for("USD balance snapshot", Duration::from_secs(3), move |s| {
             s.balances.get(&usd_key).copied() == Some(dec!(100_000))
@@ -466,7 +431,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .call_tool_json("get_market_specs", json!({}))
         .await?;
     assert_array(&specs, "get_market_specs")?;
-    // get_market_spec of a non-existent pair → null.
+
     let no_spec = h
         .client
         .call_tool_json(
@@ -479,7 +444,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "get_market_spec of unknown pair should be null, got {no_spec}"
     );
 
-    // ----- venue / market-selection tools. --------------------------------
+
     let venues = h.client.call_tool_json("list_venues", json!({})).await?;
     assert_array(&venues, "list_venues")?;
 
@@ -496,17 +461,14 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "expected BTC/USD-spot in list_venue_instruments: {arr:?}"
     );
 
-    // `get_enabled_markets` returns the persisted subset for the venue.
-    // With no public reader wired for `mock`, the selection is empty.
+
     let enabled = h
         .client
         .call_tool_json("get_enabled_markets", json!({ "venue": "mock" }))
         .await?;
     assert_array(&enabled, "get_enabled_markets")?;
-    // `set_enabled_markets` routes through the engine's venue-command channel
-    // and restarts the venue's public reader. This harness does not register
-    // a public reader for `mock`, so we expect a clean tool error here — we
-    // verify that the error path surfaces rather than panicking.
+
+
     let set_err = h
         .client
         .call_tool_json(
@@ -522,7 +484,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "set_enabled_markets should error with no reader wired for `mock`, got {set_err:?}"
     );
 
-    // ----- place_orders → wait for state to reflect the resting order. ----
+
     h.client
         .call_tool_json(
             "place_orders",
@@ -548,7 +510,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         })
         .await?;
 
-    // Snapshot the order id so we can cancel via MCP.
+
     let (order_id, _) = h
         .engine
         .read_open_orders(&book_key)
@@ -568,7 +530,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "get_open_orders should not be empty after place_orders: {open_after_post_obj:?}"
     );
 
-    // ----- cancel_orders → order disappears from state. -------------------
+
     h.client
         .call_tool_json(
             "cancel_orders",
@@ -591,8 +553,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         })
         .await?;
 
-    // ----- Run a market buy via the bound executor so a trade lands, then
-    //       verify list_trades / list_exposures via MCP. -------------------
+
     use rengine_interfaces::ExchangeExecution;
     use rengine_types::{OrderInfo, OrderType, Side, TimeInForce};
     let executor = h.engine.bound_executor(mock_account(MarketType::Spot));
@@ -613,7 +574,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
     };
     h.engine
         .wait_for("market buy trade landed", Duration::from_secs(3), |s| {
-            // +0.05 BTC over the initial 1 BTC snapshot = 1.05.
+
             s.balances.get(&btc_key).copied().unwrap_or_default() >= dec!(1.05)
         })
         .await?;
@@ -637,7 +598,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await?;
     assert_array(&exposures, "list_exposures")?;
 
-    // ----- exposure overrides: upsert → list → delete. --------------------
+
     h.client
         .call_tool_json(
             "upsert_exposure_override",
@@ -670,9 +631,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await?;
     assert_eq!(deleted.get("deleted").and_then(|d| d.as_bool()), Some(true));
 
-    // ----- WASM lifecycle: add_strategy + lightweight list + get_source.  -
-    // Uses the pre-built `simple_strategy.cwasm` artifact. If it isn't
-    // checked in, the test is skipped with a clear message.
+
     let wasm_b64 = match load_strategy_wasm_b64("simple_strategy") {
         Ok(b) => b,
         Err(e) => {
@@ -682,8 +641,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         }
     };
 
-    // Pre-check: the lightweight list tools return the same ids as the
-    // heavy ones but without the source payload.
+
     let strat_names_before = h
         .client
         .call_tool_json("list_strategy_names", json!({}))
@@ -739,9 +697,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "e2e_dummy was added via add_strategy without source, so source should be null, got {src}"
     );
 
-    // get_strategy_source on a missing id → tool error propagated as a JSON
-    // result with isError: true. `call_tool_json` converts that into an
-    // `Err`, which is what we want to assert on here.
+
     let miss = h
         .client
         .call_tool_json(
@@ -754,7 +710,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "get_strategy_source on missing id should error, got {miss:?}"
     );
 
-    // toggle_strategy flips the enabled flag.
+
     h.client
         .call_tool_json(
             "toggle_strategy",
@@ -776,7 +732,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         Some(false)
     );
 
-    // ----- Transformer listing (empty in this test) + error paths. --------
+
     let trans = h
         .client
         .call_tool_json("list_transformer_names", json!({}))
@@ -788,8 +744,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await;
     assert!(miss_trans.is_err());
 
-    // ----- EVM tools: no EVM venues configured, so the list is empty and
-    //       venue-scoped lookups error. -----------------------------------
+
     let evm_venues = h
         .client
         .call_tool_json("list_evm_venues", json!({}))
@@ -812,7 +767,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         .await;
     assert!(miss_logs.is_err());
 
-    // ----- wasm-builder tools error cleanly when no sidecar is configured.
+
     let build_err = h
         .client
         .call_tool_json(
@@ -829,7 +784,7 @@ async fn mcp_full_behavior_against_mock_exchange() -> Result<()> {
         "build_component should error when wasm_builder_url is None, got {build_err:?}"
     );
 
-    // ----- get_recent_events smoke-test (buffer is best-effort). ---------
+
     let events = h
         .client
         .call_tool_json("get_recent_events", json!({}))

@@ -1,14 +1,3 @@
-//! Gnosis Safe support: contract bindings, addresses, transaction helpers,
-//! client, deployer, and ERC-1271-compatible signer wrappers.
-//!
-//! High-level pieces:
-//! - [`contracts`] — `sol!`-generated bindings for Safe v1.5 + v1.3
-//! - [`addresses`] — canonical CREATE2 addresses for Safe / `SafeProxyFactory` / `MultiSend`
-//! - [`safe`] — typed Safe transaction primitives + on-chain client + test deployer
-//! - [`signer`] — `TransactionSigner` trait, `LocalSigner`, `SafeSigner` (ERC-1271 wrapper)
-//! - [`request`] — request-level types (`SafeTxRequest`, `SafeCallData`) for
-//!   passing batched intent across module boundaries
-
 pub mod addresses;
 pub mod contracts;
 pub mod request;

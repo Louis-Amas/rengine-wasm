@@ -1,4 +1,3 @@
-//! Build-only tools: no guest execution, activation, arbitrary paths or manifests.
 use crate::ComponentBuilderConfig;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -79,7 +78,7 @@ pub(crate) async fn build(
                 .as_str()
                 .context("builder omitted artifact")?,
         )?;
-        // Names are validated above; the directory belongs to the operator, not the model.
+
         let directory = config.artifact_dir.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&directory).await?;
         let extension = if bytes.starts_with(b"\0asm") {

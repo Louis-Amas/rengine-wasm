@@ -64,8 +64,7 @@ impl BinancePerpPublicStreamer {
             instrument: trade.symbol.clone().into(),
         };
 
-        // is_buyer_maker: true means the buyer is the maker, so the trade was a sell (taker sold)
-        // is_buyer_maker: false means the buyer is the taker, so the trade was a buy (taker bought)
+
         let side = if trade.is_buyer_maker {
             Side::Ask
         } else {

@@ -1,9 +1,3 @@
-//! Anvil integration test exercising the label / `Action::EndExecution` flow.
-//!
-//! Submits an ABI-encoded `EvmTxRequest` through `EvmExecutor` with a known
-//! label, lets `EvmReaderHandler` poll the receipt, and asserts that the
-//! poller forwards a matching `Action::EndExecution` on the changes channel.
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -103,7 +97,7 @@ async fn evm_executor_emits_end_execution_with_label() {
     .await
     .unwrap();
 
-    // approve(spender, amount)
+
     let spender = Address::from([0x42; 20]);
     let amount = U256::from(1234u64);
     let approve_call = ERC20Mock::approveCall { spender, amount };
@@ -120,7 +114,7 @@ async fn evm_executor_emits_end_execution_with_label() {
         .await
         .unwrap();
 
-    // Wait for the receipt poller to emit Action::EndExecution(label, ...)
+
     let end_execution = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let actions = changes_rx
@@ -141,7 +135,7 @@ async fn evm_executor_emits_end_execution_with_label() {
     assert_eq!(end_execution.1, 31337);
     assert!(end_execution.2 > 0, "expected a non-zero block number");
 
-    // Sanity: the approve actually happened.
+
     let allowance_call = ERC20Mock::allowanceCall {
         owner: from,
         spender,

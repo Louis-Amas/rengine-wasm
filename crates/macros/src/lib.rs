@@ -39,7 +39,7 @@ pub fn derive_to_indicators(input: TokenStream) -> TokenStream {
         let field_name = &field.ident;
         let ty = &field.ty;
 
-        // Check if type is Decimal. This is a heuristic.
+
         let is_decimal = if let syn::Type::Path(type_path) = ty {
             if let Some(segment) = type_path.path.segments.last() {
                 segment.ident == "Decimal"
@@ -119,7 +119,7 @@ pub fn derive_from_indicators(input: TokenStream) -> TokenStream {
         let field_name = &field.ident;
         let ty = &field.ty;
 
-        // Check if type is Decimal
+
         let is_decimal = if let syn::Type::Path(type_path) = ty {
             if let Some(segment) = type_path.path.segments.last() {
                 segment.ident == "Decimal"
@@ -137,7 +137,7 @@ pub fn derive_from_indicators(input: TokenStream) -> TokenStream {
                     #ident: strategy_api::get_indicator(&format!("{}{}{}", #prefix, market_prefix, #field_str)).unwrap_or(rust_decimal_macros::dec!(0))
                 });
             } else {
-                // For non-Decimal fields, use Default
+
                 field_inits.push(quote! {
                     #ident: Default::default()
                 });

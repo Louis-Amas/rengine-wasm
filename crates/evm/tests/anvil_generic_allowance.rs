@@ -1,10 +1,3 @@
-//! Anvil integration test for the built-in `generic_allowance` multicall.
-//!
-//! Deploys ERC20Mock, has the owner approve a known spender, registers a
-//! `GenericAllowanceMulticall` for (owner, spender, token), mines a block,
-//! and asserts the handler emits `Action::SetIndicator` with the matching
-//! allowance.
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -42,7 +35,7 @@ async fn generic_allowance_multicall_emits_indicator() {
     let token = deploy_erc20_mock(&provider).await.unwrap();
     let multicall_address = deploy_multicall3(&provider).await.unwrap();
 
-    // Owner approves a fixed spender for some allowance.
+
     let spender = Address::from([0x42; 20]);
     let amount = U256::from(1234u64);
     let _ = alloy::providers::Provider::send_transaction(
@@ -143,7 +136,7 @@ async fn generic_allowance_multicall_emits_indicator() {
     .expect("timed out waiting for generic allowance indicator")
     .expect("changes channel closed before indicator arrived");
 
-    // 1234 wei scaled by 18 decimals is a tiny number; just assert it round-trips.
+
     let expected = Decimal::new(1234, 18);
     assert_eq!(observed, expected);
 }

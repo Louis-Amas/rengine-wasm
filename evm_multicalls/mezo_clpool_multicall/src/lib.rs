@@ -1,20 +1,3 @@
-//! **Mezo CLPool snapshot multicall** — every N blocks, reads an Aerodrome-fork
-//! Concentrated-Liquidity Pool (`CLPool`) on Mezo and publishes a generic
-//! price/liquidity/reserves snapshot. Works for any token0/token1 pair without
-//! assuming a Hyperliquid counterpart book. For BTC/MUSD with HL cross-checks
-//! use `mezo_btc_musd_arb_multicall` instead.
-//!
-//! Published indicators (all `rust_decimal::Decimal`, prefixed by
-//! `indicator_prefix`). Price direction follows the pool's token ordering:
-//! `pool_price` is token1 per token0, decimals-adjusted into human units.
-//!
-//! - `:pool_price`          — token1 per token0 in human units
-//! - `:pool_tick`           — `slot0.tick`
-//! - `:pool_liquidity`      — `liquidity()` (raw L, not a token amount)
-//! - `:pool_token0_reserve` — token0 balance held by the pool (human units)
-//! - `:pool_token1_reserve` — token1 balance held by the pool (human units)
-//! - `:pool_tvl_token1`     — `token1_reserve + token0_reserve * pool_price`
-
 use alloy::{
     primitives::{Address, U256},
     sol,
@@ -30,9 +13,8 @@ use serde::Deserialize;
 use std::str::FromStr;
 
 sol! {
-    /// Aerodrome / Velodrome / Slipstream CLPool — same selectors as Uniswap V3
-    /// for `slot0` and `liquidity`, but `slot0` has 6 fields (no `feeProtocol`)
-    /// because fees route through the gauge contract instead of the pool.
+
+
     function slot0() external view returns (
         uint160 sqrtPriceX96,
         int24 tick,
@@ -93,8 +75,7 @@ fn parse_address(s: &str, field: &str) -> Address {
     Address::from_str(s).unwrap_or_else(|_| panic!("mezo_clpool_multicall: invalid {field} `{s}`"))
 }
 
-/// Convert `sqrtPriceX96` to `Decimal` without overflowing `U256`. See the
-/// equivalent in `mezo_btc_musd_arb_multicall` for the splitting rationale.
+
 fn sqrt_price_x96_to_decimal(x: U256) -> Decimal {
     let q96 = U256::from(1u128) << 96;
     let int_u256 = x >> 96;
@@ -106,7 +87,7 @@ fn sqrt_price_x96_to_decimal(x: U256) -> Decimal {
     int_dec + frac_dec
 }
 
-/// Multiply `value` by `10^diff` where `diff` may be negative.
+
 fn apply_decimal_diff(value: Decimal, diff: i32) -> Decimal {
     if diff == 0 {
         value

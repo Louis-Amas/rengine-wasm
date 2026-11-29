@@ -17,15 +17,11 @@ pub(crate) struct Exchanges {
     exchange_reader: HashMap<Account, Arc<dyn ExchangePrivateReader + Send + Sync + 'static>>,
     changes_tx: ChangesTx,
     private_handles: Vec<JoinHandle<()>>,
-    /// Per-venue `AbortHandle`s for every task spawned as part of a public
-    /// reader (polling tasks; WS/streamer handles are added by the engine).
-    /// Keyed so we can tear down one venue without disturbing the others.
+
+
     public_venue_handles: HashMap<Venue, Vec<AbortHandle>>,
-    /// Per-venue `JoinHandle`s for the public polling tasks. Held here (rather
-    /// than dumped into the process-lifetime `private_handles` graveyard) so
-    /// `stop_public_venue` can drop them on respawn instead of leaking one set
-    /// per venue on every market-selection edit. Aborting is still driven by
-    /// the matching `AbortHandle`s in `public_venue_handles`.
+
+
     public_venue_join_handles: HashMap<Venue, Vec<JoinHandle<()>>>,
 }
 
@@ -41,8 +37,7 @@ impl Exchanges {
         }
     }
 
-    /// Return the public reader for `venue` if one is currently registered.
-    /// Used by the engine to drive on-demand `fetch_market_metadata` calls.
+
     pub(crate) fn public_reader(
         &self,
         venue: &Venue,
@@ -61,25 +56,20 @@ impl Exchanges {
         }
     }
 
-    /// Abort every task registered under `venue` and drop its reader. Leaves
-    /// other venues untouched. Used before re-spawning a public reader with
-    /// a new subscription set.
+
     pub(crate) fn stop_public_venue(&mut self, venue: &Venue) {
         if let Some(handles) = self.public_venue_handles.remove(venue) {
             for h in handles {
                 h.abort();
             }
         }
-        // Drop the owning JoinHandles too — the tasks were just aborted above,
-        // and keeping their handles around is exactly the per-respawn leak we
-        // want to avoid.
+
+
         self.public_venue_join_handles.remove(venue);
         self.public_readers.remove(venue);
     }
 
-    /// Track an additional `AbortHandle` (typically a WS or streamer task
-    /// spawned outside of `register_public_exchange`) against `venue` so
-    /// `stop_public_venue` can abort it.
+
     pub(crate) fn track_public_handle(&mut self, venue: Venue, handle: AbortHandle) {
         self.public_venue_handles
             .entry(venue)
@@ -101,12 +91,7 @@ impl Exchanges {
 
         let bucket = self.public_venue_handles.entry(venue.clone()).or_default();
 
-        // Initial market-specs fetch, spawned off the crank instead of awaited
-        // inline. Awaiting here stalled the whole engine for the HTTP
-        // round-trip on every market-selection edit; the polling tasks below
-        // are already spawned, so the one-shot init fetch follows suit. Tracked
-        // via abort + join handles so `stop_public_venue` tears it down on
-        // respawn.
+
         {
             let reader = reader.clone();
             let h = tokio::spawn(async move {
@@ -132,8 +117,8 @@ impl Exchanges {
                 }
             });
             bucket.push(h.abort_handle());
-            // Keep the JoinHandle alive (so the task isn't detached-dropped)
-            // but per-venue, so `stop_public_venue` can drop it on respawn.
+
+
             self.public_venue_join_handles
                 .entry(venue.clone())
                 .or_default()
@@ -156,11 +141,8 @@ impl Exchanges {
         }
 
         if let Some(repo) = metadata_repo {
-            // One-shot metadata fetch at registration so the DB is populated
-            // well before the first scheduled poll fires (the default interval
-            // is several minutes). Spawned rather than awaited so it doesn't
-            // stall the crank; the polling task below still skips its first
-            // immediate tick, which this seed covers.
+
+
             {
                 let reader = reader.clone();
                 let repo = repo.clone();
@@ -218,9 +200,8 @@ impl Exchanges {
         info!("[{label_key}] fetch_market_metadata initialized with interval {interval:?}");
         tokio::spawn(async move {
             let mut ticker = time::interval(interval);
-            // We already did the initial fetch synchronously in
-            // `register_public_exchange`, so skip the first immediate
-            // tick (tokio::time::interval fires one right away).
+
+
             ticker.tick().await;
             loop {
                 ticker.tick().await;

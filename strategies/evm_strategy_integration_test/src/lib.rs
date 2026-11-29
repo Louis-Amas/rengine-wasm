@@ -37,14 +37,14 @@ impl Plugin for MyPlugin {
             account_id: "default".into(),
         };
 
-        // Create an approve call
+
         let approve_call = ERC20Mock::approveCall {
             spender: Address::from([0x01; 20]),
             amount: U256::from(1000),
         };
         let call_data = approve_call.abi_encode();
 
-        // MockERC20 address on Anvil (Nonce 1 of default account)
+
         let target = address!("e7f1725E7734CE288F8367e1Bb143E90bb3F0512");
 
         let tx_request = EvmTxRequest {
@@ -55,7 +55,7 @@ impl Plugin for MyPlugin {
         };
         let data = tx_request.abi_encode();
 
-        // Create a transfer call
+
         let transfer_call = ERC20Mock::transferCall {
             to: Address::from([0x02; 20]),
             amount: U256::from(100),

@@ -2,20 +2,16 @@ use anyhow::{Context, Result};
 use std::{borrow::Cow, sync::Arc};
 use tracing::{error, info, trace};
 
-/// Handles embedded `ClickHouse` migrations.
-/// Differences from file-based version:
-/// - Migrations are statically embedded using `include_str!`.
-/// - Order is deterministic via the `MIGRATIONS` array.
-/// - Each migration is only applied once (tracked in the `migration` table).
+
 pub(crate) struct Migration {
     client: Arc<clickhouse::Client>,
     table_name: Cow<'static, str>,
 }
 
-/// Table name used for migration tracking.
+
 const TABLE_NAME: &str = "migration";
 
-/// List of embedded migrations, ordered by filename.
+
 static MIGRATIONS: &[(&str, &str)] = &[
     (
         "0001_top_book.sql",
@@ -171,7 +167,7 @@ impl Migration {
         }
     }
 
-    /// Run all embedded migrations that haven't yet been applied.
+
     pub(crate) async fn run(&self) -> Result<()> {
         info!("Running embedded ClickHouse migrations");
         self.try_init_migration_table().await?;
@@ -190,7 +186,7 @@ impl Migration {
                 return Err(err).with_context(|| format!("Failed to apply migration {name}"));
             }
 
-            // Insert record into migration tracking table
+
             let insert_query = format!("INSERT INTO {} (version) VALUES (?)", self.table_name);
             self.client
                 .query(&insert_query)
@@ -204,7 +200,7 @@ impl Migration {
         Ok(())
     }
 
-    /// Create the migration tracking table if it doesn't exist.
+
     async fn try_init_migration_table(&self) -> Result<()> {
         let query = self.client.query(
             r#"CREATE TABLE IF NOT EXISTS migration
@@ -220,7 +216,7 @@ impl Migration {
         Ok(())
     }
 
-    /// Retrieve all migration names that have already been applied.
+
     async fn retrieve_applied_migrations(&self) -> Result<Vec<String>> {
         let query = format!("SELECT version FROM {}", self.table_name);
         let res = self

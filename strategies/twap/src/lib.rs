@@ -1,29 +1,3 @@
-//! **TWAP** — maker-only time-weighted accumulation. Maintains a single
-//! resting `PostOnly` clip at the top-of-book on `side`, sized to the lesser of
-//! `clip_size` and the remaining distance to `total_size`. Uses the shared
-//! `reconcile_orders` machinery so a book move cancels the stale clip and
-//! re-posts at the new top, and once enough has filled the strategy reconciles
-//! against empty targets — cancelling any leftovers and then staying quiet.
-//!
-//! Progress is inferred from the account's spot exposure. On its first `exec`,
-//! the plugin latches the current exposure as the baseline; from then on
-//! `filled = (current - baseline)` (signed by `side`), and
-//! `remaining = total_size - filled`. This means the completion state survives
-//! host re-instantiation *only* if the operator also sets `start_exposure` in
-//! config (otherwise the baseline re-captures on the next init and the counter
-//! effectively resets).
-//!
-//! # Example config
-//!
-//! ```toml
-//! account    = "hyperliquid|spot|hotwallet"
-//! instrument = "eth/usdc-spot"
-//! base       = "eth"
-//! side       = "buy"          # or "sell"
-//! total_size = "1.0"
-//! clip_size  = "0.1"
-//! ```
-
 use anyhow::Result;
 use rengine_types::{
     Account, BookKey, ExecutionRequest, Instrument, Order, StateUpdateKey, StrategyConfiguration,
@@ -44,8 +18,8 @@ struct Twap;
 
 #[derive(Default)]
 pub struct State {
-    /// Captured on the first `exec` so subsequent calls can compute `filled`
-    /// as a delta — rather than requiring the operator to zero exposure first.
+
+
     baseline: Option<Decimal>,
 }
 
@@ -59,24 +33,24 @@ pub enum TwapSide {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// Canonical rengine account — `venue|market_type|account_id`.
+
     pub account: String,
-    /// Instrument key on that venue — e.g. `eth/usdc-spot`.
+
     pub instrument: String,
-    /// Base asset symbol — used to build the spot-exposure lookup key.
+
     #[serde(default)]
     pub base: String,
-    /// Direction of the parent order.
+
     #[serde(default)]
     pub side: TwapSide,
-    /// Total size to accumulate, in base units.
+
     #[serde(default)]
     pub total_size: Decimal,
-    /// Maximum size of any single resting clip, in base units. The strategy
-    /// posts `min(clip_size, total_size - filled)` each tick.
+
+
     #[serde(default)]
     pub clip_size: Decimal,
-    /// Dust floor — `remaining` below this threshold counts as done.
+
     #[serde(default = "default_dust_base")]
     pub dust_base: Decimal,
 }
@@ -142,9 +116,8 @@ impl Plugin for Twap {
             "{}|{}|{}|{}",
             account.venue, account.market_type, account.account_id, config.base,
         );
-        // Propagate a read error rather than swallowing it as 0 — a swallowed
-        // error would latch a bogus 0 as the fill baseline and corrupt
-        // `remaining` for the whole parent order. A flat key returns Ok(0).
+
+
         let current_exposure = get_spot_exposure(&exposure_key)?;
         let baseline = *state.baseline.get_or_insert(current_exposure);
 

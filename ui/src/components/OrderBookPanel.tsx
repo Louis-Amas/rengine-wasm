@@ -43,12 +43,7 @@ export function OrderBookPanel({
   const book = activeKey ? state?.orderbooks?.[activeKey] : undefined;
   const parts = activeKey ? parseVenueBookKey(activeKey) : null;
 
-  // Polymarket-style book: prices in cents, "Buy"/"Sell" pills at the touch,
-  // last+spread row in cents, and "Total" column shows cumulative *dollar
-  // cost* (Σ price × size) instead of cumulative shares. Detected from the
-  // canonical instrument key (`<slug>/usdc-prediction`) which the engine
-  // assigns to every prediction market. Other venues stay on the original
-  // ladder layout.
+
   const isPrediction = useMemo(() => {
     const inst = (parts?.instrument ?? "").toLowerCase();
     return inst.endsWith("-prediction") || inst.includes("/usdc-prediction");
@@ -132,7 +127,7 @@ interface Row {
   price: string;
   size: string;
   cumulative: string;
-  /** 0..1 fraction of cumulative depth relative to side max, for the depth bar. */
+
   fill: number;
 }
 
@@ -159,17 +154,13 @@ function buildRows(
       : null;
 
   return {
-    asks: [...asks].reverse(), // render worst ask at top, best ask at bottom (touching the spread)
+    asks: [...asks].reverse(),
     bids,
     mid,
   };
 }
 
-/// Accumulate a side's levels into rows. For prediction markets the running
-/// total is the cumulative *dollar cost* (Σ price × size in USDC) — matches
-/// what Polymarket shows in the "Total" column. For other venues we keep
-/// cumulative shares, which is what the existing CEX ladder has always
-/// displayed.
+
 function accumulate(
   levels: Level[],
   side: "bid" | "ask",
@@ -210,8 +201,7 @@ function Ladder({
     return <div className="text-sm text-ink-muted">book is empty.</div>;
   }
 
-  // Polymarket-style mid row: "Last: 45¢   Spread: 1¢" (we approximate "Last"
-  // with mid price since we don't carry a last-trade feed).
+
   const renderMidRow = () => {
     if (mid === null) return null;
     if (predictionStyle) {
@@ -244,9 +234,8 @@ function Ladder({
     );
   };
 
-  // Best ask / best bid touch indices, used to anchor the "Sell" / "Buy"
-  // pills on the row right at the spread (matches Polymarket's UI).
-  const bestAskIdx = asks.length - 1; // asks were reversed, so best is at the bottom
+
+  const bestAskIdx = asks.length - 1;
   const bestBidIdx = 0;
 
   const headerLabels = predictionStyle
@@ -346,8 +335,7 @@ function LadderRow({
   );
 }
 
-/// USDC-denominated cumulative cost — Polymarket-style "$1,249.81". Uses
-/// fixed 2 decimals so successive rows align column-wise.
+
 function fmtUsd(v: number | string): string {
   const n = typeof v === "number" ? v : Number(v);
   if (!Number.isFinite(n)) return "$0.00";
@@ -357,18 +345,14 @@ function fmtUsd(v: number | string): string {
   })}`;
 }
 
-/// Format a 0..1 USDC-per-share price as cents — `0.49` → `49¢`,
-/// `0.015` → `1.5¢`. Matches Polymarket's UI convention: whole cents render
-/// without a decimal, fractional cents (the CLOB tick is 0.1¢ for sub-10¢
-/// markets) keep one decimal. Tolerates string inputs because the engine
-/// passes `Decimal` strings through.
+
 function fmtCents(v: number | string): string {
   const n = typeof v === "number" ? v : Number(v);
   if (!Number.isFinite(n)) return "–";
   const cents = n * 100;
   const rounded = Math.round(cents);
-  // 0.05 epsilon is safely below the 0.1¢ tick so genuine half-cents stay
-  // formatted with a decimal while integer cents render clean.
+
+
   return Math.abs(cents - rounded) < 0.05
     ? `${rounded}¢`
     : `${cents.toFixed(1)}¢`;
@@ -391,7 +375,7 @@ function Footer({
       : NaN;
 
   const bidDepth = Number(rows.bids[rows.bids.length - 1]?.cumulative ?? 0);
-  const askDepth = Number(rows.asks[0]?.cumulative ?? 0); // asks are reversed, deepest cumulative is at index 0
+  const askDepth = Number(rows.asks[0]?.cumulative ?? 0);
   const imbalance =
     bidDepth + askDepth > 0
       ? ((bidDepth - askDepth) / (bidDepth + askDepth)) * 100

@@ -1,22 +1,3 @@
-//! **Market Features Transformer** — tick-level microstructure feature extraction.
-//!
-//! Driven by a TOML config whose shape is [`Config`]. Subscribes to trade-flow
-//! updates for each configured market and emits `mf_{market_id}_{field}`
-//! indicators.
-//!
-//! # Example config
-//!
-//! ```toml
-//! # One entry per instrument in canonical "venue|base/quote-market_type" form.
-//! markets = [
-//!     "hyperliquid|eth/usd-perp",
-//!     "hyperliquid|btc/usd-perp",
-//! ]
-//! ```
-//!
-//! An empty config (or an empty `markets` list) produces a no-op transformer
-//! that subscribes to nothing and emits no indicators.
-
 use anyhow::Result;
 use borsh::{BorshDeserialize, BorshSerialize};
 use rengine_macros::ToIndicators;
@@ -29,28 +10,20 @@ use strategy_api::{export, get_book, get_trade_flow, impl_guest_from_plugin, Plu
 
 struct MarketFeatures;
 
-/// Contract size multiplier. Set to 1 for spot and standard perp markets.
+
 const CONTRACT_SIZE: Decimal = dec!(1);
-/// Parabolic market model parameter (α). Controls the decay rate of micro-price estimators.
+
 const ALPHA: Decimal = dec!(2);
 
-/// Runtime configuration. Operators supply this as TOML at init time.
-///
-/// ```toml
-/// markets = [
-///     "hyperliquid|eth/usd-perp",
-///     "hyperliquid|btc/usd-perp",
-/// ]
-/// ```
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Config {
-    /// Instruments to compute features on, in canonical "venue|base/quote-market_type" form.
+
     #[serde(default)]
     pub markets: Vec<String>,
 }
 
-/// Per-market tick-level microstructure state. See module-level doc for meaning
-/// of each field.
+
 #[derive(Clone, Debug, Default, BorshSerialize, BorshDeserialize, ToIndicators)]
 #[indicator(prefix = "mf_")]
 pub struct MarketState {
@@ -115,14 +88,13 @@ pub struct MarketState {
     pub liq_dw: Decimal,
 }
 
-/// Top-level state. Size grows with the number of configured markets.
+
 #[derive(Default, BorshSerialize, BorshDeserialize)]
 pub struct State {
     pub markets: Vec<MarketState>,
 }
 
-/// Flattens a canonical instrument string into something safe for an indicator
-/// key (`"hyperliquid|eth/usd-perp"` → `"hyperliquid_eth_usd_perp"`).
+
 fn market_id(instrument: &str) -> String {
     instrument.replace(|c| "|/-".contains(c), "_")
 }
@@ -148,7 +120,7 @@ impl Plugin for MarketFeatures {
         config: &Self::Config,
         state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
-        // Lazy-grow the state vector to match the configured market count.
+
         if state.markets.len() != config.markets.len() {
             state
                 .markets
@@ -182,7 +154,7 @@ impl Plugin for MarketFeatures {
     }
 }
 
-/// Processes a batch of public trades for a single instrument — see module doc.
+
 fn process_trade_flow(
     state: &mut MarketState,
     trades: &[rengine_types::PublicTrade],

@@ -37,7 +37,7 @@ where
     async move {
         match msg {
             Message::Ping(data) => {
-                // Auto-reply to Ping is handled by tungstenite usually, but we can be explicit
+
                 let _ = ws.send(Message::Pong(data.clone())).await;
             }
             Message::Pong(_) => {
@@ -51,7 +51,7 @@ where
     .boxed()
 }
 
-// This function checks if we timed out
+
 pub fn check_timeout<'a, S, I, J>(
     _ws: &'a mut WsStream,
     state: &'a mut S,

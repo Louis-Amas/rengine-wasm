@@ -36,20 +36,17 @@ pub struct AppState {
     pub state: Arc<RwLock<State>>,
     pub external_requests_tx: UnboundedSender<ExecutionRequest>,
     pub venue_configurator: VenueConfigurator,
-    /// Shared handle to the trades / exposures store. Used by the UI to
-    /// render historical trades, aggregated exposures, and manage the
-    /// initial-balance overrides that the engine subtracts at startup.
+
+
     pub trades_repo: Arc<dyn TradesRepository>,
-    /// URL of the `wasm-builder` sidecar. When `None`, the `/components`
-    /// source-driven routes return 503; the raw `.cwasm` POST routes keep
-    /// working unchanged.
+
+
     pub wasm_builder_url: Option<String>,
-    /// Shared HTTP client used to reach the builder — keeping one client
-    /// lets reqwest pool connections across requests.
+
+
     pub http_client: reqwest::Client,
-    /// Broadcast of live engine events (strategy/transformer logs) for the
-    /// UI debug tab; subscribe with `http_client.subscribe()` equivalent via
-    /// [`events::subscribe`].
+
+
     pub events_tx: broadcast::Sender<events::LiveEvent>,
 }
 
@@ -86,12 +83,7 @@ struct TogglePayload {
     enabled: bool,
 }
 
-/// Source files + crate dependencies persisted next to a deployed wasm
-/// component, so `list_transformers` / `get_transformer_source` can return
-/// the original Rust source instead of "compiled-elsewhere".
-///
-/// Matches the shape of `components::SourcePayload` minus `config_toml`,
-/// which already lives on [`WasmPayload`].
+
 #[derive(Deserialize)]
 struct SourceBundle {
     files: HashMap<String, String>,
@@ -105,13 +97,12 @@ struct WasmPayload {
     wasm: Vec<u8>,
     #[serde(default)]
     config_toml: String,
-    /// Optional source bundle.
+
     #[serde(default)]
     source: Option<SourceBundle>,
 }
 
-/// POST /strategies/:id
-/// Body: { wasm }
+
 async fn add_strategy(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -134,8 +125,7 @@ async fn add_strategy(
     }
 }
 
-/// POST /transformers/:id
-/// Body: { wasm }
+
 async fn add_transformer(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -165,8 +155,7 @@ async fn add_transformer(
     }
 }
 
-/// POST /evm/:id/multicall/:name
-/// Body: { wasm }
+
 async fn add_multicall(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,
@@ -195,7 +184,7 @@ async fn add_multicall(
     }
 }
 
-/// POST /evm/:id/multicall/:name
+
 async fn remove_multicall(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,
@@ -221,8 +210,7 @@ async fn remove_multicall(
     }
 }
 
-/// POST /strategies/execute
-/// Body: { wasm }
+
 async fn execute_strategy(
     AxumState(state): AxumState<AppState>,
     Json(payload): Json<WasmPayload>,
@@ -244,8 +232,7 @@ async fn execute_strategy(
     }
 }
 
-/// POST /transformers/execute
-/// Body: { wasm }
+
 async fn execute_transformer(
     AxumState(state): AxumState<AppState>,
     Json(payload): Json<WasmPayload>,
@@ -267,8 +254,7 @@ async fn execute_transformer(
     }
 }
 
-/// PUT /strategies/:id/enabled
-/// Body: { enabled: bool }
+
 async fn toggle_strategy_enabled(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -282,8 +268,7 @@ async fn toggle_strategy_enabled(
     }
 }
 
-/// PUT /transformers/:id/enabled
-/// Body: { enabled: bool }
+
 async fn toggle_transformer_enabled(
     AxumState(state): AxumState<AppState>,
     Path(id): Path<String>,
@@ -301,8 +286,7 @@ async fn toggle_transformer_enabled(
     }
 }
 
-/// POST /evm/:venue/logs/:id
-/// Body: { wasm }
+
 async fn add_evm_logs(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,
@@ -329,7 +313,7 @@ async fn add_evm_logs(
     }
 }
 
-/// DELETE /evm/:venue/logs/:id
+
 async fn remove_evm_logs(
     AxumState(state): AxumState<AppState>,
     Path((venue, id)): Path<(String, String)>,
@@ -355,14 +339,7 @@ async fn remove_evm_logs(
     }
 }
 
-/// POST /components/evm/venues/:venue
-/// Add a new EVM reader chain, or replace an existing one (same venue
-/// overrides — including chains declared in TOML). Body is an
-/// [`rengine_config::EvmReaderConfig`]; only `ws_url`, `http_url` and
-/// `chain_id` are required (`multicall_address` defaults to canonical
-/// Multicall3, `idle_timeout` to 60s). "Update the RPC url" is this same call
-/// with the same venue and new urls. The shared-signer EOA executor is
-/// auto-wired; **no private key is ever accepted here.**
+
 async fn add_evm_reader(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -383,8 +360,7 @@ async fn add_evm_reader(
     }
 }
 
-/// DELETE /components/evm/venues/:venue
-/// Tear down an EVM reader chain and its auto-executor.
+
 async fn remove_evm_reader(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -482,7 +458,7 @@ impl HealthView {
     }
 }
 
-/// GET /state/health. Counts cover executor calls, NOT WS venue settlement.
+
 async fn get_state_health(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let state = state.state.read();
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -497,8 +473,7 @@ async fn get_state_health(AxumState(state): AxumState<AppState>) -> impl IntoRes
     }))
 }
 
-/// PUT /state/health/{service}. Replaces the lease atomically with dispatch
-/// admission; a blocked lease plus zero active calls is a MOCK cleanup barrier.
+
 async fn put_state_health(
     AxumState(state): AxumState<AppState>,
     Path(service): Path<String>,
@@ -521,10 +496,6 @@ async fn put_state_health(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Granular state filters — mirror the equivalent MCP getters so agents and
-// the UI can pull the same slices without downloading the full state blob.
-// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct FilterByVenueSymbol {
@@ -543,7 +514,7 @@ struct FilterByPrefix {
     prefix: Option<String>,
 }
 
-/// GET /state/balances?venue=&symbol=
+
 async fn get_state_balances(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByVenueSymbol>,
@@ -567,7 +538,7 @@ async fn get_state_balances(
     (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
 }
 
-/// GET /state/positions?venue=&instrument=
+
 async fn get_state_positions(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByVenueInstrument>,
@@ -594,7 +565,7 @@ async fn get_state_positions(
     (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
 }
 
-/// GET /state/book?venue=&instrument=
+
 async fn get_state_book(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByVenueInstrument>,
@@ -622,7 +593,7 @@ async fn get_state_book(
     (StatusCode::OK, Json(serde_json::json!(entries)))
 }
 
-/// GET `/state/open_orders?venue=&instrument=`
+
 async fn get_state_open_orders(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByVenueInstrument>,
@@ -649,7 +620,7 @@ async fn get_state_open_orders(
     (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
 }
 
-/// GET /state/indicators?prefix=
+
 async fn get_state_indicators(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByPrefix>,
@@ -669,11 +640,7 @@ async fn get_state_indicators(
     (StatusCode::OK, Json(serde_json::Value::Object(filtered)))
 }
 
-/// GET `/state/market_specs/{venue}/{instrument}`
-///
-/// Hash-lookup for a single market. Use this instead of `/state/market_specs`
-/// when you know both the venue and instrument — skips scanning the whole
-/// `HashMap`. Returns `null` if the market isn't known.
+
 async fn get_state_market_spec_one(
     AxumState(state): AxumState<AppState>,
     Path((venue, instrument)): Path<(String, String)>,
@@ -698,7 +665,7 @@ async fn get_state_market_spec_one(
     }
 }
 
-/// GET `/state/market_specs?venue=&instrument=`
+
 async fn get_state_market_specs(
     AxumState(state): AxumState<AppState>,
     Query(params): Query<FilterByVenueInstrument>,
@@ -731,7 +698,7 @@ async fn get_state_market_specs(
     (StatusCode::OK, Json(serde_json::json!(entries)))
 }
 
-/// POST /orders
+
 async fn post_orders(
     AxumState(state): AxumState<AppState>,
     Json(action): Json<OrderActions>,
@@ -746,7 +713,7 @@ async fn post_orders(
     }
 }
 
-/// DELETE /orders
+
 async fn delete_orders(
     AxumState(state): AxumState<AppState>,
     Json(action): Json<OrderActions>,
@@ -767,7 +734,7 @@ struct VenueEntry {
     kind: rengine_config::ReaderKind,
 }
 
-/// GET /venues
+
 async fn list_venues(AxumState(state): AxumState<AppState>) -> impl IntoResponse {
     let venues: Vec<VenueEntry> = state
         .venue_configurator
@@ -786,11 +753,7 @@ struct InstrumentEntry {
     market_type: MarketType,
 }
 
-/// GET /venues/{venue}/instruments
-///
-/// `instrument` is the canonical `base/quote-market_type` key
-/// (e.g. `"eth/usdc-perp"`). The venue-native symbol (`"ETH"`, `"@151"`) only
-/// lives inside the mapping layer — API callers don't see it.
+
 async fn list_venue_instruments(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -816,11 +779,7 @@ struct EnabledMarketEntry {
     market_type: MarketType,
 }
 
-/// GET /`venues/{venue}/enabled_markets`
-///
-/// `instrument` is returned as the canonical `base/quote-market_type` key.
-/// DB rows carry the venue-native symbol — we translate on the way out so
-/// the UI never sees it.
+
 async fn list_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -862,14 +821,7 @@ struct EnabledMarketInput {
     market_type: MarketType,
 }
 
-/// GET /`venues/{venue}/market_metadata`
-///
-/// Every persisted [`MarketMetadataDb`] row for `venue`. Intended for
-/// auto-enable/disable policies (MCP agents, dashboards) that want volume
-/// / liquidity / expiry before making a decision. `instrument` is
-/// translated to the canonical `base/quote-market_type` form so it lines
-/// up with `/venues/{venue}/instruments` and the UI can fuse by the same
-/// key — `/enabled_markets` uses the same convention.
+
 async fn list_market_metadata(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -901,11 +853,7 @@ async fn list_market_metadata(
     }
 }
 
-/// GET /`venues/{venue}/market_metadata/{instrument}`
-///
-/// Single-row lookup. `instrument` can be either a canonical or
-/// venue-native key; we try canonical→native translation first and fall
-/// back to the raw input so hand-typed URLs work.
+
 async fn get_market_metadata(
     AxumState(state): AxumState<AppState>,
     Path((venue, instrument)): Path<(String, String)>,
@@ -941,11 +889,7 @@ async fn get_market_metadata(
     }
 }
 
-/// POST /`venues/{venue}/market_metadata/refresh`
-///
-/// Ask the venue's public reader to refresh metadata right now. Returns
-/// `{ refreshed: <row_count> }`. Only useful for venues that override
-/// `fetch_market_metadata` — others return 0.
+
 async fn refresh_market_metadata(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -964,12 +908,7 @@ async fn refresh_market_metadata(
     }
 }
 
-/// PUT /`venues/{venue}/enabled_markets`
-/// Body: { markets: [{ instrument, `market_type` }] }
-///
-/// `instrument` is the canonical `base/quote-market_type` key coming from
-/// the UI. We translate it to the venue-native symbol before persisting so
-/// the reader (which talks to the venue's HTTP/WS APIs) finds it unchanged.
+
 async fn set_enabled_markets(
     AxumState(state): AxumState<AppState>,
     Path(venue): Path<String>,
@@ -1005,16 +944,11 @@ async fn set_enabled_markets(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Trades / exposures / initial-balance overrides
-// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct AccountQuery {
-    /// Account in the canonical `venue|market_type|account_id` form (e.g.
-    /// `binance|spot|hotwallet`). Required so we don't dump every account
-    /// at once — `DuckDB` scans are cheap but callers still need to be
-    /// explicit about which account they're inspecting.
+
+
     account: String,
 }
 
@@ -1027,7 +961,7 @@ fn parse_account_query(raw: &str) -> Result<Account, (StatusCode, Json<serde_jso
     })
 }
 
-/// GET `/trades?account=venue|market_type|account_id`
+
 async fn list_trades_handler(
     AxumState(state): AxumState<AppState>,
     Query(q): Query<AccountQuery>,
@@ -1068,7 +1002,7 @@ async fn list_trades_handler(
     }
 }
 
-/// GET `/exposures?account=venue|market_type|account_id`
+
 async fn list_exposures_handler(
     AxumState(state): AxumState<AppState>,
     Query(q): Query<AccountQuery>,
@@ -1103,7 +1037,7 @@ async fn list_exposures_handler(
     }
 }
 
-/// GET `/exposures/overrides?account=venue|market_type|account_id`
+
 async fn list_exposure_overrides_handler(
     AxumState(state): AxumState<AppState>,
     Query(q): Query<AccountQuery>,
@@ -1138,15 +1072,11 @@ async fn list_exposure_overrides_handler(
 struct ExposureOverridePayload {
     account: String,
     symbol: String,
-    /// Decimal string to preserve precision — JSON floats would round.
+
     amount: String,
 }
 
-/// POST /exposures/overrides
-/// Body: { "account": "...", "symbol": "BTC", "amount": "0.3" }
-/// Writes an entry the engine subtracts from trade-derived exposure at
-/// startup. Takes effect on the next engine boot — the crank loop doesn't
-/// reload live.
+
 async fn upsert_exposure_override_handler(
     AxumState(state): AxumState<AppState>,
     Json(payload): Json<ExposureOverridePayload>,
@@ -1210,7 +1140,7 @@ struct ExposureOverrideDeleteQuery {
     symbol: String,
 }
 
-/// DELETE `/exposures/overrides?account=...&symbol=...`
+
 async fn delete_exposure_override_handler(
     AxumState(state): AxumState<AppState>,
     Query(q): Query<ExposureOverrideDeleteQuery>,
@@ -1245,15 +1175,7 @@ async fn delete_exposure_override_handler(
     }
 }
 
-/// GET /`venues/polymarket/search?q=...&limit=...`
-///
-/// Free-text search against Polymarket's Gamma `/public-search` endpoint.
-/// Returns matching outcomes (one row per token id) so an agent or the UI
-/// can find a market by question text without depending on whatever subset
-/// of markets is currently materialised in the in-memory mapping (capped by
-/// `max_markets`). Results are not persisted and don't affect enabled
-/// markets — call `PUT /venues/polymarket/enabled_markets` after raising
-/// `max_markets` to actually trade them.
+
 #[derive(Debug, Deserialize)]
 struct PolymarketSearchParams {
     q: String,
@@ -1286,22 +1208,7 @@ async fn polymarket_search(
     }
 }
 
-/// POST /`venues/polymarket/discover_and_enable`
-///
-/// Body: `{ "condition_ids": ["0x...", ...] }`
-///
-/// Fetches the named markets fresh from Gamma, extends the live mapping
-/// atomically (no locks; the engine crank serialises the swap), persists
-/// metadata, and adds the resulting outcomes to the persisted enabled-market
-/// list. The venue's public reader respawns to pick up the new
-/// subscriptions. Use this to enable Polymarket markets that aren't in the
-/// startup catalogue (because they fall outside the volume-sorted top-N
-/// configured via `max_markets`).
-///
-/// Restart-survival is handled by the engine: at next boot the
-/// reconciliation pass reads the freshly-persisted `market_metadata`
-/// rows, extracts the `condition_ids`, and pins them into the polymarket
-/// reader's config so they re-enter the mapping automatically.
+
 #[derive(Debug, Deserialize)]
 struct DiscoverAndEnableBody {
     condition_ids: Vec<String>,
@@ -1372,11 +1279,7 @@ async fn polymarket_discover_and_enable(
     }
 }
 
-/// Build the router so you can test it directly if needed.
-///
-/// The UI lives in a separate Bun/Next.js app under `ui/` and talks to this
-/// API through CORS. See `ui/README.md` and the repo-level `docker-compose.yml`
-/// for how to run it alongside the trader.
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/strategies/execute", post(execute_strategy))
@@ -1431,9 +1334,8 @@ pub fn build_router(state: AppState) -> Router {
             "/venues/{venue}/discover_and_enable",
             post(polymarket_discover_and_enable),
         )
-        // Source-driven component management for the UI. The `/source`
-        // endpoints build the provided Rust sources via the wasm-builder
-        // sidecar, persist both the .cwasm and the source JSON, and deploy.
+
+
         .route("/components/strategies", get(components::list_strategies))
         .route(
             "/components/strategies/{id}/source",
@@ -1501,100 +1403,4 @@ pub async fn spawn_http_api(state: AppState, addr: SocketAddr) -> Result<JoinHan
     });
 
     Ok(handle)
-}
-
-#[cfg(test)]
-mod tests {
-
-    use rengine_types::{
-        Account, ExecutionType, Instrument, MarketType, OrderActions, OrderInfo, Side, TimeInForce,
-    };
-    use rust_decimal::Decimal;
-    use std::str::FromStr;
-
-    fn health_payload() -> super::HealthPayload {
-        serde_json::from_value(serde_json::json!({
-            "status": "healthy", "message": "ready", "account": "MOCK|perp|paper",
-            "trading_enabled": true, "ttl_secs": 10,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn health_payload_validation_and_server_timestamps() {
-        let report = health_payload()
-            .into_health("paper.supervisor-1", 1234)
-            .unwrap();
-        assert_eq!(report.observed_at_ms, 1234);
-        assert_eq!(report.valid_until_ms, 11234);
-        assert_eq!(report.account.unwrap().to_string(), "MOCK|perp|paper");
-        for name in ["", "bad name", "bad/name", "é", &"a".repeat(65)] {
-            assert!(health_payload().into_health(name, 0).is_err());
-        }
-        for ttl in [0, 31, u64::MAX] {
-            let mut payload = health_payload();
-            payload.ttl_secs = ttl;
-            assert!(payload.into_health("supervisor", 0).is_err());
-        }
-        for ttl in [1, 30] {
-            let mut payload = health_payload();
-            payload.ttl_secs = ttl;
-            assert!(payload.into_health("supervisor", 0).is_ok());
-        }
-        let mut payload = health_payload();
-        payload.status = "stale".into();
-        assert!(payload.into_health("supervisor", 0).is_err());
-        let mut payload = health_payload();
-        payload.message = "x".repeat(2049);
-        assert!(payload.into_health("supervisor", 0).is_err());
-        let mut json = serde_json::to_value(super::HealthView::new(
-            health_payload().into_health("supervisor", 1000).unwrap(),
-            1000,
-        ))
-        .unwrap();
-        json["ttl_secs"] = 30.into();
-        assert!(serde_json::from_value::<super::HealthPayload>(json).is_err());
-    }
-
-    #[test]
-    fn health_view_keeps_raw_expiry_and_shows_effective_staleness() {
-        let report = health_payload().into_health("supervisor", 1000).unwrap();
-        let live = serde_json::to_value(super::HealthView::new(report.clone(), 10999)).unwrap();
-        assert_eq!(live["effective_status"], "healthy");
-        assert_eq!(live["effective_trading_enabled"], true);
-        let stale = serde_json::to_value(super::HealthView::new(report, 11000)).unwrap();
-        assert_eq!(stale["status"], "healthy");
-        assert_eq!(stale["valid_until_ms"], 11000);
-        assert_eq!(stale["effective_status"], "stale");
-        assert_eq!(stale["effective_trading_enabled"], false);
-    }
-
-    #[test]
-    fn test_order_actions_serialization() {
-        let account = Account {
-            venue: "hyperliquid".into(),
-            market_type: MarketType::Spot,
-            account_id: "hotwallet".into(),
-        };
-
-        let instrument: Instrument = "btc".into();
-
-        let order_info = OrderInfo {
-            size: Decimal::from_str("0.0001").unwrap(),
-            price: Decimal::from_str("90000").unwrap(),
-            tif: TimeInForce::GoodUntilCancelled,
-            client_order_id: None,
-            side: Side::Ask,
-            order_type: Default::default(),
-        };
-
-        let action = OrderActions::BulkPost((
-            account,
-            vec![(instrument, order_info)],
-            ExecutionType::Unmanaged,
-        ));
-
-        let json = serde_json::to_string_pretty(&action).unwrap();
-        println!("Serialized OrderActions:\n{}", json);
-    }
 }

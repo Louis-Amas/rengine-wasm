@@ -4585,6 +4585,7 @@ version = "0.0.1"
 dependencies = [
  "alloy",
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "binance-perp",
  "binance-spot",
@@ -4595,6 +4596,7 @@ dependencies = [
  "mock-exchange",
  "mock-exchange-adapter",
  "parking_lot",
+ "rengine-agent",
  "rengine-api",
  "rengine-config",
  "rengine-core",

@@ -17,8 +17,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::info;
 
-// 1. Define the State
-// This is the "God Object" replacement. It's a list of small, independent states.
+
 pub type WsState = HCons<
     SubscriptionState,
     HCons<
@@ -40,8 +39,7 @@ fn make_state(tx: mpsc::UnboundedSender<String>) -> WsState {
     ]
 }
 
-// 2. Define a Parser for the Forwarder
-// This logic extracts data from the WS message to send it to the rest of the app.
+
 fn simple_parser(msg: &Message) -> Result<Option<String>> {
     if let Message::Text(t) = msg {
         Ok(Some(t.to_string()))
@@ -54,10 +52,10 @@ fn simple_parser(msg: &Message) -> Result<Option<String>> {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    // Channel to receive forwarded messages (simulating the "DataSink")
+
     let (tx, mut rx) = mpsc::unbounded_channel();
 
-    // Spawn a consumer for the forwarded messages
+
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             info!("📤 Forwarder received: {}", msg);
@@ -66,17 +64,14 @@ async fn main() -> Result<()> {
 
     let state = make_state(tx);
 
-    // --- Streams (Triggers) ---
 
-    // 1. Timeout Stream: Checks for ping timeout every 5s
     let timeout_stream =
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(5)));
 
-    // 2. Watchdog Stream: Checks for last message timeout every 5s
+
     let watchdog_stream =
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(5)));
 
-    // --- Actions (Binding Streams to Logic) ---
 
     let action_timeout = bind_stream(timeout_stream, |ws, state: &mut WsState, _| {
         check_timeout(ws, state)
@@ -86,13 +81,11 @@ async fn main() -> Result<()> {
         check_last_msg_timeout(ws, state, Duration::from_secs(30))
     });
 
-    // --- On Connect Handlers ---
+
     let on_connect: Vec<ConnectHandler<WsState>> =
         vec![Box::new(|ws, state| send_subscriptions(ws, state))];
 
-    // --- Handlers (Processing Incoming Messages) ---
 
-    // The Chain of Responsibility
     let handlers = hlist![
         to_handler(|ws, state, msg| handle_ping_pong(ws, state, msg)),
         to_handler(|ws, state, msg| {

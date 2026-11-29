@@ -30,8 +30,7 @@ interface EnabledMarket {
   market_type: MarketType;
 }
 
-/// Matches the Rust `MarketMetadataDb` shape. Numeric fields arrive as
-/// JSON numbers from `rust_decimal`'s default serializer.
+
 interface MarketMetadata {
   venue: string;
   instrument: string;
@@ -45,10 +44,7 @@ interface MarketMetadata {
   updated_at: string;
 }
 
-/// Shape returned by `/api/venues/{venue}/search` (proxies the Rust
-/// `PredictionOutcome`). Used only to surface markets that aren't yet in the
-/// engine's in-memory mapping — they show up as "discoverable, not enableable
-/// until you raise max_markets".
+
 interface RemoteOutcome {
   condition_id: string;
   token_id: string;
@@ -180,9 +176,8 @@ function VenueMarkets({
   const [refreshing, setRefreshing] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("instrument");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
-  // Remote-search results from `/api/venues/{venue}/search` — only used on
-  // polymarket's prediction tab so users can find markets that aren't in the
-  // engine's startup mapping (capped by `max_markets`).
+
+
   const [remoteResults, setRemoteResults] = useState<RemoteOutcome[]>([]);
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
@@ -250,8 +245,7 @@ function VenueMarkets({
     );
   }, [availableTypes]);
 
-  // Default sort per tab: alphabetical for tickers, volume-desc for prediction
-  // where alphabetical on hex condition ids is meaningless.
+
   useEffect(() => {
     if (marketTab === "prediction") {
       setSortKey("quote_volume_24h");
@@ -259,9 +253,7 @@ function VenueMarkets({
     }
   }, [marketTab]);
 
-  // Polymarket free-text search: debounce 300ms, only fires on the prediction
-  // tab when the venue is polymarket (the only venue with a `/search` route
-  // backed by Gamma's public-search endpoint).
+
   useEffect(() => {
     if (kind !== "polymarket" || marketTab !== "prediction") {
       setRemoteResults([]);
@@ -504,10 +496,8 @@ function VenueMarkets({
           searchQuery={query}
           venue={venue}
           onAdded={() => {
-            // After server-side extend_and_enable succeeds the new
-            // markets land in the live mapping + enabled selection. Refetch
-            // both so the local grid renders them as enabled cards and the
-            // remote-only section drops them.
+
+
             fetchAll().catch((err) => setSaveError(String(err)));
           }}
         />
@@ -527,15 +517,14 @@ function VenueMarkets({
   );
 }
 
-// --- prediction grid -------------------------------------------------------
 
 interface PredictionGroup {
   conditionId: string;
   question: string;
   resolver: string | null;
   expiry: string | null;
-  // aggregate across all outcomes, since gamma reports volume per-outcome
-  // but they effectively mirror each other at the market level.
+
+
   volume24h: number | null;
   outcomes: Array<{
     entry: InstrumentEntry;
@@ -550,9 +539,8 @@ function groupPrediction(
   metadata: Map<string, MarketMetadata>,
 ): PredictionGroup[] {
   const groups = new Map<string, PredictionGroup>();
-  // Preserve the incoming order (already sorted) by keeping a parallel list of
-  // keys — Map iteration order is insertion-preserving which gives us that for
-  // free.
+
+
   for (const entry of entries) {
     const meta = metadata.get(entry.instrument);
     const condId =
@@ -568,8 +556,8 @@ function groupPrediction(
     const outcome = { entry, meta, label, side };
     if (existing) {
       existing.outcomes.push(outcome);
-      // Keep the max volume across outcomes; resilient to one side being
-      // untraded.
+
+
       const v = toNumber(meta?.quote_volume_24h);
       if (v !== null && (existing.volume24h === null || v > existing.volume24h)) {
         existing.volume24h = v;
@@ -587,7 +575,7 @@ function groupPrediction(
     }
   }
 
-  // Sort outcomes so Yes precedes No precedes Other for consistent chip layout.
+
   for (const g of groups.values()) {
     g.outcomes.sort((a, b) => sideRank(a.side) - sideRank(b.side));
   }
@@ -641,9 +629,7 @@ function PredictionGrid({
     [entries, metadata],
   );
 
-  // Remote-only groups: condition ids returned by Polymarket's search that
-  // aren't already in our local mapping. Surfaced under a separate heading
-  // because they can't be enabled until `max_markets` is raised on the reader.
+
   const remoteOnly = useMemo(
     () => groupRemoteOutcomes(remoteResults, groups),
     [remoteResults, groups],
@@ -952,7 +938,6 @@ function PredictionCard({
   );
 }
 
-// --- spot/perp table -------------------------------------------------------
 
 function MarketsTable({
   entries,

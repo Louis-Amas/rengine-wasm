@@ -11,7 +11,7 @@ use std::{
 };
 use strum::{AsRefStr, EnumIter, EnumString, IntoEnumIterator};
 
-/// Latency metric identifiers
+
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, EnumIter, EnumString, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum LatencyId {
@@ -139,7 +139,7 @@ pub fn record_latency_nanos(id: impl Into<SmolStr>, latency_ns: u64) {
     record_us(id, latency_ns / 1000);
 }
 
-/// Reset all latencies to default.
+
 pub fn reset_all_latencies() {
     LATENCIES.scan(|_k, v| {
         v.reset();

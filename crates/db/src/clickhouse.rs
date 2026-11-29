@@ -10,8 +10,7 @@ use rengine_types::db::{
 };
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-/// Stateless-ish `ClickHouse` sink. Owns the client and the migration bookkeeping; flushing
-/// a batch creates short-lived inserters, writes every row, then commits once.
+
 pub struct ClickHouseSink {
     client: Arc<Client>,
 }
@@ -36,7 +35,7 @@ impl ClickHouseSink {
         Ok(Self { client })
     }
 
-    /// Insert a batch of records as a single commit. Returns the number of rows accepted.
+
     pub async fn flush(&self, records: Vec<Record>) -> Result<usize> {
         if records.is_empty() {
             return Ok(0);
@@ -61,7 +60,7 @@ impl AnalyticRepository for ClickHouseSink {
     }
 }
 
-/// A short-lived group of per-table inserters. Created per flush, destroyed on commit.
+
 struct Batch<'a> {
     top_book: Inserter<TopBookDb>,
     balance: Inserter<BalanceDb>,
@@ -83,7 +82,7 @@ struct Batch<'a> {
 
 impl Batch<'_> {
     fn new(client: &Client) -> Self {
-        // Period is `None` — we commit explicitly at the end of the batch.
+
         let p: Option<Duration> = None;
         Self {
             top_book: client.inserter::<TopBookDb>("top_book").with_period(p),
@@ -138,8 +137,8 @@ impl Batch<'_> {
     }
 
     async fn commit(self) -> Result<()> {
-        // Commit all tables. We keep committing on error so partial batches still land,
-        // then surface the first failure.
+
+
         let results = tokio::join!(
             self.top_book.end(),
             self.balance.end(),

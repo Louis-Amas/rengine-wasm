@@ -40,20 +40,20 @@ impl EvmLogsPlugin for Component {
         let subscription = LogSubscription {
             address: MOCK_ERC20.into(),
             topics: vec![Transfer::SIGNATURE_HASH.into()],
-            timeout: Some(Duration::from_secs(600)), // 10 minutes
+            timeout: Some(Duration::from_secs(600)),
         };
         (State::default(), subscription)
     }
 
     fn handle_log(mut state: Self::State, log: Log) -> (Self::State, Vec<Action>) {
-        // Check if it matches our event
+
         if log.data.topics().first() != Some(&Transfer::SIGNATURE_HASH) {
             return (state, vec![]);
         }
 
         if let Ok(transfer) = Transfer::decode_log(&log) {
-            // The evm_integration_test strategy sends a transfer to 0x0202...
-            // We only want to react to that specific transfer to verify integration.
+
+
             let target_recipient = Address::from([0x02; 20]);
             if transfer.to == target_recipient {
                 let decimal = u256_to_decimal_with_scale(transfer.data.value, state.decimals);

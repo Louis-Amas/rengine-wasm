@@ -1,15 +1,9 @@
-//! Concrete `Account`/`Instrument`/`BookKey` values the tests share.
-//!
-//! Strategy tests use the `hyperliquid` / `eth-usdc` pair (because strategies
-//! hard-code that venue), adapter-level tests use the `mock` venue.
-
 use mock_exchange::types::{Market as MockMarket, MarketType as MockMarketType};
 use rengine_types::{
     Account, AccountId, BookKey, Instrument, InstrumentDetails, MarketType, Symbol, Venue,
     VenueBookKey,
 };
 
-// ---------- hyperliquid / eth-usdc (strategy tests) ----------
 
 pub const HL_VENUE: &str = "hyperliquid";
 pub const HL_ACCOUNT_ID: &str = "hotwallet";
@@ -98,7 +92,6 @@ pub fn hl_eth_usdc_perp_market() -> MockMarket {
     }
 }
 
-// ---------- mock venue (adapter-level tests) ----------
 
 pub const MOCK_VENUE: &str = "mock";
 pub const MOCK_TRADER: &str = "trader";

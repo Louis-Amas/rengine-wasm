@@ -19,9 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Bound on the in-memory ring buffer of recent live events. Matches the
-/// broadcast-channel capacity so slow `get_recent_events` callers see roughly
-/// what a fresh SSE subscriber would.
+
 const RECENT_EVENTS_CAPACITY: usize = 256;
 
 #[derive(Clone)]
@@ -32,14 +30,13 @@ pub struct McpState {
     pub(crate) state: Arc<RwLock<State>>,
     pub(crate) external_requests_tx: UnboundedSender<ExecutionRequest>,
     pub(crate) venue_configurator: VenueConfigurator,
-    /// Mirror of `AppState::trades_repo` — MCP tool handlers share the same
-    /// DuckDB-backed trades / exposures / override store as the HTTP API.
+
+
     pub(crate) trades_repo: Arc<dyn TradesRepository>,
     pub(crate) wasm_builder_url: Option<String>,
     pub(crate) http_client: reqwest::Client,
-    /// Ring buffer of recent `LiveEvent`s, fed by a task subscribed to the
-    /// shared broadcast in `spawn_mcp_server`. MCP's polling equivalent of the
-    /// HTTP API's `/events/stream` SSE endpoint.
+
+
     pub(crate) recent_events: Arc<Mutex<VecDeque<LiveEvent>>>,
     pub(crate) events_tx: broadcast::Sender<LiveEvent>,
 }
@@ -80,8 +77,7 @@ pub async fn spawn_mcp_server(
 ) -> Result<JoinHandle<Result<()>>> {
     info!("starting MCP server on {addr}");
 
-    // Drain the broadcast into the ring buffer so tool calls can report the
-    // tail of recent engine activity. Drops frames on lag instead of blocking.
+
     let buffer = state.recent_events.clone();
     let mut rx = state.events_tx.subscribe();
     let drain_ct = cancellation_token.clone();

@@ -68,8 +68,7 @@ pub struct FundingInfo {
     pub funding_interval_hours: u8,
 }
 
-/// Response from `/fapi/v1/openInterest?symbol=<SYMBOL>` — notional-agnostic
-/// contract count for the given perpetual (base-asset units).
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceOpenInterest {
@@ -131,8 +130,7 @@ pub struct BinanceBookTicker {
     pub ask_qty: Decimal,
 }
 
-/// Aggregate trade stream data for perpetual futures
-/// Stream Name: <symbol>@aggTrade
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceAggTrade {

@@ -1,7 +1,3 @@
-// Shapes of rengine API responses. Fields that come from serde-serialised
-// `rust_decimal::Decimal` are represented as strings — we keep them as strings
-// so precision is never silently lost.
-
 export type DecimalString = string;
 
 export interface Level {
@@ -39,8 +35,7 @@ export interface OrderInfo {
   client_order_id?: string | null;
 }
 
-// All rengine map keys are pipe-delimited strings — we parse them client-side.
-// Shapes below mirror `crates/types/src/identifiers.rs`.
+
 export interface BookKeyParts {
   venue: string;
   marketType: string;

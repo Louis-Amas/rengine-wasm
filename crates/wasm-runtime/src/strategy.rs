@@ -27,7 +27,7 @@ pub trait StrategyRuntime {
     ) -> Result<ExecutionRequestsWithLogs>;
 }
 
-/// Precomputed latency IDs for a strategy/transformer to avoid allocations on the hot path
+
 pub struct LatencyIds {
     pub wasm_exec: SmolStr,
 }
@@ -97,9 +97,8 @@ impl StrategyRuntime for Runtime {
         config_toml: &str,
     ) -> Result<ExecutionRequestsWithLogs> {
         let strategy = self.instantiate_strategy(wasm)?;
-        // Init with the caller-supplied TOML so test runs honour the
-        // operator's config; empty string falls back to `Config::default`
-        // inside the guest macro.
+
+
         let _ = self.subscriptions(&strategy, config_toml)?;
         self.execute(&strategy, None)
     }

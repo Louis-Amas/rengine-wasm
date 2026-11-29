@@ -5,13 +5,10 @@ use std::{
     time::Instant,
 };
 
-/// Extension utility for [`reqwest::Response`]s.
+
 pub trait ResponseExt: Sized {
-    /// Returns `Ok(self)` if the response is a 2xx success.
-    /// Otherwise returns an Err including the url, status and response body.
-    ///
-    /// Note: Similar to [`reqwest::Response::error_for_status`] but enforces
-    /// status=2xx and reads the body for inclusion in errors
+
+
     #[allow(async_fn_in_trait)]
     async fn ok_status(self) -> Result<Self, NotOkResponse>;
 }
@@ -51,9 +48,8 @@ impl Display for NotOkResponse {
 impl Error for NotOkResponse {}
 
 pub trait RequestExt {
-    /// Builds and sends this request. Returns a 2xx response or error.
-    ///
-    /// Convenience for [`reqwest::RequestBuilder::send`] + [`ResponseExt::ok_status`].
+
+
     #[allow(async_fn_in_trait)]
     async fn send_ok(self, label: &str) -> anyhow::Result<reqwest::Response>;
 }

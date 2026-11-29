@@ -1,10 +1,3 @@
-//! Anvil integration test for the built-in `generic_balance` multicall.
-//!
-//! Spins up Anvil, deploys ERC20Mock + Multicall3, registers a
-//! `GenericBalanceMulticall` on the live `EvmReaderHandler` for the owner
-//! EOA, mines a block, and asserts that the handler emits
-//! `Action::SetIndicator` for both the native balance and the token balance.
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -104,8 +97,7 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
         .add_native_multicall_reader("generic_balance", Box::new(reader))
         .await;
 
-    // Give the WS client a moment to subscribe to newHeads before mining,
-    // otherwise the mined block is missed and the reader never fires.
+
     tokio::time::sleep(Duration::from_millis(200)).await;
     provider.anvil_mine(Some(1), None).await.unwrap();
 
@@ -122,12 +114,12 @@ async fn generic_balance_multicall_emits_native_and_erc20_indicators() {
             for action in actions {
                 if let Action::SetIndicator(key, value) = action {
                     if key.as_str() == native_key {
-                        // Anvil prefunds dev accounts with 10000 ETH.
+
                         assert!(value > Decimal::ZERO);
                         saw_native = true;
                     } else if key.as_str() == token_key {
-                        // ERC20Mock's constructor mints 1000 tokens (18 dec)
-                        // to the deployer.
+
+
                         assert_eq!(value, Decimal::from(1000));
                         saw_token = true;
                     }

@@ -38,10 +38,7 @@ impl HyperLiquidPrivate {
 
         let ws_handle = ws_hub.register(trading_address, &hip3_dexes);
 
-        // Single cache shared between the WS streamer (merges deltas) and
-        // both `HyperLiquidPrivateReader` clones (the reconnect-loop reader
-        // and the one stored on `Self.http` used by polling). Without the
-        // shared cache, the WS reader would never see fresh REST snapshots.
+
         let position_cache: PerpPositionCache = Default::default();
 
         let order_cache: OrderCache = Default::default();

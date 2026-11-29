@@ -1,13 +1,3 @@
-//! Full end-to-end test for the TWAP strategy. The real `Engine` loads
-//! `twap.cwasm` and drives it against a live `MockExchange`.
-//!
-//! The strategy is maker-only: each tick it posts a single `PostOnly` clip at
-//! top-of-book (bid side for a buy, ask side for a sell), sized to the lesser
-//! of `clip_size` and the remaining distance to `total_size`. It uses the same
-//! `reconcile_orders` pattern as `one_ask_one_bid_with_spread`, so a book move
-//! cancels-and-reprices in one step and a completed schedule reconciles
-//! against empty targets → pure cancel wave.
-
 use anyhow::Result;
 use integration_tests::{
     hl_eth_usdc_spot_market, hl_spot_account, hl_spot_book_key, hl_spot_instrument,
@@ -48,8 +38,8 @@ async fn boot_with_twap(seed_bid: Decimal, seed_ask: Decimal) -> Result<(EngineH
         seed_ask,
     )
     .await?;
-    // Start with zero exposure — TWAP's baseline will latch to zero on first
-    // exec so `filled` reads straight off the exposure counter.
+
+
     pre.client
         .set_balance("usdc", HL_ACCOUNT_ID, dec!(1_000_000))
         .await?;
@@ -63,8 +53,7 @@ async fn boot_with_twap(seed_bid: Decimal, seed_ask: Decimal) -> Result<(EngineH
     Ok((harness, bid_id, ask_id))
 }
 
-/// Re-seat the maker's bid at a new level while keeping the book two-sided —
-/// mirror of the helper in `full_engine_farb.rs`, but moving only one side.
+
 async fn move_maker_bid(client: &ExchangeClient, old_bid_id: u64, new_bid: Decimal) -> Result<u64> {
     let new_id = place_limit!(
         client,
@@ -132,10 +121,7 @@ async fn twap_reprices_clip_on_book_move() -> Result<()> {
         })
         .await?;
 
-    // Shift the maker's bid UP to 3000 — moving it down would leave the
-    // strategy's own 2999 bid as top_bid and nothing would need to reprice.
-    // At 3000 the strategy's 2999 clip is now below top_bid, so reconcile
-    // cancels it and re-posts at 3000.
+
     let _new_bid = move_maker_bid(&harness.client, bid_id, dec!(3000)).await?;
 
     harness
@@ -172,10 +158,7 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
 
     let book_key = hl_spot_book_key();
 
-    // Let the strategy latch its baseline (0) and post the first clip. From
-    // the plugin's perspective, `baseline` == current exposure on first exec;
-    // priming it here is what makes the injected trade below read as pure
-    // "progress".
+
     harness
         .wait_for("twap posted first clip", Duration::from_secs(5), |state| {
             state
@@ -186,10 +169,7 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
         })
         .await?;
 
-    // Inject a synthetic fill for the full `total_size`. The engine's
-    // `handle_actions` path routes `RecordTrades` through
-    // `spot_trades_exposures`, so `state.spot_exposures[eth]` bumps to
-    // `TOTAL_SIZE` and the next strategy run sees `filled == total_size`.
+
     let trade = Trade {
         emitted_at: Timestamp::now(),
         received_at: Timestamp::now(),
@@ -217,8 +197,7 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
         )])])
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-    // Nudge the book so the SetTopBook trigger re-fires the strategy — the
-    // RecordTrades path alone doesn't trip the TWAP's trigger set.
+
     harness
         .changes_tx
         .send(vec![Action::SetTopBook(
@@ -262,7 +241,7 @@ async fn twap_cancels_all_when_filled() -> Result<()> {
         )
         .await?;
 
-    // And stays quiet afterwards even if the book ticks again.
+
     harness
         .changes_tx
         .send(vec![Action::SetTopBook(

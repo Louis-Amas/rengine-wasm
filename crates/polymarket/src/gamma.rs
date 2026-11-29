@@ -1,7 +1,3 @@
-//! Gamma catalogue client. Minimal: just what the engine needs to turn the
-//! Polymarket market list into [`PredictionOutcome`]s so downstream code
-//! (mapping + `market_metadata` rows) has something to chew on.
-
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use prediction_markets::{
@@ -31,17 +27,15 @@ impl GammaClient {
     }
 
     pub async fn discover_outcomes(&self, limit: usize) -> Result<Vec<PredictionOutcome>> {
-        // Gamma caps page size at 500; stay below by default. Callers can
-        // raise `limit` above 500 and we'll paginate, but most users don't
-        // need that.
+
+
         let mut out: Vec<PredictionOutcome> = Vec::with_capacity(limit);
         let mut offset = 0usize;
         let page_size = cmp::min(limit, 500);
 
         while out.len() < limit {
-            // `order=volume24hr&ascending=false` makes the cap meaningful: the
-            // first N markets we pull are the most-active ones, not whatever
-            // Gamma happens to return in insertion order.
+
+
             let url = format!(
                 "{}/markets?active=true&closed=false&archived=false&order=volume24hr&ascending=false&limit={}&offset={}",
                 self.base_url.trim_end_matches('/'),
@@ -79,21 +73,14 @@ impl GammaClient {
             offset += fetched;
         }
 
-        // Gamma orders by `volume24hr`, which drifts between page fetches, so
-        // offset pagination can surface the same market on two pages. Dedup by
-        // instrument (keeping the first, highest-volume occurrence) so we don't
-        // carry duplicate outcomes into the mapping / token index / metadata.
+
         let mut seen = HashSet::with_capacity(out.len());
         out.retain(|o| seen.insert(o.instrument.clone()));
 
         Ok(out)
     }
 
-    /// Fetch a specific set of markets by `condition_id` and convert to
-    /// outcomes. Used by the runtime "add this market to the engine"
-    /// endpoint — the UI sends just the `condition_ids` it wants and we
-    /// pull fresh data from Gamma rather than trusting stale fields the
-    /// browser carried around.
+
     pub async fn fetch_by_condition_ids(
         &self,
         condition_ids: &[String],
@@ -102,9 +89,8 @@ impl GammaClient {
             return Ok(Vec::new());
         }
         let url = format!("{}/markets", self.base_url.trim_end_matches('/'));
-        // Gamma supports repeated `condition_ids` query params for batched
-        // lookup. Limit kept generous; if a caller requests >500 ids we
-        // page (rare).
+
+
         let mut out: Vec<PredictionOutcome> = Vec::with_capacity(condition_ids.len() * 2);
         for chunk in condition_ids.chunks(100) {
             let mut query: Vec<(&str, String)> = chunk
@@ -135,14 +121,7 @@ impl GammaClient {
         Ok(out)
     }
 
-    /// Free-text search against Gamma's public-search endpoint. Returns the
-    /// top-`limit` outcomes whose event/market title matches `query`. Useful
-    /// when the startup catalogue (capped at `max_markets`) doesn't contain a
-    /// market the user wants to inspect — they can search for it by name in
-    /// English instead of guessing the slug.
-    ///
-    /// The search response groups markets under `events`; we flatten to
-    /// outcomes the same way `discover_outcomes` does.
+
     pub async fn search_outcomes(
         &self,
         query: &str,
@@ -156,11 +135,7 @@ impl GammaClient {
             .collect())
     }
 
-    /// Like [`search_outcomes`] but tags each outcome with its Gamma event
-    /// slug (e.g. `btc-updown-5m-1782389700`). The slug — not the title —
-    /// carries the series/cadence, so `track` rules use it to isolate, say,
-    /// the 5-minute BTC up/down series from the 15m / 4h / daily ones that
-    /// share the title "Bitcoin Up or Down …".
+
     pub async fn search_outcomes_tagged(
         &self,
         query: &str,
@@ -170,7 +145,7 @@ impl GammaClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        // `limit_per_type` is what the search endpoint understands; cap at 500.
+
         let per_type = cmp::min(limit.max(1), 500);
         let url = format!("{}/public-search", self.base_url.trim_end_matches('/'));
         let per_type_str = per_type.to_string();
@@ -197,8 +172,8 @@ impl GammaClient {
         for event in parsed.events.unwrap_or_default() {
             let slug = event.slug.unwrap_or_default();
             for market in event.markets.unwrap_or_default() {
-                // Skip resolved/closed and resolution-pending markets —
-                // they're noisy in search and not actionable.
+
+
                 if market.closed.unwrap_or(false) || !market.active.unwrap_or(true) {
                     continue;
                 }
@@ -226,8 +201,8 @@ fn push_outcomes(market: &GammaMarket, out: &mut Vec<PredictionOutcome>) -> Resu
         .condition_id
         .as_deref()
         .context("missing condition_id")?;
-    // Gamma publishes token ids as a stringified JSON array for historical
-    // reasons. Same for outcomes labels.
+
+
     let token_ids: Vec<String> = parse_json_string_array(&market.clob_token_ids)?;
     let outcomes: Vec<String> = parse_json_string_array(&market.outcomes)?;
     if token_ids.len() != outcomes.len() || token_ids.is_empty() {
@@ -246,21 +221,15 @@ fn push_outcomes(market: &GammaMarket, out: &mut Vec<PredictionOutcome>) -> Resu
 
     let resolution_source = Some(ResolutionSource::Uma);
 
-    // Polymarket trades everything against USDC on Polygon. Keep the quote
-    // consistent with the other venues ("usdc" lowercase) so balance
-    // tracking doesn't split between `USDC` and `usdc`.
+
     let quote = smol_str::SmolStr::from("usdc");
 
     let question = market.question.as_deref().unwrap_or("");
 
     for (idx, (token_id, label)) in token_ids.iter().zip(outcomes.iter()).enumerate() {
         let side = classify_side(label, idx, outcomes.len());
-        // Slug-form instrument: `<question>-<outcome>-<cond_id_prefix>`. Makes
-        // the key grep-friendly for LLMs (MCP's token matcher splits on `-`)
-        // and for humans reading configs, while the short cond-id suffix
-        // preserves stability across catalogue refreshes — enabling/
-        // disabling doesn't churn on cosmetic question edits because the
-        // suffix still matches.
+
+
         let instrument: Instrument =
             build_instrument_slug(question, label, side, idx, condition_id).into();
 
@@ -284,7 +253,7 @@ fn push_outcomes(market: &GammaMarket, out: &mut Vec<PredictionOutcome>) -> Resu
     Ok(())
 }
 
-/// `["0xaa","0xbb"]` strings are stringly-typed by Gamma. Parse twice.
+
 fn parse_json_string_array(raw: &Option<String>) -> Result<Vec<String>> {
     let Some(raw) = raw.as_deref() else {
         return Ok(Vec::new());
@@ -307,9 +276,8 @@ fn classify_side(label: &str, idx: usize, count: usize) -> OutcomeSide {
         if lower == "no" || lower == "false" {
             return OutcomeSide::No;
         }
-        // Binary but non-Yes/No (e.g. "Harris" / "Trump"): first outcome
-        // gets Yes by convention, second No. Human-readable label is
-        // preserved in `outcome_label`.
+
+
         return if idx == 0 {
             OutcomeSide::Yes
         } else {
@@ -335,18 +303,13 @@ struct GammaMarket {
     active: Option<bool>,
     #[serde(default)]
     closed: Option<bool>,
-    /// Stringified JSON array like `"[\"proposed\",\"disputed\"]"`. Non-empty
-    /// means the market is in UMA resolution flow — Polymarket still flags
-    /// `active=true&acceptingOrders=true` but realistically nobody is going to
-    /// trade against an outcome that's pending dispute. We treat these as
-    /// non-live and skip them.
+
+
     #[serde(rename = "umaResolutionStatuses", default)]
     uma_resolution_statuses: Option<String>,
 }
 
-/// True if the market is in UMA resolution flow (proposed / disputed). These
-/// stay `active=true` in Gamma but aren't actually tradable, so we skip them
-/// in both discovery and search.
+
 fn is_in_resolution(market: &GammaMarket) -> bool {
     let Some(raw) = market.uma_resolution_statuses.as_deref() else {
         return false;
@@ -360,7 +323,7 @@ fn is_in_resolution(market: &GammaMarket) -> bool {
         .unwrap_or(false)
 }
 
-/// Shape of `GET /public-search?q=...`. Only the fields we need.
+
 #[derive(Debug, Deserialize)]
 struct GammaSearchResponse {
     #[serde(default)]
@@ -369,8 +332,8 @@ struct GammaSearchResponse {
 
 #[derive(Debug, Deserialize)]
 struct GammaSearchEvent {
-    /// Event slug, e.g. `btc-updown-5m-1782389700`. The series + cadence live
-    /// here, not in the (human) title, so it's what `track` rules filter on.
+
+
     #[serde(default)]
     slug: Option<String>,
     #[serde(default)]

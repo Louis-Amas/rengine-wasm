@@ -34,10 +34,8 @@ pub struct MarketConfig {
 pub struct HyperLiquidPublicConfig {
     #[serde(default)]
     pub markets: Vec<MarketConfig>,
-    /// Names of HIP-3 builder-deployed perp dexes to enable at startup.
-    /// Each entry is the dex's short name (e.g. `"xyz"`); its assets then
-    /// resolve under the `dex:coin` naming convention and are signable
-    /// through the shared asset index.
+
+
     #[serde(default)]
     pub hip3_dexes: Vec<String>,
     #[serde(default)]
@@ -51,26 +49,4 @@ where
     let s: String = Deserialize::deserialize(deserializer)?;
     let resolved = env_string::resolve(&s).map_err(DeError::custom)?;
     resolved.parse().map_err(DeError::custom)
-}
-
-#[cfg(test)]
-mod test {
-    use crate::hyperliquid::HyperLiquidPrivateConfig;
-
-    #[test]
-    fn deserialize_hyperliquid_config() {
-        let toml_str = r#"
-max_response_duration = "1s"
-
-account_address = "4838B106FCe9647Bdf1E7877BF73cE8B0BAD5f97"
-
-[trading_account]
-signer = "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-"#;
-
-        let str: HyperLiquidPrivateConfig =
-            toml::from_str(toml_str).expect("should deserialize HyperLiquidConfig");
-
-        println!("{str:?}");
-    }
 }

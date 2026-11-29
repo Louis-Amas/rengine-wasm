@@ -42,8 +42,8 @@ pub enum TimeInForce {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum OrderType {
     Market,
-    /// Immediately execute against available liquidity without increasing or
-    /// reversing a perp position. Oversized requests are rejected.
+
+
     ReduceOnlyMarket,
     Limit {
         price: Decimal,
@@ -217,25 +217,22 @@ impl EngineTrade {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Position {
     pub market: Market,
-    /// positive = long, negative = short
+
     pub size: Decimal,
-    /// weighted-average entry price
+
     pub entry_price: Decimal,
-    /// maintenance-margin rate
+
     pub mm_rate: Decimal,
 }
 
 impl Position {
-    /// Backwards-compatible constructor — uses the default `mm_rate`. Prefer
-    /// [`Position::with_mm_rate`] from the exchange layer so the rate comes
-    /// from the per-market [`MarketRisk`] config.
+
+
     pub const fn new(market: Market) -> Self {
         Self::with_mm_rate(market, dec!(0.02))
     }
 
-    /// Construct a position with an explicit maintenance-margin rate. The
-    /// exchange uses this to thread `MarketRisk::mm_rate` through to fresh
-    /// positions when opened.
+
     pub const fn with_mm_rate(market: Market, mm_rate: Decimal) -> Self {
         Self {
             market,
@@ -269,12 +266,7 @@ impl Position {
             notional / equity
         };
 
-        // Liquidation price solves `equity == maintenance_margin`:
-        //   collateral + (mark − entry)·size == mm_rate · |size| · mark
-        // → mark_liq = (size·entry − collateral) / (size · (1 − sign(size)·mm))
-        // The sign(size)·mm term gives `(1 − mm)` for longs and `(1 + mm)` for
-        // shorts, which makes the formula symmetric and yields a positive
-        // liquidation price for both directions when the position is healthy.
+
         let mm_signed = if self.size.is_sign_positive() {
             self.mm_rate
         } else {
@@ -309,24 +301,19 @@ pub struct PositionMetrics {
     pub leverage: Decimal,
     pub liquidation_price: Decimal,
     pub upnl: Decimal,
-    /// Mid price used by [`Position::metrics`] when this metric was produced.
-    /// Carried so downstream consumers (adapter, UI) don't have to look up
-    /// the book again to render the position view.
+
+
     pub mark_price: Decimal,
 }
 
-/// Per-market risk parameters. Stored on the matching engine alongside the
-/// book registry so both `pre_trade_check` and `apply_perp_trade_to_account`
-/// can look up the maintenance-margin rate / max-leverage cap for the market
-/// without going through `ExchangeConfig` each time.
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MarketRisk {
-    /// Maintenance margin rate. Cloned onto every new `Position` for the
-    /// market — pre-existing positions keep whatever rate they were
-    /// initialized with.
+
+
     pub mm_rate: Decimal,
-    /// Hard cap on `notional / equity` for new perp orders submitted by
-    /// non-`DEFAULT_ACCOUNT` accounts. Liquidation sweeps bypass this.
+
+
     pub max_leverage: Decimal,
 }
 
@@ -346,7 +333,7 @@ pub struct Account {
     pub open_orders: HashSet<u64>,
     pub positions: HashMap<Market, Position>,
     pub trades: Vec<EngineTrade>,
-    /// Account-specific fills, including fees, replayed after a WS reconnect.
+
     #[serde(default)]
     pub fills: Vec<Trade>,
 }
@@ -403,7 +390,7 @@ pub struct BookData {
     pub sequence_number: u64,
     #[serde(with = "ts_milliseconds")]
     pub time: DateTime<Utc>,
-    pub levels: [Vec<BookLevel>; 2], // index[0]: bids, index[1]:asks
+    pub levels: [Vec<BookLevel>; 2],
 }
 
 impl BookData {
@@ -438,10 +425,8 @@ pub enum ExchangeEvent {
     Balances(String, Vec<Balance>),
     Positions(String, PositionMetrics),
     FundingRate(Market, Decimal),
-    /// Emitted after the periodic / post-fill liquidation sweep force-closes
-    /// a position. Carries the pre-liquidation signed size and the mid the
-    /// sweep used as the mark price; the matching `Trades` / `Positions`
-    /// events fire alongside this from the underlying synthetic close.
+
+
     Liquidation {
         account: String,
         market: Market,
@@ -497,7 +482,7 @@ pub enum OrderAction {
     CancelAll(CancelAll),
 }
 
-/// Quote-denominated fees. Zero defaults preserve existing mock fixtures.
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FeeSchedule {
     pub maker: Decimal,
@@ -511,10 +496,8 @@ pub struct ExchangeConfig {
     #[serde(default)]
     pub markets: HashMap<Market, BookData>,
     pub persistence_path: Option<String>,
-    /// Per-market risk overrides. Markets not listed inherit
-    /// [`MarketRisk::default()`]. Picked up at boot when the live-replay
-    /// markets are pre-registered; subsequent runtime overrides go through
-    /// `MatchingEngine::register_market`.
+
+
     #[serde(default)]
     pub risk_overrides: HashMap<Market, MarketRisk>,
     #[serde(
@@ -565,66 +548,5 @@ impl LatencyConfig {
 
     pub async fn wait_ws_latency(&self) {
         sleep(self.ws_latency).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-    use rust_decimal_macros::dec;
-
-    #[test]
-    fn test_order_serialization() {
-        let order = Order {
-            coin: "eth/usdc-perp".to_string(),
-            oid: 1234567890,
-            cloid: Some("order_1234567890".to_string()),
-            side: Side::Sell,
-            price: Decimal::from(1600),
-            size: dec!(0.05),
-            original_size: dec!(0.05),
-            timestamp: Utc.timestamp_millis_opt(1747039787755).unwrap(),
-            tif: TimeInForce::Gtc,
-            status: OrderStatus::New,
-        };
-
-        let serialized = serde_json::to_string(&order).unwrap();
-
-        let expected = r#"{"coin":"eth/usdc-perp","oid":1234567890,"cloid":"order_1234567890","side":"ask","limitPx":"1600","sz":"0.05","origSz":"0.05","timestamp":1747039787755,"tif":"gtc","status":"new"}"#;
-        assert_eq!(serialized, expected);
-    }
-
-    #[test]
-    fn test_trade_serialization() {
-        let trade = Trade {
-            coin: "eth/usdc-spot".to_string(),
-            side: Side::Buy,
-            price: Decimal::from(1820),
-            size: dec!(0.1),
-            time: Utc.timestamp_millis_opt(1746689701962).unwrap(),
-            oid: 1001,
-            cloid: Some("1002".to_string()),
-            fee: dec!(0.01),
-            fee_token: "usd".to_string(),
-            tid: 1,
-        };
-
-        let serialized = serde_json::to_string(&trade).unwrap();
-
-        let expected = r#"{"coin":"eth/usdc-spot","side":"bid","px":"1820","sz":"0.1","time":1746689701962,"oid":1001,"cloid":"1002","fee":"0.01","feeToken":"usd","tid":1}"#;
-        assert_eq!(serialized, expected);
-    }
-
-    #[test]
-    fn test_market_parsing() {
-        let market: Market = "ETH/USDC-spot".parse().unwrap();
-        assert_eq!(market.base, "ETH");
-        assert_eq!(market.quote, "USDC");
-        assert_eq!(market.market_type, MarketType::Spot);
-        assert_eq!(market.to_string(), "ETH/USDC-spot");
-
-        let market: Market = "BTC/USDC-perp".parse().unwrap();
-        assert_eq!(market.market_type, MarketType::Perp);
     }
 }

@@ -23,7 +23,7 @@ where
     }
 }
 
-// A generic handler that parses messages and forwards them
+
 pub fn forward_messages<'a, S, I, J, T, P, F>(
     _ws: &'a mut WsStream,
     state: &'a mut S,

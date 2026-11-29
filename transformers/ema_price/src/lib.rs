@@ -14,7 +14,7 @@ impl Plugin for EmaPrice {
 
     fn init(_config: &Self::Config) -> StrategyConfiguration {
         let mut keys = HashSet::new();
-        // Run every minute
+
         keys.insert(StateUpdateKey::UtcTimer {
             interval: Duration::from_secs(60),
         });
@@ -28,23 +28,20 @@ impl Plugin for EmaPrice {
         _config: &Self::Config,
         _state: &mut Self::State,
     ) -> Result<Vec<ExecutionRequest>, String> {
-        // Get current top book price
+
         let book = get_book("hyperliquid|eth/usdc-spot").map_err(|e| e.to_string())?;
         let mid_price = book.mid();
 
-        // Get previous EMA value (if exists)
-        let prev_ema = get_indicator("eth_ema_price").unwrap_or(mid_price); // Initialize with current price if no previous EMA
 
-        // Calculate new EMA
-        // EMA = Price(t) * k + EMA(y) * (1 – k)
-        // k = 2 / (N + 1)
-        // For N = 10, k = 2 / 11 ~= 0.1818
+        let prev_ema = get_indicator("eth_ema_price").unwrap_or(mid_price);
+
+
         let n = dec!(10);
         let k = dec!(2) / (n + dec!(1));
 
         let new_ema = mid_price * k + prev_ema * (dec!(1) - k);
 
-        // Emit SetIndicator request
+
         Ok(vec![ExecutionRequest::SetIndicator(
             "eth_ema_price".into(),
             new_ema,

@@ -1,20 +1,3 @@
-//! **Funding-Rate Arbitrage** — long spot / short perp (or flat) driven by a
-//! funding-rate indicator.
-//!
-//! # Config
-//!
-//! ```toml
-//! spot_account       = "hyperliquid|spot|hotwallet"
-//! perp_account       = "hyperliquid|perp|hotwallet"
-//! base               = "eth"
-//! quote              = "usdc"
-//! funding_indicator  = "hyperliquid-funding-eth"
-//! ```
-//!
-//! The venue, account, and pair were hardcoded before; now every connection
-//! point is in `Config` so the strategy can be pointed at a mock exchange
-//! (integration tests) or any live venue without a rebuild.
-
 use anyhow::Result;
 use rengine_types::{
     Account, BookKey, ExecutionRequest, Instrument, Order, StateUpdateKey, StrategyConfiguration,
@@ -39,23 +22,23 @@ pub struct State;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// Canonical rengine account for spot (`venue|spot|account_id`).
+
     pub spot_account: String,
-    /// Canonical rengine account for perp (`venue|perp|account_id`).
+
     pub perp_account: String,
-    /// Base asset (e.g. `eth`).
+
     pub base: String,
-    /// Quote asset (e.g. `usdc`).
+
     pub quote: String,
-    /// Indicator key carrying the funding rate.
+
     pub funding_indicator: String,
-    /// Funding-rate magnitude above which the strategy opens an arb leg.
+
     #[serde(default = "default_funding_threshold")]
     pub funding_rate_threshold: Decimal,
-    /// Target size per leg, in base units.
+
     #[serde(default = "default_clip_size_base")]
     pub clip_size_base: Decimal,
-    /// Tolerance (in quote) used to decide when exposure is already "at target".
+
     #[serde(default = "default_almost_zero_quote")]
     pub almost_zero_quote: Decimal,
 }
@@ -76,7 +59,7 @@ impl Default for Config {
 }
 
 fn default_funding_threshold() -> Decimal {
-    dec!(0.0000115) // ≈ 10% APY
+    dec!(0.0000115)
 }
 
 fn default_clip_size_base() -> Decimal {
@@ -178,8 +161,7 @@ impl Plugin for Farb {
         );
         let _ = resolved.spot_instrument;
 
-        // Propagate a read error (malformed key) instead of swallowing it as a
-        // flat 0; a genuinely flat key returns Ok(0) from the host.
+
         let mut spot_exposure = get_spot_exposure(&spot_exposure_key)?;
 
         if spot_exposure > dec!(0) && spot_exposure < (dec!(5) * dec!(1) / spot_book.top_ask.price)
@@ -221,7 +203,7 @@ impl Plugin for Farb {
 
             if exposure_diff <= clip_size_base {
                 if target_exposure == spot_exposure {
-                    // at target
+
                 } else if exposure_diff > almost_zero {
                     spot_bids.push(Order {
                         size: clip_size_base,
@@ -244,7 +226,7 @@ impl Plugin for Farb {
                 .round_dp_with_strategy(4, RoundingStrategy::ToZero);
 
             if target_exposure == perp_position {
-                // at target
+
             } else if exposure_diff > almost_zero {
                 perp_bids.push(Order {
                     size: clip_size_base,

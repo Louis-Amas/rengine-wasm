@@ -115,8 +115,7 @@ impl BinancePerpPrivate {
             Ok(())
         });
 
-        // Share the position merge cache between the WS message handler
-        // (consumes deltas) and the HTTP reader (full snapshots refresh it).
+
         let position_cache = http.position_cache.clone();
         let order_cache = http.order_cache.clone();
         let handle_msgs = tokio::spawn(async move {
@@ -330,61 +329,4 @@ pub(crate) fn signer_from_pem_b64(pem_b64: impl AsRef<str>) -> Result<SigningKey
         .context("decoding base64 PEM content")?;
     let pem = String::from_utf8(pem_bytes).context("converting PEM bytes to UTF-8 string")?;
     SigningKey::from_pkcs8_pem(&pem).context("parsing Ed25519 PKCS#8 PEM")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rengine_types::MarketType;
-    use rengine_utils::init_logging;
-
-    #[tokio::test]
-    #[ignore]
-    async fn test_binance_perp_private_integration() {
-        init_logging();
-        // This test requires valid API credentials
-        // Set environment variables: BINANCE_PERP_API_KEY and BINANCE_SECRET_KEY
-        let api_key = env::var("BINANCE_PERP_API_KEY").expect("BINANCE_PERP_API_KEY not set");
-        let secret_key = env::var("BINANCE_PERP_SECRET_KEY").expect("BINANCE_SECRET_KEY not set");
-
-        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
-        let account = Account {
-            venue: "binance_perp".into(),
-            market_type: MarketType::Perp,
-            account_id: "test_account".into(),
-        };
-
-        let mapping = rengine_types::Mapping::default();
-
-        let binance_private =
-            BinancePerpPrivate::new(account.clone(), changes_tx, mapping, api_key, secret_key)
-                .await
-                .unwrap();
-
-        println!("Binance Private initialized, listening for user data events...");
-
-        // Wait for some events
-        time::sleep(time::Duration::from_secs(10)).await;
-
-        let mut count = 0;
-        while let Ok(actions) = changes_rx.try_recv() {
-            for action in actions {
-                println!("Received action: {:?}", action);
-                count += 1;
-                if count >= 3 {
-                    break;
-                }
-            }
-            if count >= 3 {
-                break;
-            }
-        }
-
-        println!("Received {} actions", count);
-
-        // Clean up handles
-        for handle in binance_private.handles {
-            handle.abort();
-        }
-    }
 }

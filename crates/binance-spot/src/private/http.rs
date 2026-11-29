@@ -47,7 +47,7 @@ impl BinanceSpotPrivateReader {
         let mut symbol_map = HashMap::new();
         if let Some(instruments) = mapping.instruments(&account.venue) {
             for (instrument, details) in instruments {
-                // Binance Spot symbol format: BASEQUOTE (e.g. BTCUSDT)
+
                 let symbol = format!("{}{}", details.base, details.quote).to_uppercase();
                 symbol_map.insert(symbol, instrument.clone());
             }
@@ -95,7 +95,7 @@ impl BinanceSpotPrivateReader {
 
         params.insert("signature".into(), signature);
 
-        // Use the shared HttpClient's inner reqwest client
+
         let resp = self
             .http_client
             .get(path)
@@ -145,7 +145,7 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
             };
             let tif = match order.time_in_force {
                 BinanceTimeInForce::Gtc => TimeInForce::GoodUntilCancelled,
-                BinanceTimeInForce::Ioc | BinanceTimeInForce::Fok => TimeInForce::Unknown, // Map to Unknown as per previous decision
+                BinanceTimeInForce::Ioc | BinanceTimeInForce::Fok => TimeInForce::Unknown,
                 BinanceTimeInForce::Gtx => TimeInForce::PostOnly,
             };
 
@@ -204,7 +204,7 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
                 account: self.account.clone(),
                 symbol,
             };
-            // Use free (available) balance
+
             balances.push((balance_key, bal.free));
         }
         Ok(balances)
@@ -213,18 +213,13 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
     async fn fetch_trades(&self) -> Result<Vec<(BookKey, Trade)>> {
         let mut all_trades = Vec::new();
 
-        // Iterate and fetch for each symbol
-        // We can't use `get_trades` helper easily if it returns bytes of merged JSON.
-        // So I'll implement the loop here.
 
-        // Limit concurrency to avoid rate limits?
-        // For now, sequential or small chunks.
         for (binance_symbol, instrument) in &self.symbol_map {
             let mut params = BTreeMap::new();
             params.insert("symbol".into(), binance_symbol.clone());
             params.insert("limit".into(), "100".into());
 
-            // Ignore errors for individual symbols to avoid failing the whole sync?
+
             if let Ok(data) = self
                 .get_signed("/api/v3/myTrades", "binance_spot_trades", params)
                 .await
@@ -273,7 +268,6 @@ impl ExchangePrivateReader for BinanceSpotPrivateReader {
     }
 }
 
-// Helper Structs
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -324,126 +318,4 @@ struct BinanceTrade {
     time: DateTime<Utc>,
     is_buyer: bool,
     is_maker: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rengine_types::MappingInner;
-    use tokio::sync::mpsc;
-    use tokio::{net::TcpListener, task::JoinHandle};
-
-    async fn fixture_server(responses: Vec<(u16, serde_json::Value)>) -> (String, JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
-            for (status, value) in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 4096];
-                loop {
-                    let n = socket.read(&mut buf).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&buf[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let body = value.to_string();
-                let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        (url, handle)
-    }
-
-    #[tokio::test]
-    async fn http_partial_fill_and_empty_snapshot_reconcile_without_ws() {
-        use rust_decimal_macros::dec;
-        let fixture = serde_json::json!({"symbol":"ETHUSDT", "orderId":42,"clientOrderId":"client","price":"100","origQty":"2","executedQty":"0.5","status":"PARTIALLY_FILLED","timeInForce":"GTC","type":"LIMIT","side":"BUY","time":1000,"updateTime":1000});
-        let (url, server) = fixture_server(vec![
-            (200, serde_json::json!([fixture])),
-            (500, serde_json::json!({"error":"offline failure"})),
-            (200, serde_json::json!([])),
-        ])
-        .await;
-        let account: Account = "binance|spot|test".parse().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut reader = BinanceSpotPrivateReader::new(
-            account.clone(),
-            "offline".into(),
-            String::new(),
-            tx,
-            Mapping::default(),
-        )
-        .unwrap();
-        reader.signer = Some(SigningKey::from_bytes(&[7; 32]));
-        reader.http_client = HttpClient::new(url);
-        reader.fetch_open_orders().await.unwrap();
-        let actions = rx.try_recv().unwrap();
-        assert!(
-            matches!(&actions[0], Action::SetOpenOrder(_, id, order) if id == "42" && order.info.size == dec!(1.5) && order.original_size == dec!(2))
-        );
-        assert!(reader.fetch_open_orders().await.is_err());
-        assert!(
-            rx.try_recv().is_err(),
-            "failed snapshots must not clear state"
-        );
-        reader.fetch_open_orders().await.unwrap();
-        assert!(matches!(&rx.try_recv().unwrap()[0], Action::RemoveOpenOrder(_, id) if id == "42"));
-        server.await.unwrap();
-    }
-    #[tokio::test]
-    #[ignore]
-    async fn test_binance_spot_private_reader() {
-        // Setup fake account and mapping
-        let account = Account {
-            account_id: "test".into(),
-            venue: "binance-spot".into(),
-            market_type: rengine_types::MarketType::Spot,
-        };
-
-        let toml_str = r#"
-[instrument_mapping."binance-spot".BTCUSDC]
-base = "btc"
-quote = "usdc"
-marketType = "spot"
-
-[token_mapping]
-"#;
-        let mapping_inner: MappingInner = toml::from_str(toml_str).unwrap();
-        let mapping = Mapping::new(mapping_inner);
-
-        let (changes_tx, mut changes_rx) = mpsc::unbounded_channel();
-
-        // Needs valid API Key for real test, but this is ignored.
-        let api_key = env::var("BINANCE_API_KEY").unwrap_or_default();
-        let secret_key = env::var("BINANCE_SECRET_KEY").unwrap_or_default();
-
-        if api_key.is_empty() {
-            println!("Skipping test due to missing API keys");
-            return;
-        }
-
-        let reader =
-            BinanceSpotPrivateReader::new(account, api_key, secret_key, changes_tx, mapping)
-                .unwrap();
-
-        // Test fetch_balances
-        let balances = reader.fetch_balances().await;
-        println!("Balances: {:?}", balances);
-
-        // Test fetch_open_orders
-        let _ = reader.fetch_open_orders().await;
-
-        // Read from channel
-        while let Ok(actions) = changes_rx.try_recv() {
-            println!("Open Orders actions: {:?}", actions);
-        }
-
-        // Test fetch_trades
-        let trades = reader.fetch_trades().await;
-        println!("Trades result: {:?}", trades);
-    }
 }

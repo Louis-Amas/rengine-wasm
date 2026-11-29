@@ -53,8 +53,8 @@ impl fmt::Display for Side {
 pub enum MarketType {
     Spot,
     Perp,
-    /// On/off-chain prediction market outcome (Polymarket et al).
-    /// Outcome tokens are binary (or multi-outcome) claims priced 0..1.
+
+
     Prediction,
 }
 

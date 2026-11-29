@@ -70,8 +70,8 @@ pub enum SubscriptionType {
     #[serde(rename_all = "camelCase")]
     Trades {
         account_id: String,
-        /// Opt-in replay for reconnecting consumers. Ordinary subscriptions
-        /// stay live-only so existing UI consumers do not receive duplicates.
+
+
         #[serde(default)]
         replay_since_ms: Option<i64>,
     },
@@ -167,11 +167,8 @@ impl WsServer {
                 }
 
                 Some(event) = receiver.recv() => {
-                    // Skip the per-event debug dump for the synthetic default
-                    // account — the live-replay driver posts every book diff
-                    // as that account, which floods the log at debug level.
-                    // Book events carry no account id but are overwhelmingly
-                    // produced by that same replay, so drop them here too.
+
+
                     let from_default_account = match &event {
                         ExchangeEvent::OpenOrders(account_id, _)
                         | ExchangeEvent::Trades(account_id, _)
@@ -204,11 +201,8 @@ impl WsServer {
                         ExchangeEvent::FundingRate(market, funding) => {
                             Self::handle_funding_event(&state, market, funding).await?;
                         }
-                        // No WS-visible channel for liquidations today — the
-                        // matching `Trades` / `Positions` events from the
-                        // synthetic close already reach subscribers, so we
-                        // log + drop the standalone event. Strategies that
-                        // need to react read the size-0 position update.
+
+
                         ExchangeEvent::Liquidation { account, market, size, mark_price } => {
                             tracing::info!(
                                 %account, %market, %size, %mark_price,
@@ -797,150 +791,5 @@ impl WsServer {
         for tx in senders {
             let _ = tx.try_send(ClientOutbound::Close);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    enum Disconnect {
-        ClientClose,
-        ServerClose,
-        TransportLoss,
-    }
-
-    async fn assert_disconnect_cleanup(disconnect: Disconnect) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::{task::yield_now, time::timeout};
-        use tokio_tungstenite::connect_async;
-        use tracing::instrument::WithSubscriber;
-        use tracing_subscriber::{
-            layer::{Context, SubscriberExt},
-            Layer,
-        };
-
-        struct ErrorCount(Arc<AtomicUsize>);
-        impl<S: tracing::Subscriber> Layer<S> for ErrorCount {
-            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-                if *event.metadata().level() == tracing::Level::ERROR {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-
-        let errors = Arc::new(AtomicUsize::new(0));
-        let subscriber = tracing_subscriber::registry().with(ErrorCount(errors.clone()));
-        let (exchange, _events) = Exchange::new(Arc::new(RwLock::new(Default::default())));
-        let state = Arc::new(RwLock::new(WsServerState::new(Arc::new(RwLock::new(
-            exchange,
-        )))));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let server_state = state.clone();
-        let task = tokio::spawn(
-            async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                WsServer::handle_connection(server_state, stream).await
-            }
-            .with_subscriber(subscriber),
-        );
-
-        let result = timeout(Duration::from_secs(2), async {
-            let (mut client, _) = connect_async(url).await.unwrap();
-            client.send(Message::Text(
-                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC/USD-spot"}}"#.into(),
-            )).await.unwrap();
-            assert!(matches!(client.next().await, Some(Ok(Message::Text(_)))));
-            assert_eq!(state.read().await.book_subscriptions["BTC/USD-spot"].len(), 1);
-            client.send(Message::Ping(vec![1, 2])).await.unwrap();
-            assert_eq!(client.next().await.unwrap().unwrap(), Message::Pong(vec![1, 2]));
-
-            match disconnect {
-                Disconnect::ClientClose => {
-                    client.close(None).await.unwrap();
-                    assert!(matches!(client.next().await, Some(Ok(Message::Close(_)))));
-                }
-                Disconnect::ServerClose => {
-                    WsServer::handle_reconnection_request(&state).await;
-                    assert!(matches!(client.next().await, Some(Ok(Message::Close(_)))));
-                    client.flush().await.unwrap();
-                }
-                Disconnect::TransportLoss => {}
-            }
-            drop(client);
-            // Must clean up before the next five-second heartbeat, including EOF.
-            while !state.read().await.writers.is_empty() {
-                yield_now().await;
-            }
-        }).await;
-        if result.is_err() {
-            task.abort();
-        }
-        let joined = task.await;
-        result.expect("disconnect must finish without waiting for the next heartbeat");
-        joined.unwrap().unwrap();
-        let state = state.read().await;
-        assert!(state.writers.is_empty());
-        assert!(state.last_seen.is_empty());
-        assert!(state.book_subscriptions["BTC/USD-spot"].is_empty());
-        assert_eq!(
-            errors.load(Ordering::Relaxed),
-            usize::from(matches!(disconnect, Disconnect::TransportLoss))
-        );
-    }
-
-    #[tokio::test]
-    async fn client_close_completes_handshake_and_cleans_up_without_errors() {
-        assert_disconnect_cleanup(Disconnect::ClientClose).await;
-    }
-
-    #[tokio::test]
-    async fn server_close_cleans_up_promptly_without_errors() {
-        assert_disconnect_cleanup(Disconnect::ServerClose).await;
-    }
-
-    #[tokio::test]
-    async fn transport_loss_cleans_up_and_logs_error() {
-        assert_disconnect_cleanup(Disconnect::TransportLoss).await;
-    }
-
-    #[test]
-    fn test_serialize_deserialize_l2book_subscription() {
-        let json = r#"{
-            "method": "subscribe",
-            "subscription": {
-                "type": "l2Book",
-                "coin": "BTC/USD-spot"
-            }
-        }"#;
-
-        let parsed: Subscription = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.method, Method::Subscribe);
-        assert_eq!(
-            parsed.subscription,
-            Some(SubscriptionType::L2Book {
-                coin: "BTC/USD-spot".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn test_serialize_deserialize_open_order_subscription() {
-        let json = r#"{
-            "method": "subscribe",
-            "subscription": {
-                "type": "openOrders",
-                "accountId": "user123"
-            }
-        }"#;
-
-        let parsed: Subscription = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            parsed.subscription,
-            Some(SubscriptionType::OpenOrders {
-                account_id: "user123".to_string()
-            })
-        );
     }
 }

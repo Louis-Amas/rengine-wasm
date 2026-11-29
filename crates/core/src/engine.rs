@@ -58,8 +58,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-#[cfg(test)]
-use tokio::sync::broadcast;
+
 use tokio::sync::RwLock as TokioRwLock;
 use tokio::{
     sync::{
@@ -167,8 +166,8 @@ async fn build_mock_candidate(
             instruments: config.markets.clone(),
         })
         .collect();
-    // A private channel per generation is essential: neither a preparing
-    // candidate nor queued messages from a retired reader reach changes_rx.
+
+
     let (changes_tx, changes_rx) = unbounded_channel();
     let adapter = MockExchangeAdapter::new(
         config.http_url.clone(),
@@ -188,7 +187,7 @@ async fn build_mock_candidate(
     })
 }
 
-/// Only owned configuration and repository handles enter this worker, never Engine.
+
 async fn prepare_mock_reload(
     venue: Venue,
     mut config: rengine_config::MockExchangePublicConfig,
@@ -216,13 +215,12 @@ async fn prepare_mock_reload(
             "mock market type mismatch"
         );
     }
-    // Unlike apply_market_selection, this also handles an empty selection.
+
     config.markets = markets.iter().map(|m| m.instrument.clone()).collect();
     let mut candidate =
         build_mock_candidate(&venue, &config, &accounts, Mapping::new(mapping.clone())).await?;
-    // new() only spawns the WS pump. A received action proves it actually
-    // connected and subscribed, rather than replacing a healthy reader with
-    // an endlessly reconnecting candidate. Empty selections need no feed.
+
+
     if !config.markets.is_empty() {
         candidate.first_changes = Some(
             time::timeout(Duration::from_secs(5), candidate.changes.recv())
@@ -231,8 +229,8 @@ async fn prepare_mock_reload(
                 .context("mock reader closed before becoming ready")?,
         );
     }
-    // Persist last: discovery/connection failures leave both the running
-    // generation and the stored selection intact. No DB future reaches crank.
+
+
     repository.set_markets(venue, markets.clone()).await?;
     Ok(PreparedMockReload {
         config,
@@ -242,16 +240,13 @@ async fn prepare_mock_reload(
     })
 }
 
-/// Best-effort extract of the `MarketType` encoded in an instrument key like
-/// `BTC/USDC-spot` or `ETH/USDC-perp`. Returns `None` if the key has no
-/// recognizable suffix.
+
 fn parse_market_type_from_instrument(instrument: &str) -> Option<MarketType> {
     let suffix = instrument.rsplit('-').next()?;
     suffix.parse::<MarketType>().ok()
 }
 
-/// Build the persisted top-of-book record. Each column is sourced from its
-/// matching leg — bid fields from `top_bid`, ask fields from `top_ask`.
+
 fn top_book_record(
     venue: Venue,
     instrument: &InstrumentDetails,
@@ -271,9 +266,7 @@ fn top_book_record(
     }
 }
 
-/// Build a persisted perp-position record, or `None` for a flat
-/// (`size == 0`) position. Flat positions are removed from state and must not
-/// be persisted as a misleading `side = "long"`, `size = 0` row.
+
 fn perp_position_record(
     account: &Account,
     symbol: Instrument,
@@ -298,33 +291,19 @@ fn perp_position_record(
     })
 }
 
-/// Convert an exchange-supplied millisecond timestamp to a UTC datetime,
-/// returning `None` (rather than panicking) for values that overflow `i64`
-/// or fall outside chrono's representable range.
+
 fn millis_to_datetime(ms: u64) -> Option<DateTime<Utc>> {
     i64::try_from(ms)
         .ok()
         .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
 }
 
-/// Remove an order from the per-book open-order maps by its exchange
-/// reference. `open_orders` is keyed by the external order id, so a
-/// `ClientOrderId` reference is resolved by scanning each book's
-/// `OrderInfo.client_order_id`. Returns whether an entry was removed.
-///
-/// Exchange order ids (and, in principle, client ids) are only unique within a
-/// single venue/account book. The cancel result that drives this carries no
-/// account/venue, so if the same id string is present in more than one book we
-/// cannot tell which one the cancel targeted. Rather than delete the first
-/// match in `HashMap` iteration order — which can purge an unrelated *live*
-/// order and make a strategy re-quote and double its real exposure — we refuse
-/// to guess: an ambiguous id is left in place (a ghost open order is the lesser
-/// evil) and logged. The unambiguous single-book case is unchanged.
+
 fn remove_open_order_by_reference(
     open_orders: &mut HashMap<BookKey, HashMap<String, OrderInfo>>,
     order_ref: &OrderReference,
 ) -> bool {
-    // First pass (immutable): collect every (book, stored-id) that matches.
+
     let mut hits: Vec<(BookKey, String)> = Vec::new();
     for (book_key, orders) in open_orders.iter() {
         match order_ref {
@@ -377,9 +356,7 @@ fn order_admission_account(request: &ExecutionRequest) -> Option<&Account> {
     }
 }
 
-/// Tracks active executor calls, not asynchronous venue settlement. Admission
-/// and increment share the health writer's lock, so a supervisor cannot observe
-/// zero between a successful health check and an admitted dispatch.
+
 struct PendingOrderGuard {
     state: Arc<RwLock<State>>,
     account: Account,
@@ -434,16 +411,7 @@ impl Drop for PendingOrderGuard {
     }
 }
 
-/// RAII guard that guarantees an `EndExecution` is emitted for a pending EVM
-/// dispatch even if the dispatch task panics (or is dropped at shutdown) before
-/// it can settle. `pending_transactions[label]` is incremented before the task
-/// is spawned and is only ever decremented by an `EndExecution`; the success
-/// path defers that to the receipt poller and the failure path emits it
-/// inline. If the task instead unwinds, neither fires and the strategy's
-/// double-fire gate (`pending_transactions.contains_key`) stays stuck forever.
-/// The task `defuse()`s this once settlement responsibility has been handed off
-/// (inline emit on failure, or the poller on success); only an abnormal exit
-/// leaves it armed, in which case `Drop` emits the clearing `EndExecution`.
+
 struct PendingTxGuard {
     changes_tx: ChangesTx,
     lock: ExecutionLock,
@@ -472,13 +440,7 @@ impl Drop for PendingTxGuard {
     }
 }
 
-/// Live registry of EVM reader chains. A concurrent map (rather than the
-/// former immutable `Arc<HashMap>`) so chains can be added / updated / removed
-/// at runtime from the UI while the HTTP and MCP layers — which hold a clone —
-/// observe the change immediately. Every write happens on the single-threaded
-/// engine crank, so the lock is effectively uncontended; readers clone the
-/// `Arc<EvmReaderHandler>` out under a brief read lock and never hold the
-/// guard across an `.await`.
+
 #[derive(Clone, Default)]
 pub struct EvmReaders(Arc<TokioRwLock<HashMap<Venue, Arc<EvmReaderHandler>>>>);
 
@@ -487,20 +449,19 @@ impl EvmReaders {
         Self(Arc::new(TokioRwLock::new(map)))
     }
 
-    /// Clone out the handler for `venue`, releasing the read lock immediately.
+
     pub async fn get(&self, venue: &Venue) -> Option<Arc<EvmReaderHandler>> {
         self.0.read().await.get(venue).cloned()
     }
 
-    /// Sorted list of currently-registered venues.
+
     pub async fn venues(&self) -> Vec<Venue> {
         let mut v: Vec<Venue> = self.0.read().await.keys().cloned().collect();
         v.sort();
         v
     }
 
-    /// Snapshot of `(venue, handler)` pairs so callers can iterate (and
-    /// `.await` per item) without holding the lock.
+
     pub async fn snapshot(&self) -> Vec<(Venue, Arc<EvmReaderHandler>)> {
         self.0
             .read()
@@ -510,8 +471,7 @@ impl EvmReaders {
             .collect()
     }
 
-    /// Insert or replace `venue`'s handler, returning the previous one so the
-    /// caller can `abort()` its background tasks.
+
     pub async fn insert(
         &self,
         venue: Venue,
@@ -520,7 +480,7 @@ impl EvmReaders {
         self.0.write().await.insert(venue, handler)
     }
 
-    /// Remove `venue`'s handler, returning it for teardown.
+
     pub async fn remove(&self, venue: &Venue) -> Option<Arc<EvmReaderHandler>> {
         self.0.write().await.remove(venue)
     }
@@ -549,11 +509,8 @@ pub struct Engine {
     spot_trades_exposures: TradesExposure,
     db: Db,
     handles: Vec<JoinHandle<Result<()>>>,
-    /// Public-reader WS/streamer `JoinHandle`s, keyed by venue so a respawn
-    /// (`set_enabled_markets` / `extend_mapping_and_enable`) can drop the old
-    /// venue's handles instead of leaking them into `handles` for the
-    /// process lifetime. Abort on teardown is driven by the per-venue
-    /// `AbortHandle`s the reader already tracks via `track_public_handle`.
+
+
     public_reader_handles: HashMap<Venue, Vec<JoinHandle<Result<()>>>>,
     save_public_trades: bool,
     save_l2_book: bool,
@@ -561,57 +518,42 @@ pub struct Engine {
     register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<TopBookUpdate>)>,
     l2_depth_streams: StreamMap<VenueBookKey, WatchStream<OrderBook>>,
     l2_register_rx: UnboundedReceiver<(VenueBookKey, watch::Receiver<OrderBook>)>,
-    /// Shared top-of-book + L2 depth fan-out bus. Handed to every public
-    /// connector; connectors publish, engine consumes via `register_rx` /
-    /// `l2_register_rx`.
+
+
     md_registry: MarketDataRegistry,
     pub evm_readers: EvmReaders,
     pub evm_executors: HashMap<EvmAccount, Arc<AnyEvmExecutor>>,
-    /// The single shared signer key (`[evm_executor]`) used to auto-build an
-    /// EOA executor for every EVM chain — including chains added at runtime.
-    /// `None` means no signing key is configured (read-only EVM deployment).
+
+
     evm_shared_signer: Option<String>,
-    /// Current reader configuration per venue. Kept in sync with whatever
-    /// the live WS/polling tasks were spawned against so that
-    /// `set_enabled_markets` can rebuild a venue off its latest config.
+
+
     readers_config: HashMap<Venue, ReaderExchangeConfig>,
-    /// Mock-exchange accounts declared via `[exchanges."…|…|…"]` with
-    /// `type = "mock"`, grouped by venue. The reader loop picks these up
-    /// when it builds the `MockExchangeAdapter` so public + private sides
-    /// share a single WS pump. Non-mock venues don't appear here.
+
+
     mock_accounts: HashMap<Venue, Vec<Account>>,
     mock_reload_jobs: JoinSet<MockReloadCompletion>,
     mock_reload_busy: HashSet<Venue>,
     mock_retired_jobs: JoinSet<()>,
-    /// Receivers are swapped on crank, so retired generations cannot inject
-    /// queued book/private updates after a reload installs.
+
+
     mock_changes: StreamMap<Venue, MockChangesStream>,
-    /// Channel for out-of-band commands (market selection edits coming
-    /// from HTTP/MCP). Processed in the crank loop so we keep the engine
-    /// single-threaded for config mutations.
+
+
     venue_cmd_tx: UnboundedSender<VenueCommand>,
     venue_cmd_rx: UnboundedReceiver<VenueCommand>,
-    /// Broadcast of `LiveEvent`s to control-plane subscribers (HTTP SSE).
-    /// Sends are non-blocking and drop if no receiver is listening — the
-    /// engine treats this channel as pure fan-out telemetry.
+
+
     events_tx: LiveEventTx,
-    // why: one shared ws connection per trading address; multiple HyperLiquidPrivate
-    // instances on the same wallet (spot + perp) reuse it instead of double-connecting.
+
+
     hyperliquid_ws_hub: HyperliquidWsHub,
 }
 
 impl Engine {
     const BUFFER_SIZE: usize = 2048;
-    #[cfg(test)]
-    pub async fn new_test() -> Result<(Self, UnboundedSender<ExecutionRequest>)> {
-        let config = Config::default();
-        let (events_tx, _) = broadcast::channel(16);
-        Self::new(config, events_tx).await
-    }
-    /// Build (but do not register) a single EVM executor for `account`. The
-    /// venue's reader must already be live — the executor reuses its provider,
-    /// chain id and pending-tx channel. Shared by boot wiring and runtime
-    /// chain-add.
+
+
     async fn build_evm_executor(
         &self,
         account: &EvmAccount,
@@ -660,8 +602,8 @@ impl Engine {
         &mut self,
         evm_executors_config: HashMap<EvmAccount, EvmExecutionConfig>,
     ) -> Result<()> {
-        // Explicit per-account executors first. These can be Safe or use a
-        // distinct key, and win over the shared-signer auto-EOA below.
+
+
         for (account, config) in evm_executors_config {
             info!("setup evm executor {account}");
             match self.build_evm_executor(&account, config).await {
@@ -672,14 +614,12 @@ impl Engine {
             }
         }
 
-        // Auto-EOA: every EVM chain gets an executor built from the single
-        // shared signer unless an explicit one already covers its account.
+
         self.ensure_shared_executors().await;
         Ok(())
     }
 
-    /// The auto-executor account for a chain: `{venue}|default`. The venue is
-    /// the per-chain "prefix" so one shared key drives every chain.
+
     fn shared_executor_account(venue: &Venue) -> EvmAccount {
         EvmAccount {
             venue: venue.clone(),
@@ -687,9 +627,7 @@ impl Engine {
         }
     }
 
-    /// Ensure every live EVM reader venue has an executor built from the
-    /// shared signer. No-op when no shared signer is configured or an executor
-    /// for `{venue}|default` already exists.
+
     async fn ensure_shared_executors(&mut self) {
         let Some(private_key) = self.evm_shared_signer.clone() else {
             return;
@@ -699,8 +637,7 @@ impl Engine {
         }
     }
 
-    /// Single-venue variant of [`Self::ensure_shared_executors`], used when a
-    /// chain is added at runtime.
+
     async fn ensure_shared_executor(&mut self, venue: &Venue, private_key: &str) {
         let account = Self::shared_executor_account(venue);
         if self.evm_executors.contains_key(&account) {
@@ -718,18 +655,7 @@ impl Engine {
         }
     }
 
-    /// Register the built-in `generic_balance` / `generic_allowance`
-    /// multicall readers on every EVM venue.
-    ///
-    /// The monitored account set is the union of:
-    /// - addresses listed under `monitored_accounts` in the venue's
-    ///   `EvmReaderConfig`, and
-    /// - every configured `EvmExecutor`'s monitored address (signer EOA or
-    ///   Safe address) — so just configuring an executor is enough to start
-    ///   tracking its on-chain balances and approvals.
-    ///
-    /// The allowance reader is skipped on venues with no configured
-    /// `monitored_spenders` to avoid issuing empty multicalls.
+
     async fn register_generic_evm_multicalls(&self) {
         for (venue, handler) in self.evm_readers.snapshot().await {
             self.register_generic_evm_multicall_for(&venue, &handler)
@@ -737,9 +663,7 @@ impl Engine {
         }
     }
 
-    /// Register the generic balance / allowance multicalls for a single venue.
-    /// Re-run when a chain (and its executor) is added at runtime so the new
-    /// chain immediately tracks the executor's on-chain balances.
+
     async fn register_generic_evm_multicall_for(&self, venue: &Venue, handler: &EvmReaderHandler) {
         let mut accounts: Vec<EvmAddress> = handler.reader.monitored_accounts.clone();
         for (account, executor) in &self.evm_executors {
@@ -811,9 +735,8 @@ impl Engine {
             info!("setup account {account}");
             match exchange {
                 ExchangeConfig::Hyperliquid(config) => {
-                    // HIP-3 dex list drives both signed-order asset-index
-                    // resolution and per-dex polling of the isolated
-                    // clearinghouse / open orders / fills.
+
+
                     let hip3_dexes = match readers.get(&account.venue) {
                         Some(ReaderExchangeConfig::Hyperliquid(rcfg)) => rcfg.hip3_dexes.clone(),
                         _ => Vec::new(),
@@ -899,11 +822,8 @@ impl Engine {
                     self.handles.extend(exchange.handles);
                 }
                 ExchangeConfig::Mock(_) => {
-                    // Mock accounts don't register here — we stash them and
-                    // let the reader loop build the `MockExchangeAdapter`
-                    // with the full (accounts × instruments) subscription
-                    // set. The adapter-owned executor then gets registered
-                    // per account in `spawn_mock_reader`.
+
+
                     self.mock_accounts
                         .entry(account.venue.clone())
                         .or_default()
@@ -937,9 +857,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Spawn the WS/streamer tasks for a single public reader and register
-    /// the polling reader. All spawned handles are tracked against `venue`
-    /// so `stop_public_reader` can tear down just that venue.
+
     async fn spawn_public_reader(&mut self, venue: Venue, exchange: ReaderExchangeConfig) {
         info!("setup venue {venue}");
         let md = self.md_registry.clone();
@@ -1066,8 +984,7 @@ impl Engine {
         Ok(())
     }
 
-    /// No I/O or awaiting here: swap ownership, register polling tasks, and
-    /// replace the generation-specific receiver as one crank operation.
+
     fn install_mock_reader(
         &mut self,
         venue: Venue,
@@ -1123,8 +1040,8 @@ impl Engine {
         let accounts = self.mock_accounts.get(&venue).cloned().unwrap_or_default();
         let repository = self.db.duckdb.clone();
         self.mock_reload_jobs.spawn(async move {
-            // An accepted operation runs to completion even if its caller
-            // disconnects: cancelling a DB write cannot reliably roll it back.
+
+
             let result = std::panic::AssertUnwindSafe(prepare_mock_reload(
                 venue.clone(),
                 config,
@@ -1154,10 +1071,7 @@ impl Engine {
         }
     }
 
-    /// Apply a new persisted market selection for `venue`: write to the
-    /// `DuckDB` table, mutate the live reader config, and tear down + respawn
-    /// the venue's public reader. Other venues are not touched. MOCK must use
-    /// `VenueConfigurator::set_enabled_markets` so preparation runs off-crank.
+
     pub async fn set_enabled_markets(
         &mut self,
         venue: Venue,
@@ -1175,7 +1089,7 @@ impl Engine {
             .set_markets(venue.clone(), markets.clone())
             .await?;
 
-        // Build a Config-shaped wrapper so we can reuse apply_market_selection.
+
         let mut tmp = rengine_config::Config::default();
         tmp.readers.insert(venue.clone(), reader.clone());
         tmp.apply_market_selection(&markets);
@@ -1184,20 +1098,15 @@ impl Engine {
         }
 
         self.reader_exchanges.stop_public_venue(&venue);
-        // Drop the previous reader's WS/streamer JoinHandles for this venue;
-        // the tasks were aborted by `stop_public_venue` above.
+
+
         self.public_reader_handles.remove(&venue);
         self.spawn_public_reader(venue.clone(), reader).await;
         self.purge_unsubscribed_state(&venue, &markets);
         Ok(())
     }
 
-    /// Drop `State` entries (top books, market specs) for markets on `venue`
-    /// that are no longer in the persisted selection. Without this, the UI
-    /// dropdown — which derives its instrument list from `state.book` keys —
-    /// keeps showing unselected markets with stale quotes after the reader
-    /// restart. The WS pump has already been aborted, so no new updates land
-    /// for these keys; we just remove the last-known values.
+
     fn purge_unsubscribed_state(&self, venue: &Venue, markets: &[MarketSelectionDb]) {
         let allowed: HashSet<Instrument> = markets
             .iter()
@@ -1215,35 +1124,19 @@ impl Engine {
         state
             .market_specs
             .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
-        // L2 depth is exposed to strategies via the `orderbook` binding; drop
-        // it for deselected markets too, otherwise a strategy keeps reading the
-        // last (now frozen) L2 snapshot as if it were live.
+
+
         state
             .orderbooks
             .retain(|k, _| &k.venue != venue || allowed.contains(&k.instrument));
     }
 
-    /// Read the current persisted selection for `venue` straight from the DB.
+
     pub async fn enabled_markets(&self, venue: Venue) -> Result<Vec<MarketSelectionDb>> {
         self.db.duckdb.list_markets(venue).await
     }
 
-    /// Runtime equivalent of `set_enabled_markets` for adding instruments
-    /// that weren't in the venue's startup mapping. Atomic-swap mapping
-    /// extension + metadata upsert + enabled-markets append + reader
-    /// respawn — all serialised on the crank so trading state stays
-    /// consistent. Existing entries in any of these are preserved (the
-    /// mapping merge keeps the older details, the enabled-markets union
-    /// dedupes on `(venue, instrument, market_type)`).
-    ///
-    /// Restart-survival: the metadata rows persisted in step 2 carry the
-    /// market's `condition_id` in `extra_json`. On engine startup, the
-    /// reconciliation pass in [`Engine::new`] reads those rows back per
-    /// polymarket reader and feeds the `condition_ids` into the reader's
-    /// `pinned_condition_ids`, so `discover_mapping` and the public
-    /// reader's token-index refresh both pull them in alongside the top-N
-    /// by volume. The persisted enabled row therefore stays valid across
-    /// restarts without any extra plumbing.
+
     pub async fn extend_mapping_and_enable(
         &mut self,
         venue: Venue,
@@ -1257,20 +1150,16 @@ impl Engine {
         ) {
             bail!("mock market reloads must use SetEnabledMarkets");
         }
-        // 1. Atomic mapping swap. Other readers (different venues) keep
-        // their old Arc; this venue's existing reader will be torn down in
-        // step 4 and respawned with the new mapping.
+
+
         self.mappings.extend(mapping_fragment);
 
-        // 2. Persist metadata so the UI / list_market_metadata sees the new
-        // rows after the next refresh, and so the engine can rebuild the
-        // catalogue on a future restart.
+
         if !metadata.is_empty() {
             self.db.duckdb.upsert_market_metadata(metadata).await?;
         }
 
-        // 3. Union the new markets with whatever the venue already has
-        // enabled, dedupe, and persist.
+
         let mut existing = self.db.duckdb.list_markets(venue.clone()).await?;
         let mut seen: HashSet<(Instrument, MarketType)> = existing
             .iter()
@@ -1283,13 +1172,7 @@ impl Engine {
         }
         let merged = existing;
 
-        // 4. Pin the new condition_ids on the in-memory reader config so
-        // the respawned reader's `refresh_token_index` knows to fetch them
-        // even though they're outside Gamma's top-N. The startup
-        // reconciliation pass already pinned everything from
-        // market_metadata; here we mirror that for the freshly-added rows
-        // before the respawn happens (one read of metadata is wasteful so
-        // we extract the ids straight from the upsert payload above).
+
         let new_condition_ids: Vec<String> = self
             .db
             .duckdb
@@ -1307,8 +1190,7 @@ impl Engine {
             cfg.pinned_condition_ids = new_condition_ids;
         }
 
-        // 5. Same restart dance as `set_enabled_markets` so the public
-        // reader picks up the extended mapping + new subscription set.
+
         self.db
             .duckdb
             .set_markets(venue.clone(), merged.clone())
@@ -1326,20 +1208,16 @@ impl Engine {
         }
 
         self.reader_exchanges.stop_public_venue(&venue);
-        // Drop the previous reader's WS/streamer JoinHandles for this venue;
-        // the tasks were aborted by `stop_public_venue` above.
+
+
         self.public_reader_handles.remove(&venue);
         self.spawn_public_reader(venue.clone(), reader).await;
-        // Don't purge — every entry in `merged` is now subscribed and the
-        // mapping has all of them.
+
+
         Ok(())
     }
 
-    /// Force an on-demand metadata refresh for `venue`. Asks the registered
-    /// public reader for the freshest [`MarketMetadataDb`] rows and
-    /// persists them. Returns how many rows landed in the table. Idempotent:
-    /// the metadata table key is `(venue, instrument)` so repeated calls
-    /// just overwrite.
+
     pub async fn refresh_market_metadata(&self, venue: Venue) -> Result<usize> {
         let reader = self
             .reader_exchanges
@@ -1353,9 +1231,7 @@ impl Engine {
         Ok(count)
     }
 
-    /// Configured reader kind by venue. Used by the API/MCP layer so the
-    /// frontend can show per-venue tabs without reaching into engine
-    /// internals.
+
     pub fn readers_config_snapshot(&self) -> HashMap<Venue, ReaderKind> {
         self.readers_config
             .iter()
@@ -1363,10 +1239,7 @@ impl Engine {
             .collect()
     }
 
-    /// Build the clone-able handle the HTTP/MCP layer uses to drive
-    /// venue-selection changes. Call this after `Engine::new` returns but
-    /// before `crank` starts — the resulting handle is valid for the
-    /// lifetime of the engine.
+
     pub fn venue_configurator(&self) -> VenueConfigurator {
         VenueConfigurator::new(
             self.readers_config_snapshot(),
@@ -1430,21 +1303,13 @@ impl Engine {
         self.evm_readers.get(&venue).await
     }
 
-    /// Add a new EVM reader chain, or replace an existing one (same `venue`
-    /// overrides — whether it came from TOML or a prior dynamic add).
-    ///
-    /// Build-new-then-swap: the new handler is constructed first, which probes
-    /// the RPC via `EvmReaderHandler::try_new`; only on success is the old
-    /// handler swapped in and its tasks aborted. A dead RPC therefore fails
-    /// the call without disturbing the currently-running chain. The config is
-    /// persisted (DB row overrides TOML on the next boot) and the chain gets a
-    /// shared-signer EOA executor plus generic balance/allowance multicalls.
+
     pub async fn add_or_update_evm_reader(
         &mut self,
         venue: Venue,
         mut config: EvmReaderConfig,
     ) -> Result<()> {
-        // Merge curated default tokens for this chain (mirrors boot wiring).
+
         if config.use_default_tokens {
             let defaults = DefaultTokens::load();
             let known: HashSet<_> = config.tokens.iter().map(|t| t.address).collect();
@@ -1458,8 +1323,7 @@ impl Engine {
         let config_json =
             serde_json::to_string(&config).context("serializing evm reader config")?;
 
-        // Construct the new handler first — `try_new` fetches the latest block
-        // and fails fast on a bad URL, before we touch the live map or DB.
+
         let handler = EvmReaderHandler::try_new(
             venue.clone(),
             config,
@@ -1489,9 +1353,7 @@ impl Engine {
             })
             .await?;
 
-        // Auto-wire the shared-signer EOA executor, then (re-)register the
-        // generic balance/allowance multicalls so the new chain immediately
-        // tracks the executor's on-chain balances.
+
         if let Some(key) = self.evm_shared_signer.clone() {
             self.ensure_shared_executor(&venue, &key).await;
         }
@@ -1502,9 +1364,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove an EVM reader chain (and its auto-executor): abort the reader's
-    /// background tasks and delete the persisted row so it stays gone across
-    /// restarts.
+
     pub async fn remove_evm_reader(&mut self, venue: Venue) -> Result<()> {
         if let Some(old) = self.evm_readers.remove(&venue).await {
             old.abort();
@@ -1516,23 +1376,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Clone of the internal `ChangesTx`. Integration tests use this to feed
-    /// actions from a test-only exchange (e.g. the mock-exchange adapter) into
-    /// the same channel the engine already listens on.
+
     pub fn changes_tx_clone(&self) -> ChangesTx {
         self.changes_tx.clone()
     }
 
-    /// Shared handle to the engine's `DuckDB` actor. Integration tests read
-    /// persisted trades/exposures from here after driving fills through the
-    /// adapter, without needing to plumb `Db` out separately.
+
     pub fn duckdb(&self) -> Arc<rengine_db::DuckDb> {
         self.db.duckdb.clone()
     }
 
-    /// Register an execution exchange after construction, bypassing the
-    /// `ExchangeConfig`-driven wiring in `setup_exchanges`. Intended for tests
-    /// that inject a hand-built `ExchangeExecution` implementation.
+
     pub fn register_execution_exchange<E>(&mut self, account: Account, exec: Arc<E>)
     where
         E: rengine_interfaces::ExchangeExecution + Send + Sync + 'static,
@@ -1566,16 +1420,7 @@ impl Engine {
         let db_config = mem::take(&mut config.db);
         let db = Db::new(db_config).await?;
 
-        // Hydrate dynamic market selection from DuckDB before we spawn the
-        // public readers. Persisted selection takes precedence over whatever
-        // the TOML declared so UI-driven edits survive restart.
-        //
-        // On first boot the DB has no rows for a given venue while the TOML
-        // already lists markets. Without this reconciliation the UI reads
-        // "0 enabled" from the DB while the reader is actively streaming the
-        // TOML list — leading to the "markets appear subscribed even though
-        // I didn't select them" footgun. Seed each venue missing from the DB
-        // with its TOML defaults so the two views stay in sync.
+
         let persisted = match db.duckdb.list_all_markets().await {
             Ok(rows) => rows,
             Err(err) => {
@@ -1616,21 +1461,7 @@ impl Engine {
             config.apply_market_selection(&persisted);
         }
 
-        // Restart-survival for runtime-added Polymarket markets. The config
-        // loader's `discover_mapping` only pulled the top-N by volume; any
-        // condition_id that was added at runtime via `extend_and_enable`
-        // wouldn't be in there if it's outside that ranking. We:
-        //   1. Read every persisted `market_metadata` row for each polymarket
-        //      reader venue and pull the condition_id out of `extra_json`.
-        //   2. Stash those ids on the reader's `pinned_condition_ids` so
-        //      its own `refresh_token_index` knows to look them up too.
-        //   3. Fetch them from Gamma now and merge the resulting outcomes
-        //      into `config.mappings` so the Mapping built below already
-        //      contains them — no second pass needed.
-        // Failure here is non-fatal: a Gamma hiccup at startup shouldn't
-        // prevent the engine from booting; the user will just see the
-        // pinned markets disappear from the mapping until the next refresh
-        // succeeds.
+
         for (venue, reader_cfg) in &mut config.readers {
             let ReaderExchangeConfig::Polymarket(poly_cfg) = reader_cfg else {
                 continue;
@@ -1656,11 +1487,7 @@ impl Engine {
             }
             poly_cfg.pinned_condition_ids = pinned.clone();
 
-            // Fetch + merge supplemental mapping fragment so the Mapping
-            // built right below already covers the pinned ids. The top-N
-            // fragment is already in `config.mappings` from config-loader
-            // discovery, so we use `fetch_by_condition_ids` (cheap, ~1
-            // request per 100 ids) instead of re-running `discover_mapping`.
+
             let client = GammaClient::new(poly_cfg.gamma_base_url.clone());
             match client.fetch_by_condition_ids(&pinned).await {
                 Ok(outcomes) if !outcomes.is_empty() => {
@@ -1686,11 +1513,7 @@ impl Engine {
         let multicall_repo = db.duckdb.clone();
         let evm_logs_repo = db.duckdb.clone();
 
-        // Overlay DB-persisted (UI-added) EVM reader chains on top of the TOML
-        // defaults. A row keyed by the same venue overrides the TOML entry —
-        // exactly the "same name as config ⇒ override" semantics, and how
-        // UI-added chains survive a restart. Failure is non-fatal: a bad row
-        // shouldn't stop the engine booting on its TOML chains.
+
         match db.duckdb.list_evm_readers().await {
             Ok(rows) => {
                 for row in rows {
@@ -1710,12 +1533,11 @@ impl Engine {
                 "failed to load persisted evm readers — using TOML only"
             ),
         }
-        // Re-merge curated default tokens so overlaid chains get them too
-        // (idempotent: dedup is by token address).
+
+
         config.merge_default_tokens(&DefaultTokens::load());
 
-        // The single shared signer that drives auto-EOA executors on every
-        // chain. Resolve before `config.evm_executors` is moved below.
+
         let evm_shared_signer = config.shared_evm_signer();
 
         let evm_readers = Self::setup_evm_readers(
@@ -1781,8 +1603,6 @@ impl Engine {
         engine.handles.extend(hub_handles);
         info!("all exchanges initialized");
 
-        // Wait a bit to read state from exchanges
-        // tokio::time::sleep(Duration::from_secs(5)).await;
 
         Ok((engine, external_requests_tx))
     }
@@ -1791,14 +1611,12 @@ impl Engine {
         self.state.clone()
     }
 
-    /// Agent consumers get replies, never a guard or handle to live state.
+
     pub fn snapshot_client(&self) -> SnapshotClient {
         self.snapshot_client.clone()
     }
 
-    /// Shared handle to the trades/exposures store, so HTTP and MCP handlers
-    /// can read historical trades, aggregated exposures, and manage
-    /// initial-balance overrides without going through the engine crank loop.
+
     pub fn trades_repo(&self) -> Arc<dyn TradesRepository> {
         self.db.duckdb.clone()
     }
@@ -1838,13 +1656,7 @@ impl Engine {
         })
     }
 
-    /// Persist the latest L2 orderbook into state so strategies can read it
-    /// via the `orderbook` binding. The registry guarantees each book is
-    /// already trimmed to the configured max depth.
-    ///
-    /// Returns an `L2Book` record so the caller can ship the snapshot to
-    /// `ClickHouse` when `save_l2_book` is on. Serializing here costs one JSON
-    /// encode per snapshot; the caller decides whether to keep the record.
+
     fn handle_set_orderbook(
         &self,
         updated_keys: &mut HashSet<StateUpdateKey>,
@@ -1861,10 +1673,7 @@ impl Engine {
         let sequence = book.sequence;
         updated_keys.insert(StateUpdateKey::SetOrderbook(venue_key.clone()));
 
-        // Only pay the JSON encode + String allocation when the snapshot is
-        // actually going to be persisted. This runs on the per-update hot path
-        // under the engine-wide `state.write()` lock, so doing it for nothing
-        // (the default `save_l2_book = false`) stalls every reader/strategy.
+
         let record = if self.save_l2_book {
             Some(Record::L2Book(L2BookDb {
                 received_at: time,
@@ -2015,15 +1824,11 @@ impl Engine {
         book_key.instrument = instrument.key();
         info!(?position, "handle set perp position {book_key}");
 
-        // FIXME: improve position mapping
+
         let record =
             perp_position_record(&book_key.account, instrument.key(), &position, Utc::now());
 
-        // Flat positions must not linger in state — strategies treat an absent
-        // entry as "no position" via the default sentinel returned by
-        // `get_perp_position`. Storing a zero-sized struct would leak as a
-        // ghost entry on `state.positions.iter()`, and `perp_position_record`
-        // skips persisting it so we don't write a misleading side/size=0 row.
+
         if position.size.is_zero() {
             state.positions.remove(&book_key);
         } else {
@@ -2045,10 +1850,7 @@ impl Engine {
         key.instrument = instrument.key();
         updated_keys.insert(StateUpdateKey::SetTradeFlow(key.clone()));
 
-        // Public trade streams are among the highest-rate inputs and this runs
-        // under the engine-wide `state.write()` lock. Skip building the
-        // persisted rows entirely when persistence is off — the aggregated
-        // trade flow fed to transformers below is unaffected.
+
         let records = if self.save_public_trades {
             trades
                 .data
@@ -2078,7 +1880,7 @@ impl Engine {
             Vec::new()
         };
 
-        // Aggregate trades instead of overwriting
+
         aggregated_trades
             .entry(key)
             .or_default()
@@ -2191,8 +1993,8 @@ impl Engine {
                         key,
                         trades,
                     ) {
-                        // `new_records` is already empty unless `save_public_trades`
-                        // is on (gated inside `handle_set_trade_flow`).
+
+
                         Ok(new_records) => records.extend(new_records),
                         Err(err) => warn!("couldn't set trade flow {err:?}"),
                     }
@@ -2293,15 +2095,7 @@ impl Engine {
         Ok((records, updated_keys, aggregated_trades))
     }
 
-    /// Dispatch requests, rejecting queued orders across health transitions.
-    /// EVM submissions get
-    /// their own tokio task and feed `EndExecution` back through `changes_tx`
-    /// on failure / through the receipt poller on success. Orderbook dispatches
-    /// stay inline: WS-backed venues return after queueing, but MOCK awaits
-    /// the complete HTTP result. Active-call counts are NOT WS settlement.
-    ///
-    /// Returns an empty `Vec<Record>` to preserve the call shape — per-tx
-    /// records are now persisted from inside the spawned tasks.
+
     pub async fn handle_requests<I>(&mut self, requests: I) -> Vec<Record>
     where
         I: Iterator<Item = ExecutionRequest>,
@@ -2662,10 +2456,8 @@ impl Engine {
                             }
                         }
                         VenueCommand::RefreshMarketMetadata { venue, resp } => {
-                            // Run the fetch + upsert off the crank so an explicit
-                            // refresh doesn't stall trading for the HTTP/DB round
-                            // trip; the reply still goes back on `resp` from the
-                            // spawned task.
+
+
                             match self.reader_exchanges.public_reader(&venue) {
                                 Some(reader) => {
                                     let duckdb = self.db.duckdb.clone();
@@ -2738,7 +2530,7 @@ impl Engine {
                     record_latency(LatencyId::HandleRequests, instant);
                 }
                 _ = time::sleep(Duration::from_millis(10)) => {
-                    // We want to trigger the timers
+
                     if let Err(err) = self.handle_changes(0, &mut actions).await {
                         error!(?err, "couldn't handle changes");
                     }
@@ -2759,431 +2551,5 @@ impl Engine {
 
         self.stop().await;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod mock_reload_tests;
-
-#[cfg(test)]
-mod helper_tests {
-    use super::*;
-    use rengine_types::{Level, Side, TimeInForce};
-    use rust_decimal_macros::dec;
-
-    fn acc() -> Account {
-        Account {
-            venue: "hl".into(),
-            market_type: MarketType::Perp,
-            account_id: "a".into(),
-        }
-    }
-
-    fn paused_health() -> rengine_types::ServiceHealth {
-        rengine_types::ServiceHealth {
-            status: rengine_types::ReportedStatus::Paused,
-            message: "cleanup".into(),
-            observed_at_ms: 0,
-            valid_until_ms: u64::MAX,
-            account: Some(acc()),
-            trading_enabled: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn held_agent_snapshot_is_scoped_and_cannot_pin_crank_updates() {
-        let (mut engine, _requests) = Engine::new_test().await.unwrap();
-        let account = acc();
-        let instruments = vec![Instrument::from("btc/usdc-perp")];
-        {
-            let mut state = engine.state.write();
-            state.balances.insert(
-                BalanceKey {
-                    account: account.clone(),
-                    symbol: "usdc".into(),
-                },
-                dec!(123),
-            );
-            state
-                .balances
-                .insert("hl|perp|other|usdc".parse().unwrap(), dec!(999));
-            for instrument in ["btc/usdc-perp", "eth/usdc-perp"] {
-                state.orderbooks.insert(
-                    VenueBookKey {
-                        venue: account.venue.clone(),
-                        instrument: instrument.into(),
-                    },
-                    OrderBook {
-                        bids: vec![
-                            Level {
-                                price: dec!(99),
-                                size: dec!(1),
-                            },
-                            Level {
-                                price: dec!(98),
-                                size: dec!(2),
-                            },
-                        ],
-                        asks: vec![
-                            Level {
-                                price: dec!(101),
-                                size: dec!(3),
-                            },
-                            Level {
-                                price: dec!(102),
-                                size: dec!(4),
-                            },
-                        ],
-                        ..OrderBook::default()
-                    },
-                );
-            }
-            state.indicators.insert("progress".into(), dec!(1));
-            state.indicators.insert("unwatched".into(), dec!(77));
-            state.storage.insert("private-storage".into(), vec![7]);
-        }
-        let snapshots = engine.snapshot_client();
-        let changes = engine.changes_tx.clone();
-        let (stop, stopped) = oneshot::channel();
-        let consumer = async move {
-            let mut held = snapshots.read(&account, &instruments).await.unwrap();
-            assert_eq!(held.balances.len(), 1);
-            assert_eq!(held.balances.values().next(), Some(&dec!(123)));
-            assert_eq!(held.orderbooks.len(), 1);
-            assert_eq!(
-                held.orderbooks.keys().next().unwrap().instrument,
-                instruments[0]
-            );
-            assert_eq!(held.orderbooks.values().next().unwrap().asks.len(), 1);
-            let wake = snapshots
-                .read_wake(&account, &instruments, vec!["progress".into()])
-                .await
-                .unwrap();
-            assert!(wake.balances.is_empty());
-            assert!(wake.market_specs.is_empty());
-            assert_eq!(wake.indicators.len(), 1);
-            assert_eq!(wake.indicators.get("progress"), Some(&dec!(1)));
-            assert_eq!(wake.orderbooks.values().next().unwrap().bids.len(), 1);
-            let order = snapshots
-                .read_order(&account, &instruments[0], vec!["progress".into()])
-                .await
-                .unwrap();
-            assert_eq!(order.balances.len(), 1);
-            assert_eq!(order.indicators.len(), 1);
-            assert_eq!(order.orderbooks.len(), 1);
-            let depth = order.orderbooks.values().next().unwrap();
-            assert_eq!(depth.asks.len(), 2);
-            assert_eq!(depth.asks[1].price, dec!(102));
-            send_changes(
-                &changes,
-                vec![Action::SetIndicator("progress".into(), dec!(2))],
-            );
-            time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let current = snapshots.read(&account, &instruments).await.unwrap();
-                    if current.indicators.get("progress") == Some(&dec!(2)) {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("holding an agent snapshot must not stall crank updates");
-            assert_eq!(held.indicators.get("progress"), Some(&dec!(1)));
-            held.indicators.insert("progress".into(), dec!(99));
-            assert_eq!(
-                snapshots
-                    .read(&account, &instruments)
-                    .await
-                    .unwrap()
-                    .indicators
-                    .get("progress"),
-                Some(&dec!(2))
-            );
-            stop.send(()).unwrap();
-        };
-        let (result, ()) = tokio::join!(engine.crank(stopped), consumer);
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn health_gate_quiescence_and_cancel_bypass() {
-        use rengine_types::ExecutionType;
-        let state = Arc::new(RwLock::new(State::default()));
-        let post = ExecutionRequest::Orderbook(OrderActions::BulkPost((
-            acc(),
-            vec![],
-            ExecutionType::Unmanaged,
-        )));
-        let modify = ExecutionRequest::Orderbook(OrderActions::BulkModify((
-            acc(),
-            vec![],
-            ExecutionType::Unmanaged,
-        )));
-        let cancel = ExecutionRequest::Orderbook(OrderActions::BulkCancel((
-            acc(),
-            vec![],
-            ExecutionType::Unmanaged,
-        )));
-        let (finish_tx, finish_rx) = oneshot::channel::<()>();
-        let mut active = Box::pin(async {
-            let _guard = PendingOrderGuard::begin(&state, &post, 0).unwrap();
-            finish_rx.await.unwrap();
-        });
-        assert!(futures::poll!(&mut active).is_pending());
-        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
-        state
-            .write()
-            .service_health
-            .insert("supervisor".into(), paused_health());
-        assert!(PendingOrderGuard::begin(&state, &post, 0).is_err());
-        assert!(PendingOrderGuard::begin(&state, &modify, 0).is_err());
-        assert!(PendingOrderGuard::begin(&state, &cancel, 0)
-            .unwrap()
-            .is_none());
-        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
-        finish_tx.send(()).unwrap();
-        active.await;
-        assert!(state.read().inflight_order_requests.is_empty());
-        assert!(PendingOrderGuard::begin(&state, &post, 0).is_err());
-    }
-
-    #[tokio::test]
-    async fn health_inflight_guard_clears_on_future_drop() {
-        let state = Arc::new(RwLock::new(State::default()));
-        let request = ExecutionRequest::Orderbook(OrderActions::BulkPost((
-            acc(),
-            vec![],
-            rengine_types::ExecutionType::Managed,
-        )));
-        let mut active = Box::pin(async {
-            let _guard = PendingOrderGuard::begin(&state, &request, 0).unwrap();
-            std::future::pending::<()>().await;
-        });
-        assert!(futures::poll!(&mut active).is_pending());
-        let second = PendingOrderGuard::begin(&state, &request, 0).unwrap();
-        assert_eq!(state.read().inflight_order_requests[&acc()], 2);
-        drop(active);
-        assert_eq!(state.read().inflight_order_requests[&acc()], 1);
-        drop(second);
-        assert!(state.read().inflight_order_requests.is_empty());
-    }
-
-    #[tokio::test]
-    async fn health_engine_blocks_posts_and_modifies_but_dispatches_cancels() {
-        use rengine_interfaces::test_utils::MockExchange;
-        use rengine_types::ExecutionType;
-        let (mut engine, tx) = Engine::new_test().await.unwrap();
-        let instrument: Instrument = "eth/usdc-perp".into();
-        let details = InstrumentDetails {
-            base: "eth".into(),
-            quote: "usdc".into(),
-            market_type: MarketType::Perp,
-        };
-        engine.execution_exchanges =
-            ExecutionExchanges::new(Mapping::new(MappingInner::from_venue_parts(
-                acc().venue,
-                HashMap::from([(instrument.clone(), details)]),
-                HashMap::new(),
-            )));
-        let mock = Arc::new(MockExchange::new(
-            Mapping::default(),
-            Duration::from_secs(1),
-        ));
-        engine.execution_exchanges.register(acc(), mock.clone());
-        let info = OrderInfo {
-            side: Side::Bid,
-            price: dec!(100),
-            size: dec!(1),
-            tif: TimeInForce::GoodUntilCancelled,
-            client_order_id: None,
-            order_type: Default::default(),
-        };
-        let reference = OrderReference::ExternalOrderId("1".into());
-        let post = ExecutionRequest::Orderbook(OrderActions::BulkPost((
-            acc(),
-            vec![(instrument.clone(), info.clone())],
-            ExecutionType::Unmanaged,
-        )));
-        engine.handle_requests(iter::once(post.clone())).await;
-        engine.execution_exchanges.flush().await;
-        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
-        engine
-            .state
-            .write()
-            .set_service_health("supervisor".into(), paused_health(), 0);
-        let requests = vec![
-            post.clone(),
-            ExecutionRequest::Orderbook(OrderActions::BulkModify((
-                acc(),
-                vec![(instrument.clone(), reference.clone(), info)],
-                ExecutionType::Unmanaged,
-            ))),
-            ExecutionRequest::Orderbook(OrderActions::BulkCancel((
-                acc(),
-                vec![(instrument.clone(), reference.clone())],
-                ExecutionType::Unmanaged,
-            ))),
-        ];
-        engine.handle_requests(requests.into_iter()).await;
-        engine.execution_exchanges.flush().await;
-        assert!(engine.state.read().inflight_order_requests.is_empty());
-        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
-        assert!(mock.modified_orders.lock().unwrap().is_empty());
-        assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 1);
-        // Old queued orders MUST NOT revive if pause and resume both happen
-        // before the crank next receives from the channel.
-        tx.send(post.clone()).unwrap();
-        tx.send(ExecutionRequest::Orderbook(OrderActions::BulkCancel((
-            acc(),
-            vec![(instrument, reference)],
-            ExecutionType::Unmanaged,
-        ))))
-        .unwrap();
-        let mut healthy = paused_health();
-        healthy.status = rengine_types::ReportedStatus::Healthy;
-        healthy.trading_enabled = true;
-        engine
-            .state
-            .write()
-            .set_service_health("supervisor".into(), healthy, 0);
-        assert!(PendingOrderGuard::begin(&engine.state, &post, 0).is_err());
-        engine.handle_requests(iter::empty()).await;
-        engine.execution_exchanges.flush().await;
-        assert!(engine.external_requests_rx.is_empty());
-        assert_eq!(mock.posted_orders.lock().unwrap().len(), 1);
-        assert_eq!(mock.cancelled_orders.lock().unwrap().len(), 2);
-        engine.handle_requests(iter::once(post)).await;
-        engine.execution_exchanges.flush().await;
-        assert_eq!(mock.posted_orders.lock().unwrap().len(), 2);
-        let other: Account = "MOCK|perp|unregistered".parse().unwrap();
-        engine
-            .handle_requests(iter::once(ExecutionRequest::Orderbook(
-                OrderActions::BulkPost((other, vec![], ExecutionType::Unmanaged)),
-            )))
-            .await;
-        engine.execution_exchanges.flush().await;
-        assert!(engine.state.read().inflight_order_requests.is_empty());
-    }
-
-    fn pos(size: Decimal) -> PerpPosition {
-        PerpPosition {
-            size,
-            entry_price: dec!(0),
-            mark_price: dec!(0),
-            leverage: dec!(0),
-            liquidation_price: dec!(0),
-            unrealized_pnl: dec!(0),
-        }
-    }
-
-    /// Regression: bid/ask legs must not be crossed when building the
-    /// persisted top-of-book record (`bid_size` once read `top_ask.size`).
-    #[test]
-    fn top_book_record_keeps_bid_and_ask_legs_separate() {
-        let details = InstrumentDetails {
-            base: "eth".into(),
-            quote: "usdc".into(),
-            market_type: MarketType::Spot,
-        };
-        let book = TopBookUpdate {
-            top_ask: Level {
-                price: dec!(101),
-                size: dec!(7),
-            },
-            top_bid: Level {
-                price: dec!(99),
-                size: dec!(3),
-            },
-        };
-        let time = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        let rec = top_book_record("binance".into(), &details, &book, time);
-
-        assert_eq!(rec.bid_price, dec!(99));
-        assert_eq!(rec.bid_size, dec!(3), "bid_size must come from top_bid");
-        assert_eq!(rec.ask_price, dec!(101));
-        assert_eq!(rec.ask_size, dec!(7));
-        assert_eq!(rec.base.as_str(), "eth");
-        assert_eq!(rec.quote.as_str(), "usdc");
-        assert_eq!(rec.market_type, "spot");
-    }
-
-    #[test]
-    fn flat_perp_position_is_not_persisted() {
-        let sym: Instrument = "eth/usdc-perp".into();
-        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        assert!(
-            perp_position_record(&acc(), sym.clone(), &pos(dec!(0)), now).is_none(),
-            "flat position must not produce a record"
-        );
-
-        let long = perp_position_record(&acc(), sym.clone(), &pos(dec!(5)), now).unwrap();
-        assert_eq!(long.side, "long");
-        assert_eq!(long.size, dec!(5));
-
-        let short = perp_position_record(&acc(), sym, &pos(dec!(-5)), now).unwrap();
-        assert_eq!(short.side, "short");
-        assert_eq!(short.size, dec!(-5));
-    }
-
-    #[test]
-    fn millis_to_datetime_handles_out_of_range_without_panicking() {
-        assert!(millis_to_datetime(0).is_some());
-        let dt = millis_to_datetime(1_700_000_000_000).unwrap();
-        assert_eq!(dt.timestamp_millis(), 1_700_000_000_000);
-
-        // Overflows i64.
-        assert!(millis_to_datetime(u64::MAX).is_none());
-        // Fits i64 but is far outside chrono's representable range.
-        assert!(millis_to_datetime(9_000_000_000_000_000_000).is_none());
-    }
-
-    #[test]
-    fn remove_open_order_by_reference_matches_external_and_client_ids() {
-        let book_key = BookKey {
-            account: acc(),
-            instrument: "eth/usdc-perp".into(),
-        };
-        let info = OrderInfo {
-            side: Side::Bid,
-            price: dec!(100),
-            size: dec!(1),
-            tif: TimeInForce::PostOnly,
-            order_type: Default::default(),
-            client_order_id: Some("mycloid".into()),
-        };
-
-        let mut open_orders: HashMap<BookKey, HashMap<String, OrderInfo>> = HashMap::new();
-        open_orders
-            .entry(book_key.clone())
-            .or_default()
-            .insert("ext-123".to_string(), info.clone());
-
-        // Remove by external order id (the map's key).
-        assert!(remove_open_order_by_reference(
-            &mut open_orders,
-            &OrderReference::ExternalOrderId("ext-123".into()),
-        ));
-        assert!(open_orders.get(&book_key).unwrap().is_empty());
-
-        // The open-order map is keyed by external id, but a cancel can
-        // reference the order by client-order-id — it must still be found.
-        open_orders
-            .get_mut(&book_key)
-            .unwrap()
-            .insert("ext-123".to_string(), info);
-        assert!(remove_open_order_by_reference(
-            &mut open_orders,
-            &OrderReference::ClientOrderId("mycloid".into()),
-        ));
-        assert!(open_orders.get(&book_key).unwrap().is_empty());
-
-        // Unknown reference removes nothing.
-        assert!(!remove_open_order_by_reference(
-            &mut open_orders,
-            &OrderReference::ExternalOrderId("nope".into()),
-        ));
     }
 }

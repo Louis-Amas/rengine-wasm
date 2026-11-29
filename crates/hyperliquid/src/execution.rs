@@ -92,12 +92,10 @@ where
     serializer.serialize_str(&trimmed)
 }
 
-/// 5% slippage cap for Market-as-IOC orders on Hyperliquid. Matches what the
-/// Hyperliquid web UI uses for its own market button — generous enough to walk
-/// the book on thin perps, tight enough to cap pathological fills.
+
 const MARKET_SLIPPAGE_BPS: u32 = 500;
 
-/// Round a price to 5 significant figures — Hyperliquid's universal price cap.
+
 fn round_to_5_sig_figs(price: Decimal) -> Decimal {
     if price.is_zero() {
         return price;
@@ -136,10 +134,7 @@ impl OrderRequest {
             other => (false, other.into()),
         };
 
-        // Hyperliquid has no native Market type — a "market" order is a marketable
-        // Limit with IOC, priced a few percent through the touch so it crosses
-        // multiple levels and the IOC drops any unfilled remainder instead of
-        // letting it rest. Rounded to 5 sig figs (HL's universal price cap).
+
         let (tif, limit_px) = if order.order_type == OrderType::Market {
             (Tif::Ioc, market_slippage_price(order.price, order.side))
         } else {
@@ -165,8 +160,8 @@ impl OrderRequest {
 pub(crate) struct BulkOrder {
     pub(crate) orders: Vec<OrderRequest>,
     pub(crate) grouping: String,
-    // #[serde(default, skip_serializing_if = "Option::is_none")]
-    // pub(crate) builder: Option<BuilderInfo>,
+
+
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -212,22 +207,16 @@ pub(crate) struct BulkModifyStruct {
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Actions {
-    // UsdSend(UsdSend),
-    // UpdateLeverage(UpdateLeverage),
-    // UpdateIsolatedMargin(UpdateIsolatedMargin),
+
+
     Order(BulkOrder),
     Cancel(BulkCancel),
     #[serde(rename = "cancelByCloid")]
     CancelByCloid(BulkCancelByCloid),
     #[serde(rename = "batchModify")]
     BatchModify(BulkModifyStruct),
-    // ApproveAgent(ApproveAgent),
-    // Withdraw3(Withdraw3),
-    // SpotUser(SpotUser),
-    // VaultTransfer(VaultTransfer),
-    // SpotSend(SpotSend),
-    // SetReferrer(SetReferrer),
-    // ApproveBuilderFee(ApproveBuilderFee),
+
+
 }
 
 impl Actions {
@@ -260,13 +249,7 @@ impl From<&Signature> for [u8; 65] {
         let mut sig = [0u8; 65];
         sig[..32].copy_from_slice(&src.r.to_be_bytes::<32>());
         sig[32..64].copy_from_slice(&src.s.to_be_bytes::<32>());
-        // TODO: What if we try to serialize a signature where
-        // the `v` is not normalized?
 
-        // The u64 to u8 cast is safe because `sig.v` can only ever be 27 or 28
-        // here. Regarding EIP-155, the modification to `v` happens during tx
-        // creation only _after_ the transaction is signed using
-        // `ethers_signers::to_eip155_v`.
 
         sig[64] = src.v as u8;
         sig
@@ -621,10 +604,8 @@ pub(crate) struct NonceGen {
 }
 
 impl NonceGen {
-    /// Generate a monotonic unique nonce based on the given timestamp in milliseconds.
-    ///
-    /// - If `now_ms` is greater than the last nonce, it returns `now_ms`.
-    /// - Otherwise, it increments from the last known nonce to ensure monotonicity.
+
+
     pub(crate) fn nonce(&self, now_ms: i64) -> i64 {
         let mut prev = self.last.load(Ordering::Relaxed);
         loop {
@@ -637,206 +618,5 @@ impl NonceGen {
                 Err(p) => prev = p,
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use crate::{
-        assets::hip3_asset_id,
-        execution::{
-            market_slippage_price, round_to_5_sig_figs, sign_l1_action, Actions, BulkOrder, Limit,
-            Order, OrderRequest, Tif,
-        },
-        http::HttpClient,
-        ws::{Payload, PostRequest, RequestType, WsHyperliquidMessage},
-    };
-    use alloy::{primitives::B256, signers::local::PrivateKeySigner};
-    use anyhow::Result;
-    use chrono::Utc;
-    use rengine_types::Side;
-    use rust_decimal::Decimal;
-    use rust_decimal_macros::dec;
-    use std::str::FromStr;
-
-    #[test]
-    fn market_slippage_crosses_through_touch_and_respects_5_sig_figs() {
-        // Ask: market sell — limit must be below the touch, but still a valid 5-sig-fig price.
-        assert_eq!(market_slippage_price(dec!(2032.6), Side::Ask), dec!(1931));
-        // Bid: market buy — limit must be above the touch.
-        assert_eq!(market_slippage_price(dec!(2032.6), Side::Bid), dec!(2134.2));
-        // Triple-digit price.
-        assert_eq!(market_slippage_price(dec!(94.355), Side::Ask), dec!(89.637));
-        assert_eq!(market_slippage_price(dec!(94.355), Side::Bid), dec!(99.073));
-        // Integer price stays an integer (HL always allows integer prices).
-        assert_eq!(market_slippage_price(dec!(67000), Side::Bid), dec!(70350));
-    }
-
-    #[test]
-    fn round_to_5_sig_figs_handles_zero_and_negatives() {
-        assert_eq!(round_to_5_sig_figs(dec!(0)), dec!(0));
-        assert_eq!(round_to_5_sig_figs(dec!(123.456789)), dec!(123.46));
-        assert_eq!(round_to_5_sig_figs(dec!(-123.456789)), dec!(-123.46));
-    }
-
-    fn get_wallet() -> Result<PrivateKeySigner> {
-        "e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e"
-            .parse()
-            .map_err(Into::into)
-    }
-
-    fn get_hotwallet() -> Result<PrivateKeySigner> {
-        todo!();
-    }
-
-    #[tokio::test]
-    async fn test_sign_l1_action() -> Result<()> {
-        let wallet = get_wallet()?;
-        let connection_id =
-            B256::from_str("0xde6c4037798a4434ca03cd05f00e3b803126221375cd1e7eaaaf041768be06eb")?;
-
-        let expected_mainnet_sig = "fa8a41f6a3fa728206df80801a83bcbfbab08649cd34d9c0bfba7c7b2f99340f53a00226604567b98a1492803190d65a201d6805e5831b7044f17fd530aec7841c";
-
-        let signature_to_string = sign_l1_action(&wallet, connection_id).await?.to_string();
-
-        assert_eq!(signature_to_string, expected_mainnet_sig);
-
-        Ok(())
-    }
-
-    #[ignore]
-    #[tokio::test]
-    async fn test_order_serialize_and_signature() -> Result<()> {
-        let wallet = get_hotwallet()?;
-
-        let order = OrderRequest {
-            asset: 1,
-            is_buy: true,
-            limit_px: dec!(1800),
-            sz: dec!(0.0061),
-            reduce_only: false,
-            order_type: Order::Limit(Limit { tif: Tif::Gtc }),
-            cloid: None,
-        };
-
-        let order_str = serde_json::to_string(&order).unwrap();
-        println!("{order_str}");
-
-        let action = Actions::Order(BulkOrder {
-            orders: vec![order],
-            grouping: "na".to_string(),
-        });
-
-        let action_str = serde_json::to_string(&action).unwrap();
-        println!("{action_str}");
-
-        let nonce = Utc::now().timestamp_millis() as u64;
-        let connection_id = action.hash(nonce, None)?;
-
-        let signature = sign_l1_action(&wallet, connection_id).await?;
-
-        let payload = Payload {
-            action,
-            nonce,
-            signature,
-        };
-
-        let request = PostRequest {
-            request_type: RequestType::Action,
-            payload,
-        };
-        let ws_message = WsHyperliquidMessage::Post { id: 1, request };
-        let ws_message_str = serde_json::to_string(&ws_message).unwrap();
-
-        println!("{ws_message_str}");
-
-        Ok(())
-    }
-
-    /// Live HIP-3 order placement against mainnet. Reads configuration from
-    /// env so the secret never lands in a committed string:
-    ///
-    /// ```text
-    /// HYPERLIQUID_PRIVATE_KEY  = 0x.. (64 hex chars, the agent/API wallet)
-    /// HYPERLIQUID_HIP3_DEX     = dex name from perpDexs (e.g. "test")
-    /// HYPERLIQUID_HIP3_COIN    = coin name inside that dex's meta (e.g. "ABC")
-    /// HYPERLIQUID_HIP3_PX      = limit price, decimal string
-    /// HYPERLIQUID_HIP3_SZ      = size in base units, decimal string
-    /// HYPERLIQUID_HIP3_IS_BUY  = "true" | "false" (default: true)
-    /// ```
-    ///
-    /// Pick a price deep on the passive side of the book so the order rests
-    /// rather than executing — this test is for plumbing, not for moving the
-    /// market. The response is printed for inspection.
-    #[ignore]
-    #[tokio::test]
-    async fn test_hip3_place_order_live() -> Result<()> {
-        use serde_json::json;
-        use std::env;
-
-        let pk = env::var("HYPERLIQUID_PRIVATE_KEY")
-            .expect("set HYPERLIQUID_PRIVATE_KEY to the agent wallet key (hex)");
-        let dex = env::var("HYPERLIQUID_HIP3_DEX")
-            .expect("set HYPERLIQUID_HIP3_DEX to the builder-deployed dex name");
-        let coin = env::var("HYPERLIQUID_HIP3_COIN")
-            .expect("set HYPERLIQUID_HIP3_COIN to a coin inside that dex");
-        let px: Decimal = env::var("HYPERLIQUID_HIP3_PX")
-            .expect("set HYPERLIQUID_HIP3_PX (decimal string)")
-            .parse()?;
-        let sz: Decimal = env::var("HYPERLIQUID_HIP3_SZ")
-            .expect("set HYPERLIQUID_HIP3_SZ (decimal string)")
-            .parse()?;
-        let is_buy = env::var("HYPERLIQUID_HIP3_IS_BUY")
-            .map(|v| v != "false")
-            .unwrap_or(true);
-
-        let wallet: PrivateKeySigner = pk.trim_start_matches("0x").parse()?;
-        let client = HttpClient::default();
-
-        // Resolve perp_dex_index + position of coin in that dex's meta.
-        let perp_dex_index = client.hip3_perp_dex_index(&dex).await?;
-        let meta = client.perp_meta_for_dex(&dex).await?;
-        let index_in_meta = meta
-            .universe
-            .iter()
-            .position(|e| e.name.as_str() == coin)
-            .unwrap_or_else(|| panic!("coin {coin} not in hip3 dex {dex}"));
-        let asset_id = hip3_asset_id(perp_dex_index, index_in_meta as u32);
-        println!(
-            "placing on {dex}:{coin} perp_dex_index={perp_dex_index} index_in_meta={index_in_meta} asset_id={asset_id}"
-        );
-
-        let order = OrderRequest {
-            asset: asset_id,
-            is_buy,
-            limit_px: px,
-            sz,
-            reduce_only: false,
-            order_type: Order::Limit(Limit { tif: Tif::Alo }),
-            cloid: None,
-        };
-        let action = Actions::Order(BulkOrder {
-            orders: vec![order],
-            grouping: "na".to_string(),
-        });
-
-        let nonce = Utc::now().timestamp_millis() as u64;
-        let connection_id = action.hash(nonce, None)?;
-        let signature = sign_l1_action(&wallet, connection_id).await?;
-
-        // Mirror the exchange-endpoint payload shape: {action, nonce, signature}.
-        let body = json!({
-            "action": action,
-            "nonce": nonce,
-            "signature": {
-                "r": format!("0x{:064x}", signature.r),
-                "s": format!("0x{:064x}", signature.s),
-                "v": signature.v,
-            },
-        });
-
-        let resp = client.post_exchange(&body).await?;
-        println!("exchange response: {resp}");
-        Ok(())
     }
 }

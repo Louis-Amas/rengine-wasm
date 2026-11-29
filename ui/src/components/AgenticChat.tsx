@@ -9,7 +9,7 @@ import {
   type AgentEvent,
 } from "@/lib/agentic";
 
-// Render-friendly view of the conversation, derived from the SSE event stream.
+
 type TurnItem =
   | { kind: "user"; text: string; id: string }
   | { kind: "assistant"; text: string; id: string }
@@ -17,9 +17,9 @@ type TurnItem =
   | { kind: "error"; text: string; id: string };
 
 interface AgenticChatProps {
-  /** Optional runtime context injected into every prompt as a preamble. */
+
   context?: { venue?: string; instrument?: string };
-  /** Called when the user closes the panel. */
+
   onClose?: () => void;
 }
 
@@ -31,10 +31,10 @@ export function AgenticChat({ context, onClose }: AgenticChatProps) {
   const [err, setErr] = useState<string | null>(null);
   const cancelRef = useRef<(() => void) | null>(null);
   const assistantIdRef = useRef<string | null>(null);
-  const toolIdsRef = useRef<Map<string, string>>(new Map()); // tool_call_id -> item id
+  const toolIdsRef = useRef<Map<string, string>>(new Map());
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  // Auto-create a session on first mount.
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -50,7 +50,7 @@ export function AgenticChat({ context, onClose }: AgenticChatProps) {
     };
   }, []);
 
-  // Scroll to bottom on new content.
+
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [items]);
@@ -85,7 +85,7 @@ export function AgenticChat({ context, onClose }: AgenticChatProps) {
         case "ToolCallStart": {
           const itemId = `t-${ev.id}`;
           toolIdsRef.current.set(ev.id, itemId);
-          // Break the assistant bubble so subsequent AssistantText starts a new one.
+
           assistantIdRef.current = null;
           return [
             ...prev,

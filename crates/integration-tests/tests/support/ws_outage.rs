@@ -1,4 +1,3 @@
-//! TCP gate for a deterministic WS outage while the exchange HTTP API stays up.
 use anyhow::Result;
 use tokio::{
     io::copy_bidirectional,

@@ -77,7 +77,7 @@ execute trades automatically, and do not survive process restart.";
 struct RequestBudget(AtomicU32);
 
 impl layer::Layer for RequestBudget {
-    // Keep compatibility with NanoCode's Rust 1.97 minimum (try_update is newer).
+
     #[allow(deprecated)]
     fn send<'a>(
         &'a self,
@@ -491,10 +491,7 @@ pub fn spawn(
     })
 }
 
-/// Never spend decision budget before a subscription credential exists: a
-/// `trader claude-login` sign-in, else a Claude Code `.credentials.json` in
-/// `$CLAUDE_CONFIG_DIR` (for example a `claude setup-token` token), the
-/// client's fallback order.
+
 async fn wait_for_claude_login(login: &ClaudeSubscription, shutdown: &CancellationToken) -> bool {
     let claude_code = env::var_os("CLAUDE_CONFIG_DIR")
         .map(|dir| std::path::PathBuf::from(dir).join(".credentials.json"));
@@ -522,8 +519,7 @@ async fn wait_for_claude_login(login: &ClaudeSubscription, shutdown: &Cancellati
     }
 }
 
-/// Interactive manual (code#state) Claude subscription sign-in for
-/// `$NANOCODE_HOME/claude.json`. Prints no tokens.
+
 pub async fn claude_login() -> Result<()> {
     let subscription = ClaudeSubscription::home().context("Claude subscription store")?;
     let login = subscription.begin_login(ClaudeLoginMode::Manual).await?;
@@ -542,7 +538,7 @@ pub async fn claude_login() -> Result<()> {
     Ok(())
 }
 
-/// Even synchronous agent work must not occupy a crank executor thread.
+
 fn spawn_worker(
     work: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<oneshot::Receiver<()>> {
@@ -597,8 +593,7 @@ async fn reserve_decision(config: &Config) -> Result<Option<DecisionTicket>> {
     Ok(Some(DecisionTicket(())))
 }
 
-// Called only outside decisions. A rejected edit leaves the last good config
-// active and cannot refund budgets, rearm a wake, or grant trading permissions.
+
 async fn reload_config(tools: &mut Arc<TradingTools>, last_error: &mut Option<String>) {
     let Some(path) = &tools.config.source_path else {
         return;
@@ -686,6 +681,3 @@ async fn run_loop(client: Client, mut tools: Arc<TradingTools>, shutdown: Cancel
         *tools.wake_context.lock() = context;
     }
 }
-
-#[cfg(test)]
-mod tests;

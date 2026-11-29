@@ -1,32 +1,3 @@
-//! End-to-end check of `aave_balance_multicall` + `aave_rebalance` against a
-//! forked Arbitrum mainnet.
-//!
-//! Ignored by default — needs an Arbitrum RPC endpoint:
-//!
-//! ```bash
-//! ARBITRUM_HTTP_URL=https://... \
-//!   cargo test -p integration-tests --test aave_rebalance_fork -- --ignored --nocapture
-//! ```
-//!
-//! Optional `PRIVATE_KEY` from `.env` is honored; otherwise anvil's
-//! default funded key is used. The test funds the wallet's USDC balance via
-//! `anvil_setStorageAt` on the USDC balances mapping (slot 9 on Arbitrum's
-//! native USDC) — no real funds are touched.
-//!
-//! The scenario mirrors the user's spec:
-//!
-//! * Target wallet balance: **30 USDC**
-//! * Buffer: **20%** (withdraw when wallet drops below 24 USDC)
-//!
-//! Path exercised:
-//!
-//! 1. Seed wallet with 100 USDC → multicall reports `wallet=100, aave=0`.
-//! 2. Strategy decides `Deposit(70)` → submit `approve` + `supply` to Aave
-//!    pool. Re-read via multicall: `wallet≈30, aave≈70`.
-//! 3. Drain wallet to 10 USDC → multicall reports `wallet=10, aave≈70`.
-//! 4. Strategy decides `Withdraw(20)` → submit on-chain. Re-read: wallet
-//!    replenished, aave drained accordingly.
-
 use alloy::{
     network::EthereumWallet,
     node_bindings::Anvil,
@@ -43,14 +14,13 @@ use rengine_types::{Action, ExecutionRequest, State};
 use std::{env, fs, path::PathBuf, sync::Arc};
 use wasm_runtime::{multicall::MulticallRuntime, runtime::Runtime, strategy::StrategyRuntime};
 
-// Arbitrum mainnet addresses
+
 const USDC_ARB: Address = address!("0xaf88d065e77c8cc2239327c5edb3a432268e5831");
 const AUSDC_ARB: Address = address!("0x724dc807b04555b71ed48a6896b6F41593b8C637");
 const AAVE_POOL_ARB: Address = address!("0x794a61358D6845594F94dc1DB02A252b5b4814aD");
 const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
-/// Storage slot of the USDC balances mapping (`mapping(address => uint256)`
-/// at slot 9) on Arbitrum native USDC.
+
 const USDC_BALANCE_SLOT: u8 = 9;
 
 const TOKEN_DECIMALS: u32 = 6;
@@ -89,7 +59,7 @@ fn load_strategy_cwasm() -> Vec<u8> {
     })
 }
 
-/// `keccak256(abi.encode(holder, slot))` — the standard ERC20 balances slot.
+
 fn balance_storage_slot(holder: Address, base_slot: u8) -> B256 {
     keccak256(&(holder, U256::from(base_slot)).abi_encode())
 }
@@ -110,9 +80,7 @@ async fn set_usdc_balance<P: AnvilApi<alloy::network::Ethereum>>(
     Ok(())
 }
 
-/// Submit a single `Vec<Call3>` through the canonical on-chain Multicall3
-/// and ABI-decode the matching `Vec<Result>` so we can hand it back to the
-/// WASM multicall's `handle` step.
+
 async fn run_multicall_via_chain(
     provider: &impl Provider,
     calls: Vec<IMulticall3::Call3>,
@@ -140,9 +108,7 @@ async fn run_multicall_via_chain(
         .collect())
 }
 
-/// Drive the WASM multicall once: build calls, hit the on-chain
-/// `Multicall3`, push the results back into `handle`, return the resulting
-/// indicator actions.
+
 async fn run_aave_multicall(
     runtime: &mut Runtime,
     wasm: &[u8],
@@ -153,9 +119,7 @@ async fn run_aave_multicall(
     let state_bytes = runtime.execute_multicall_reader_init(&reader, config_toml)?;
     let calls = runtime.execute_multicall_reader_requests(&reader)?;
 
-    // The wit-generated Call3 and the alloy on-chain Call3 share the same
-    // ABI layout but live in different modules — re-encode rather than
-    // play type-system gymnastics.
+
     let onchain_calls: Vec<IMulticall3::Call3> = calls
         .into_iter()
         .map(|c| IMulticall3::Call3 {
@@ -180,7 +144,7 @@ async fn aave_rebalance_round_trip_on_arbitrum_fork() {
         return;
     };
 
-    // 1) Fork Arbitrum
+
     let anvil = Anvil::new().fork(&rpc_url).spawn();
     let signer: PrivateKeySigner = env::var("PRIVATE_KEY")
         .ok()
@@ -198,13 +162,13 @@ async fn aave_rebalance_round_trip_on_arbitrum_fork() {
         .await
         .unwrap();
 
-    // 2) Seed wallet with 100 USDC
+
     let starting_usdc = token_units(100);
     set_usdc_balance(&provider, wallet_addr, starting_usdc)
         .await
         .unwrap();
 
-    // 3) Load WASM components
+
     let multicall_wasm = load_multicall_cwasm();
     let strategy_wasm = load_strategy_cwasm();
 
@@ -235,7 +199,7 @@ dust             = "0.5"
     let state: Arc<RwLock<State>> = Default::default();
     let mut runtime = Runtime::new(state.clone()).unwrap();
 
-    // 4) First multicall pass: expect wallet=100, aave=0
+
     let actions = run_aave_multicall(&mut runtime, &multicall_wasm, &multicall_toml, &provider)
         .await
         .unwrap();
@@ -243,9 +207,7 @@ dust             = "0.5"
     assert_indicator(&state, "aave-rebalance:wallet", "100");
     assert_indicator(&state, "aave-rebalance:aave", "0");
 
-    // 5) Strategy tick #1 → emits approve only (supply is staged for next
-    // tick, after the approve receipt would normally clear the pending
-    // counter on the host side).
+
     let strategy = runtime.instantiate_strategy(&strategy_wasm).unwrap();
     runtime.subscriptions(&strategy, &strategy_toml).unwrap();
     let approve_reqs = runtime.execute(&strategy, None).unwrap();
@@ -259,11 +221,7 @@ dust             = "0.5"
         .await
         .unwrap();
 
-    // 5b) Strategy tick #2 → now that approve has landed and (in a real
-    // engine) `pending_transactions[approve] == 0`, emit supply. This
-    // test doesn't run the full engine loop so the pending counter was
-    // never bumped; the gate is exercised more thoroughly in the
-    // strategy unit tests.
+
     let supply_reqs = runtime.execute(&strategy, None).unwrap();
     assert_eq!(
         supply_reqs.requests.len(),
@@ -275,7 +233,7 @@ dust             = "0.5"
         .await
         .unwrap();
 
-    // 6) Re-read: wallet ~30, aave ~70
+
     let actions = run_aave_multicall(&mut runtime, &multicall_wasm, &multicall_toml, &provider)
         .await
         .unwrap();
@@ -292,7 +250,7 @@ dust             = "0.5"
         "aave should be >= 69 USDC (interest may bump it slightly higher), got {aave_after}",
     );
 
-    // 7) Drain wallet to 10 USDC → strategy should withdraw ~20 USDC
+
     set_usdc_balance(&provider, wallet_addr, token_units(10))
         .await
         .unwrap();
@@ -313,7 +271,7 @@ dust             = "0.5"
         .await
         .unwrap();
 
-    // 8) Confirm wallet was replenished close to target
+
     let actions = run_aave_multicall(&mut runtime, &multicall_wasm, &multicall_toml, &provider)
         .await
         .unwrap();
@@ -326,7 +284,6 @@ dust             = "0.5"
     );
 }
 
-// --- helpers --------------------------------------------------------------
 
 fn apply_actions(state: &Arc<RwLock<State>>, actions: &[Action]) {
     let mut guard = state.write();
@@ -375,8 +332,7 @@ async fn submit_evm_tx(provider: &impl Provider, req: &ExecutionRequest) -> Resu
     Ok(())
 }
 
-/// `.env` is parsed manually so we don't drag in the `dotenvy` crate just
-/// for one optional file. Best-effort — missing file is fine.
+
 fn dotenvy_load() -> Result<()> {
     let path = workspace_root().join(".env");
     let Ok(content) = fs::read_to_string(&path) else {
@@ -391,15 +347,15 @@ fn dotenvy_load() -> Result<()> {
             continue;
         };
         if env::var_os(key).is_none() {
-            // Strip surrounding quotes if present.
+
             let value = value
                 .trim()
                 .trim_start_matches('"')
                 .trim_end_matches('"')
                 .trim_start_matches('\'')
                 .trim_end_matches('\'');
-            // SAFETY: tests run single-threaded with respect to env in this
-            // file, and we only set vars not already present.
+
+
             unsafe {
                 env::set_var(key, value);
             }

@@ -15,7 +15,7 @@ use rengine_types::{Decimal, Mapping, OrderInfo, OrderType, Side, TimeInForce};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 
-/// The mock has no IOC; the adapter must not leave the unfilled part resting.
+
 #[tokio::test]
 async fn ioc_remainder_never_rests() -> Result<()> {
     let (http_port, ws_port) = (get_available_port(), get_available_port());
@@ -75,7 +75,7 @@ async fn ioc_remainder_never_rests() -> Result<()> {
         .await?;
 
     assert!(client.get_open_orders(&market, "taker").await?.is_empty());
-    // The fill against the 4 offered still happened.
+
     assert!(client.get_open_orders(&market, "mm").await?.is_empty());
     adapter.shutdown();
     Ok(())

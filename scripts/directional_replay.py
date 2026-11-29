@@ -85,7 +85,6 @@ def replay(rows, signal, start=0, end=None, spread_bps=2.0, fee_bps=5.0):
                                "held_hours": (next_time - position["entry_t"]) / 3_600_000,
                                "proxy_gross_bps": gross, "proxy_net_bps": gross - 2 * fee_bps})
                 position = None
-            # Neutral entry signal or routine review does not exit/reopen.
             continue
         if s["direction"] and 0 < next_time - bar["T"] <= 60_000:
             side = s["direction"]
@@ -128,7 +127,7 @@ class ReplayTests(unittest.TestCase):
         rows = self.rows([100 + i * .1 for i in range(50)] + [104.9] * 7)
         s = list(signals(rows))
         self.assertEqual((s[-1]["direction"], s[-1]["trend"]), (0, 1))
-        future = list(rows)  # append a materially different future
+        future = list(rows)
         future += [{**rows[-1], "t": 57 * STEP, "T": 58 * STEP - 1, "c": 1}]
         self.assertEqual(s, list(signals(future))[:-1])
 

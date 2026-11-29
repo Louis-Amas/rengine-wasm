@@ -1,11 +1,8 @@
-// SSE passthrough for the engine's live-event broadcast. Keeping the body
-// unbuffered means UI tabs get engine ticks in real time — if we awaited the
-// full response like the regular proxy helper does, events would never flush.
 import { API_BASE } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
-// `node` runtime can stream via ReadableStream piping; the `edge` runtime
-// truncates SSE after the first event in our tests.
+
+
 export const runtime = "nodejs";
 
 export async function GET() {

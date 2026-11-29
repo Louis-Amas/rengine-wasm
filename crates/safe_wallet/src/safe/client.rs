@@ -1,6 +1,3 @@
-//! On-chain Safe client — read methods (`nonce`, `owners`, `threshold`,
-//! `getTransactionHash`) and calldata builders (`execTransaction`, `MultiSend`).
-
 use super::types::{Operation, SafeSignature, SafeTransaction};
 use crate::contracts::{MultiSend, Safe};
 use alloy::{
@@ -12,7 +9,7 @@ use alloy::{
 use anyhow::Result;
 use std::marker::PhantomData;
 
-/// Client for interacting with a Gnosis Safe.
+
 pub struct SafeClient<P, N: Network> {
     safe_address: Address,
     provider: P,
@@ -40,7 +37,7 @@ where
         &self.provider
     }
 
-    /// Current on-chain Safe nonce.
+
     pub async fn get_nonce(&self) -> Result<U256> {
         let safe = Safe::new(self.safe_address, &self.provider);
         Ok(safe.nonce().call().await?)
@@ -61,7 +58,7 @@ where
         Ok(safe.isOwner(owner).call().await?)
     }
 
-    /// EIP-712 hash of the Safe transaction — this is what owners sign.
+
     pub async fn get_transaction_hash(&self, tx: &SafeTransaction) -> Result<FixedBytes<32>> {
         let safe = Safe::new(self.safe_address, &self.provider);
         let hash = safe
@@ -82,8 +79,7 @@ where
         Ok(hash)
     }
 
-    /// Build the `execTransaction` calldata. Signatures are sorted by signer
-    /// address (Safe expects ascending order) and concatenated.
+
     pub fn build_exec_transaction_calldata(
         &self,
         tx: &SafeTransaction,
@@ -110,17 +106,14 @@ where
         .into()
     }
 
-    /// Has `owner` pre-approved `hash` via `approveHash`?
+
     pub async fn is_approved_hash(&self, owner: Address, hash: FixedBytes<32>) -> Result<bool> {
         let safe = Safe::new(self.safe_address, &self.provider);
         let approved: U256 = safe.approvedHashes(owner, hash).call().await?;
         Ok(approved == U256::from(1))
     }
 
-    /// Build a `MultiSend`-wrapped Safe transaction. The inner transactions
-    /// are expected to be pre-encoded via [`encode_multi_send_data`].
-    ///
-    /// [`encode_multi_send_data`]: crate::safe::encode_multi_send_data
+
     pub fn build_multi_send_tx(
         &self,
         multi_send_address: Address,

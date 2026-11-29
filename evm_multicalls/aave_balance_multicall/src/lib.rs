@@ -1,34 +1,3 @@
-//! **Aave balance multicall** — every N blocks, reads the wallet ERC20 balance
-//! and the matching aToken balance for one (account, token) pair on the host
-//! chain, and publishes them as two indicators:
-//!
-//! - `{indicator_prefix}:wallet`    — free ERC20 balance held by `account`
-//! - `{indicator_prefix}:aave`      — supplied balance on Aave (1:1 aToken)
-//! - `{indicator_prefix}:allowance` — current ERC20 allowance from `account`
-//!   to the Aave pool. Lets the rebalancer stay stateless: if the allowance
-//!   already covers the next deposit it can skip `approve` and go straight
-//!   to `supply`.
-//!
-//! aTokens rebase 1:1 with the underlying supply, so `aToken.balanceOf(acct)`
-//! is the redeemable underlying. The companion `aave_rebalance` strategy
-//! reads these indicators and decides whether to deposit excess wallet
-//! balance into Aave or withdraw to replenish.
-//!
-//! All parameters are read from the per-instance TOML config the host
-//! provides at init time — nothing is baked into the WASM binary.
-//!
-//! ## Example config
-//!
-//! ```toml
-//! account          = "0x648Ff8f5699702d52Dae6b356EFAe7CA800e3327"
-//! token            = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"   # USDC.e on Arbitrum
-//! atoken           = "0x724dc807b04555b71ed48a6896b6F41593b8C637"   # aArbUSDCn
-//! aave_pool        = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"   # Aave V3 Pool
-//! token_decimals   = 6
-//! indicator_prefix = "aave-rebalance"
-//! every_x_block    = 5
-//! ```
-
 use alloy::{
     primitives::{Address, U256},
     sol_types::{SolCall, SolValue},
@@ -52,22 +21,21 @@ pub struct State {}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// Wallet whose balances are being tracked.
+
     pub account: String,
-    /// Underlying ERC20 token.
+
     pub token: String,
-    /// Aave V3 aToken matching `token` on the same chain.
+
     pub atoken: String,
-    /// Aave V3 Pool address — read as the `spender` for the allowance
-    /// indicator so the rebalancer can decide stateless whether `approve`
-    /// is still needed.
+
+
     pub aave_pool: String,
-    /// Decimals of `token` (aToken always matches).
+
     pub token_decimals: u32,
-    /// Indicator namespace shared with the rebalancer strategy.
+
     #[serde(default = "default_prefix")]
     pub indicator_prefix: String,
-    /// Scan cadence in blocks.
+
     #[serde(default = "default_every_x_block")]
     pub every_x_block: u64,
 }

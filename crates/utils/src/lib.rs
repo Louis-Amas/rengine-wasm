@@ -30,11 +30,7 @@ pub mod ts_milliseconds {
     }
 }
 
-/// Serde helpers for `String` fields that should transparently resolve
-/// `$ENV_VAR` references at deserialize time. A value of `"$FOO"` reads
-/// the `FOO` env var; any other value is taken literally. This lets the
-/// same config file work with secrets baked in (dev) or pulled from the
-/// environment (prod).
+
 pub mod env_string {
     use serde::{de::Error as DeError, Deserialize, Deserializer};
     use std::env;

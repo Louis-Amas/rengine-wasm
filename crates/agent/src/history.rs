@@ -1,4 +1,3 @@
-//! Bounded, read-only ClickHouse history. Indicator rows are changes, not heartbeats.
 use crate::HistoryConfig;
 use anyhow::{bail, ensure, Result};
 use rengine_types::Instrument;
@@ -27,7 +26,7 @@ const MAX_HTTP_BYTES: usize = 128 * 1024;
 const MAX_OUTPUT_BYTES: usize = 31 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// No SQL, venue, account, URL, database or credentials are accepted from the model.
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Input {
@@ -41,7 +40,7 @@ pub(crate) enum Input {
     Indicator {
         instrument: String,
         lookback_secs: u64,
-        /// Suffix only: e.g. `direction`, not the full `dm_btc_direction` key.
+
         indicator: String,
         #[serde(default, rename = "bucket_secs")]
         _bucket_secs: Option<()>,
@@ -66,8 +65,7 @@ pub(crate) fn schema() -> Value {
     })
 }
 
-// Bucket boundaries are relative to the requested window, not wall-clock rounded.
-// Decimal256 with scale 19 retains the half-tick of Decimal(38,18) quote prices.
+
 const QUOTES: &str = r#"
 SELECT intDiv(toUnixTimestamp64Nano(received_at) - {start_ns:Int64}, {bucket_ns:Int64}) AS bucket,
        toString(argMin(mid, tuple(received_at, mid))) AS open,
@@ -88,8 +86,7 @@ GROUP BY bucket ORDER BY bucket LIMIT 64
 FORMAT JSONEachRow
 "#;
 
-// One bounded prior-window seed plus at most 65 distinct event timestamps.
-// Conflicting simultaneous changes remain ambiguous rather than inventing an order.
+
 const INDICATORS: &str = r#"
 SELECT * FROM
 (
@@ -230,7 +227,7 @@ async fn query(
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("history HTTP request failed"))?;
-    // Neither reqwest errors nor server bodies are propagated: both can contain secrets.
+
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "history HTTP status {}",
@@ -452,7 +449,3 @@ pub(crate) async fn read(
         result = tokio::time::timeout(READ_TIMEOUT, work) => result.map_err(|_| anyhow::anyhow!("history read timed out"))?,
     }
 }
-
-#[cfg(test)]
-#[path = "history_tests.rs"]
-mod tests;

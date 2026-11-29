@@ -2,8 +2,7 @@ use anyhow::Result;
 use duckdb::{params, types::Type as DuckDbType, Connection};
 use rengine_types::{db::MarketSelectionDb, MarketType, Venue};
 
-/// Replace the entire selection for `venue`: a transactional delete + insert.
-/// An empty `markets` vec just clears the row set.
+
 pub(super) fn set_markets(
     conn: &mut Connection,
     venue: Venue,
@@ -17,7 +16,7 @@ pub(super) fn set_markets(
     )?;
 
     for m in &markets {
-        // Guard against cross-venue inserts sneaking in.
+
         if m.venue != venue {
             anyhow::bail!(
                 "market_selection row venue {} doesn't match request venue {}",

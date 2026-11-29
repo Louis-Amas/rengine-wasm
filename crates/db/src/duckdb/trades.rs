@@ -44,10 +44,8 @@ pub(super) fn initialize(conn: &mut Connection) -> Result<()> {
     )?;
 
     if legacy_unique {
-        // DuckDB cannot DROP CONSTRAINT. Rebuild in one transaction so any
-        // failure restores the original table and its rows. Copy in SQL to
-        // preserve timestamp/decimal precision; BY NAME also tolerates column
-        // reordering and rejects unexpected columns rather than losing them.
+
+
         tx.execute_batch("ALTER TABLE trade RENAME TO trade_legacy_global_id;")?;
         tx.execute_batch(CREATE_SQL)?;
         tx.execute_batch(

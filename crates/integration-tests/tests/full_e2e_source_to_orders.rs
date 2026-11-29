@@ -1,29 +1,3 @@
-//! Full e2e: Rust source → wasm-builder → rengine HTTP API → `MockExchange`.
-//!
-//! Every layer the operator's UI exercises runs for real:
-//!
-//! 1. Spawn a local `wasm-builder` subprocess pointed at a freshly prepared
-//!    deps dir (mirrors the Dockerfile's `/deps` setup).
-//! 2. Boot `MockExchange` + rengine engine + rengine HTTP API (same wiring
-//!    the `bin/trader` binary uses — shared `StrategiesHandler`, adapter
-//!    executor registered, HTTP API on its own random port).
-//! 3. POST the `one_ask_one_bid_with_spread` Rust source verbatim to
-//!    `wasm-builder:/build`, receive raw WASM bytes back.
-//! 4. POST those WASM bytes plus a TOML config to
-//!    `rengine:/strategies/{id}` — this is the path rengine's UI hits after
-//!    the builder hands back a built strategy.
-//! 5. Wait for the strategy to execute and assert the bid/ask orders land on
-//!    the mock exchange, with the configured account/instrument/spread.
-//!
-//! The test is `#[ignore]` by default because it requires the release build
-//! of the wasm-builder binary and does a real `cargo build --target
-//! wasm32-wasip2` inside the builder. Run it explicitly with:
-//!
-//! ```bash
-//! cargo build --release --manifest-path services/wasm-builder/Cargo.toml
-//! cargo test -p integration-tests --test full_e2e_source_to_orders -- --ignored --nocapture
-//! ```
-
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use integration_tests::{
@@ -50,20 +24,14 @@ use tokio::{
     time::{sleep, Instant as TokioInstant},
 };
 
-/// The Rust source shipped to the builder — read from disk at test time so
-/// future edits to the strategy keep the test honest instead of baking in a
-/// stale copy.
+
 fn strategy_source() -> Result<String> {
     let path = workspace_root().join("strategies/one_ask_one_bid_with_spread/src/lib.rs");
     fs::read_to_string(&path)
         .with_context(|| format!("reading strategy source from {}", path.display()))
 }
 
-// --------------------------------------------------------------------
-// Deps dir + wasm-builder process
-// --------------------------------------------------------------------
 
-/// Absolute workspace root — `integration-tests`'s grandparent.
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -163,7 +131,7 @@ fn prepare_deps_dir(deps_dir: &Path) -> Result<()> {
 
 struct WasmBuilder {
     base_url: String,
-    #[allow(dead_code)] // keep tempdirs alive for the process lifetime
+    #[allow(dead_code)]
     deps: TempDir,
     #[allow(dead_code)]
     target: TempDir,
@@ -232,9 +200,6 @@ impl WasmBuilder {
     }
 }
 
-// --------------------------------------------------------------------
-// HTTP helpers
-// --------------------------------------------------------------------
 
 #[derive(Serialize)]
 struct BuildPayload<'a> {
@@ -318,24 +283,18 @@ async fn deploy_strategy(
     Ok(())
 }
 
-// --------------------------------------------------------------------
-// Test
-// --------------------------------------------------------------------
 
-/// Use `--ignored --nocapture` to run this; the cold-build pass through
-/// wasm-builder is measured in tens of seconds.
 #[tokio::test]
 #[ignore = "requires release-built wasm-builder binary + wasm32-wasip2 target; slow (cold cargo build)"]
 async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
     init_tracing();
 
-    // --- 1. Spawn wasm-builder.
+
     let builder = WasmBuilder::spawn()
         .await
         .context("spawning wasm-builder subprocess")?;
 
-    // --- 2. Boot MockExchange + rengine engine (shared adapter + strategies
-    // handler) through the existing PreEngineHarness.
+
     let pre = PreEngineHarness::boot(integration_tests::eth_usdc_mapping_inner()).await?;
     let _ = seed_two_sided_book(
         &pre.client,
@@ -357,11 +316,10 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         account: hl_spot_account(),
         instruments: vec![hl_spot_instrument()],
     }];
-    // Start the engine with NO strategies — we'll deploy via HTTP below.
+
     let harness = pre.start_engine(subscriptions, &[]).await?;
 
-    // --- 3. Spin up rengine's HTTP API on a random port, sharing the same
-    // StrategiesHandler the engine is cranking.
+
     let api_port = get_available_port();
     let rengine_base = format!("http://127.0.0.1:{api_port}");
     let events_tx = api_events::channel();
@@ -378,21 +336,21 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
     );
     let _http_handle = spawn_http_api(app_state, format!("127.0.0.1:{api_port}").parse()?).await?;
 
-    // --- 4. Source → builder → wasm bytes.
+
     let source = strategy_source()?;
     let (wasm, build_log) =
         build_via_builder(&builder.base_url, "one_ask_one_bid_with_spread", &source)
             .await
             .context("building strategy via wasm-builder")?;
     assert!(!wasm.is_empty(), "builder returned empty wasm");
-    // `build_log` is surfaced on failure only; stash for debugging when the
-    // `--nocapture` flag is on.
+
+
     eprintln!(
         "wasm-builder log (trimmed): {}",
         build_log.lines().last().unwrap_or("")
     );
 
-    // --- 5. Deploy wasm + TOML config through rengine's HTTP API.
+
     let config_toml = concat!(
         "account = \"hyperliquid|spot|hotwallet\"\n",
         "instrument = \"eth/usdc-spot\"\n",
@@ -407,9 +365,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
     )
     .await?;
 
-    // --- 6. Book must arrive in state so the strategy's first `get_book`
-    // succeeds, then the strategy must post both sides at the configured
-    // $1000 spread.
+
     let venue_key = hl_spot_venue_book_key();
     harness
         .wait_for(
@@ -425,8 +381,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         )
         .await?;
 
-    // The engine processed the initial SetTopBook before the strategy was
-    // deployed, so re-fire it to trigger the now-registered strategy.
+
     harness
         .changes_tx
         .send(vec![Action::SetTopBook(
@@ -479,7 +434,7 @@ async fn full_e2e_source_builder_rengine_orders() -> Result<()> {
         "bid = top_bid (2999) - spread (1000)"
     );
 
-    // --- 7. Cleanup.
+
     harness.stop().await;
     builder.stop().await;
     Ok(())

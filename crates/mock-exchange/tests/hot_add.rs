@@ -1,4 +1,3 @@
-//! Offline public-boundary coverage: real HTTP/WS servers, synthetic sources.
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -153,7 +152,7 @@ async fn hot_add_preserves_feed_account_private_ws_http_and_persistence() -> Res
     let (sol_tx, sol_feed) = feed(&sol.to_string());
     let (sol_source, mut sol_closed) = source(vec![sol_feed]);
     mock.add_sources(vec![sol_source]).await?;
-    // Registration is observable even before the new feed's first snapshot.
+
     assert!(client.list_markets().await?.contains(&sol));
     snapshot(&sol_tx, dec!(50));
     snapshot(&btc_tx, dec!(101));
@@ -172,13 +171,12 @@ async fn hot_add_preserves_feed_account_private_ws_http_and_persistence() -> Res
         Err(oneshot::error::TryRecvError::Empty)
     ));
 
-    // A pre-existing private subscription still delivers without reconnecting.
+
     client.set_balance("usdc", "trader", dec!(12345)).await?;
     timeout(WAIT, async {
         loop {
-            // Earlier fills can still be queued in the exchange's latency
-            // channel when we subscribe. Require the new balance, not merely
-            // the next queued event, on the same uninterrupted connection.
+
+
             let event = ws.next().await.unwrap()?.into_text()?;
             let update: mock_exchange::ws::AccountMessage<Vec<mock_exchange::types::Balance>> =
                 serde_json::from_str(&event)?;
@@ -219,7 +217,7 @@ async fn rejected_batches_never_register_partial_feeds_and_clean_source_tasks() 
     wait_book(&client, &btc, dec!(100)).await?;
     let original = client.list_markets().await?;
 
-    // New feed followed by an existing market: reject everything, not just BTC.
+
     let (new_tx, new_feed) = feed("sol/usdc-perp");
     let (_, duplicate) = feed("btc/usdc-perp");
     let (batch, closed) = source(vec![new_feed, duplicate]);
@@ -228,7 +226,7 @@ async fn rejected_batches_never_register_partial_feeds_and_clean_source_tasks() 
     assert!(new_tx.is_closed());
     assert_eq!(client.list_markets().await?, original);
 
-    // A later connection failure cleans an earlier successfully connected source.
+
     let (_, new_feed) = feed("sol/usdc-perp");
     let (batch, closed) = source(vec![new_feed]);
     assert!(mock
@@ -238,7 +236,7 @@ async fn rejected_batches_never_register_partial_feeds_and_clean_source_tasks() 
     assert!(timeout(WAIT, closed).await?.is_err());
     assert_eq!(client.list_markets().await?, original);
 
-    // Cancellation while a subsequent source connects has identical cleanup.
+
     let (_, new_feed) = feed("sol/usdc-perp");
     let (batch, closed) = source(vec![new_feed]);
     assert!(timeout(

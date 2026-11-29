@@ -71,12 +71,7 @@ impl HttpClient {
             .map_err(Into::into)
     }
 
-    /// Discover the default instrument + token mapping for Binance Spot.
-    ///
-    /// Each TRADING SPOT symbol returned by `/api/v3/exchangeInfo` maps its
-    /// concatenated ticker (e.g. `ETHUSDT`) onto an [`InstrumentDetails`]
-    /// with lowercased `base`/`quote`, plus token aliases from the uppercase
-    /// asset names back to the lowercase form used internally.
+
     pub async fn discover_mapping(&self, venue: Venue) -> Result<MappingInner> {
         let info = self.exchange_info().await?;
         let mut instruments: HashMap<Instrument, InstrumentDetails> = HashMap::new();
@@ -125,7 +120,7 @@ impl HttpClient {
             if let (Some(price_tick_size), Some(qty_step_size), Some(min_notional)) =
                 (price_tick_size, qty_step_size, min_notional)
             {
-                // Calculate decimals from tick_size/step_size
+
                 let price_decimals = price_tick_size.normalize().scale();
                 let size_decimals = qty_step_size.normalize().scale();
 
@@ -161,12 +156,12 @@ pub struct BinanceSpotPublicReader {
 #[async_trait]
 impl PublicExchangeReader for BinanceSpotPublicReader {
     async fn fetch_book(&self) -> Result<()> {
-        // Not supported
+
         Ok(())
     }
 
     async fn fetch_funding(&self) -> Result<()> {
-        // Not supported
+
         Ok(())
     }
 

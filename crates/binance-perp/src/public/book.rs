@@ -1,15 +1,3 @@
-//! L2 order book tracker for Binance USDⓈ-M Perpetual futures.
-//!
-//! The continuity protocol differs from spot on two points:
-//!
-//!   * Futures diffs carry a `pu` (`previous_update_id`) field. Each new
-//!     diff must satisfy `new.pu == prev.u`; otherwise we've lost events
-//!     and must re-snapshot.
-//!   * The snapshot alignment rule is `U <= S <= u` (non-strict) instead
-//!     of `U <= S + 1 <= u`.
-//!
-//! Otherwise the lifecycle mirrors [`binance_spot::public::book`].
-
 use crate::public::{http::HttpClient, types::BinanceDepthWsMessage};
 use anyhow::Result;
 use chrono::Utc;
@@ -131,10 +119,7 @@ pub async fn run_book_tracker(
             }
         }
 
-        // Skip diffs entirely older than the snapshot, pulling from the
-        // buffer first and then from the live channel. The WS stream often
-        // trails the REST snapshot by a handful of updates, so the bridging
-        // diff may still be queued behind stale ones.
+
         let first = loop {
             let candidate = match buffer.pop_front() {
                 Some(d) => d,
@@ -149,7 +134,7 @@ pub async fn run_book_tracker(
             break candidate;
         };
 
-        // Perp rule: U <= S <= u.
+
         if !(first.first_update_id <= s && s <= first.last_update_id) {
             warn!(
                 %symbol_on_wire,
@@ -213,7 +198,7 @@ async fn pump_diffs(
         if diff.last_update_id < state.last_update_id {
             continue;
         }
-        // Perp continuity: new.pu == prev.u.
+
         if diff.previous_update_id != state.last_update_id {
             warn!(
                 %symbol_on_wire,

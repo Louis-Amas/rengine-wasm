@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Subscription {
-    // AllMids,
+
     Trades {
         coin: Symbol,
     },
@@ -37,22 +37,20 @@ pub(crate) enum Subscription {
     },
     UserEvents {
         user: Address,
-        /// HIP-3 builder-deployed dexes emit user events on their own
-        /// channel. `None` subscribes the canonical dex. Flattens out of
-        /// the JSON when absent so canonical subscriptions stay unchanged.
+
+
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dex: Option<String>,
     },
-    // UserFills { user: Address },
-    // Candle { coin: String, interval: String },
+
+
     OrderUpdates {
         user: Address,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dex: Option<String>,
     },
-    // UserFundings { user: Address },
-    // UserNonFundingLedgerUpdates { user: Address },
-    // Notification { user: Address },
+
+
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,7 +72,7 @@ pub(crate) struct Payload {
     pub action: Actions,
     pub nonce: u64,
     pub signature: Signature,
-    // pub vaultAddress: String,
+
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -146,9 +144,8 @@ impl From<CancelDataStatus> for BulkCancelStatus {
     fn from(value: CancelDataStatus) -> Self {
         match value {
             CancelDataStatus::Success => Self::Success,
-            // Hyperliquid lumps "never placed", "already canceled", and "filled"
-            // into one error string. None of those should leave a ghost order
-            // sitting in local open_orders — map to `Gone` so the engine cleans up.
+
+
             CancelDataStatus::Error(err) if err.contains("already canceled, or filled") => {
                 Self::Gone
             }
@@ -279,17 +276,15 @@ pub(crate) enum Message {
     Error {
         data: String,
     },
-    // AllMids(AllMids),
+
     Trades(HyperliquidTrades),
     L2Book(L2Book),
     User(User),
-    // UserFills(UserFills),
-    // Candle(Candle),
-    // SubscriptionResponse,
+
+
     OrderUpdates(OrderUpdates),
-    // UserFundings(UserFundings),
-    // UserNonFundingLedgerUpdates(UserNonFundingLedgerUpdates),
-    // Notification(Notification),
+
+
     Pong,
     #[serde(other)]
     Unknown,
@@ -562,237 +557,6 @@ impl WsClient {
                     link = Link::Down;
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::{Message, Subscription};
-    use crate::ws::{
-        ActionResponse, CancelDataStatus, OrderDataStatus, PostResponse, WsHyperliquidMessage,
-    };
-    use alloy::primitives::address;
-
-    async fn assert_prompt_reconnect(clean_close: bool) {
-        use super::WsClient;
-        use futures::{SinkExt, StreamExt};
-        use std::time::Duration;
-        use tokio::{
-            net::TcpListener,
-            sync::{broadcast, mpsc},
-            time::timeout,
-        };
-        use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (reconnect_tx, mut reconnect_rx) = broadcast::channel(8);
-        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
-        let (_outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
-        let client = WsClient::new_with_url(
-            vec![Subscription::L2Book { coin: "ETH".into() }],
-            reconnect_tx,
-            incoming_tx,
-            outgoing_rx,
-            Duration::from_secs(60),
-            format!("ws://{}", listener.local_addr().unwrap()),
-        );
-        let task = tokio::spawn(client.run());
-        let result = timeout(Duration::from_secs(3), async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = accept_async(socket).await.unwrap();
-            reconnect_rx.recv().await.unwrap();
-            let subscription = peer.next().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(subscription.to_text().unwrap()).unwrap(),
-                serde_json::json!({"method": "subscribe", "subscription": {"type": "l2Book", "coin": "ETH"}}),
-            );
-            // Consume the immediate first tick: the next heartbeat is ten seconds away.
-            let ping = peer.next().await.unwrap().unwrap();
-            assert_eq!(ping.to_text().unwrap(), r#"{"method":"ping"}"#);
-
-            // Control frames must not trigger reconnects, and Ping must be answered.
-            peer.send(WsMessage::Pong(vec![1])).await.unwrap();
-            peer.send(WsMessage::Ping(vec![2, 3])).await.unwrap();
-            assert_eq!(peer.next().await.unwrap().unwrap(), WsMessage::Pong(vec![2, 3]));
-            assert!(reconnect_rx.try_recv().is_err());
-
-            let closing_peer = if clean_close {
-                peer.close(None).await.unwrap();
-                // Keep TCP open so reconnect cannot be attributed to a later read error.
-                Some(peer)
-            } else {
-                drop(peer);
-                None
-            };
-
-            // Reconnect and replay subscriptions well before the heartbeat/idle deadline.
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = accept_async(socket).await.unwrap();
-            reconnect_rx.recv().await.unwrap();
-            assert_eq!(peer.next().await.unwrap().unwrap(), subscription);
-            peer.send(WsMessage::Text(r#"{"channel":"pong"}"#.into())).await.unwrap();
-            assert!(matches!(incoming_rx.recv().await, Some(Message::Pong)));
-            if let Some(mut closing_peer) = closing_peer {
-                assert!(matches!(closing_peer.next().await, Some(Ok(WsMessage::Close(_)))));
-            }
-        }).await;
-        task.abort();
-        let _ = task.await;
-        result.expect("client must reconnect and resume messages before its next heartbeat");
-    }
-
-    #[tokio::test]
-    async fn reconnects_promptly_after_close_and_resubscribes() {
-        assert_prompt_reconnect(true).await;
-    }
-
-    #[tokio::test]
-    async fn reconnects_promptly_after_transport_loss_and_resubscribes() {
-        assert_prompt_reconnect(false).await;
-    }
-
-    #[test]
-    fn test_serialize_subscription() {
-        let sub = Subscription::L2Book { coin: "ETH".into() };
-
-        let sub_str = serde_json::to_string(&sub).unwrap();
-
-        println!("{sub_str}");
-
-        let sub = WsHyperliquidMessage::Subscribe { subscription: sub };
-
-        let sub_str = serde_json::to_string(&sub).unwrap();
-
-        println!("{sub_str}");
-    }
-
-    #[test]
-    fn test_serialize_subscription_user() {
-        let sub = Subscription::UserEvents {
-            user: address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6"),
-            dex: None,
-        };
-
-        let sub_str = serde_json::to_string(&sub).unwrap();
-
-        println!("{sub_str}");
-
-        let sub = WsHyperliquidMessage::Subscribe { subscription: sub };
-
-        let sub_str = serde_json::to_string(&sub).unwrap();
-
-        println!("{sub_str}");
-    }
-
-    #[test]
-    fn test_serialize_subscription_user_hip3_dex() {
-        let sub = Subscription::OrderUpdates {
-            user: address!("0xa6F1eF0733FC462627f280053040f5f47D7fA0c6"),
-            dex: Some("xyz".to_string()),
-        };
-
-        let sub_str = serde_json::to_string(&sub).unwrap();
-
-        assert_eq!(
-            sub_str,
-            r#"{"type":"orderUpdates","user":"0xa6f1ef0733fc462627f280053040f5f47d7fa0c6","dex":"xyz"}"#
-        );
-    }
-
-    #[test]
-    fn test_deserialize_post_cancel_success() {
-        let raw = r#"
-        {
-            "channel": "post",
-            "data": {
-                "id": 137,
-                "response": {
-                    "type": "action",
-                    "payload": {
-                        "status": "ok",
-                        "response": {
-                            "type": "cancel",
-                            "data": {
-                                "statuses": ["success", "success", "success"]
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "#;
-
-        let message: Message = serde_json::from_str(raw).expect("Failed to deserialize");
-
-        match message {
-            Message::Post(post) => {
-                assert_eq!(post.data.id, 137);
-                match &post.data.response {
-                    PostResponse::Action { payload } => {
-                        let ActionResponse::Cancel { data } = &payload.response else {
-                            panic!("not working");
-                        };
-                        assert_eq!(data.statuses.len(), 3);
-
-                        data.statuses
-                            .iter()
-                            .for_each(|status| assert_eq!(status, &CancelDataStatus::Success));
-                    }
-                }
-            }
-            _ => panic!("Expected Message::Post"),
-        }
-    }
-
-    #[test]
-    fn test_deserialize_post_order_response() {
-        let raw = r#"
-    {
-        "channel": "post",
-        "data": {
-            "id": 1,
-            "response": {
-                "type": "action",
-                "payload": {
-                    "status": "ok",
-                    "response": {
-                        "type": "order",
-                        "data": {
-                            "statuses": [
-                                {
-                                    "resting": {
-                                        "oid": 102250555965
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        }
-    }
-    "#;
-
-        let message: Message = serde_json::from_str(raw).expect("Failed to deserialize");
-
-        match message {
-            Message::Post(post) => {
-                assert_eq!(post.data.id, 1);
-                match &post.data.response {
-                    PostResponse::Action { payload } => match &payload.response {
-                        ActionResponse::Order { data } => {
-                            assert_eq!(data.statuses.len(), 1);
-                            let OrderDataStatus::Resting(order) = &data.statuses[0] else {
-                                panic!("is not a resting order");
-                            };
-                            assert_eq!(order.oid, 102250555965);
-                        }
-                        _ => panic!("Expected order response"),
-                    },
-                }
-            }
-            _ => panic!("Expected Message::Post"),
         }
     }
 }

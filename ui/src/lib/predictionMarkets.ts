@@ -1,7 +1,3 @@
-// Helpers for turning prediction-market slugs + market_metadata rows into
-// human-friendly labels, and for grouping YES/NO (or multi-outcome) tokens
-// that share a Polymarket condition_id behind a single "market" picker.
-
 export interface MarketMetadata {
   venue: string;
   instrument: string;
@@ -24,14 +20,13 @@ export interface OutcomeInfo {
 }
 
 export interface MarketGroup {
-  /// Stable id used for the "market" dropdown; `condition_id` when we have
-  /// it, otherwise the first outcome's instrument (so venues without a
-  /// condition_id still render a group).
+
+
   key: string;
   question: string;
   outcomes: OutcomeInfo[];
-  /// Max 24h quote volume across outcomes — used to sort groups so the
-  /// liquid markets float to the top of the picker.
+
+
   topVolume: number;
 }
 
@@ -41,9 +36,7 @@ function toNumber(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/// Parse one `market_metadata` row into the shape the selector needs.
-/// Returns `null` for rows that aren't prediction markets — callers can
-/// then fall back to the plain instrument list.
+
 export function outcomeFromMetadata(row: MarketMetadata): OutcomeInfo | null {
   if (row.market_type !== "prediction") return null;
   let extra: Record<string, unknown> = {};
@@ -77,10 +70,7 @@ export function outcomeFromMetadata(row: MarketMetadata): OutcomeInfo | null {
   };
 }
 
-/// Group outcomes by `condition_id`. Within each group, YES goes first,
-/// then NO, then any "Other" outcomes sorted by label so the dropdown
-/// order is stable. Groups are returned sorted by their top 24h volume
-/// (desc), matching how the markets page already ranks prediction rows.
+
 export function groupOutcomes(outcomes: OutcomeInfo[]): MarketGroup[] {
   const groups = new Map<string, OutcomeInfo[]>();
   for (const o of outcomes) {
