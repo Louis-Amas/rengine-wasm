@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 pub(super) fn value_to_decimal(v: Value) -> Result<Decimal, Error> {
     match v {
-        Value::Decimal(d) => Ok(d),
+        Value::Decimal(d) => d.to_string().parse().map_err(|_| Error::AppendError),
         _ => Err(Error::AppendError),
     }
 }

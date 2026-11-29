@@ -18,11 +18,9 @@ rust-version = "1.88"
 authors = ["Louis AMAS"]
 
 [workspace.lints]
-# rust.missing-debug-implementations = "warn"
-# rust.missing-docs = "warn"
-rust.unreachable-pub = "warn"
-rust.unused-must-use = "deny"
-rust.rust-2018-idioms = "deny"
+rust.unreachable_pub = "warn"
+rust.unused_must_use = "deny"
+rust.rust_2018_idioms = "deny"
 rustdoc.all = "warn"
 
 [workspace.lints.clippy]
@@ -143,7 +141,7 @@ prediction-markets = { path = "crates/prediction-markets" }
 polymarket = { path = "crates/polymarket" }
 safe-wallet = { path = "crates/safe_wallet" }
 
-alloy = { version = "1.0.9", features = ["eip712"], default-features = false }
+alloy = { version = "1.8", features = ["eip712"], default-features = false }
 arc-swap = "1.7"
 async-trait = "0.1.88"
 anyhow = "1.0.89"
@@ -154,7 +152,12 @@ borsh = { version = "1.5.7", features = ["derive"] }
 chrono = { version = "0.4.38", features = ["serde"] }
 clickhouse = "0.14.0"
 const-hex = "1.14.1"
-once_cell = "1.21.3"
+nanocode-backend-claude = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
+nanocode-backend-codex = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
+nanocode-agent-core = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
+nanocode-executor = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
+nanocode-http = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
+nanocode-sync = { git = "https://github.com/gakonst/nanocode", rev = "2142f972b5120bfa1cf915c52e70931a56f26ad7" }
 # We link against a prebuilt `libduckdb` rather than the `bundled` feature,
 # which compiles DuckDB's ~400 MB C++ tree at -O3 and routinely OOMs Docker.
 # Local dev: `brew install duckdb` (macOS) or download the release zip from
@@ -182,7 +185,6 @@ rust_decimal_macros = "1.36"
 serde = { version = "1.0.210", features = ["derive"] }
 serde_json = "1.0.128"
 serde_urlencoded = "0.7.1"
-serde_yaml = "0.9.34"
 smol_str = { version = "0.3.4", features = ["serde"] }
 scc = { version = "2.2.2", features = ["serde"] }
 syn = { version = "2", features = ["full", "visit"] }

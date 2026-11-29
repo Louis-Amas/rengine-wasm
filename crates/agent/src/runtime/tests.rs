@@ -1,9 +1,8 @@
 use super::*;
-use futures_util::stream;
-use http::header;
 use nanocode_backend_claude::transport::{
     HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
 };
+use nanocode_sync::stream;
 use parking_lot::{Mutex, RwLock};
 use rengine_non_wasm_types::snapshots::SnapshotClient;
 use rengine_types::{
@@ -15,7 +14,7 @@ use std::{collections::VecDeque, fs, future, path::Path, time::SystemTime};
 use tokio::{
     net::TcpListener,
     sync::mpsc::{unbounded_channel, UnboundedReceiver},
-    time::Instant,
+    time::{timeout, Instant},
 };
 
 fn fixture() -> (
@@ -501,13 +500,13 @@ impl HttpTransport for Scripted {
                 json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":1}}),
                 json!({"type":"message_stop"}),
             ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes();
-            let mut headers = http::HeaderMap::new();
+            let mut headers = nanocode_http::types::HeaderMap::new();
             headers.insert(
-                header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/event-stream"),
+                nanocode_http::types::header::CONTENT_TYPE,
+                nanocode_http::types::HeaderValue::from_static("text/event-stream"),
             );
             Ok(HttpResponse::new(
-                http::StatusCode::OK,
+                nanocode_http::types::StatusCode::OK,
                 headers,
                 Box::pin(stream::once(async move { Ok::<_, HttpError>(bytes) })),
             ))
@@ -801,10 +800,23 @@ async fn codex_uses_only_scoped_native_tools_and_enforces_order_limits() {
         async move {
             let tools = body["input"].as_array().unwrap().iter()
                 .find(|item| item["type"] == "additional_tools").unwrap();
-            let mut names: Vec<_> = tools["tools"].as_array().unwrap().iter()
-                .map(|t| t["name"].as_str().unwrap()).collect();
+            let mut names: Vec<_> = tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|t| {
+                    if let Some(nested) = t.get("tools").and_then(Value::as_array) {
+                        nested
+                            .iter()
+                            .filter_map(|n| n["name"].as_str())
+                            .collect::<Vec<_>>()
+                    } else {
+                        t["name"].as_str().into_iter().collect::<Vec<_>>()
+                    }
+                })
+                .collect();
             names.sort_unstable();
-            assert_eq!(names, ["cancel_order", "exec", "place_limit_order", "schedule_next", "snapshot", "wait"]);
+            assert_eq!(names, ["cancel_order", "place_limit_order", "schedule_next", "snapshot"]);
             assert_eq!(body["store"], false);
             let index = calls.fetch_add(1, Ordering::SeqCst);
             let item = match index {
@@ -839,7 +851,7 @@ async fn codex_uses_only_scoped_native_tools_and_enforces_order_limits() {
                 json!({"type":"response.completed","response":{"id":response_id,"status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
             ];
             let sse = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>();
-            ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
         }
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -883,7 +895,13 @@ async fn codex_uses_only_scoped_native_tools_and_enforces_order_limits() {
     tools.config.turn_timeout_secs = 10;
     let tools = Arc::new(tools);
     let stop = CancellationToken::new();
-    let agent = build_codex_agent(client, tools.clone(), stop.clone()).unwrap();
+    let agent = build_codex_agent(
+        client,
+        tools.clone(),
+        stop.clone(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let answer = run_decision(agent, tools, stop).await.unwrap();
     assert_eq!(answer, "Bounded order queued, not filled.");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -953,6 +971,7 @@ async fn history_tool_is_opt_in_and_has_a_per_decision_call_budget() {
         tools: Arc::new(tools),
         stop: CancellationToken::new(),
         history_remaining: AtomicU32::new(8),
+        tokio_handle: tokio::runtime::Handle::current(),
     };
     for _ in 0..8 {
         let error = handler
@@ -975,6 +994,7 @@ async fn multiple_wakes_are_one_shot_scoped_and_cooldown_limited() {
         tools: Arc::new(tools),
         stop: CancellationToken::new(),
         history_remaining: AtomicU32::new(8),
+        tokio_handle: tokio::runtime::Handle::current(),
     };
     let plan = json!({"conditions":[
         {"kind":"price","instrument":"xyz100/usdc-perp","side":"ask","op":"lt","value":"9.97"},
@@ -1038,6 +1058,7 @@ async fn wake_plans_replace_validate_and_fall_back_with_missing_stale_or_busy_st
         tools: Arc::new(tools),
         stop: CancellationToken::new(),
         history_remaining: AtomicU32::new(8),
+        tokio_handle: tokio::runtime::Handle::current(),
     };
     let plan = json!({"conditions":[
         {"kind":"price","instrument":"xyz100/usdc-perp","side":"ask","op":"gte","value":"10"},

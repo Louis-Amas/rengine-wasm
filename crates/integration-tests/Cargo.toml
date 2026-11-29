@@ -51,7 +51,7 @@ tokio-tungstenite.workspace = true
 alloy = { workspace = true, features = [
   "node-bindings",
   "rpc",
-  "rpc-types-json",
+  "json",
   "rpc-client",
   "signers",
   "signer-local",

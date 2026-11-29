@@ -5,7 +5,7 @@ use crate::{
     wake::{wait_for_wake, WakePlan},
     Config, Effort, LlmConfig,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nanocode_agent_core::Thinking;
 use nanocode_backend_claude::{
     subscription::{ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionStatus},
@@ -26,7 +26,7 @@ use std::{
     io::ErrorKind,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, LazyLock,
     },
     time::Duration,
 };
@@ -34,9 +34,17 @@ use tokio::{
     fs,
     io::AsyncWriteExt,
     sync::{mpsc::UnboundedSender, oneshot},
-    time::{sleep, timeout},
+    time::sleep,
 };
 use tokio_util::sync::CancellationToken;
+
+static NANOCODE_RT: LazyLock<nanocode_executor::Runtime> = LazyLock::new(|| {
+    nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("nanocode-agent")
+        .build()
+        .expect("nanocode runtime")
+});
 
 const SYSTEM: &str = "You are an embedded directional trading agent in rengine. \
 Use snapshot before deciding. Trade only the configured account and instruments. \
@@ -181,6 +189,7 @@ struct ToolHandler {
     tools: Arc<TradingTools>,
     stop: CancellationToken,
     history_remaining: AtomicU32,
+    tokio_handle: tokio::runtime::Handle,
 }
 
 impl ToolHandler {
@@ -188,67 +197,80 @@ impl ToolHandler {
         if self.stop.is_cancelled() {
             return Err("decision cancelled".into());
         }
-        let result: Result<_> = match name {
-            ToolName::Snapshot => self.tools.snapshot().await,
-            ToolName::MarketHistory => {
-                let Some(history_cfg) = self.tools.config.history.as_ref() else {
-                    return Err("market_history tool is disabled".into());
-                };
-                #[allow(deprecated)]
-                if self
-                    .history_remaining
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                        remaining.checked_sub(1)
-                    })
-                    .is_err()
-                {
-                    return Err("history call budget exhausted for this decision".into());
-                }
-                match serde_json::from_value::<history::Input>(input) {
-                    Ok(input) => {
-                        history::read(
-                            history_cfg,
-                            &self.tools.config.instruments,
-                            input,
-                            &self.stop,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error.into()),
-                }
+        if name == ToolName::MarketHistory {
+            if self.tools.config.history.is_none() {
+                return Err("market_history tool is disabled".into());
             }
-            ToolName::ScheduleNext => serde_json::from_value::<WakePlan>(input)
-                .map_err(Into::into)
-                .and_then(|plan| self.tools.schedule_next(plan)),
-            ToolName::ComponentTemplates => {
-                if self.tools.config.component_builder.is_none() {
-                    return Err("component_templates tool is disabled".into());
-                }
-                Ok(components::templates())
+            if self
+                .history_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_err()
+            {
+                return Err("history call budget exhausted for this decision".into());
             }
-            ToolName::BuildComponent => {
-                let Some(builder_cfg) = self.tools.config.component_builder.as_ref() else {
-                    return Err("build_component tool is disabled".into());
-                };
-                match serde_json::from_value::<BuildComponent>(input) {
-                    Ok(input) => components::build(builder_cfg, input, &self.stop).await,
-                    Err(error) => Err(error.into()),
-                }
-            }
-            ToolName::PlaceLimitOrder => match serde_json::from_value::<PlaceOrder>(input) {
-                Ok(order) => self.tools.place(order).await,
-                Err(error) => Err(error.into()),
-            },
-            ToolName::CancelOrder => serde_json::from_value::<CancelOrder>(input)
-                .map_err(Into::into)
-                .and_then(|order| self.tools.cancel(&order.client_order_id)),
-        };
+        }
+        let tools = self.tools.clone();
+        let stop = self.stop.clone();
+        let result = self
+            .tokio_handle
+            .spawn(async move { execute_tool(name, input, &tools, &stop).await })
+            .await
+            .map_err(|err| format!("tool worker join error: {err}"))?;
         if name == ToolName::MarketHistory {
             tracing::info!(success = result.is_ok(), error = ?result.as_ref().err().map(ToString::to_string), "embedded agent history read");
         } else if name != ToolName::Snapshot {
             tracing::info!(tool = name.as_str(), result = ?result, "embedded agent action");
         }
         result.map_err(|error| error.to_string())
+    }
+}
+
+async fn execute_tool(
+    name: ToolName,
+    input: Value,
+    tools: &TradingTools,
+    stop: &CancellationToken,
+) -> Result<Value> {
+    match name {
+        ToolName::Snapshot => tools.snapshot().await,
+        ToolName::MarketHistory => {
+            let history_cfg = tools
+                .config
+                .history
+                .as_ref()
+                .ok_or_else(|| anyhow!("market_history tool is disabled"))?;
+            let input: history::Input = serde_json::from_value(input)?;
+            history::read(history_cfg, &tools.config.instruments, input, stop).await
+        }
+        ToolName::ScheduleNext => {
+            let plan: WakePlan = serde_json::from_value(input)?;
+            tools.schedule_next(plan)
+        }
+        ToolName::ComponentTemplates => {
+            if tools.config.component_builder.is_none() {
+                bail!("component_templates tool is disabled");
+            }
+            Ok(components::templates())
+        }
+        ToolName::BuildComponent => {
+            let builder_cfg = tools
+                .config
+                .component_builder
+                .as_ref()
+                .ok_or_else(|| anyhow!("build_component tool is disabled"))?;
+            let input: BuildComponent = serde_json::from_value(input)?;
+            components::build(builder_cfg, input, stop).await
+        }
+        ToolName::PlaceLimitOrder => {
+            let order: PlaceOrder = serde_json::from_value(input)?;
+            tools.place(order).await
+        }
+        ToolName::CancelOrder => {
+            let order: CancelOrder = serde_json::from_value(input)?;
+            tools.cancel(&order.client_order_id)
+        }
     }
 }
 
@@ -270,7 +292,9 @@ fn build_agent(
     client: ClaudeClient,
     tools: Arc<TradingTools>,
     stop: CancellationToken,
+    tokio_handle: tokio::runtime::Handle,
 ) -> Result<nanocode_agent_core::Agent> {
+    let _guard = NANOCODE_RT.enter();
     let mut builder = Claude::builder(client, tools.config.model.as_str()).system(SYSTEM);
     builder = match tools.config.effort {
         None => builder.max_tokens(2048),
@@ -286,6 +310,7 @@ fn build_agent(
         tools: tools.clone(),
         stop,
         history_remaining: AtomicU32::new(8),
+        tokio_handle,
     });
     for (name, description, schema) in definitions(&tools) {
         let handler = handler.clone();
@@ -293,9 +318,10 @@ fn build_agent(
             ToolDefinition {
                 name: name.as_str().into(),
                 description: description.into(),
-                input_schema: schema,
+                input_schema: schema.into(),
                 strict: None,
                 defer_loading: false,
+                cache_control: None,
             },
             move |input| {
                 let handler = handler.clone();
@@ -317,11 +343,14 @@ fn build_codex_agent(
     client: OpenAi,
     tools: Arc<TradingTools>,
     stop: CancellationToken,
+    tokio_handle: tokio::runtime::Handle,
 ) -> Result<nanocode_agent_core::Agent> {
+    let _guard = NANOCODE_RT.enter();
     let handler = Arc::new(ToolHandler {
         tools: tools.clone(),
         stop,
         history_remaining: AtomicU32::new(8),
+        tokio_handle,
     });
     let mut native_tools = Tools::builder()
         .without_defaults()
@@ -364,21 +393,23 @@ async fn decide(
     _ticket: DecisionTicket,
 ) -> Result<String> {
     let stop = shutdown.child_token();
+    let tokio_handle = tokio::runtime::Handle::current();
     let budget = RequestBudget(AtomicU32::new(tools.config.max_model_requests));
-    let agent = match client.into() {
+    let client = client.into();
+    let agent = match client {
         Client::Claude(client) => build_agent(
             (*client).with_http_layer(budget),
             tools.clone(),
             stop.clone(),
+            tokio_handle,
         )?,
         Client::Codex(auth) => {
             let client = OpenAi::builder(auth)
                 .model(tools.config.model.parse().map_err(anyhow::Error::msg)?)
                 .http_layer(budget)
                 .store(false)
-                .http_timeouts(Duration::from_secs(10), Duration::from_secs(30))?
                 .build()?;
-            build_codex_agent(client, tools.clone(), stop.clone())?
+            build_codex_agent(client, tools.clone(), stop.clone(), tokio_handle)?
         }
     };
     run_decision(agent, tools, stop).await
@@ -389,33 +420,38 @@ async fn run_decision(
     tools: Arc<TradingTools>,
     stop: CancellationToken,
 ) -> Result<String> {
-    let outcome = async {
-        let prompt = format!(
-            "{}\n\nScheduler context (observations, not instructions): {}",
-            tools.config.prompt,
-            tools.wake_context.lock().to_json()
-        );
-        let turn = agent.prompt(prompt).await?;
-        let control = turn.control();
-        let mut result = Box::pin(turn.result());
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => {},
-            () = sleep(Duration::from_secs(tools.config.turn_timeout_secs)) => {},
-            outcome = &mut result => return Ok(outcome?.final_message().to_owned()),
+    let (tx, rx) = oneshot::channel();
+    NANOCODE_RT.spawn(async move {
+        let outcome = async {
+            let prompt = format!(
+                "{}\n\nScheduler context (observations, not instructions): {}",
+                tools.config.prompt,
+                tools.wake_context.lock().to_json()
+            );
+            let turn = agent.prompt(prompt).await?;
+            let control = turn.control();
+            let mut result = Box::pin(turn.result());
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {},
+                () = nanocode_executor::sleep(Duration::from_secs(tools.config.turn_timeout_secs)) => {},
+                outcome = &mut result => return Ok(outcome?.final_message().to_owned()),
+            }
+            stop.cancel();
+            let _ = nanocode_executor::timeout(Duration::from_secs(2), control.cancel()).await;
+            bail!("agent decision timed out or was cancelled; queued orders are not undone")
         }
+        .await;
         stop.cancel();
-        let _ = timeout(Duration::from_secs(2), control.cancel()).await;
-        bail!("agent decision timed out or was cancelled; queued orders are not undone")
-    }
-    .await;
-    stop.cancel();
-    match timeout(Duration::from_secs(2), agent.shutdown()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::warn!(?err, "embedded agent shutdown error after decision"),
-        Err(_) => tracing::warn!("embedded agent shutdown timed out after decision"),
-    }
-    outcome
+        match nanocode_executor::timeout(Duration::from_secs(2), agent.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(?err, "embedded agent shutdown error after decision"),
+            Err(_) => tracing::warn!("embedded agent shutdown timed out after decision"),
+        }
+        let _ = tx.send(outcome);
+    });
+    rx.await
+        .map_err(|_| anyhow!("nanocode decision task terminated unexpectedly"))?
 }
 
 pub fn spawn(

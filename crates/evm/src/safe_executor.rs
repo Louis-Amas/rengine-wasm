@@ -31,7 +31,7 @@ use safe_wallet::{
     COMPATIBILITY_FALLBACK_HANDLER_V130, FALLBACK_HANDLER_STORAGE_SLOT,
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 use tokio::sync::{mpsc::Sender, oneshot};

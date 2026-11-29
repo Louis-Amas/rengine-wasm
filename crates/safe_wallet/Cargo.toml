@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 alloy = { workspace = true, features = [
   "rpc",
-  "rpc-types-json",
+  "json",
   "rpc-client",
   "signers",
   "signer-local",

@@ -188,6 +188,7 @@ impl Config {
 
     /// Ordinary hot reload cannot change credentials, execution permissions,
     /// risk limits, timing or persistent experiment budgets.
+    #[cfg(feature = "nanocode")]
     pub(crate) fn validate_reload(&self, next: &Self) -> Result<()> {
         next.validate()?;
         let mut allowed = self.clone();
